@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { renderKatexSafe } from '../math/katexGate';
@@ -11,6 +12,7 @@ import { useEditorEditable } from './useEditorEditable';
 
 export interface MathBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   onEditBlock?: (input: {
     blockId: string;
     type?: BlockType | null;
@@ -22,9 +24,11 @@ export interface MathBlockNodeOptions {
 function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewProps) {
   const latex = String(node.attrs.latex ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as MathBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
 
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [draft, setDraft] = useState(latex);
@@ -108,16 +112,18 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Math Formula"
         align="end"
-        className="w-[380px]"
+        className={isPrivate ? 'w-[380px] vn-private-note-surface' : 'w-[380px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Math Formula</h3>
           <CustomTextarea
             id={`math-formula-${blockId}`}
             label="Formula"
+            autoFocus
             monospace
             rows={3}
             value={draft}
@@ -143,10 +149,16 @@ function MathBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
             ) : null}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" disabled={!canSave} onClick={() => {
+              handleSave();
+              dismissSlashPopover();
+            }}>
               Done
             </CustomButton>
           </div>

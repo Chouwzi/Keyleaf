@@ -431,6 +431,7 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentOp::NotebookCreateBlock(p) => self.handle_notebook_create_block(intent_id, p),
             IntentOp::NotebookDeleteBlock(p) => self.handle_notebook_delete_block(intent_id, p),
             IntentOp::NotebookSearch(p) => self.handle_notebook_search(intent_id, &p.query),
+            IntentOp::NotebookSearchTasks(_) => self.handle_notebook_search_tasks(intent_id),
             IntentOp::NotebookExportMarkdown(p) => {
                 self.handle_notebook_export_markdown(intent_id, &p.lecture_id, p.mode)
             }
@@ -587,7 +588,10 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
                     .ok()
                     .flatten()
                     .map_or(0, |(_, r)| r);
-                let blks = self.storage.list_blocks(lid).unwrap_or_default();
+                let blks = self
+                    .storage
+                    .list_blocks_with_replacement_history(lid)
+                    .unwrap_or_default();
                 (blks, rev)
             }
             None => (Vec::new(), 0),
@@ -1200,6 +1204,23 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentReply::ok(intent_id, Some(json!({ "query": query, "hits": hits }))),
             vec![patch],
         )
+    }
+
+    fn handle_notebook_search_tasks(&self, intent_id: String) -> (IntentReply, Vec<StatePatch>) {
+        match self.storage.search_task_blocks(200) {
+            Ok(hits) => (
+                IntentReply::ok(intent_id, Some(json!({ "hits": hits }))),
+                Vec::new(),
+            ),
+            Err(_) => (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    "Could not search for tasks",
+                ),
+                Vec::new(),
+            ),
+        }
     }
 
     fn handle_notebook_export_markdown(
@@ -1912,7 +1933,7 @@ mod tests {
         AppTheme, BlockType, CaptureSelectSourcePayload, CaptureSourceKind, CaptureSourceOption,
         CaptureStartPayload, CreateBlockPayload, EditBlockPayload, EndpointConfigPatch,
         ExportMarkdownPayload, LectureIdPayload, NotebookReadyPayload, PlaybackSeekPayload,
-        PlaybackSetSpeedPayload, RunAssistantPayload, SaveCoursePayload, SearchPayload,
+        PlaybackSetSpeedPayload, RunAssistantPayload, SaveCoursePayload, SearchPayload, SearchTasksPayload,
         SecretPatch, StatePatchKind, StudioPreferencesPatch, VaultResetPayload,
         VaultSetThemePayload, VaultUpdateEndpointPayload, WriteOnlySecrets,
     };
@@ -2108,13 +2129,14 @@ mod tests {
             .unwrap()
             .to_string();
 
+        let task_markdown = "Định lý Master mở rộng\n- [ ] Prepare exam notes";
         let (edit_reply, edit_patches) = router.handle_intent(IntentRequest::new(
             "op_blk_edit",
             IntentOp::NotebookEditBlock(EditBlockPayload {
                 lecture_id: lecture_id.clone(),
-                block_id,
+                block_id: block_id.clone(),
                 block_type: None,
-                content_md: "Định lý Master mở rộng".to_string(),
+                content_md: task_markdown.to_string(),
                 code_lang: Some(None),
             }),
         ));
@@ -2135,6 +2157,17 @@ mod tests {
                 .len(),
             1
         );
+
+        let (task_reply, task_patches) = router.handle_intent(IntentRequest::new(
+            "op_search_tasks",
+            IntentOp::NotebookSearchTasks(SearchTasksPayload {}),
+        ));
+        assert!(task_reply.is_ok());
+        assert!(task_patches.is_empty());
+        let task_hits = task_reply.data().unwrap()["hits"].as_array().unwrap();
+        assert_eq!(task_hits.len(), 1);
+        assert_eq!(task_hits[0]["blockId"], block_id);
+        assert_eq!(task_hits[0]["snippet"], task_markdown);
 
         let (exp_reply, _) = router.handle_intent(IntentRequest::new(
             "op_export",

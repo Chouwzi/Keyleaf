@@ -250,7 +250,7 @@ export function CustomSelect({
               aria-label={label ? undefined : ariaLabel}
               aria-activedescendant={`${id}-opt-${activeIndex}`}
               onKeyDown={handleListboxKeyDown}
-              className="fixed max-h-[260px] overflow-y-auto rounded-lg p-1 outline-none"
+              className="kl-scroll-subtle fixed max-h-[260px] overflow-y-auto rounded-lg p-1 outline-none"
               style={{
                 top: `${position.top}px`,
                 left: `${position.left}px`,

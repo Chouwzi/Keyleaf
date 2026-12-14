@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { BlockType } from '../../bridge-client/types';
 import { CustomButton, CustomTextarea, Icon, Popover } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
@@ -12,6 +13,7 @@ import { useEditorEditable } from './useEditorEditable';
 
 export interface TableBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   onEditBlock?: (input: {
     blockId: string;
     type?: BlockType | null;
@@ -57,9 +59,11 @@ function renderDataTable(table: ParsedMarkdownTable) {
 function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewProps) {
   const markdown = String(node.attrs.markdown ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as TableBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const editable = useEditorEditable(editor);
 
   const [copiedKind, setCopiedKind] = useState<'csv' | 'md' | null>(null);
@@ -95,6 +99,7 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
   const formattedTs = formatTimestampMs(audioStartMs);
 
   const triggerCopy = (kind: 'csv' | 'md', text: string) => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(text).catch(() => {});
     }
@@ -210,16 +215,18 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Table"
         align="end"
-        className="w-[520px]"
+        className={isPrivate ? 'w-[520px] vn-private-note-surface' : 'w-[520px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Table</h3>
           <CustomTextarea
             id={`table-body-${blockId}`}
             label="Table source"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}
@@ -243,14 +250,20 @@ function TableBlockView({ node, editor, extension, updateAttributes }: NodeViewP
             )}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
             <CustomButton
               variant="primary"
               size="sm"
               disabled={!previewParsed}
-              onClick={handleSave}
+              onClick={() => {
+                handleSave();
+                dismissSlashPopover();
+              }}
             >
               Done
             </CustomButton>

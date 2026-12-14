@@ -14,6 +14,7 @@ import {
   type HostToWebFrame,
   type IntentRequest,
   type NoteBlock,
+  type SearchHit,
 } from '../bridge-client';
 import { sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
 import {
@@ -84,6 +85,56 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         dispatchEvent: vi.fn(),
       })),
     });
+  });
+
+  it('keeps the newest all-note task search result when requests resolve out of order', async () => {
+    const { el, link } = mountShell(true);
+    const pendingSearches: Extract<IntentRequest, { op: 'notebook.searchTasks' }>[] = [];
+    const send = link.send.bind(link);
+    link.send = (frame) => {
+      if (frame.op === 'notebook.searchTasks') pendingSearches.push(frame);
+      else send(frame);
+    };
+    const makeHit = (blockId: string, task: string): SearchHit => ({
+      blockId,
+      lectureId: `lecture-${blockId}`,
+      courseId: 'course-1',
+      lectureTitle: 'Previous lecture',
+      courseTitle: 'Course',
+      blockType: 'paragraph',
+      snippet: `- [ ] ${task}`,
+      audioStartMs: 0,
+      rank: 1,
+    });
+    let responseHits: SearchHit[] = [];
+    link.store.searchTasks = () => responseHits;
+    const clickButton = (label: string) => {
+      const button = [...el.querySelectorAll<HTMLButtonElement>('button')]
+        .find((candidate) => candidate.textContent?.trim() === label);
+      if (!button) throw new Error(`Missing button: ${label}`);
+      act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    };
+
+    clickButton('All notes');
+    clickButton('All notes');
+    clickButton('All notes');
+    expect(pendingSearches).toHaveLength(2);
+
+    await act(async () => {
+      responseHits = [makeHit('newest', 'Newest result')];
+      send(pendingSearches[1]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      responseHits = [makeHit('stale', 'Stale result')];
+      send(pendingSearches[0]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Newest result');
+    expect(el.textContent).not.toContain('Stale result');
   });
 
   it('Flow A & B: launches into clean empty state, validates New Course, and starts lecture in <= 2 taps', () => {
@@ -977,6 +1028,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       await Promise.resolve();
     });
     expect(el.textContent).toContain('Listening for speech...');
+    expect(el.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
 
     // First insert b1 hides Listening for speech... and leaves 0 empty <p>
     await act(async () => {
@@ -1013,6 +1065,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(el.textContent).not.toContain('Listening for speech...');
     expect(Array.from(el.querySelectorAll('[data-block-id]')).map((n) => n.getAttribute('data-block-id'))).toEqual(['b1']);
+    const editNotesButton = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
+    expect(editNotesButton).not.toBeNull();
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('true');
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('false');
     const emptyPs = Array.from(el.querySelectorAll('.ProseMirror p')).filter(
       (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
     );
@@ -1771,6 +1830,82 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(rt.read().playback.lectureId).toBeNull();
     expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
     expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+  });
+
+  it('timestamps quick marks only from the active capture and handles an empty selected course', async () => {
+    vi.useFakeTimers();
+    const { el, runtime: rt, link } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const startButton = Array.from(el.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startButton.click();
+      await Promise.resolve();
+    });
+    const recordingLectureId = rt.read().capture.lectureId!;
+    (link as unknown as { emit: (frame: HostToWebFrame) => void }).emit({
+      frame: 'telemetry',
+      kind: 'capture',
+      payload: {
+        lectureId: 'previous-lecture',
+        captureState: 'RECORDING',
+        elapsedMs: 120_000,
+        rmsDb: -20,
+        pendingChunks: 0,
+        isSilenced: false,
+      },
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(rt.read().document.blocks.some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd === 'Key Point · 00:00',
+    )).toBe(true);
+
+    let emptyCourseId = '';
+    await act(async () => {
+      const saved = await rt.submit('notebook.saveCourse', {
+        title: 'Empty course',
+        colorHex: '#2563EB',
+      });
+      if (!saved.ok) throw new Error('Expected the empty test course to save.');
+      emptyCourseId = (saved.data as { courseId: string }).courseId;
+      await rt.submit('notebook.selectCourse', { courseId: emptyCourseId });
+    });
+    expect(rt.read().document.activeLectureId).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const recordingBlocks = () =>
+      (link as unknown as { store: { getBlocks: (lectureId: string) => NoteBlock[] } }).store.getBlocks(recordingLectureId);
+    expect(recordingBlocks().some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd.startsWith('Need Review ·'),
+    )).toBe(true);
+    expect(el.textContent).toContain('Marker added to the recording. Current notes stay open.');
+
+    const markerCount = recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    ).length;
+    await act(async () => {
+      await rt.submit('capture.stop', { lectureId: recordingLectureId });
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3', altKey: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    )).toHaveLength(markerCount);
   });
 
   it('cross-lecture SearchHit click scrolls target offscreen block into view once async HydrateState renders it', async () => {

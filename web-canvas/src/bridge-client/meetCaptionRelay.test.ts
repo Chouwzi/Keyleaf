@@ -510,8 +510,7 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
     expect(startReply.ok).toBe(false);
     expect(runtime.read().capture.captureState).toBe('IDLE');
     expect(runtime.read().capture.lectureId).toBeNull();
-    const createdLecture = runtime.read().document.lectures[0];
-    expect(createdLecture?.status).toBe('COMPLETED');
+    expect(runtime.read().document.lectures).toHaveLength(0);
 
     runtime.dispose();
   });
@@ -612,6 +611,125 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
 
     expect(await loadPcAudioBlob(lectureId)).toBeNull();
     expect(ai.completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    runtime.dispose();
+  });
+
+  it('keeps captureState IDLE with zero lectures while meeting screen selection is pending, then transitions to RECORDING only after session.start() resolves', async () => {
+    const win = createMockMessageWindow();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Distributed Systems', colorHex: '#2563EB' });
+
+    let resolveStart!: () => void;
+    let startCalls = 0;
+    const delayedMeetingFactory: BrowserAudioSessionFactory = () => {
+      startCalls += 1;
+      return {
+        start: () =>
+          new Promise<void>((resolve) => {
+            resolveStart = resolve;
+          }),
+        pause() {},
+        async resume() {},
+        async stop() {
+          return null;
+        },
+      };
+    };
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: delayedMeetingFactory,
+      aiClient: ai.client,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+      supportsMeetingAudio: true,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    await runtime.submit('capture.selectSource', { sourceId: 'meeting_tab' });
+    const pendingStart = runtime.submit('capture.start', {
+      courseId: course.id,
+      sourceId: 'meeting_tab',
+    });
+    await Promise.resolve();
+
+    // Before the user selects a screen, host MUST NOT pretend to be recording or create a lecture.
+    expect(startCalls).toBe(1);
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+    expect(runtime.read().capture.lectureId).toBeNull();
+    expect(runtime.read().document.lectures).toHaveLength(0);
+
+    // Duplicate start while picker is open must reject with CONFLICT without starting a second picker.
+    const duplicateReply = await runtime.submit('capture.start', {
+      courseId: course.id,
+      sourceId: 'meeting_tab',
+    });
+    expect(duplicateReply.ok).toBe(false);
+    if (!duplicateReply.ok) {
+      expect(duplicateReply.error.code).toBe('CONFLICT');
+    }
+    expect(startCalls).toBe(1);
+
+    // Once user confirms screen selection, recording starts and the lecture is created.
+    resolveStart();
+    const startReply = await pendingStart;
+    expect(startReply.ok).toBe(true);
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
+    expect(runtime.read().capture.lectureId).toBeTruthy();
+    expect(runtime.read().document.lectures).toHaveLength(1);
+    expect(runtime.read().document.lectures[0]?.status).toBe('RECORDING');
+
+    runtime.dispose();
+  });
+
+  it('does not revoke microphoneGranted or create an orphan lecture when meeting screen selection is cancelled', async () => {
+    const win = createMockMessageWindow();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Team Sync', colorHex: '#0F766E' });
+
+    const cancelledMeetingFactory: BrowserAudioSessionFactory = (callbacks) => ({
+      async start() {
+        callbacks.onMicError(
+          'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.',
+        );
+        throw new Error('Display capture permission denied');
+      },
+      pause() {},
+      async resume() {},
+      async stop() {
+        return null;
+      },
+    });
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: cancelledMeetingFactory,
+      aiClient: ai.client,
+      targetWindow: win as unknown as Window,
+      enableWebSpeechPreview: false,
+      supportsMeetingAudio: true,
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    await runtime.submit('capture.selectSource', { sourceId: 'meeting_tab' });
+    const reply = await runtime.submit('capture.start', {
+      courseId: course.id,
+      sourceId: 'meeting_tab',
+    });
+
+    expect(reply.ok).toBe(false);
+    if (!reply.ok) {
+      expect(reply.error.userMessage).toContain('No screen was selected');
+    }
+    expect(runtime.read().capture.captureState).toBe('IDLE');
+    expect(runtime.read().capture.lectureId).toBeNull();
+    expect(runtime.read().capture.permissions.microphoneGranted).toBe(true);
+    expect(runtime.read().document.lectures).toHaveLength(0);
 
     runtime.dispose();
   });

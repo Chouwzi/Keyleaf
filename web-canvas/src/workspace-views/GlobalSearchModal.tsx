@@ -16,14 +16,17 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
-import { decodeMarkdownText } from '../shared/markdownText';
+import { stripMarkdownForPreview } from '../shared/markdownText';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   Icon,
   KeyleafLogo,
+  Tooltip,
   trapTabKey,
   useFocusRestore,
 } from '../ui-primitives';
+
+import { usePublicSearchHits } from './NotePrivacyControls';
 
 export type GlobalSearchScope = 'all' | 'notes' | 'transcripts' | 'courses';
 
@@ -77,14 +80,7 @@ function foldForMatch(text: string): string {
 }
 
 function cleanSnippetText(raw: string): string {
-  const snippet = raw
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/\$\$([\s\S]*?)\$\$/g, '$1')
-    .replace(/==(?:\[(?:amber|blue|green|rose|purple)\])?([^=]+)==/g, '$1')
-    .replace(/^[ \t]{0,3}#{1,6}(?=[ \t]|$)/gm, '')
-    .replace(/[*_`~]+/g, '')
-    .replace(/\s+/g, ' ');
-  return decodeMarkdownText(snippet).trim();
+  return stripMarkdownForPreview(raw);
 }
 
 function deriveCourseCode(title: string): string {
@@ -258,6 +254,7 @@ export function GlobalSearchModal({
 
   const trimmedQuery = localQuery.trim();
   const foldedQuery = useMemo(() => foldForMatch(trimmedQuery), [trimmedQuery]);
+  const { publicHits, activePrivateIds } = usePublicSearchHits(searchHits, activeBlocks);
 
   const { noteItems, transcriptItems, courseItems } = useMemo(() => {
     const notes: HitSearchItem[] = [];
@@ -267,7 +264,7 @@ export function GlobalSearchModal({
 
     // 1. Live search hits returned by the notebook store
     if (trimmedQuery.length > 0) {
-      for (const hit of searchHits) {
+      for (const hit of publicHits) {
         const course = courseById.get(hit.courseId);
         const isTranscript = hit.blockType === 'audio_bookmark';
         const key = `${isTranscript ? 'tr' : 'note'}:${hit.lectureId}:${hit.blockId || hit.audioStartMs}`;
@@ -294,7 +291,7 @@ export function GlobalSearchModal({
 
       // 2. Local active blocks matching the query when not yet represented in searchHits
       for (const block of activeBlocks) {
-        if (block.status === 'retracted') continue;
+        if (block.status === 'retracted' || activePrivateIds.has(block.id)) continue;
         const cleaned = cleanSnippetText(block.contentMd);
         if (!cleaned) continue;
         if (!foldForMatch(cleaned).includes(foldedQuery)) continue;
@@ -404,7 +401,7 @@ export function GlobalSearchModal({
       }
 
       for (const block of activeBlocks) {
-        if (block.status === 'retracted' || block.type !== 'audio_bookmark') continue;
+        if (block.status === 'retracted' || block.type !== 'audio_bookmark' || activePrivateIds.has(block.id)) continue;
         const lec = lectureById.get(block.lectureId);
         const course = lec ? courseById.get(lec.courseId) : undefined;
         const cleaned = cleanSnippetText(block.contentMd) || 'Saved audio moment';
@@ -467,7 +464,7 @@ export function GlobalSearchModal({
       transcriptItems: transcripts,
       courseItems: matchedCourses,
     };
-  }, [trimmedQuery, foldedQuery, searchHits, activeBlocks, lectures, courses, courseById, lectureById]);
+  }, [trimmedQuery, foldedQuery, publicHits, activeBlocks, activePrivateIds, lectures, courses, courseById, lectureById]);
 
   const totalAllCount = noteItems.length + transcriptItems.length + courseItems.length;
 
@@ -740,33 +737,35 @@ export function GlobalSearchModal({
           style={{ color: 'var(--text-secondary)' }}
         >
           {isCompact ? (
-            <span
-              title={courseLabel}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-rail)',
-                border: '1px solid var(--border-hairline)',
-                color: 'var(--text-secondary)',
-              }}
-            >
+            <Tooltip content={courseLabel} placement="top">
               <span
-                aria-hidden="true"
-                className="size-1.5 shrink-0 rounded-full"
-                style={{ backgroundColor: item.courseColor }}
-              />
-              <span>{shortCode}</span>
-            </span>
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2 py-0.5 text-[11px] font-medium"
+                style={{
+                  backgroundColor: 'var(--bg-rail)',
+                  border: '1px solid var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="size-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: item.courseColor }}
+                />
+                <span>{shortCode}</span>
+              </span>
+            </Tooltip>
           ) : (
-            <span
-              title={courseLabel}
-              className="inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              {shortCode}
-            </span>
+            <Tooltip content={courseLabel} placement="top">
+              <span
+                className="inline-flex shrink-0 items-center rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {shortCode}
+              </span>
+            </Tooltip>
           )}
           <span className="font-mono tabular-nums">{item.timestampLabel}</span>
         </div>
@@ -880,8 +879,8 @@ export function GlobalSearchModal({
     <div
       className={
         isCompact
-          ? 'flex flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3'
-          : 'flex flex-1 flex-col gap-2 overflow-y-auto px-2.5 pb-3.5 pt-3'
+          ? 'kl-scroll-subtle flex flex-1 flex-col gap-3.5 overflow-y-auto px-3.5 py-3'
+          : 'kl-scroll-subtle flex flex-1 flex-col gap-2 overflow-y-auto px-2.5 pb-3.5 pt-3'
       }
     >
       {supportsLectureQa ? (

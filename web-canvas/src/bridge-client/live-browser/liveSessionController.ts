@@ -206,6 +206,7 @@ export class LiveSessionController {
   private readonly recovery: PipelineRecoveryTracker;
 
   private activeSession: BrowserAudioSession | null = null;
+  private pendingSession: BrowserAudioSession | null = null;
   private recordingLectureId: string | null = null;
   private captureState: CaptureState = 'IDLE';
   private elapsedMs = 0;
@@ -308,6 +309,10 @@ export class LiveSessionController {
     return this.captureState;
   }
 
+  isCaptureTransitionInFlight(): boolean {
+    return this.captureTransitionInFlight;
+  }
+
   isConsolidatingOrDraining(): boolean {
     return this.consolidating || this.drainingQueue;
   }
@@ -394,6 +399,8 @@ export class LiveSessionController {
       clearTimeout(this.refinementResetTimer);
       this.refinementResetTimer = null;
     }
+    void this.pendingSession?.stop().catch(() => undefined);
+    this.pendingSession = null;
     void this.activeSession?.stop().catch(() => undefined);
     this.activeSession = null;
   }
@@ -555,6 +562,14 @@ export class LiveSessionController {
         };
       }
       this.captureStateEpoch += 1;
+      if (this.delegate.getCaptureMode() === 'meeting') {
+        return await this.launchDeferredMeetingCapture({
+          kind: 'new',
+          courseId,
+          title,
+          requestId,
+        });
+      }
       this.delegate.resetPlayer();
       this.resetPipelineRecoveryState(true);
       const lecture = this.store.createLecture(courseId, title);
@@ -958,6 +973,15 @@ export class LiveSessionController {
     };
 
     this.captureStateEpoch += 1;
+    if (this.delegate.getCaptureMode() === 'meeting') {
+      return await this.launchDeferredMeetingCapture({
+        kind: 'reopen',
+        lectureId: currentLecture.id,
+        segmentIndex,
+        baseOffsetMs,
+        rollback,
+      });
+    }
     this.cancelConsolidationIfTargeting(currentLecture.id);
     this.delegate.resetPlayer();
     this.resetPipelineRecoveryState(true);
@@ -998,7 +1022,11 @@ export class LiveSessionController {
     }
   }
 
-  private restoreOrCompleteLecture(lectureId: string, rollback: CaptureRollbackTarget): void {
+  private restoreOrCompleteLecture(
+    lectureId: string,
+    rollback: CaptureRollbackTarget,
+    deleteIfNeverStarted = false,
+  ): void {
     if (!this.store.getLectures().some((l) => l.id === lectureId)) return;
     if (rollback.mode === 'restore') {
       this.store.updateLecture(lectureId, {
@@ -1007,6 +1035,10 @@ export class LiveSessionController {
         durationMs: rollback.prevDurationMs,
         audioPath: rollback.prevAudioPath,
       });
+      return;
+    }
+    if (deleteIfNeverStarted) {
+      this.store.deleteLecture(lectureId);
       return;
     }
     this.store.updateLecture(lectureId, { status: 'COMPLETED', endedAt: this.clock() });
@@ -1029,6 +1061,7 @@ export class LiveSessionController {
     sessionRef: BrowserAudioSession | null,
     rollback: CaptureRollbackTarget,
     markPermissionDenied: boolean,
+    deleteIfNeverStarted = false,
   ): void {
     const ownsActiveCapture =
       sessionRef !== null
@@ -1041,7 +1074,7 @@ export class LiveSessionController {
       this.permissions = { ...this.permissions, microphoneGranted: false };
     }
     this.clearLiveCaptureFields();
-    this.restoreOrCompleteLecture(lectureId, rollback);
+    this.restoreOrCompleteLecture(lectureId, rollback, deleteIfNeverStarted);
 
     if (!this.disposed) {
       this.delegate.onCaptureStateChanged();
@@ -1050,12 +1083,12 @@ export class LiveSessionController {
   }
 
   private buildAudioSessionCallbacks(params: {
-    lectureId: string;
+    getLectureId: () => string | null;
     segmentIndex: number;
     baseOffsetMs: number;
     onMicError: (msg: string) => void;
   }): BrowserAudioSessionCallbacks {
-    const { lectureId, segmentIndex, baseOffsetMs, onMicError } = params;
+    const { getLectureId, segmentIndex, baseOffsetMs, onMicError } = params;
     const initialPrefs = this.delegate.getCapturePreferences();
     return {
       captureMode: this.delegate.getCaptureMode(),
@@ -1067,29 +1100,147 @@ export class LiveSessionController {
       useBrowserSpeechPreview: this.enableWebSpeechPreview,
       initialElapsedMs: baseOffsetMs,
       onLevel: (rmsDb, elapsedMs) => {
-        if (this.recordingLectureId !== lectureId) return;
+        const lectureId = getLectureId();
+        if (!lectureId || this.recordingLectureId !== lectureId) return;
         this.rmsDb = rmsDb;
         this.elapsedMs = elapsedMs;
         this.delegate.onCaptureTelemetry();
       },
       onAudioCheckpoint: (blob, segElapsedMs, totalElapsedMs) => {
+        const lectureId = getLectureId();
+        if (!lectureId) return;
         this.handleAudioCheckpoint(lectureId, segmentIndex, blob, segElapsedMs, totalElapsedMs);
       },
       onSpeechChunk: ({ wavBytes, startMs, endMs }) => {
-        if (this.disposed || !this.store.getLectures().some((l) => l.id === lectureId)) return;
+        const lectureId = getLectureId();
+        if (this.disposed || !lectureId || !this.store.getLectures().some((l) => l.id === lectureId)) {
+          return;
+        }
         this.chunkQueue.push({ lectureId, wavBytes, startMs, endMs, retries: 0 });
         this.delegate.onCapturePendingChange(this.getPendingChunks());
         this.delegate.onCaptureTelemetry();
         void this.drainChunkQueue();
       },
       onIdleSilence: (silenceMs) => {
+        const lectureId = getLectureId();
+        if (!lectureId) return;
         this.handleIdleSilenceSignal(lectureId, silenceMs);
       },
       onInterimSpeech: (interimText) => {
+        const lectureId = getLectureId();
+        if (!lectureId) return;
         this.handleInterimSpeechText(lectureId, interimText);
       },
       onMicError,
     };
+  }
+
+  private async launchDeferredMeetingCapture(
+    target:
+      | { kind: 'new'; courseId: string; title: string | null; requestId: string | null }
+      | {
+          kind: 'reopen';
+          lectureId: string;
+          segmentIndex: number;
+          baseOffsetMs: number;
+          rollback: CaptureRollbackTarget;
+        },
+  ): Promise<CaptureActionResult> {
+    let sessionLectureId: string | null = target.kind === 'reopen' ? target.lectureId : null;
+    let startSettled = false;
+    let rolledBack = false;
+    let micErrorMessage: string | null = null;
+    let sessionRef: BrowserAudioSession | null = null;
+    const segmentIndex = target.kind === 'reopen' ? target.segmentIndex : 0;
+    const baseOffsetMs = target.kind === 'reopen' ? target.baseOffsetMs : 0;
+    const rollback: CaptureRollbackTarget =
+      target.kind === 'reopen' ? target.rollback : { mode: 'complete_new' };
+
+    const session = this.audioSessionFactory(
+      this.buildAudioSessionCallbacks({
+        getLectureId: () => sessionLectureId,
+        segmentIndex,
+        baseOffsetMs,
+        onMicError: (msg) => {
+          micErrorMessage = msg;
+          if (startSettled && sessionLectureId && !rolledBack) {
+            rolledBack = true;
+            this.applyFailedCaptureRollback(sessionLectureId, sessionRef, rollback, false);
+            if (!this.disposed) {
+              this.delegate.onToast?.(false, msg);
+            }
+          }
+        },
+      }),
+    );
+    sessionRef = session;
+    this.pendingSession = session;
+
+    try {
+      await session.start();
+      startSettled = true;
+      if (micErrorMessage !== null) {
+        if (this.pendingSession === session) this.pendingSession = null;
+        void session.stop().catch(() => undefined);
+        return { ok: false, code: 'PERMISSION_DENIED', userMessage: micErrorMessage };
+      }
+      if (this.disposed || this.pendingSession !== session || this.isRebuildingNotes()) {
+        if (this.pendingSession === session) this.pendingSession = null;
+        void session.stop().catch(() => undefined);
+        return {
+          ok: false,
+          code: 'CONFLICT',
+          userMessage: 'Recording session was cancelled before capture started.',
+        };
+      }
+      this.pendingSession = null;
+
+      this.delegate.resetPlayer();
+      this.resetPipelineRecoveryState(true);
+      this.sseCaptionLockUntilMs = 0;
+      this.lastConsolidationAtMs = 0;
+
+      if (target.kind === 'new') {
+        const lecture = this.store.createLecture(target.courseId, target.title);
+        sessionLectureId = lecture.id;
+      } else {
+        const currentLecture = this.store.getLectures().find((l) => l.id === target.lectureId);
+        if (!currentLecture) {
+          void session.stop().catch(() => undefined);
+          return { ok: false, code: 'NOT_FOUND', userMessage: 'Session could not be found.' };
+        }
+        this.cancelConsolidationIfTargeting(currentLecture.id);
+        this.synthesis.resetStreamingBoundary(currentLecture.id);
+        this.store.selectLecture(currentLecture.id);
+        this.store.updateLecture(currentLecture.id, {
+          status: 'RECORDING',
+          endedAt: null,
+          audioPath: currentLecture.audioPath || `${currentLecture.id}.webm`,
+        });
+      }
+
+      const activeLectureId = sessionLectureId!;
+      this.activeSession = session;
+      this.recordingLectureId = activeLectureId;
+      this.captureState = 'RECORDING';
+      this.elapsedMs = baseOffsetMs;
+      this.activeSegmentIndex = segmentIndex;
+      this.activeSegmentBaseOffsetMs = baseOffsetMs;
+      this.rmsDb = -54;
+      this.silenced = false;
+
+      this.delegate.onNotebookReset(target.kind === 'new' ? target.requestId : null);
+      this.delegate.onCaptureStateChanged();
+      return { ok: true, lectureId: activeLectureId };
+    } catch {
+      startSettled = true;
+      if (this.pendingSession === session) this.pendingSession = null;
+      void session.stop().catch(() => undefined);
+      const msg =
+        micErrorMessage ??
+        'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.';
+      return { ok: false, code: 'PERMISSION_DENIED', userMessage: msg };
+    }
   }
 
   private async launchCaptureSession(params: {
@@ -1122,14 +1273,20 @@ export class LiveSessionController {
     const rollbackFailedStart = (markPermissionDenied: boolean) => {
       if (rolledBack) return;
       rolledBack = true;
-      this.applyFailedCaptureRollback(lectureId, sessionRef, rollback, markPermissionDenied);
+      this.applyFailedCaptureRollback(
+        lectureId,
+        sessionRef,
+        rollback,
+        markPermissionDenied,
+        !startSettled,
+      );
     };
 
     let session: BrowserAudioSession;
     try {
       session = this.audioSessionFactory(
         this.buildAudioSessionCallbacks({
-          lectureId,
+          getLectureId: () => lectureId,
           segmentIndex,
           baseOffsetMs,
           onMicError: (msg) => {
@@ -1177,9 +1334,9 @@ export class LiveSessionController {
       }
       return { ok: true, lectureId };
     } catch {
-      startSettled = true;
       const msg = micErrorMessage ?? 'Allow microphone access to start recording.';
       rollbackFailedStart(false);
+      startSettled = true;
       void session.stop().catch(() => undefined);
       return { ok: false, code: 'PERMISSION_DENIED', userMessage: msg };
     }

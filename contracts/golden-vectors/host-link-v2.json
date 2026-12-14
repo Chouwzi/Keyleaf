@@ -3,6 +3,18 @@
   "description": "Canonical 4-frame HostLink v2 golden vectors across all 4 domains (notebook, capture, playback, vault) plus negative rejection vectors validated against contracts/seam/*.schema.json.",
   "validFrames": [
     {
+      "id": "req_notebook_search_tasks",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_tasks_1",
+        "domain": "notebook",
+        "op": "notebook.searchTasks",
+        "payload": {}
+      }
+    },
+    {
       "id": "req_notebook_run_assistant_ask",
       "frameType": "intent_req",
       "domain": "notebook",

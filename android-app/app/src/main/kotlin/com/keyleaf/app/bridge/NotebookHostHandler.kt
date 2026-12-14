@@ -21,6 +21,7 @@ import com.keyleaf.core.model.NotebookExportMarkdownPayload
 import com.keyleaf.core.model.NotebookReadyPayload
 import com.keyleaf.core.model.NotebookSaveAnchorPayload
 import com.keyleaf.core.model.NotebookSearchPayload
+import com.keyleaf.core.model.NotebookSearchTasksPayload
 import com.keyleaf.core.model.CourseIdPayload
 import com.keyleaf.core.model.LectureIdPayload
 import com.keyleaf.core.model.RefinementStatus
@@ -28,6 +29,7 @@ import com.keyleaf.core.model.RunAssistantPayload
 import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.model.SaveCoursePayload
 import com.keyleaf.core.model.SearchResultsPayload
+import com.keyleaf.core.model.TaskSearchResults
 import com.keyleaf.core.model.StatePatchFrame
 import com.keyleaf.core.model.StatePatchKind
 import com.keyleaf.core.port.LecturePlayer
@@ -70,6 +72,7 @@ internal class NotebookHostHandler(
             HostIntentOp.NOTEBOOK_CREATE_BLOCK -> handleCreateBlock(request)
             HostIntentOp.NOTEBOOK_DELETE_BLOCK -> handleDeleteBlock(request)
             HostIntentOp.NOTEBOOK_SEARCH -> handleSearch(request)
+            HostIntentOp.NOTEBOOK_SEARCH_TASKS -> handleSearchTasks(request)
             HostIntentOp.NOTEBOOK_EXPORT_MARKDOWN -> handleExportMarkdown(request)
             HostIntentOp.NOTEBOOK_SAVE_ANCHOR -> handleSaveAnchor(request)
             HostIntentOp.NOTEBOOK_RUN_ASSISTANT -> handleRunAssistant(request)
@@ -102,7 +105,9 @@ internal class NotebookHostHandler(
         sessionStateStore.activeLectureId = activeLectureId
 
         val snapshot = if (activeLectureId != null) {
-            runCatching { repository.getLectureSnapshot(activeLectureId) }.getOrNull()
+            runCatching {
+                repository.getLectureSnapshot(activeLectureId, includeReplacementHistory = true)
+            }.getOrNull()
         } else {
             null
         }
@@ -564,6 +569,17 @@ internal class NotebookHostHandler(
             IntentReplyFrame.success(
                 intentId = request.intentId,
                 data = HostLinkCodec.encodeObject(SearchResultsPayload(query = payload.query, hits = hits)),
+            ),
+        )
+    }
+
+    private suspend fun handleSearchTasks(request: IntentRequestFrame) {
+        json.decodeFromJsonElement<NotebookSearchTasksPayload>(request.payload)
+        val hits = withContext(ioDispatcher) { repository.searchTaskBlocks() }
+        emitter.emitReply(
+            IntentReplyFrame.success(
+                intentId = request.intentId,
+                data = HostLinkCodec.encodeObject(TaskSearchResults(hits)),
             ),
         )
     }

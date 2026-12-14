@@ -6,6 +6,8 @@ import {
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { hasTaskLine } from '../shared/taskMarkdown';
+import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -39,6 +41,26 @@ export const NOTEBOOK_SCHEMA_VERSION = 2;
 const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', 'concise', 'custom']);
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
 const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
+
+function toSearchHit(
+  lecture: Lecture,
+  course: Course | undefined,
+  block: NoteBlock | undefined,
+  snippet: string,
+  rank: number,
+): SearchHit {
+  return {
+    blockId: block?.id ?? lecture.id,
+    lectureId: lecture.id,
+    lectureTitle: lecture.title,
+    courseId: lecture.courseId,
+    courseTitle: course?.title ?? 'Course',
+    blockType: block?.type ?? 'h1',
+    snippet,
+    audioStartMs: block?.audioStartMs ?? 0,
+    rank,
+  };
+}
 
 export interface NotebookStoredSecrets {
   apiKey: string;
@@ -496,6 +518,9 @@ export class NotebookStore {
       preferences: normalizeStudioPreferences(loaded.snapshot.preferences, defaults.preferences),
       vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
     };
+    for (const [lectureId, blocks] of Object.entries(this.state.blocksByLecture)) {
+      persistPrivateNoteLineage(lectureId, blocks);
+    }
     this.secrets = {
       apiKey: loaded.secrets.apiKey,
       cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
@@ -809,6 +834,7 @@ export class NotebookStore {
   // ─── Block Mutations, Base-62 FractionalIndex & user_locked Preservation ───
 
   setBlocks(lectureId: string, blocks: NoteBlock[]): void {
+    persistPrivateNoteLineage(lectureId, blocks);
     this.state.blocksByLecture[lectureId] = [...blocks];
     this.state.revision += 1;
     this.persistSnapshot();
@@ -1007,6 +1033,7 @@ export class NotebookStore {
     }
 
     if (applied.length > 0) {
+      persistPrivateNoteDeltas(lectureId, applied);
       this.state.blocksByLecture[lectureId] = current.filter((b) => b.status !== 'retracted');
       this.state.revision += 1;
       this.persistSnapshot();
@@ -1036,32 +1063,13 @@ export class NotebookStore {
       for (const block of blocks) {
         if (foldVietnameseText(decodeMarkdownText(block.contentMd)).includes(q)) {
           matchedBlockInLecture = true;
-          hits.push({
-            blockId: block.id,
-            lectureId: lec.id,
-            lectureTitle: lec.title,
-            courseId: lec.courseId,
-            courseTitle: course?.title ?? 'Course',
-            blockType: block.type,
-            snippet: buildSearchSnippet(block.contentMd),
-            audioStartMs: block.audioStartMs,
-            rank: hits.length + 1,
-          });
+          hits.push(toSearchHit(lec, course, block, buildSearchSnippet(block.contentMd), hits.length + 1));
         }
       }
 
       if (titleMatched && !matchedBlockInLecture) {
-        hits.push({
-          blockId: blocks[0]?.id ?? lec.id,
-          lectureId: lec.id,
-          lectureTitle: lec.title,
-          courseId: lec.courseId,
-          courseTitle: course?.title ?? 'Course',
-          blockType: blocks[0]?.type ?? 'h1',
-          snippet: buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title)),
-          audioStartMs: blocks[0]?.audioStartMs ?? 0,
-          rank: hits.length + 1,
-        });
+        const snippet = buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title));
+        hits.push(toSearchHit(lec, course, blocks[0], snippet, hits.length + 1));
       }
     }
 
@@ -1070,10 +1078,30 @@ export class NotebookStore {
     return bounded;
   }
 
+  searchTasks(): SearchHit[] {
+    const candidates: Array<{ block: NoteBlock; lecture: Lecture; course: Course | undefined }> = [];
+    for (const lecture of this.state.lectures) {
+      const course = this.state.courses.find((candidate) => candidate.id === lecture.courseId);
+      for (const block of this.getActiveBlocks(lecture.id)) {
+        if (hasTaskLine(block.contentMd, block.type)) {
+          candidates.push({ block, lecture, course });
+        }
+      }
+    }
+    return candidates
+      .sort((a, b) => {
+        const byRecency = b.block.updatedAt - a.block.updatedAt;
+        if (byRecency || a.block.id === b.block.id) return byRecency;
+        return a.block.id < b.block.id ? -1 : 1;
+      })
+      .slice(0, 200)
+      .map(({ block, lecture, course }) => toSearchHit(lecture, course, block, block.contentMd, 0));
+  }
+
   exportMarkdown(lectureId: string): string | null {
     const lecture = this.state.lectures.find((l) => l.id === lectureId);
     if (!lecture) return null;
-    return formatLectureMarkdown(lecture, this.getActiveBlocks(lectureId));
+    return formatLectureMarkdown(lecture, filterPrivateNotesForExport(lectureId, this.getBlocks(lectureId)));
   }
 
   setQaTurns(lectureId: string, turns: QaTurn[]): void {

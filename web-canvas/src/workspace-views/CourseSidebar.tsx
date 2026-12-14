@@ -3,6 +3,7 @@ import type { AppTheme, Course, Lecture, NoteBlock, SearchHit } from '../bridge-
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, getFocusableElements, Icon, KeyleafLogo, Popover, trapTabKey } from '../ui-primitives';
 import { extractCleanOutlineItems } from './DesktopStudioRail';
+import { usePublicSearchHits } from './NotePrivacyControls';
 import { formatLectureShortMeta, renderHighlightedSnippet } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -73,6 +74,7 @@ export function CourseSidebar({
   const [expandedSectionsLecture, setExpandedSectionsLecture] = useState<string | null>(null);
   const sectionsExpanded = !compactAndroid ||
     (activeLectureId !== null && expandedSectionsLecture === activeLectureId);
+  const { publicHits, activePrivateIds } = usePublicSearchHits(searchHits, blocks);
   const [menuTarget, setMenuTarget] = useState<
     { kind: 'course'; course: Course } | { kind: 'lecture'; lecture: Lecture } | null
   >(null);
@@ -169,7 +171,7 @@ export function CourseSidebar({
   const isSearching = localSearch.trim().length > 0;
   const searchSettled = searchQuery.trim() === localSearch.trim();
   const courseLectures = lectures.filter((l) => l.courseId === activeCourseId);
-  const outlineItems = extractCleanOutlineItems(blocks);
+  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !activePrivateIds.has(id)));
   const isGuestAccount = !userProfile || userProfile.provider === 'guest';
 
   const sidebarContent = (
@@ -209,11 +211,6 @@ export function CourseSidebar({
         )}
 
         <div className="flex items-center gap-1">
-          {!compactAndroid ? (
-            <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
-              <Icon name="settings" size={18} />
-            </CustomButton>
-          ) : null}
           <CustomButton variant="icon" aria-label="Hide sidebar" onClick={onClose}>
             <Icon name="x" size={18} />
           </CustomButton>
@@ -252,11 +249,11 @@ export function CourseSidebar({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3.5 py-3">
+      <div className="kl-scroll-subtle flex-1 overflow-y-auto px-3.5 py-3">
         {isSearching ? (
-          searchHits.length > 0 ? (
+          publicHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {searchHits.map((hit) => {
+              {publicHits.map((hit) => {
                 const course = courses.find((c) => c.id === hit.courseId);
                 return (
                   <li key={`${hit.lectureId}-${hit.blockId}`}>

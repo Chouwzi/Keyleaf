@@ -542,7 +542,7 @@ export function LectureAssistantPanel({
         </div>
       ) : null}
 
-      <div ref={scrollRef} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-0.5">
+      <div ref={scrollRef} className="kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
         {!hasMessages ? (
           <div className="flex flex-col gap-3 py-1">
             <div>
@@ -728,7 +728,7 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-1.5 pt-3"
+        className="mt-3 flex items-end gap-1 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         <div className="min-w-0 flex-1">
@@ -737,7 +737,7 @@ export function LectureAssistantPanel({
             label="Ask a question"
             hideLabelVisually
             placeholder="Ask a question about this session..."
-            className="px-2.5 text-[12px]"
+            className="px-2 text-[11.5px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
             onChange={(event) => setQuestionInput(event.target.value)}
@@ -746,8 +746,8 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          visualSize="md"
-          pillClassName="px-3"
+          visualSize="sm"
+          pillClassName="px-2.5 text-[12px]"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"

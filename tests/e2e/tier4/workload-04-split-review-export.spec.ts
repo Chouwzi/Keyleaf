@@ -22,7 +22,7 @@ import {
 import { runGradleSerialized } from './workload-helpers';
 
 test.describe('Tier 4 Workload 4: Split-Screen Review, Playback & Export', () => {
-  test('Tier 4 Workload 4: 120Hz tablet 600x780 split-screen review seeks audio at [mm:ss] with 80ms pre-roll, changes speed to 1.5x, and exports Copy Notes & Save Note File', async ({
+  test('Tier 4 Workload 4: 120Hz tablet 600x780 split-screen review seeks two seconds before [mm:ss], changes speed to 1.5x, and exports Copy Notes & Save Note File', async ({
     page,
   }) => {
     test.setTimeout(240_000);
@@ -108,12 +108,11 @@ test.describe('Tier 4 Workload 4: Split-Screen Review, Playback & Export', () =>
     await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeVisible();
     await assertViewportLayout(page, [{ name: 'splitScreen', width: 600, height: 780 }]);
 
-    // Tap [02:15] = 135_000ms (expects 80ms pre-roll -> 134_920ms)
+    // The timestamp requests 02:13. The native player starts decoding 80 ms earlier.
     await driver.tapTimestampUi('02:15');
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(134_900);
-    expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(135_000);
+    expect(seekMsg.payload.positionMs).toBe(133_000);
 
     await driver.injectFrames([
       makePlaybackReset({
@@ -125,7 +124,7 @@ test.describe('Tier 4 Workload 4: Split-Screen Review, Playback & Export', () =>
       }),
       makePlaybackTelemetry({
         lectureId: lecture.id,
-        positionMs: 134_920,
+        positionMs: 132_920,
         durationMs: 300_000,
         isPlaying: true,
         speed: 1.0,
@@ -134,7 +133,7 @@ test.describe('Tier 4 Workload 4: Split-Screen Review, Playback & Export', () =>
 
     await expect(page.getByRole('slider', { name: /Audio position/i })).toBeVisible();
     const playerRegion = page.getByRole('region', { name: 'Audio player' });
-    await expect(playerRegion.getByText(/02:14|02:15/)).toBeVisible();
+    await expect(playerRegion.getByText(/02:12|02:13/)).toBeVisible();
     await expect(playerRegion.getByText(/05:00/)).toBeVisible();
 
     const speedControl = page

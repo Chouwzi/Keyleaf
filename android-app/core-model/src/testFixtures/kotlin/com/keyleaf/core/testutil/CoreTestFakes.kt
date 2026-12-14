@@ -182,13 +182,14 @@ class InMemoryNotebookRepository : NotebookRepository {
     override suspend fun listLectures(courseId: String): List<Lecture> =
         lectures.values.filter { it.courseId == courseId }
 
-    override suspend fun getLectureSnapshot(lectureId: String): LectureSnapshot {
+    override suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean): LectureSnapshot {
         val lecture = lectures.getValue(lectureId)
-        val active = blocksByLecture.getValue(lectureId)
-            .filter { it.status != BlockStatus.RETRACTED }
+        val blocks = blocksByLecture.getValue(lectureId)
+            .filter { it.status != BlockStatus.RETRACTED || (includeReplacementHistory && it.supersededBy != null) }
+            .map { if (it.status == BlockStatus.RETRACTED) it.copy(contentMd = "") else it }
             .sortedBy { it.sortKey }
         val pending = listPendingChunks(lectureId).size
-        return LectureSnapshot(lecture, active, revisionsByLecture.getValue(lectureId), pending)
+        return LectureSnapshot(lecture, blocks, revisionsByLecture.getValue(lectureId), pending)
     }
 
     override suspend fun enqueueAudioChunk(
@@ -395,12 +396,16 @@ class InMemoryNotebookRepository : NotebookRepository {
     override suspend fun searchBlocks(query: String): List<SearchHit> {
         val q = query.trim().lowercase()
         if (q.isBlank()) return emptyList()
+        return searchMatchingBlocks { it.contentMd.lowercase().contains(q) }
+    }
+
+    private fun searchMatchingBlocks(matches: (NoteBlock) -> Boolean): List<SearchHit> {
         val hits = mutableListOf<SearchHit>()
         for ((lecId, blocks) in blocksByLecture) {
             val lec = lectures[lecId] ?: continue
             val course = courses[lec.courseId] ?: continue
             for (b in blocks) {
-                if (b.status != BlockStatus.RETRACTED && b.contentMd.lowercase().contains(q)) {
+                if (b.status != BlockStatus.RETRACTED && matches(b)) {
                     hits.add(
                         SearchHit(
                             blockId = b.id,
@@ -418,6 +423,14 @@ class InMemoryNotebookRepository : NotebookRepository {
             }
         }
         return hits
+    }
+
+    override suspend fun searchTaskBlocks(): List<SearchHit> {
+        val taskTypes = setOf(BlockType.PARAGRAPH, BlockType.BULLET, BlockType.CALLOUT)
+        val marker = Regex("""\[[ xX]\]|&#91;[ xX]&#93;""")
+        return searchMatchingBlocks { block ->
+            block.type in taskTypes && marker.containsMatchIn(block.contentMd)
+        }.take(200)
     }
 
     override suspend fun exportLectureMarkdown(lectureId: String): String {

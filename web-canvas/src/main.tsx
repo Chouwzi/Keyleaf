@@ -4,6 +4,7 @@ import { App } from './App';
 import { hasAndroidHostLink } from './bridge-client';
 import './styles/fonts.css';
 import './styles/tokens.css';
+import './styles/scrollbars.css';
 import './styles/editor.css';
 import './styles/android-ui.css';
 

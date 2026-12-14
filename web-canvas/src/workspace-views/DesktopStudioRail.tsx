@@ -4,6 +4,7 @@ import {
   type AppTheme,
   type CaptionTelemetryPayload,
   type CaptureProjection,
+  type CaptureSourceKind,
   type CaptureSourceOption,
   type CaptureTelemetryPayload,
   type Course,
@@ -18,7 +19,7 @@ import {
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { stripHeadingMarkdown } from '../shared/noteFormatting';
+import { stripMarkdownForPreview } from '../shared/markdownText';
 import {
   CustomButton,
   CustomSelect,
@@ -30,6 +31,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { usePrivateNotes } from './NotePrivacyControls';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -64,7 +66,7 @@ export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineI
   for (const block of blocks) {
     if (block.status === 'retracted') continue;
     if (block.type !== 'h1' && block.type !== 'h2' && block.type !== 'h3') continue;
-    const cleaned = stripHeadingMarkdown(block.contentMd);
+    const cleaned = stripMarkdownForPreview(block.contentMd);
     if (!cleaned) continue;
     items.push({
       id: block.id,
@@ -110,6 +112,7 @@ export type DesktopStudioRailProps = Readonly<{
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
   isMeetingSource?: boolean;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   refinementStatus?: RefinementStatus;
@@ -126,6 +129,7 @@ type StudioVoiceMonitorProps = Readonly<{
   audioStatus: CaptureProjection | AudioStatusPayload;
   playback: PlaybackProjection | PlaybackProgress;
   isMeetingSource: boolean;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
   refinementStatus?: RefinementStatus;
   fallbackTranscript?: string;
   showSessionUtility: boolean;
@@ -147,6 +151,8 @@ function resolveVoiceMonitorStatus(params: Readonly<{
   isRecording: boolean;
   isMeetingSource: boolean;
   isPaused: boolean;
+  isAwaitingCaptureStart: boolean;
+  isAwaitingScreenSelection: boolean;
   isRefiningActive: boolean;
   refinementLabel?: string;
   isPlayingAudio: boolean;
@@ -157,6 +163,8 @@ function resolveVoiceMonitorStatus(params: Readonly<{
     return params.isMeetingSource ? 'Listening to meeting' : 'Listening live';
   }
   if (params.isPaused) return 'Recording paused';
+  if (params.isAwaitingScreenSelection) return 'Waiting for screen selection';
+  if (params.isAwaitingCaptureStart) return 'Waiting for microphone';
   if (params.isRefiningActive && params.refinementLabel) return params.refinementLabel;
   if (params.isPlayingAudio) return 'Playing audio';
   if (!params.isCapturing && params.activeLectureStatus === 'PAUSED') {
@@ -166,12 +174,14 @@ function resolveVoiceMonitorStatus(params: Readonly<{
 }
 
 function resolveVoiceMonitorTimer(
+  isAwaitingCaptureStart: boolean,
   isCapturing: boolean,
   liveElapsed: number,
   activeLecture: Lecture | null,
   playbackLectureId: string | null,
   livePosition: number,
 ): string {
+  if (isAwaitingCaptureStart) return 'Not recording yet';
   if (isCapturing) return formatTimestampMs(liveElapsed);
   if (activeLecture !== null && playbackLectureId === activeLecture.id) {
     return formatTimestampMs(livePosition);
@@ -231,6 +241,7 @@ function StudioVoiceMonitor({
   audioStatus,
   playback,
   isMeetingSource,
+  pendingCaptureSourceKind = null,
   refinementStatus,
   fallbackTranscript,
   showSessionUtility,
@@ -272,6 +283,9 @@ function StudioVoiceMonitor({
   const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
   const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isAwaitingCaptureStart = !isCapturing && pendingCaptureSourceKind !== null;
+  const isAwaitingScreenSelection =
+    isAwaitingCaptureStart && pendingCaptureSourceKind === 'meeting';
   const isPlayingAudio =
     activeLecture !== null && playback.lectureId === activeLecture.id && playback.isPlaying;
   const visualizerActive = isRecording || isPlayingAudio;
@@ -295,6 +309,8 @@ function StudioVoiceMonitor({
     isRecording,
     isMeetingSource,
     isPaused,
+    isAwaitingCaptureStart,
+    isAwaitingScreenSelection,
     isRefiningActive,
     refinementLabel: refinementStatus?.label,
     isPlayingAudio,
@@ -303,6 +319,7 @@ function StudioVoiceMonitor({
   });
 
   const timerText = resolveVoiceMonitorTimer(
+    isAwaitingCaptureStart,
     isCapturing,
     liveElapsed,
     activeLecture,
@@ -346,8 +363,12 @@ function StudioVoiceMonitor({
             {statusLabel}
           </span>
           <span
-            className="mt-0.5 font-mono text-[11.5px] font-medium tabular-nums"
-            style={{ color: 'var(--text-secondary)' }}
+            className={
+              isAwaitingCaptureStart
+                ? 'mt-0.5 text-[11.5px] font-medium'
+                : 'mt-0.5 font-mono text-[11.5px] font-medium tabular-nums'
+            }
+            style={{ color: isAwaitingCaptureStart ? 'var(--warning-text)' : 'var(--text-secondary)' }}
           >
             {timerText}
           </span>
@@ -405,6 +426,7 @@ function StudioVoiceMonitor({
 
 type DesktopAudioSourceParams = Readonly<{
   isCapturing: boolean;
+  isAwaitingCaptureStart: boolean;
   activeCourse: Course | null;
   captureSources: readonly CaptureSourceOption[];
   selectedSourceId: string;
@@ -416,6 +438,7 @@ type DesktopAudioSourceParams = Readonly<{
 
 function renderDesktopAudioSourceControl({
   isCapturing,
+  isAwaitingCaptureStart,
   activeCourse,
   captureSources,
   selectedSourceId,
@@ -430,6 +453,7 @@ function renderDesktopAudioSourceControl({
     return (
       <SegmentedControl<string>
         ariaLabel="Audio source"
+        disabled={isAwaitingCaptureStart}
         fullWidth
         size="sm"
         value={selectedSourceId}
@@ -447,6 +471,7 @@ function renderDesktopAudioSourceControl({
     return (
       <SegmentedControl<'mic' | 'meeting'>
         ariaLabel="Audio source"
+        disabled={isAwaitingCaptureStart}
         fullWidth
         size="sm"
         value={captureMode}
@@ -467,6 +492,8 @@ type DesktopCaptureControlsParams = Readonly<{
   activeLecture: Lecture | null;
   audioStatus: CaptureProjection | AudioStatusPayload;
   captureBusy: boolean;
+  isAwaitingCaptureStart: boolean;
+  isAwaitingScreenSelection: boolean;
   showEmptyInspector: boolean;
   onStartLecture?: (courseId: string) => void;
   onPauseLecture?: (lectureId: string) => void;
@@ -479,6 +506,8 @@ function renderDesktopCaptureControls({
   activeLecture,
   audioStatus,
   captureBusy,
+  isAwaitingCaptureStart,
+  isAwaitingScreenSelection,
   showEmptyInspector,
   onStartLecture,
   onPauseLecture,
@@ -555,6 +584,19 @@ function renderDesktopCaptureControls({
           <span>End</span>
         </CustomButton>
       </div>
+    );
+  }
+
+  if (isAwaitingCaptureStart) {
+    return (
+      <CustomButton variant="secondary" visualSize="md" className="w-full" loading>
+        <Icon name={isAwaitingScreenSelection ? 'monitor' : 'mic'} size={14} />
+        <span>
+          {isAwaitingScreenSelection
+            ? 'Choose screen to start...'
+            : 'Waiting for permission...'}
+        </span>
+      </CustomButton>
     );
   }
 
@@ -790,44 +832,46 @@ function renderSessionLecturesSection(params: Readonly<{
   onSelectLecture?: (lectureId: string) => void;
 }>): ReactNode {
   const { activeLectureId, courseLectures, showDivider, onClose, onSelectLecture } = params;
-  if (courseLectures.length === 0) return null;
+  if (courseLectures.length <= 1) return null;
 
   return (
     <>
       {showDivider ? (
         <div className="my-0.5 h-px w-full" style={{ backgroundColor: 'var(--border-hairline)' }} />
       ) : null}
-      {courseLectures.map((lecture) => {
-        const selected = lecture.id === activeLectureId;
-        return (
-          <button
-            key={lecture.id}
-            type="button"
-            data-lecture-id={lecture.id}
-            onClick={() => {
-              onClose();
-              onSelectLecture?.(lecture.id);
-            }}
-            className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-            style={{
-              backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-            }}
-          >
-            <span
-              className="min-w-0 flex-1 truncate text-[13px] font-medium"
-              style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+      <div className="kl-scroll-subtle flex max-h-[180px] flex-col gap-0.5 overflow-y-auto">
+        {courseLectures.map((lecture) => {
+          const selected = lecture.id === activeLectureId;
+          return (
+            <button
+              key={lecture.id}
+              type="button"
+              data-lecture-id={lecture.id}
+              onClick={() => {
+                onClose();
+                onSelectLecture?.(lecture.id);
+              }}
+              className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+              style={{
+                backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
+              }}
             >
-              {lecture.title}
-            </span>
-            <span
-              className="shrink-0 font-mono text-[11px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {formatLectureMenuStatus(lecture)}
-            </span>
-          </button>
-        );
-      })}
+              <span
+                className="min-w-0 flex-1 truncate text-[13px] font-medium"
+                style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
+              >
+                {lecture.title}
+              </span>
+              <span
+                className="shrink-0 font-mono text-[11px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {formatLectureMenuStatus(lecture)}
+              </span>
+            </button>
+          );
+        })}
+      </div>
     </>
   );
 }
@@ -1102,6 +1146,7 @@ export function DesktopStudioRail({
   onPolishLecture,
   onRebuildFromAudio,
   isMeetingSource = false,
+  pendingCaptureSourceKind = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
   refinementStatus,
@@ -1128,11 +1173,15 @@ export function DesktopStudioRail({
     }
   }, [queuedQuestion]);
 
+  const { ids: privateIds } = usePrivateNotes(activeLecture?.id, blocks);
   if (activeLecture === null && !emptyMode) return null;
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isAwaitingCaptureStart = !isCapturing && pendingCaptureSourceKind !== null;
+  const isAwaitingScreenSelection =
+    isAwaitingCaptureStart && pendingCaptureSourceKind === 'meeting';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
-  const outlineItems = extractCleanOutlineItems(blocks);
+  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
   const showEmptyInspector = emptyMode && activeLecture === null;
@@ -1140,13 +1189,16 @@ export function DesktopStudioRail({
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
   const showSessionUtility =
     activeLecture !== null &&
-    (Boolean(onSaveStudioPreferences) || courseLectures.length > 1 || Boolean(onDeleteLecture));
+    (Boolean(onSaveStudioPreferences) ||
+      Boolean(onPolishLecture) ||
+      Boolean(onRebuildFromAudio) ||
+      Boolean(onDeleteLecture));
 
   return (
     <aside
       aria-label="Lecture overview"
       data-inspector-mode={studioTab}
-      className="flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]"
+      className="kl-scroll-subtle flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]"
       style={{
         backgroundColor: 'var(--bg-rail)',
         borderLeft: '1px solid var(--border-hairline)',
@@ -1160,6 +1212,7 @@ export function DesktopStudioRail({
           audioStatus={audioStatus}
           playback={playback}
           isMeetingSource={resolvedIsMeetingSource}
+          pendingCaptureSourceKind={pendingCaptureSourceKind}
           refinementStatus={refinementStatus}
           fallbackTranscript={liveTranscript}
           showSessionUtility={showSessionUtility}
@@ -1167,9 +1220,27 @@ export function DesktopStudioRail({
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
         />
 
+        {isAwaitingScreenSelection ? (
+          <div
+            role="status"
+            className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+            style={{
+              backgroundColor: 'var(--warning-bg)',
+              color: 'var(--warning-text)',
+              borderLeft: '2.5px solid var(--warning-border)',
+            }}
+          >
+            <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+            <span>
+              Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
+            </span>
+          </div>
+        ) : null}
+
         <div className="flex flex-col gap-2">
           {renderDesktopAudioSourceControl({
             isCapturing,
+            isAwaitingCaptureStart,
             activeCourse,
             captureSources,
             selectedSourceId,
@@ -1184,6 +1255,8 @@ export function DesktopStudioRail({
             activeLecture,
             audioStatus,
             captureBusy,
+            isAwaitingCaptureStart,
+            isAwaitingScreenSelection,
             showEmptyInspector,
             onStartLecture,
             onPauseLecture,
@@ -1225,7 +1298,7 @@ export function DesktopStudioRail({
             id="inspector-panel-outline"
             role="tabpanel"
             aria-labelledby="inspector-tab-outline"
-            className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+            className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto"
           >
             {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
           </div>

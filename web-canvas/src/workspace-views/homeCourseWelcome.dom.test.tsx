@@ -151,38 +151,40 @@ describe('HomeView (PC & Mobile)', () => {
       />,
     );
 
-    // Renders header and all 3 lectures
+    // Renders header, persistent left course sidebar, and all 3 lectures
     expect(el.querySelector('h1')?.textContent).toBe('My Lectures');
+    expect(el.querySelector('[data-testid="library-course-sidebar"]')).not.toBeNull();
     expect(el.querySelectorAll('[data-lecture-card]')).toHaveLength(3);
     expect(el.querySelector('[data-testid="home-visible-count"]')?.textContent).toBe(
       'Showing 3 lectures',
     );
 
-    // Filter by course pill
-    const dsaTab = el.querySelector('[data-course-filter="course_dsa"]') as HTMLButtonElement;
-    expect(dsaTab.getAttribute('role')).toBe('tab');
-    expect(dsaTab.textContent).toContain('Data Structures & Algorithms');
+    // Clicking a course in the left sidebar opens Course Detail directly in 1 click
+    const dsaNav = el.querySelector('[data-course-nav="course_dsa"]') as HTMLButtonElement;
+    expect(dsaNav).not.toBeNull();
+    expect(dsaNav.textContent).toContain('Data Structures & Algorithms');
+    expect(dsaNav.textContent).toContain('2');
 
     act(() => {
-      dsaTab.click();
-    });
-    expect(el.querySelectorAll('[data-lecture-card]')).toHaveLength(2);
-
-    // Clicking "Open Data Structures & Algorithms" opens course detail
-    const openCourseBtn = Array.from(el.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Open Data Structures & Algorithms'),
-    ) as HTMLButtonElement;
-    expect(openCourseBtn).toBeDefined();
-    act(() => {
-      openCourseBtn.click();
+      dsaNav.click();
     });
     expect(onOpenCourseDetail).toHaveBeenCalledWith('course_dsa');
 
-    // Switch back to All Courses and test live search
-    const allTab = el.querySelector('[role="tab"]') as HTMLButtonElement;
+    // Starred navigation filters to starred lectures only
+    const starredNav = el.querySelector('[data-library-nav="starred"]') as HTMLButtonElement;
     act(() => {
-      allTab.click();
+      starredNav.click();
     });
+    expect(el.querySelector('h1')?.textContent).toBe('Starred Lectures');
+    expect(el.querySelectorAll('[data-lecture-card]')).toHaveLength(1);
+    expect(el.querySelector('[data-lecture-card="lec_avl"]')).not.toBeNull();
+
+    // Switch back to All Lectures and test live search
+    const allNav = el.querySelector('[data-library-nav="all"]') as HTMLButtonElement;
+    act(() => {
+      allNav.click();
+    });
+    expect(el.querySelectorAll('[data-lecture-card]')).toHaveLength(3);
     const searchInput = el.querySelector('#home-search-input') as HTMLInputElement;
     act(() => {
       setInputValue(searchInput, 'Virtual');
@@ -204,6 +206,16 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onOpenGlobalSearch).toHaveBeenCalledTimes(1);
 
+    // Star toggle directly on lecture card works
+    const starDpBtn = el.querySelector(
+      'button[aria-label="Star Dynamic Programming Outline"]',
+    ) as HTMLButtonElement;
+    expect(starDpBtn).not.toBeNull();
+    act(() => {
+      starDpBtn.click();
+    });
+    expect(onToggleStarred).toHaveBeenCalledWith('lec_dp');
+
     // Clicking lecture body opens Lecture Studio
     const openLectureBtn = Array.from(
       el.querySelectorAll('[data-lecture-card="lec_avl"] button'),
@@ -215,14 +227,14 @@ describe('HomeView (PC & Mobile)', () => {
 
     // Clicking course badge inside card opens Course Detail
     const cardCourseBtn = el.querySelector(
-      'button[aria-label="Open course Operating Systems"]',
+      '[data-lecture-card="lec_vm"] button[aria-label="Open course Operating Systems"]',
     ) as HTMLButtonElement;
     act(() => {
       cardCourseBtn.click();
     });
     expect(onOpenCourseDetail).toHaveBeenCalledWith('course_os');
 
-    // New Lecture and subtle + New Course triggers
+    // New Lecture and + New Course triggers
     const newLectureBtn = Array.from(el.querySelectorAll('button')).find(
       (b) => b.textContent?.trim() === 'New Lecture',
     ) as HTMLButtonElement;
@@ -262,10 +274,70 @@ describe('HomeView (PC & Mobile)', () => {
     });
     expect(onToggleTheme).toHaveBeenCalledTimes(1);
     expect(onOpenSettings).toHaveBeenCalledTimes(1);
-    expect(onToggleStarred).not.toHaveBeenCalled();
     expect(onNewBlankNote).not.toHaveBeenCalled();
     expect(onAskAiPrompt).not.toHaveBeenCalled();
     expect(onOpenAccount).not.toHaveBeenCalled();
+  });
+
+  it('scales cleanly to 20 courses with searchable left sidebar, active-first ordering, and mobile courses sheet', () => {
+    const manyCourses: Course[] = Array.from({ length: 20 }, (_, i) => ({
+      id: `course_${i + 1}`,
+      title: i === 14 ? 'Machine Learning Fundamentals' : `Course Subject ${i + 1}`,
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 1_700_000_000_000 + i * 1000,
+      updatedAt: 1_700_000_000_000 + i * 1000,
+    }));
+    const activeLecture: Lecture = {
+      id: 'lec_ml_1',
+      courseId: 'course_15',
+      title: 'Gradient Descent Basics',
+      startedAt: Date.now() - 10_000,
+      endedAt: Date.now(),
+      durationMs: 120_000,
+      audioPath: 'ml.ogg',
+      status: 'COMPLETED',
+    };
+    const onOpenCourseDetail = vi.fn();
+
+    const el = mount(
+      <HomeView
+        isCompact={false}
+        theme="light"
+        courses={manyCourses}
+        lectures={[activeLecture]}
+        activeCourseId="course_15"
+        starredLectureIds={new Set()}
+        userProfile={SIGNED_IN_PROFILE}
+        onSelectLecture={vi.fn()}
+        onOpenCourseDetail={onOpenCourseDetail}
+        onNewCourse={vi.fn()}
+        onStartNewLecture={vi.fn()}
+        onImportAudioFile={vi.fn()}
+        onToggleStarred={vi.fn()}
+        onOpenGlobalSearch={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenAccount={vi.fn()}
+      />,
+    );
+
+    // Active course with recent lecture floats to top of the 20-course list
+    const courseButtons = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-course-nav]'));
+    expect(courseButtons).toHaveLength(20);
+    expect(courseButtons[0]?.getAttribute('data-course-nav')).toBe('course_15');
+
+    // Sidebar filter narrows 20 courses instantly
+    const sidebarFilter = el.querySelector('[data-testid="sidebar-course-filter"]') as HTMLInputElement;
+    expect(sidebarFilter).not.toBeNull();
+    act(() => {
+      setInputValue(sidebarFilter, 'Machine Learning');
+    });
+    expect(el.querySelectorAll('[data-course-nav]')).toHaveLength(1);
+    act(() => {
+      (el.querySelector('[data-course-nav="course_15"]') as HTMLButtonElement).click();
+    });
+    expect(onOpenCourseDetail).toHaveBeenCalledWith('course_15');
   });
 
   it('renders mobile minimalist feed and floating 2-button dock with >=44px controls', () => {

@@ -287,6 +287,7 @@ final class KeychainVaultAndRouterTests: XCTestCase {
         XCTAssertTrue(createReply.isOk)
         let blockId = try XCTUnwrap(createReply.data?["blockId"]?.stringValue)
 
+        let taskMarkdown = "Định lý Master mở rộng\n- [ ] Prepare exam notes"
         let (editReply, editPatches) = await router.handleIntent(
             IntentRequest(
                 intentId: "op_blk_edit",
@@ -294,7 +295,7 @@ final class KeychainVaultAndRouterTests: XCTestCase {
                     EditBlockPayload(
                         lectureId: lectureId,
                         blockId: blockId,
-                        contentMd: "Định lý Master mở rộng",
+                        contentMd: taskMarkdown,
                         codeLang: .null
                     )
                 )
@@ -308,6 +309,16 @@ final class KeychainVaultAndRouterTests: XCTestCase {
         )
         XCTAssertTrue(searchReply.isOk)
         XCTAssertEqual(searchReply.data?["hits"]?.arrayValue?.count, 1)
+
+        let (taskReply, taskPatches) = await router.handleIntent(
+            IntentRequest(intentId: "op_search_tasks", op: .notebookSearchTasks(SearchTasksPayload()))
+        )
+        XCTAssertTrue(taskReply.isOk)
+        XCTAssertTrue(taskPatches.isEmpty)
+        let taskHits = try XCTUnwrap(taskReply.data?["hits"]?.arrayValue)
+        XCTAssertEqual(taskHits.count, 1)
+        XCTAssertEqual(taskHits.first?["blockId"]?.stringValue, blockId)
+        XCTAssertEqual(taskHits.first?["snippet"]?.stringValue, taskMarkdown)
 
         let (exportReply, _) = await router.handleIntent(
             IntentRequest(

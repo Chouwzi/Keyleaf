@@ -146,7 +146,7 @@ export function CustomDialog({
           </button>
         </div>
 
-        <div className="kl-dialog-body flex-1 overflow-y-auto px-[22px] py-[18px]">{children}</div>
+        <div className="kl-dialog-body flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]">{children}</div>
 
         {footer ? (
           <div

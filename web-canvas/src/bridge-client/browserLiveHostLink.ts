@@ -589,13 +589,24 @@ export class BrowserLiveHostLink implements HostLink {
         );
         return;
 
-      case 'notebook.createBlock':
+      case 'notebook.createBlock': {
+        // A block typed while the lecture is recording or paused still belongs to
+        // the moment in the audio, so keep stamping until capture actually ends.
+        const captureState = this.sessionController.getCaptureState();
+        const isRecordingLecture =
+          this.sessionController.getRecordingLectureId() === frame.payload.lectureId &&
+          (captureState === 'RECORDING' || captureState === 'PAUSED');
+        const elapsedMs = this.sessionController.getCaptureSnapshot().elapsedMs;
         this.emitBlockMutationResult(
           frame.intentId,
           frame.payload.lectureId,
-          this.store.applyUserCreateBlock(frame.payload),
+          this.store.applyUserCreateBlock({
+            ...frame.payload,
+            ...(isRecordingLecture ? { audioStartMs: elapsedMs, audioEndMs: elapsedMs } : {}),
+          }),
         );
         return;
+      }
 
       case 'notebook.deleteBlock':
         this.emitBlockMutationResult(
@@ -609,6 +620,11 @@ export class BrowserLiveHostLink implements HostLink {
         const hits = this.store.search(frame.payload.query);
         this.emitNotebookDelta({ searchQuery: frame.payload.query, searchHits: hits });
         this.replyOk(frame.intentId, { query: frame.payload.query, hits });
+        return;
+      }
+
+      case 'notebook.searchTasks': {
+        this.replyOk(frame.intentId, { hits: this.store.searchTasks() });
         return;
       }
 
@@ -818,6 +834,14 @@ export class BrowserLiveHostLink implements HostLink {
   private handleSelectSource(
     frame: Extract<IntentRequest, { op: 'capture.selectSource' }>,
   ): void {
+    if (this.sessionController.isCaptureTransitionInFlight()) {
+      this.replyError(
+        frame.intentId,
+        'CONFLICT',
+        'Finish selecting your audio source before switching sources.',
+      );
+      return;
+    }
     if (!this.captureSources.some((s) => s.id === frame.payload.sourceId)) {
       this.replyError(
         frame.intentId,
@@ -859,6 +883,15 @@ export class BrowserLiveHostLink implements HostLink {
     let replied = false;
     try {
       if (frame.payload.sourceId) {
+        if (this.sessionController.isCaptureTransitionInFlight()) {
+          replied = true;
+          this.replyError(
+            frame.intentId,
+            'CONFLICT',
+            'Finish selecting your audio source before starting another recording.',
+          );
+          return;
+        }
         if (!this.captureSources.some((s) => s.id === frame.payload.sourceId)) {
           replied = true;
           this.replyError(
@@ -868,7 +901,16 @@ export class BrowserLiveHostLink implements HostLink {
           );
           return;
         }
-        this.activeSourceId = frame.payload.sourceId;
+        if (this.activeSourceId !== frame.payload.sourceId) {
+          this.activeSourceId = frame.payload.sourceId;
+          this.emit({
+            frame: 'state_patch',
+            kind: 'delta',
+            generation: this.generations.capture,
+            domain: 'capture',
+            patch: { activeSourceId: this.activeSourceId },
+          });
+        }
       }
       const res = await this.sessionController.startCapture(
         frame.payload.courseId,

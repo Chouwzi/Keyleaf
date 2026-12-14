@@ -110,3 +110,158 @@ test('waits for audio permission before reporting a successful recording', async
   await expect(page.getByText('Recording started', { exact: true })).toHaveCount(0);
   await expect(start).toBeVisible();
 });
+
+test('keeps meeting capture idle with clear guidance until screen selection completes', async ({ page }) => {
+  await page.addInitScript(() => {
+    const win = window as unknown as {
+      __displayMediaCalls: number;
+      __rejectDisplay?: (err: unknown) => void;
+      __resolveDisplay?: () => void;
+    };
+    win.__displayMediaCalls = 0;
+
+    const winWithAudio = window as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    if (!winWithAudio.AudioContext && !winWithAudio.webkitAudioContext) {
+      const makeNode = () => ({
+        connect() {
+          return makeNode();
+        },
+        disconnect() {},
+        gain: { value: 1 },
+        frequency: { value: 0 },
+        Q: { value: 1 },
+        type: 'highpass',
+        threshold: { value: 0 },
+        knee: { value: 0 },
+        ratio: { value: 1 },
+        attack: { value: 0 },
+        release: { value: 0 },
+      });
+      winWithAudio.AudioContext = class FakeAudioContext {
+        state = 'running';
+        sampleRate = 16_000;
+        resume = async () => {};
+        close = async () => {};
+        createMediaStreamSource = () => makeNode();
+        createGain = () => makeNode();
+        createBiquadFilter = () => makeNode();
+        createDynamicsCompressor = () => makeNode();
+        createMediaStreamDestination = () => ({
+          ...makeNode(),
+          stream: {
+            getAudioTracks: () => [{ kind: 'audio', stop() {} }],
+            getVideoTracks: () => [],
+            getTracks: () => [{ kind: 'audio', stop() {} }],
+          },
+        });
+        createAnalyser = () => ({
+          ...makeNode(),
+          fftSize: 128,
+          smoothingTimeConstant: 0.74,
+          frequencyBinCount: 64,
+          getByteFrequencyData() {},
+          getFloatTimeDomainData() {},
+        });
+        createScriptProcessor = () => ({
+          ...makeNode(),
+          onaudioprocess: null,
+        });
+        createOscillator = () => ({
+          ...makeNode(),
+          start() {},
+          stop() {},
+        });
+      } as unknown as typeof AudioContext;
+    }
+
+    const mediaDevicesObj =
+      navigator.mediaDevices ?? ({} as MediaDevices);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: mediaDevicesObj,
+    });
+    Object.defineProperty(mediaDevicesObj, 'getDisplayMedia', {
+      configurable: true,
+      writable: true,
+      value: () => {
+        win.__displayMediaCalls += 1;
+        return new Promise((resolve, reject) => {
+          win.__rejectDisplay = (err) => reject(err);
+          win.__resolveDisplay = () => {
+            const AudioCtx = winWithAudio.AudioContext || winWithAudio.webkitAudioContext!;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const dest = ctx.createMediaStreamDestination();
+            osc.connect(dest);
+            osc.start();
+            resolve(dest.stream);
+          };
+        });
+      },
+    });
+    Object.defineProperty(mediaDevicesObj, 'getUserMedia', {
+      configurable: true,
+      writable: true,
+      value: () =>
+        Promise.reject(new DOMException('Microphone optional in meeting mode', 'NotAllowedError')),
+    });
+  });
+
+  await page.goto('/?live=1&meet=1');
+  await page.getByRole('main').getByRole('button', { name: 'New Course', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Course Name' }).fill('Meeting screen selection');
+  await page.getByRole('button', { name: 'Create Course', exact: true }).click();
+
+  const start = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
+  await start.click();
+
+  const rail = page.locator('aside[aria-label="Lecture overview"]');
+  const hasDesktopRail = await rail.isVisible();
+
+  // While browser screen picker is open: NOT recording yet + clear guidance everywhere
+  await expect(page.getByTestId('pending-capture-banner')).toContainText(
+    'Not recording yet - choose a screen or tab to start',
+  );
+  if (hasDesktopRail) {
+    await expect(rail.getByText('Waiting for screen selection')).toBeVisible();
+    await expect(rail.getByText('Not recording yet')).toBeVisible();
+  }
+  await expect(page.getByText('Select a screen to record', { exact: true })).toBeVisible();
+  await expect(page.getByText('Listening to meeting')).toHaveCount(0);
+  await expect(page.getByText('Listening for speech...')).toHaveCount(0);
+  await expect(page.getByText('Capturing audio')).toHaveCount(0);
+  await expect(page.getByText('Allow microphone to start recording')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0);
+
+  // User clicks "Not now" / cancels screen selection -> stays idle with clear alert and retry CTA
+  await page.evaluate(() => {
+    const win = window as unknown as { __rejectDisplay?: (err: unknown) => void };
+    win.__rejectDisplay?.(new DOMException('Permission denied', 'NotAllowedError'));
+  });
+
+  await expect(page.getByTestId('meeting-capture-notice')).toContainText(
+    'Meeting recording did not start',
+  );
+  await expect(page.getByText('Recording could not start', { exact: true })).toBeVisible();
+  await expect(page.getByText('Allow microphone to start recording')).toHaveCount(0);
+
+  // Retry via Choose Screen and confirm a shared tab with audio -> now enters recording
+  await page.getByRole('button', { name: 'Choose Screen', exact: true }).click();
+  await expect(page.getByTestId('pending-capture-banner')).toBeVisible();
+
+  await page.evaluate(() => {
+    const win = window as unknown as { __resolveDisplay?: () => void };
+    win.__resolveDisplay?.();
+  });
+
+  await expect(page.getByTestId('pending-capture-banner')).toHaveCount(0);
+  if (hasDesktopRail) {
+    await expect(rail.getByText('Listening to meeting')).toBeVisible();
+  }
+  await expect(page.getByText('Listening for speech...')).toBeVisible();
+  await expect(page.getByText('Recording started', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Pause', exact: true }).first()).toBeVisible();
+});

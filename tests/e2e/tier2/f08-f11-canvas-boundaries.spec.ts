@@ -938,7 +938,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await driver.tapTimestampUi('01:05');
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(64_000);
+    expect(seekMsg.payload.positionMs).toBe(63_000);
   });
 
   test('F10-T2-15 [UX-9]: Edit mode Vietnamese Telex composition (view.composing) prevents syllable duplication and premature edits', async ({
@@ -1211,7 +1211,7 @@ test.describe('Tier 2 Boundaries: F8-F11 Living Canvas, 120Hz Diffs, Scroll/IME 
     await driver.tapTimestampUi('00:12');
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(11_000);
+    expect(seekMsg.payload.positionMs).toBe(10_000);
 
     await driver.injectFrames([
       makePlaybackReset({

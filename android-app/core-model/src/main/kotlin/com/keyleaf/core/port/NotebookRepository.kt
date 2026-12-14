@@ -22,7 +22,7 @@ interface NotebookRepository {
     suspend fun updateLectureStatus(lectureId: String, status: LectureStatus, durationMs: Long)
     suspend fun deleteLecture(lectureId: String)
     suspend fun listLectures(courseId: String): List<Lecture>
-    suspend fun getLectureSnapshot(lectureId: String): LectureSnapshot
+    suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean = false): LectureSnapshot
 
     suspend fun enqueueAudioChunk(
         lectureId: String,
@@ -60,5 +60,6 @@ interface NotebookRepository {
 
     suspend fun deleteUserBlock(lectureId: String, blockId: String)
     suspend fun searchBlocks(query: String): List<SearchHit>
+    suspend fun searchTaskBlocks(): List<SearchHit>
     suspend fun exportLectureMarkdown(lectureId: String): String
 }
