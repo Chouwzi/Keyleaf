@@ -1481,4 +1481,93 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       }
     }
   });
+
+  test('HIGH-02: synthesize, testModel, and checkProviderHealth quarantine HTTP 400 API_KEY_INVALID keys and fail over to healthy pool keys', async () => {
+    const { InMemoryAdminStore } = await import('../src/adminStore');
+    const { GeminiKeyPool, GeminiKeyPoolRuntime } = await import('../src/geminiKeyPool');
+
+    let now = FIXED_NOW_MS;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-synth-400-failover-2026' };
+    const usedKeys: string[] = [];
+
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const apiKey = headers.get('x-goog-api-key') ?? '';
+      usedKeys.push(apiKey);
+      if (apiKey === 'AIzaRevoked400Key0001') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'API key not valid. Please pass a valid API key.',
+              status: 'INVALID_ARGUMENT',
+              details: [{ reason: 'API_KEY_INVALID' }],
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (apiKey === 'AIzaBlocked400Key0002') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: 'API_KEY_SERVICE_BLOCKED',
+              details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }],
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ text: JSON.stringify({ verbatimTranscript: 'ok', mutations: [] }) }],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 3, totalTokenCount: 8 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now, fetchFn: mockFetch });
+    await pool.addKeys([
+      { apiKey: 'AIzaRevoked400Key0001', label: 'Revoked400', weight: 10 },
+      { apiKey: 'AIzaBlocked400Key0002', label: 'Blocked400', weight: 5 },
+      { apiKey: 'AIzaHealthyKey0000003', label: 'Healthy3', weight: 1 },
+    ]);
+    await pool.setStrategy('round_robin');
+
+    const synth = new NoteSynthesisModule({
+      geminiKeyPool: pool,
+      clock: () => now,
+      fetchFn: mockFetch,
+    });
+
+    const result = await synth.synthesize({
+      action: 'polish',
+      lectureId: 'lec-400-failover',
+      provider: 'gemini',
+      existingBlocks: [],
+    });
+    expect(result.provider).toBe('gemini');
+    expect(usedKeys).toContain('AIzaHealthyKey0000003');
+
+    const snap = await pool.getPoolSnapshot();
+    expect(snap.items.find((k) => k.label === 'Revoked400')?.status).toBe('invalid');
+    expect(snap.items.find((k) => k.label === 'Blocked400')?.status).toBe('invalid');
+    expect(snap.items.find((k) => k.label === 'Healthy3')?.status).toBe('healthy');
+
+    const modelProbe = await synth.testModel('gemini', DEFAULT_GEMINI_MODEL);
+    expect(modelProbe.ok).toBe(true);
+
+    const providerProbe = await synth.checkProviderHealth('gemini');
+    expect(providerProbe.ok).toBe(true);
+  });
 });

@@ -71,6 +71,7 @@ export class SampleAdminDataStore implements AdminDataSource {
   private geminiKeyStrategy: KeyPoolStrategy = 'smart';
   private geminiKeys: AdminProviderKeyRecord[];
   private geminiKeyFingerprints: Set<string>;
+  private geminiKeyFingerprintById: Map<string, string>;
   private auditLogs: AdminAuditLogRow[];
   private errorLogs: AdminErrorLogRow[];
 
@@ -702,6 +703,11 @@ export class SampleAdminDataStore implements AdminDataSource {
       },
     ];
     this.geminiKeyFingerprints = new Set(['seed:primary', 'seed:burst', 'seed:env1']);
+    this.geminiKeyFingerprintById = new Map([
+      [this.geminiKeys[0]!.id, 'seed:primary'],
+      [this.geminiKeys[1]!.id, 'seed:burst'],
+      [this.geminiKeys[2]!.id, 'seed:env1'],
+    ]);
 
     this.auditLogs = [
       {
@@ -1805,7 +1811,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       strategy: this.geminiKeyStrategy,
       summary: {
         total: this.geminiKeys.length,
-        active: this.geminiKeys.filter((k) => k.enabled).length,
+        active: this.geminiKeys.filter((k) => k.status === 'healthy' || k.status === 'cooldown').length,
         healthy: this.geminiKeys.filter((k) => k.status === 'healthy').length,
         cooldown: this.geminiKeys.filter((k) => k.status === 'cooldown').length,
         invalid: this.geminiKeys.filter((k) => k.status === 'invalid').length,
@@ -1858,6 +1864,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         updatedAt: now,
       };
       this.geminiKeys.unshift(record);
+      this.geminiKeyFingerprintById.set(record.id, fp);
       created.push({ ...record });
     }
 
@@ -1865,8 +1872,8 @@ export class SampleAdminDataStore implements AdminDataSource {
     if (created.length > 0) {
       this.appendAudit(
         'provider_key.create',
-        'provider',
-        'gemini',
+        'provider_key',
+        created.length === 1 ? created[0]!.id : 'gemini',
         `Added ${created.length} Gemini pool ${created.length === 1 ? 'key' : 'keys'}.`,
         null,
         { createdCount: created.length, skippedDuplicates },
@@ -1920,7 +1927,7 @@ export class SampleAdminDataStore implements AdminDataSource {
 
     this.appendAudit(
       'provider_key.update',
-      'provider',
+      'provider_key',
       target.id,
       `Updated Gemini key ${target.label}.`,
       before,
@@ -1972,10 +1979,15 @@ export class SampleAdminDataStore implements AdminDataSource {
       );
     }
     this.geminiKeys.splice(idx, 1);
+    const fp = this.geminiKeyFingerprintById.get(keyId);
+    if (fp) {
+      this.geminiKeyFingerprints.delete(fp);
+      this.geminiKeyFingerprintById.delete(keyId);
+    }
     this.syncGeminiProviderSummary();
     this.appendAudit(
       'provider_key.delete',
-      'provider',
+      'provider_key',
       keyId,
       `Removed Gemini key ${target.label} (${target.maskedHint}).`,
       { label: target.label, maskedHint: target.maskedHint },
@@ -1989,8 +2001,8 @@ export class SampleAdminDataStore implements AdminDataSource {
     this.geminiKeyStrategy = strategy;
     this.syncGeminiProviderSummary();
     this.appendAudit(
-      'provider_key.strategy',
-      'provider',
+      'provider_key.update_strategy',
+      'provider_key_pool',
       'gemini',
       `Set Gemini key rotation mode to ${strategy}.`,
       before,

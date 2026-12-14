@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { formatShortDate } from '../../utils/format';
 import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
+import { useMeasuredChartWidth } from './useMeasuredChartWidth';
 
 export interface AreaSeriesConfig {
   id: string;
@@ -35,23 +36,8 @@ export function AreaLineChart({
   height = 232,
   yAxisFormat = (v) => String(Math.round(v)),
 }: AreaLineChartProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [measuredWidth, setMeasuredWidth] = useState<number>(640);
+  const { containerRef, measuredWidth } = useMeasuredChartWidth(640);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  useEffect(() => {
-    const node = containerRef.current;
-    if (!node) return;
-    const syncWidth = () => {
-      const w = node.getBoundingClientRect().width;
-      if (w > 120) setMeasuredWidth(Math.round(w));
-    };
-    syncWidth();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncWidth);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
 
   const isCompact = measuredWidth < 460;
   const width = Math.max(300, Math.min(720, measuredWidth));
@@ -62,7 +48,7 @@ export function AreaLineChart({
   const padBottom = 30;
   const plotW = width - padLeft - padRight;
   const plotH = chartHeight - padTop - padBottom;
-  const axisFontSize = isCompact ? '11' : '11';
+  const axisFontSize = '11';
 
   const count = dates.length;
   if (count === 0 || series.length === 0) {

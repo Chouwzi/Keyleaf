@@ -82,7 +82,7 @@ const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 const BOOTSTRAP_ADMIN_UUID = '00000000-0000-4000-8000-000000000001';
 const BOOTSTRAP_SYSTEM_EMAIL = 'bootstrap-system@keyleaf.local';
 const STATIC_ASSET_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 const SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<SynthesisAction>([
   'chunk_synthesis',

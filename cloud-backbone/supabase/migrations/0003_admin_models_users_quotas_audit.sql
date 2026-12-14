@@ -4,7 +4,7 @@
 --   2. Every table declares explicit SELECT, INSERT, UPDATE, and DELETE policies.
 --   3. All functions are strictly SECURITY INVOKER with SET search_path = pg_catalog, public (zero SECURITY DEFINER).
 --   4. admin_audit_logs is append-only (UPDATE and DELETE denied at GRANT and RLS layers).
---   5. Zero plaintext secrets stored in database tables; provider_api_keys stores AES-256-GCM ciphertext only, encrypted via Worker master secret.
+--   5. Zero secrets stored in database tables; provider keys live exclusively in Worker secrets.
 
 BEGIN;
 
@@ -166,7 +166,7 @@ CREATE TABLE public.system_config (
   rate_limits jsonb NOT NULL DEFAULT '{"synthesisPerMin":30,"synthesisPerDay":1000,"syncOpsPerMin":120,"audioUploadsPerHour":60,"authPerMin":20,"adminPerMin":120,"globalPerMin":600}'::jsonb,
   default_user_quotas jsonb NOT NULL DEFAULT '{"monthlyRequestLimit":2000,"monthlyTokenLimit":5000000,"r2StorageLimitBytes":1073741824}'::jsonb,
   upload_caps jsonb NOT NULL DEFAULT '{"maxAudioUploadBytes":52428800,"maxJsonBodyBytes":1048576,"maxSynthesisBodyBytes":8388608}'::jsonb,
-  features jsonb NOT NULL DEFAULT '{"hostedSynthesisEnabled":true,"byokAllowed":true,"registrationEnabled":true,"maintenanceMode":false,"maintenanceNotice":"","keyPoolStrategy":"smart"}'::jsonb,
+  features jsonb NOT NULL DEFAULT '{"hostedSynthesisEnabled":true,"byokAllowed":true,"registrationEnabled":true,"maintenanceMode":false,"maintenanceNotice":""}'::jsonb,
   updated_at bigint NOT NULL DEFAULT 0 CHECK (updated_at >= 0),
   updated_by uuid
 );
@@ -300,57 +300,6 @@ CREATE POLICY rate_limit_buckets_update_denied ON public.rate_limit_buckets
   WITH CHECK (false);
 
 CREATE POLICY rate_limit_buckets_delete_denied ON public.rate_limit_buckets
-  FOR DELETE TO authenticated
-  USING (false);
-
--- ---------------------------------------------------------------------------
--- 7b. Provider API Keys (Encrypted Multi-Gemini Key Pool — Admin/Worker Only)
--- ---------------------------------------------------------------------------
-CREATE TABLE public.provider_api_keys (
-  id text PRIMARY KEY CHECK (id ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'),
-  provider text NOT NULL DEFAULT 'gemini' CHECK (provider IN ('gemini')),
-  label text NOT NULL DEFAULT '' CHECK (char_length(label) <= 120),
-  masked_hint text NOT NULL CHECK (char_length(masked_hint) BETWEEN 1 AND 32),
-  key_fingerprint text NOT NULL UNIQUE CHECK (char_length(key_fingerprint) = 64),
-  encrypted_secret text NOT NULL CHECK (encrypted_secret LIKE 'v1:%'),
-  enabled boolean NOT NULL DEFAULT true,
-  weight integer NOT NULL DEFAULT 1 CHECK (weight >= 1 AND weight <= 10),
-  status text NOT NULL DEFAULT 'healthy' CHECK (status IN ('healthy', 'cooldown', 'invalid', 'disabled')),
-  cooldown_until bigint CHECK (cooldown_until IS NULL OR cooldown_until >= 0),
-  consecutive_errors integer NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
-  last_error_code text CHECK (last_error_code IS NULL OR char_length(last_error_code) <= 64),
-  last_used_at bigint CHECK (last_used_at IS NULL OR last_used_at >= 0),
-  last_latency_ms integer CHECK (last_latency_ms IS NULL OR last_latency_ms >= 0),
-  ewma_latency_ms double precision CHECK (ewma_latency_ms IS NULL OR ewma_latency_ms >= 0),
-  total_requests bigint NOT NULL DEFAULT 0 CHECK (total_requests >= 0),
-  total_errors bigint NOT NULL DEFAULT 0 CHECK (total_errors >= 0),
-  created_at bigint NOT NULL CHECK (created_at >= 0),
-  updated_at bigint NOT NULL CHECK (updated_at >= 0)
-);
-
-CREATE INDEX idx_provider_api_keys_provider_enabled
-  ON public.provider_api_keys (provider, enabled, status);
-
-CREATE INDEX idx_provider_api_keys_created
-  ON public.provider_api_keys (created_at DESC);
-
-ALTER TABLE public.provider_api_keys ENABLE ROW LEVEL SECURITY;
-ALTER TABLE public.provider_api_keys FORCE ROW LEVEL SECURITY;
-
-CREATE POLICY provider_api_keys_select_denied ON public.provider_api_keys
-  FOR SELECT TO authenticated
-  USING (false);
-
-CREATE POLICY provider_api_keys_insert_denied ON public.provider_api_keys
-  FOR INSERT TO authenticated
-  WITH CHECK (false);
-
-CREATE POLICY provider_api_keys_update_denied ON public.provider_api_keys
-  FOR UPDATE TO authenticated
-  USING (false)
-  WITH CHECK (false);
-
-CREATE POLICY provider_api_keys_delete_denied ON public.provider_api_keys
   FOR DELETE TO authenticated
   USING (false);
 
@@ -581,8 +530,7 @@ REVOKE ALL ON
   public.system_config,
   public.admin_audit_logs,
   public.server_error_logs,
-  public.rate_limit_buckets,
-  public.provider_api_keys
+  public.rate_limit_buckets
 FROM PUBLIC;
 
 REVOKE ALL ON
@@ -592,8 +540,7 @@ REVOKE ALL ON
   public.system_config,
   public.admin_audit_logs,
   public.server_error_logs,
-  public.rate_limit_buckets,
-  public.provider_api_keys
+  public.rate_limit_buckets
 FROM anon;
 
 GRANT SELECT ON public.ai_models TO authenticated;

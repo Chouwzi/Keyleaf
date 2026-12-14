@@ -15,6 +15,10 @@ import {
 } from './types';
 
 export const MAX_BULK_IMPORT_KEYS = 50;
+export const MAX_TOTAL_POOL_KEYS = 200;
+export const MIN_KEY_ENCRYPTION_SECRET_LENGTH = 16;
+export const HALF_OPEN_PROBE_MIN_INTERVAL_MS = 5_000;
+export const KEY_PROBE_TIMEOUT_MS = 10_000;
 export const RPM_WINDOW_MS = 60_000;
 export const EWMA_ALPHA = 0.3;
 export const MIN_RETRY_AFTER_SECONDS = 15;
@@ -23,6 +27,7 @@ export const MAX_ROTATION_ATTEMPTS = 3;
 
 const AES_GCM_VERSION = 'v1';
 const AES_GCM_IV_BYTES = 12;
+const MAX_GEMINI_ERROR_BODY_BYTES = 8_192;
 const HKDF_SALT = new TextEncoder().encode('keyleaf:provider-key-vault:salt:v1');
 const HKDF_INFO = new TextEncoder().encode('keyleaf:provider-key-vault:aes-256-gcm:v1');
 const AES_GCM_AAD = new TextEncoder().encode('provider:gemini:v1');
@@ -30,6 +35,34 @@ const GEMINI_PROBE_URL = 'https://generativelanguage.googleapis.com/v1beta/model
 const GEMINI_PINNED_HOST = 'generativelanguage.googleapis.com';
 
 const BACKOFF_429_SECONDS = [60, 120, 300] as const;
+
+const SECRET_LABEL_PATTERNS: readonly RegExp[] = [
+  /AIza[0-9A-Za-z\-_]{10,}/,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/,
+];
+
+const GEMINI_API_KEY_INVALID_REASONS: ReadonlySet<string> = new Set([
+  'API_KEY_INVALID',
+  'API_KEY_EXPIRED',
+]);
+
+const GEMINI_API_KEY_BLOCKED_REASONS: ReadonlySet<string> = new Set([
+  'API_KEY_HTTP_REFERRER_BLOCKED',
+  'API_KEY_IP_ADDRESS_BLOCKED',
+  'API_KEY_SERVICE_BLOCKED',
+  'API_KEY_ANDROID_APP_BLOCKED',
+  'API_KEY_IOS_APP_BLOCKED',
+]);
+
+const GEMINI_KEY_BLOCKED_400_RE =
+  /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:blocked|restricted|denied)\b|\bapi_key_[a-z0-9_]*blocked\b/i;
+
+const GEMINI_KEY_INVALID_400_RE =
+  /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_(?:invalid|expired)\b/i;
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -62,11 +95,11 @@ function isPlaceholderSecret(raw: string): boolean {
 export function resolveKeyEncryptionSecret(env?: Partial<WorkerEnv>): string | null {
   const dedicated = env?.KEY_ENCRYPTION_SECRET?.trim() ?? '';
   if (dedicated && !isPlaceholderSecret(dedicated)) {
-    return dedicated;
+    return dedicated.length >= MIN_KEY_ENCRYPTION_SECRET_LENGTH ? dedicated : null;
   }
   const fallback = env?.AUTH_JWT_PRIVATE_JWK?.trim() ?? '';
   if (fallback && !isPlaceholderSecret(fallback)) {
-    return fallback;
+    return fallback.length >= MIN_KEY_ENCRYPTION_SECRET_LENGTH ? fallback : null;
   }
   return null;
 }
@@ -184,6 +217,15 @@ export function validateKeyWeight(weight: unknown, fallback: number = 1): number
   return weight;
 }
 
+export function containsSecretKeyPattern(value: string): boolean {
+  for (const pattern of SECRET_LABEL_PATTERNS) {
+    if (pattern.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateKeyLabel(label: unknown, fallback: string = ''): string {
   if (label === undefined) {
     return fallback;
@@ -195,7 +237,132 @@ export function validateKeyLabel(label: unknown, fallback: string = ''): string 
   if (cleaned.length > 120) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
+  if (cleaned.length > 0 && containsSecretKeyPattern(cleaned)) {
+    throw new CloudApiError(
+      400,
+      'INVALID_REQUEST',
+      'Key labels cannot contain access keys or secret values.',
+    );
+  }
   return cleaned;
+}
+
+async function readBoundedErrorSnippet(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    try {
+      return (await res.text()).slice(0, maxBytes);
+    } catch {
+      return '';
+    }
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader may already be released after cancel.
+    }
+  }
+
+  if (total === 0) return '';
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(combined);
+}
+
+function classifyGemini400Text(snippet: string): number {
+  if (!snippet.trim()) {
+    return 400;
+  }
+
+  try {
+    const parsed = JSON.parse(snippet) as {
+      error?: {
+        status?: unknown;
+        message?: unknown;
+        details?: Array<{ reason?: unknown }>;
+      };
+    };
+    const err = parsed?.error;
+    if (err && typeof err === 'object') {
+      if (Array.isArray(err.details)) {
+        for (const detail of err.details) {
+          const reason = typeof detail?.reason === 'string' ? detail.reason.trim().toUpperCase() : '';
+          if (GEMINI_API_KEY_INVALID_REASONS.has(reason)) {
+            return 401;
+          }
+          if (
+            GEMINI_API_KEY_BLOCKED_REASONS.has(reason) ||
+            /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(reason)
+          ) {
+            return 403;
+          }
+        }
+      }
+      if (typeof err.status === 'string') {
+        const grpcStatus = err.status.trim().toUpperCase();
+        if (grpcStatus === 'UNAUTHENTICATED') return 401;
+        if (grpcStatus === 'PERMISSION_DENIED') return 403;
+      }
+      if (typeof err.message === 'string') {
+        if (GEMINI_KEY_BLOCKED_400_RE.test(err.message)) return 403;
+        if (GEMINI_KEY_INVALID_400_RE.test(err.message)) return 401;
+      }
+    }
+  } catch {
+    // Non-JSON or truncated 400 error body; fall through to bounded pattern check.
+  }
+
+  if (GEMINI_KEY_BLOCKED_400_RE.test(snippet)) {
+    return 403;
+  }
+  if (GEMINI_KEY_INVALID_400_RE.test(snippet)) {
+    return 401;
+  }
+  return 400;
+}
+
+/**
+ * Classifies an unsuccessful Google Gemini HTTP response using a bounded 8 KiB body read on
+ * HTTP 400 so Google's `API_KEY_INVALID` / `API_KEY_EXPIRED` / `API_KEY_*_BLOCKED` responses
+ * map cleanly to `401` / `403` for quarantine and key-pool failover without leaking raw bodies.
+ */
+export async function classifyGeminiHttpError(
+  res: Response,
+): Promise<{ status: number; retryAfterHeader: string | null }> {
+  const retryAfterHeader = res.headers.get('retry-after');
+  if (res.status !== 400) {
+    await res.body?.cancel().catch(() => undefined);
+    return { status: res.status, retryAfterHeader };
+  }
+  const snippet = await readBoundedErrorSnippet(res, MAX_GEMINI_ERROR_BODY_BYTES);
+  return {
+    status: classifyGemini400Text(snippet),
+    retryAfterHeader,
+  };
 }
 
 /**
@@ -307,11 +474,11 @@ function resolveEffectiveStatus(
   cooldownUntil: number | null,
   nowMs: number,
 ): { status: ProviderKeyStatus; cooldownUntil: number | null } {
-  if (!enabled) {
-    return { status: 'disabled', cooldownUntil: null };
-  }
   if (status === 'invalid') {
     return { status: 'invalid', cooldownUntil: null };
+  }
+  if (!enabled) {
+    return { status: 'disabled', cooldownUntil: null };
   }
   if (status === 'cooldown' && cooldownUntil !== null && cooldownUntil > nowMs) {
     return { status: 'cooldown', cooldownUntil };
@@ -321,6 +488,7 @@ function resolveEffectiveStatus(
 
 interface RuntimeKeyMetrics {
   inFlight: number;
+  lastHalfOpenProbeAt: number;
   requestTimestampsMs: number[];
   // Live overlay for env keys (authoritative) and recent in-isolate transitions for DB keys.
   hasHealthOverlay: boolean;
@@ -355,6 +523,7 @@ export class GeminiKeyPoolRuntime {
     if (!state) {
       state = {
         inFlight: 0,
+        lastHalfOpenProbeAt: 0,
         requestTimestampsMs: [],
         hasHealthOverlay: false,
         status: 'healthy',
@@ -738,6 +907,19 @@ export class GeminiKeyPool {
       }
       const rawKey = validateGeminiApiKeyInput(item.apiKey);
       const label = validateKeyLabel(item.label, '');
+      const lowerLabel = label.toLowerCase();
+      const lowerRawKey = rawKey.toLowerCase();
+      if (
+        label.length > 0 &&
+        (lowerLabel.includes(lowerRawKey) ||
+          (label.length >= 16 && lowerRawKey.includes(lowerLabel)))
+      ) {
+        throw new CloudApiError(
+          400,
+          'INVALID_REQUEST',
+          'Key labels cannot contain access keys or secret values.',
+        );
+      }
       const weight = validateKeyWeight(item.weight, 1);
       if (item.enabled !== undefined && typeof item.enabled !== 'boolean') {
         throw new CloudApiError(400, 'INVALID_REQUEST');
@@ -748,20 +930,38 @@ export class GeminiKeyPool {
 
     const nowMs = this.clock();
     const existingEntries = await this.loadAllEntries(nowMs);
+    const existingDbCount = existingEntries.filter((e) => e.record.source === 'db').length;
     const knownFingerprints = new Set<string>(existingEntries.map((e) => e.keyFingerprint));
-    const aesKey = await this.runtime.getVaultKey(masterSecret);
 
-    const created: AdminProviderKeyRecord[] = [];
+    const prepared: Array<{
+      item: (typeof normalized)[number];
+      fingerprint: string;
+    }> = [];
     let skippedDuplicates = 0;
 
-    for (let idx = 0; idx < normalized.length; idx += 1) {
-      const item = normalized[idx]!;
+    for (const item of normalized) {
       const fingerprint = await fingerprintProviderKey(item.rawKey);
       if (knownFingerprints.has(fingerprint)) {
         skippedDuplicates += 1;
         continue;
       }
       knownFingerprints.add(fingerprint);
+      prepared.push({ item, fingerprint });
+    }
+
+    if (existingDbCount + prepared.length > MAX_TOTAL_POOL_KEYS) {
+      throw new CloudApiError(
+        400,
+        'KEY_POOL_LIMIT_EXCEEDED',
+        `Access key pool cannot exceed ${MAX_TOTAL_POOL_KEYS} stored keys.`,
+      );
+    }
+
+    const aesKey = await this.runtime.getVaultKey(masterSecret);
+    const created: AdminProviderKeyRecord[] = [];
+
+    for (let idx = 0; idx < prepared.length; idx += 1) {
+      const { item, fingerprint } = prepared[idx]!;
 
       const maskedHint = maskProviderKey(item.rawKey);
       const encryptedSecret = await encryptProviderKeySecret(item.rawKey, masterSecret, aesKey);
@@ -826,6 +1026,18 @@ export class GeminiKeyPool {
     }
 
     const before = { ...target.record };
+
+    if (
+      validatedLabel !== undefined &&
+      validatedLabel.length >= 8 &&
+      (await fingerprintProviderKey(validatedLabel)) === target.keyFingerprint
+    ) {
+      throw new CloudApiError(
+        400,
+        'INVALID_REQUEST',
+        'Key labels cannot contain access keys or secret values.',
+      );
+    }
 
     if (target.record.source === 'env') {
       if (hasLabel || hasWeight || hasEnabled) {
@@ -1061,12 +1273,13 @@ export class GeminiKeyPool {
     awaitPersist: boolean,
   ): Promise<void> | void {
     const rt = this.runtime.getOrCreateState(entry.record.id, nowMs);
-    const prevEwma = rt.hasHealthOverlay ? rt.ewmaLatencyMs : entry.record.ewmaLatencyMs;
+    const prevEwma = entry.record.ewmaLatencyMs;
     const nextEwma = computeNextEwma(prevEwma, latencyMs);
     const nextTotalRequests = Math.max(entry.record.totalRequests, rt.totalRequests) + 1;
     const nextStatus: ProviderKeyStatus = entry.record.enabled ? 'healthy' : 'disabled';
 
     rt.hasHealthOverlay = true;
+    rt.lastHalfOpenProbeAt = 0;
     rt.status = nextStatus;
     rt.cooldownUntil = null;
     rt.consecutiveErrors = 0;
@@ -1110,21 +1323,26 @@ export class GeminiKeyPool {
   ): { nextStatus: ProviderKeyStatus; cooldownUntil: number | null; retriable: boolean; persist?: Promise<void> } {
     const { status, retryAfterHeader, nowMs, awaitPersist } = params;
     const rt = this.runtime.getOrCreateState(entry.record.id, nowMs);
-    const prevErrors = rt.hasHealthOverlay ? rt.consecutiveErrors : entry.record.consecutiveErrors;
+    const prevErrors = entry.record.consecutiveErrors;
     const prevTotalErrors = Math.max(entry.record.totalErrors, rt.totalErrors);
     const prevTotalRequests = Math.max(entry.record.totalRequests, rt.totalRequests);
 
-    // Deterministic client/model errors (e.g. 400, 404) do not penalize key health or trigger rotation.
+    // Deterministic non-auth client/model errors (e.g. bad prompt 400, 404) do not penalize key health,
+    // do not trigger rotation, and NEVER overwrite an already-invalid or cooling-down key back to healthy.
     if (status !== null && status >= 400 && status < 500 && status !== 401 && status !== 403 && status !== 429) {
-      const keptStatus: ProviderKeyStatus = entry.record.enabled ? 'healthy' : 'disabled';
-      rt.hasHealthOverlay = true;
-      rt.status = keptStatus;
+      const keptStatus: ProviderKeyStatus = entry.record.status;
+      const keptCooldown = entry.record.cooldownUntil;
       rt.lastUsedAt = nowMs;
-      rt.lastErrorCode = `HTTP_${status}`;
       rt.totalRequests = prevTotalRequests;
       rt.totalErrors = prevTotalErrors;
-      rt.updatedAt = nowMs;
-      return { nextStatus: keptStatus, cooldownUntil: null, retriable: false };
+      if (rt.hasHealthOverlay) {
+        rt.status = keptStatus;
+        rt.cooldownUntil = keptCooldown;
+        rt.consecutiveErrors = entry.record.consecutiveErrors;
+        rt.lastErrorCode = entry.record.lastErrorCode;
+        rt.updatedAt = Math.max(rt.updatedAt, entry.record.updatedAt);
+      }
+      return { nextStatus: keptStatus, cooldownUntil: keptCooldown, retriable: false };
     }
 
     const nextConsecutiveErrors = prevErrors + 1;
@@ -1253,10 +1471,23 @@ export class GeminiKeyPool {
       }
 
       // If zero healthy keys exist and cooldown was only due to transient 5xx/network errors (never 429 or 401/403),
-      // allow 1 half-open recovery probe on the soonest-expiring key instead of hard-locking a single-key deployment.
+      // allow at most 1 single-flight half-open recovery probe on the soonest-expiring key (rate-limited by
+      // HALF_OPEN_PROBE_MIN_INTERVAL_MS) so concurrent requests cannot stampede an unhealthy upstream.
       if (!hasRateLimitCooldown && soonestTransientEntry !== null) {
-        halfOpenTransientFallback = soonestTransientEntry;
-      } else {
+        const probeRt = this.runtime.states.get(soonestTransientEntry.record.id);
+        const probeInFlight = probeRt?.inFlight ?? 0;
+        const probeRecentlyAttempted =
+          probeRt !== undefined &&
+          probeRt.lastHalfOpenProbeAt > 0 &&
+          startedAt - probeRt.lastHalfOpenProbeAt < HALF_OPEN_PROBE_MIN_INTERVAL_MS;
+        if (probeInFlight === 0 && !probeRecentlyAttempted) {
+          const claimedRt = this.runtime.getOrCreateState(soonestTransientEntry.record.id, startedAt);
+          claimedRt.lastHalfOpenProbeAt = startedAt;
+          halfOpenTransientFallback = soonestTransientEntry;
+        }
+      }
+
+      if (!halfOpenTransientFallback) {
         const retryAfterSeconds =
           soonestCooldown !== null ? Math.max(1, Math.ceil((soonestCooldown - startedAt) / 1000)) : undefined;
         if (throwOnFailure) {
@@ -1269,7 +1500,7 @@ export class GeminiKeyPool {
           ok: false,
           unconfigured: false,
           exhausted: true,
-          lastStatus: retryAfterSeconds !== undefined ? 429 : 503,
+          lastStatus: retryAfterSeconds !== undefined && hasRateLimitCooldown ? 429 : 503,
           retryAfterSeconds,
           attempts: 0,
           latencyMs: Math.max(0, this.clock() - startedAt),
@@ -1409,21 +1640,35 @@ export class GeminiKeyPool {
     let retryAfterHeader: string | null = null;
     let ok = false;
 
+    const controller = new AbortController();
+    const timeoutHandle = setTimeout(() => {
+      controller.abort();
+    }, KEY_PROBE_TIMEOUT_MS);
+
     try {
       const res = await this.fetchFn(validatedUrl.toString(), {
         method: 'GET',
         redirect: 'error',
+        signal: controller.signal,
         headers: {
           'x-goog-api-key': rawKey,
         },
       });
-      statusCode = res.status;
-      retryAfterHeader = res.headers.get('retry-after');
       ok = res.ok;
-      await res.body?.cancel().catch(() => undefined);
+      if (res.ok) {
+        statusCode = res.status;
+        retryAfterHeader = res.headers.get('retry-after');
+        await res.body?.cancel().catch(() => undefined);
+      } else {
+        const classified = await classifyGeminiHttpError(res);
+        statusCode = classified.status;
+        retryAfterHeader = classified.retryAfterHeader;
+      }
     } catch {
       statusCode = null;
       ok = false;
+    } finally {
+      clearTimeout(timeoutHandle);
     }
 
     const checkedAt = this.clock();

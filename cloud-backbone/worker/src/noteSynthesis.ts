@@ -1,5 +1,5 @@
 import { isValidKey } from './fractionalIndex';
-import type { GeminiKeyPool } from './geminiKeyPool';
+import { classifyGeminiHttpError, type GeminiKeyPool } from './geminiKeyPool';
 import { validateOggMagicBytes } from './r2Audio';
 import {
   CloudApiError,
@@ -1521,9 +1521,12 @@ export class NoteSynthesisModule {
               body: requestBody,
             });
             if (!res.ok) {
-              const retryAfterHeader = res.headers.get('retry-after');
-              await res.body?.cancel().catch(() => undefined);
-              return { ok: false, status: res.status, retryAfterHeader };
+              const classified = await classifyGeminiHttpError(res);
+              return {
+                ok: false,
+                status: classified.status,
+                retryAfterHeader: classified.retryAfterHeader,
+              };
             }
             try {
               const body = (await this.readBoundedUpstreamJson(res)) as {
@@ -1680,11 +1683,15 @@ export class NoteSynthesisModule {
               redirect: 'error',
               headers: { 'x-goog-api-key': apiKey },
             });
-            const retryAfterHeader = res.headers.get('retry-after');
-            await res.body?.cancel().catch(() => undefined);
             if (!res.ok) {
-              return { ok: false, status: res.status, retryAfterHeader };
+              const classified = await classifyGeminiHttpError(res);
+              return {
+                ok: false,
+                status: classified.status,
+                retryAfterHeader: classified.retryAfterHeader,
+              };
             }
+            await res.body?.cancel().catch(() => undefined);
             return { ok: true, status: res.status, value: res.status };
           },
           { throwOnFailure: false },
@@ -1860,9 +1867,12 @@ export class NoteSynthesisModule {
           redirect: 'error',
         });
         if (!res.ok) {
-          const retryAfterHeader = res.headers.get('retry-after');
-          await res.body?.cancel().catch(() => undefined);
-          return { ok: false, status: res.status, retryAfterHeader };
+          const classified = await classifyGeminiHttpError(res);
+          return {
+            ok: false,
+            status: classified.status,
+            retryAfterHeader: classified.retryAfterHeader,
+          };
         }
         return { ok: true, status: res.status, value: res };
       });

@@ -1151,6 +1151,8 @@ export function SystemPage() {
                   { value: 'audio_storage', label: 'Audio Storage' },
                   { value: 'system_config', label: 'System Settings' },
                   { value: 'provider', label: 'Providers' },
+                  { value: 'provider_key', label: 'Gemini Keys' },
+                  { value: 'provider_key_pool', label: 'Key Pool' },
                 ]}
               />
               <CustomSelect
@@ -1287,6 +1289,7 @@ export function SystemPage() {
                 { value: 'RATE_LIMITED', label: 'Rate Limited' },
                 { value: 'QUOTA_EXCEEDED', label: 'Quota Exceeded' },
                 { value: 'SYNTHESIS_UNAVAILABLE', label: 'Synthesis Unavailable' },
+                { value: 'KEY_POOL_EXHAUSTED', label: 'Key Pool Cooling Down' },
                 { value: 'ADMIN_FORBIDDEN', label: 'Admin Forbidden' },
               ]}
             />

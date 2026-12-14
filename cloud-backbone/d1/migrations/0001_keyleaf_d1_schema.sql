@@ -230,7 +230,7 @@ CREATE TABLE IF NOT EXISTS system_config (
   rate_limits_json TEXT NOT NULL DEFAULT '{"synthesisPerMin":30,"synthesisPerDay":1000,"syncOpsPerMin":120,"audioUploadsPerHour":60,"authPerMin":20,"adminPerMin":120,"globalPerMin":600}',
   default_user_quotas_json TEXT NOT NULL DEFAULT '{"monthlyRequestLimit":2000,"monthlyTokenLimit":5000000,"r2StorageLimitBytes":1073741824}',
   upload_caps_json TEXT NOT NULL DEFAULT '{"maxAudioUploadBytes":52428800,"maxJsonBodyBytes":1048576,"maxSynthesisBodyBytes":8388608}',
-  features_json TEXT NOT NULL DEFAULT '{"hostedSynthesisEnabled":true,"byokAllowed":true,"registrationEnabled":true,"maintenanceMode":false,"maintenanceNotice":"","keyPoolStrategy":"smart"}',
+  features_json TEXT NOT NULL DEFAULT '{"hostedSynthesisEnabled":true,"byokAllowed":true,"registrationEnabled":true,"maintenanceMode":false,"maintenanceNotice":""}',
   updated_at INTEGER NOT NULL DEFAULT 0 CHECK (updated_at >= 0),
   updated_by TEXT
 );
@@ -306,34 +306,6 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_family ON refresh_tokens (user_id, family_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires ON refresh_tokens (expires_at);
-
--- ---------------------------------------------------------------------------
--- 15. Provider API Keys (Encrypted Multi-Gemini Key Pool)
--- ---------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS provider_api_keys (
-  id TEXT PRIMARY KEY NOT NULL,
-  provider TEXT NOT NULL DEFAULT 'gemini' CHECK (provider IN ('gemini')),
-  label TEXT NOT NULL DEFAULT '' CHECK (length(label) <= 120),
-  masked_hint TEXT NOT NULL CHECK (length(masked_hint) BETWEEN 1 AND 32),
-  key_fingerprint TEXT NOT NULL UNIQUE CHECK (length(key_fingerprint) = 64),
-  encrypted_secret TEXT NOT NULL CHECK (encrypted_secret LIKE 'v1:%'),
-  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-  weight INTEGER NOT NULL DEFAULT 1 CHECK (weight >= 1 AND weight <= 10),
-  status TEXT NOT NULL DEFAULT 'healthy' CHECK (status IN ('healthy', 'cooldown', 'invalid', 'disabled')),
-  cooldown_until INTEGER CHECK (cooldown_until IS NULL OR cooldown_until >= 0),
-  consecutive_errors INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_errors >= 0),
-  last_error_code TEXT CHECK (last_error_code IS NULL OR length(last_error_code) <= 64),
-  last_used_at INTEGER CHECK (last_used_at IS NULL OR last_used_at >= 0),
-  last_latency_ms INTEGER CHECK (last_latency_ms IS NULL OR last_latency_ms >= 0),
-  ewma_latency_ms REAL CHECK (ewma_latency_ms IS NULL OR ewma_latency_ms >= 0),
-  total_requests INTEGER NOT NULL DEFAULT 0 CHECK (total_requests >= 0),
-  total_errors INTEGER NOT NULL DEFAULT 0 CHECK (total_errors >= 0),
-  created_at INTEGER NOT NULL CHECK (created_at >= 0),
-  updated_at INTEGER NOT NULL CHECK (updated_at >= 0)
-);
-
-CREATE INDEX IF NOT EXISTS idx_provider_api_keys_provider_enabled ON provider_api_keys (provider, enabled, status);
-CREATE INDEX IF NOT EXISTS idx_provider_api_keys_created ON provider_api_keys (created_at DESC);
 
 -- ---------------------------------------------------------------------------
 -- Seed Default AI Models (gemini-flash-lite-latest as Default Fast & Deep)

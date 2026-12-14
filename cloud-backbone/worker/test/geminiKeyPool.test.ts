@@ -2,14 +2,19 @@ import { describe, expect, test } from 'bun:test';
 import { InMemoryAdminStore } from '../src/adminStore';
 import { D1AdminStore } from '../src/d1Storage';
 import {
+  classifyGeminiHttpError,
+  containsSecretKeyPattern,
   decryptProviderKeySecret,
   encryptProviderKeySecret,
   fingerprintProviderKey,
   GeminiKeyPool,
   GeminiKeyPoolRuntime,
   maskProviderKey,
+  MAX_TOTAL_POOL_KEYS,
   parseEnvGeminiKeys,
   parseRetryAfterSeconds,
+  resolveKeyEncryptionSecret,
+  validateKeyLabel,
 } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import { CloudApiError, USER_ERROR_MESSAGES, type WorkerEnv } from '../src/types';
@@ -128,7 +133,7 @@ describe('GeminiKeyPool — Smart, Weighted Round-Robin, Least-Loaded & Automati
     let now = BASE_NOW;
     const store = new InMemoryAdminStore({ clock: () => now });
     const runtime = new GeminiKeyPoolRuntime();
-    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-rr-secret' };
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-rr-secret-16ch' };
     const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
 
     const { created } = await pool.addKeys([
@@ -156,7 +161,7 @@ describe('GeminiKeyPool — Smart, Weighted Round-Robin, Least-Loaded & Automati
     let now = BASE_NOW;
     const store = new InMemoryAdminStore({ clock: () => now });
     const runtime = new GeminiKeyPoolRuntime();
-    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-ll-secret' };
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-ll-secret-16ch' };
     const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
 
     await pool.addKeys([
@@ -886,5 +891,280 @@ describe('D1 Persistence & Locked /v1/admin/providers/gemini/* HTTP Routes, RBAC
     } finally {
       db.close();
     }
+  });
+});
+
+describe('GeminiKeyPool — Security Hardening Regressions (HIGH-01..04, MEDIUM-01..03, LOW-03)', () => {
+  test('HIGH-01: rejects secret-shaped labels and raw key echoes in validateKeyLabel, addKeys, and updateKey', async () => {
+    expect(containsSecretKeyPattern('AIzaSyRealProdKey1234567890')).toBe(true);
+    expect(containsSecretKeyPattern('sk-proj-1234567890abcdef1234')).toBe(true);
+    expect(containsSecretKeyPattern('Primary Studio Pool')).toBe(false);
+    expect(() => validateKeyLabel('Backup AIzaSyRealProdKey1234567890')).toThrow(CloudApiError);
+
+    const store = new InMemoryAdminStore({ clock: () => BASE_NOW });
+    const pool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-label-guard-secret-2026' },
+      clock: () => BASE_NOW,
+    });
+
+    // Reject secret-looking label on addKeys
+    await expect(
+      pool.addKeys([{ apiKey: 'AIzaValidKeyOne12345678', label: 'AIzaLeakedKeyTwo12345678' }]),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+
+    // Reject non-AIza raw key echoed into label on addKeys
+    await expect(
+      pool.addKeys([{ apiKey: 'custom-raw-secret-99887766', label: 'custom-raw-secret-99887766' }]),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+
+    // Create cleanly then reject secret-shaped or raw-key-matching label on PATCH updateKey
+    const { created } = await pool.addKeys([
+      { apiKey: 'custom-raw-secret-99887766', label: 'Safe Label' },
+    ]);
+    await expect(
+      pool.updateKey(created[0]!.id, { label: 'AIzaLeakedSecret12345678' }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+    await expect(
+      pool.updateKey(created[0]!.id, { label: 'custom-raw-secret-99887766' }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+  });
+
+  test('HIGH-02: classifies Gemini HTTP 400 API_KEY_INVALID / API_KEY_*_BLOCKED to 401/403, fails over, and never resurrects invalid keys on non-auth 4xx', async () => {
+    const invalidRes = new Response(
+      JSON.stringify({
+        error: {
+          code: 400,
+          message: 'API key not valid. Please pass a valid API key.',
+          status: 'INVALID_ARGUMENT',
+          details: [{ reason: 'API_KEY_INVALID' }],
+        },
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+    expect((await classifyGeminiHttpError(invalidRes)).status).toBe(401);
+
+    const blockedRes = new Response(
+      JSON.stringify({
+        error: {
+          code: 400,
+          message: 'Requests to this API are blocked.',
+          details: [{ reason: 'API_KEY_SERVICE_BLOCKED' }],
+        },
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+    expect((await classifyGeminiHttpError(blockedRes)).status).toBe(403);
+
+    // Non-auth bad-prompt HTTP 400 stays 400 even with oversized payload (> 8 KiB)
+    const promptBadRes = new Response(
+      JSON.stringify({
+        error: { code: 400, message: 'Invalid JSON payload received', padding: 'x'.repeat(12_000) },
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+    expect((await classifyGeminiHttpError(promptBadRes)).status).toBe(400);
+
+    // End-to-end probeKeyById with HTTP 400 API_KEY_INVALID quarantines key as invalid,
+    // and subsequent non-auth HTTP 404 probe NEVER resurrects it back to healthy!
+    let now = BASE_NOW;
+    let probeStep = 0;
+    let capturedSignal: AbortSignal | undefined;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const pool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-http400-guard-2026' },
+      clock: () => now,
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedSignal = init?.signal ?? undefined;
+        probeStep += 1;
+        if (probeStep === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'API key not valid.',
+                details: [{ reason: 'API_KEY_INVALID' }],
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('model not found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    const { created } = await pool.addKeys([{ apiKey: 'AIzaBadKey400Test0001', label: 'Bad400' }]);
+    const keyId = created[0]!.id;
+
+    const firstProbe = await pool.probeKeyById(keyId);
+    expect(firstProbe.ok).toBe(false);
+    expect(firstProbe.status).toBe('invalid');
+    expect(capturedSignal).toBeDefined();
+
+    now += 1000;
+    const secondProbe = await pool.probeKeyById(keyId);
+    expect(secondProbe.ok).toBe(false);
+    expect(secondProbe.status).toBe('invalid');
+    const snap = await pool.getPoolSnapshot();
+    expect(snap.items[0]?.status).toBe('invalid');
+  });
+
+  test('HIGH-04: cross-isolate resetHealth is not clobbered by stale runtime overlay or out-of-order D1 stats write, and disabled+invalid stays aligned', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    try {
+      let now = BASE_NOW;
+      const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-cross-isolate-secret-2026' };
+      const store = new D1AdminStore(db, { env, clock: () => now });
+      const runtimeA = new GeminiKeyPoolRuntime();
+      const runtimeB = new GeminiKeyPoolRuntime();
+      const poolA = new GeminiKeyPool({ store, env, runtime: runtimeA, clock: () => now });
+      const poolB = new GeminiKeyPool({ store, env, runtime: runtimeB, clock: () => now });
+
+      const { created } = await poolA.addKeys([{ apiKey: 'AIzaIsolateKeyTest01', label: 'Iso1' }]);
+      const keyId = created[0]!.id;
+
+      // Isolate A records 2 consecutive 429 failures at T1
+      now += 1000;
+      await poolA.executeWithRotation(async () => ({ ok: false, status: 429 }), { throwOnFailure: false });
+      now += 61_000;
+      await poolA.executeWithRotation(async () => ({ ok: false, status: 429 }), { throwOnFailure: false });
+      expect((await store.getProviderKey(keyId))?.consecutiveErrors).toBe(2);
+
+      // Admin resets health via Isolate B at T2
+      const tBeforeReset = now;
+      now += 10_000;
+      const tReset = now;
+      await poolB.updateKey(keyId, { resetHealth: true });
+      expect((await store.getProviderKey(keyId))?.consecutiveErrors).toBe(0);
+
+      // Delayed out-of-order D1 stats write from T1 < T2 must NOT overwrite health state, while keeping counters atomic!
+      await store.updateProviderKeyStats(keyId, {
+        status: 'cooldown',
+        cooldownUntil: tBeforeReset + 300_000,
+        consecutiveErrors: 3,
+        lastErrorCode: 'HTTP_429',
+        requestsDelta: 0,
+        errorsDelta: 1,
+        updatedAt: tBeforeReset,
+      });
+      const afterStaleWrite = (await store.getProviderKey(keyId))!;
+      expect(afterStaleWrite.status).toBe('healthy');
+      expect(afterStaleWrite.consecutiveErrors).toBe(0);
+      expect(afterStaleWrite.updatedAt).toBe(tReset);
+      expect(afterStaleWrite.totalErrors).toBe(3);
+
+      // Next single error on Isolate A at T3 > T2 uses reconciled consecutiveErrors=0 -> increments to 1 (NOT stale 3!)
+      now += 5_000;
+      await poolA.executeWithRotation(async () => ({ ok: false, status: 429 }), { throwOnFailure: false });
+      expect((await store.getProviderKey(keyId))?.consecutiveErrors).toBe(1);
+
+      // Probing a disabled key that returns 401 keeps status='invalid' consistently in D1 & snapshot
+      now += 5_000;
+      await poolB.updateKey(keyId, { enabled: false });
+      const poolProbe = new GeminiKeyPool({
+        store,
+        env,
+        runtime: runtimeB,
+        clock: () => now,
+        fetchFn: (async () => new Response('unauthorized', { status: 401 })) as typeof fetch,
+      });
+      const disabledProbe = await poolProbe.probeKeyById(keyId);
+      expect(disabledProbe.status).toBe('invalid');
+      expect((await store.getProviderKey(keyId))?.status).toBe('invalid');
+      expect((await poolProbe.getPoolSnapshot()).items[0]?.status).toBe('invalid');
+    } finally {
+      db.close();
+    }
+  });
+
+  test('MEDIUM-01: single-flight half-open gate allows only one concurrent probe during 5xx cooldown', async () => {
+    let now = BASE_NOW;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const pool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-halfopen-gate-secret-2026' },
+      runtime,
+      clock: () => now,
+    });
+
+    await pool.addKeys([{ apiKey: 'AIzaHalfOpenKeyTest01', label: 'Single' }]);
+
+    // Put sole key into transient 503 cooldown
+    await pool.executeWithRotation(async () => ({ ok: false, status: 503 }), { throwOnFailure: false });
+
+    // Launch two concurrent requests while key is in 5xx cooldown: only 1 probe may execute!
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let executorCalls = 0;
+
+    now += 1_000;
+    const p1 = pool.executeWithRotation(
+      async () => {
+        executorCalls += 1;
+        await firstGate;
+        return { ok: false, status: 503 };
+      },
+      { throwOnFailure: false },
+    );
+    const p2 = pool.executeWithRotation(
+      async () => {
+        executorCalls += 1;
+        return { ok: true, status: 200, value: 'unexpected' };
+      },
+      { throwOnFailure: false },
+    );
+
+    const res2 = await p2;
+    expect(res2.ok).toBe(false);
+    if (!res2.ok) {
+      expect(res2.exhausted).toBe(true);
+      expect(res2.attempts).toBe(0);
+    }
+
+    releaseFirst();
+    const res1 = await p1;
+    expect(res1.ok).toBe(false);
+    expect(executorCalls).toBe(1);
+  });
+
+  test('MEDIUM-03 & LOW-03: enforces MAX_TOTAL_POOL_KEYS cap atomically and minimum 16-char encryption master secret', async () => {
+    expect(resolveKeyEncryptionSecret({ KEY_ENCRYPTION_SECRET: 'too-short-15chr' })).toBeNull();
+    expect(
+      resolveKeyEncryptionSecret({
+        KEY_ENCRYPTION_SECRET: 'short',
+        AUTH_JWT_PRIVATE_JWK: 'valid-long-fallback-secret-string-1234',
+      }),
+    ).toBeNull();
+    expect(resolveKeyEncryptionSecret({ KEY_ENCRYPTION_SECRET: 'valid-16-char-ok' })).toBe(
+      'valid-16-char-ok',
+    );
+
+    const store = new InMemoryAdminStore({ clock: () => BASE_NOW });
+    const pool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-total-cap-secret-2026' },
+      clock: () => BASE_NOW,
+    });
+
+    // Seed 200 keys in 4 batches of 50
+    for (let batch = 0; batch < 4; batch += 1) {
+      const items = Array.from({ length: 50 }, (_, i) => ({
+        apiKey: `AIzaCapKeyB${batch}I${String(i).padStart(2, '0')}xxxxxxxx`,
+        label: `Cap ${batch}-${i}`,
+      }));
+      const res = await pool.addKeys(items);
+      expect(res.created).toHaveLength(50);
+    }
+    expect((await pool.getPoolSnapshot()).summary.total).toBe(MAX_TOTAL_POOL_KEYS);
+
+    // 201st unique key must fail closed with 400 KEY_POOL_LIMIT_EXCEEDED without partial writes
+    await expect(
+      pool.addKeys([{ apiKey: 'AIzaCapKeyOverflow201xxxx', label: 'Overflow' }]),
+    ).rejects.toMatchObject({ status: 400, code: 'KEY_POOL_LIMIT_EXCEEDED' });
+    expect((await pool.getPoolSnapshot()).summary.total).toBe(MAX_TOTAL_POOL_KEYS);
   });
 });

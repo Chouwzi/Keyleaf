@@ -2801,31 +2801,50 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async updateProviderKeyStats(id: string, stats: UpdateProviderKeyStatsInput): Promise<void> {
+    const consecutiveErrors = Math.max(0, Math.floor(stats.consecutiveErrors));
+    const requestsDelta = Math.max(0, Math.floor(stats.requestsDelta));
+    const errorsDelta = Math.max(0, Math.floor(stats.errorsDelta));
     await this.db
       .prepare(
         `UPDATE provider_api_keys
-         SET status = CASE WHEN enabled = 0 THEN 'disabled' ELSE ? END,
-             cooldown_until = CASE WHEN enabled = 0 THEN NULL ELSE ? END,
-             consecutive_errors = ?,
-             last_error_code = ?,
-             last_used_at = COALESCE(?, last_used_at),
-             last_latency_ms = COALESCE(?, last_latency_ms),
-             ewma_latency_ms = COALESCE(?, ewma_latency_ms),
+         SET status = CASE
+               WHEN updated_at <= ? THEN (CASE WHEN enabled = 0 AND ? != 'invalid' THEN 'disabled' ELSE ? END)
+               ELSE status
+             END,
+             cooldown_until = CASE
+               WHEN updated_at <= ? THEN (CASE WHEN enabled = 0 OR ? != 'cooldown' THEN NULL ELSE ? END)
+               ELSE cooldown_until
+             END,
+             consecutive_errors = CASE WHEN updated_at <= ? THEN ? ELSE consecutive_errors END,
+             last_error_code = CASE WHEN updated_at <= ? THEN ? ELSE last_error_code END,
+             last_used_at = CASE WHEN updated_at <= ? THEN COALESCE(?, last_used_at) ELSE last_used_at END,
+             last_latency_ms = CASE WHEN updated_at <= ? THEN COALESCE(?, last_latency_ms) ELSE last_latency_ms END,
+             ewma_latency_ms = CASE WHEN updated_at <= ? THEN COALESCE(?, ewma_latency_ms) ELSE ewma_latency_ms END,
              total_requests = total_requests + ?,
              total_errors = total_errors + ?,
-             updated_at = ?
+             updated_at = CASE WHEN updated_at <= ? THEN ? ELSE updated_at END
          WHERE id = ?`,
       )
       .bind(
+        stats.updatedAt,
+        stats.status,
+        stats.status,
+        stats.updatedAt,
         stats.status,
         stats.cooldownUntil,
-        Math.max(0, Math.floor(stats.consecutiveErrors)),
+        stats.updatedAt,
+        consecutiveErrors,
+        stats.updatedAt,
         stats.lastErrorCode,
+        stats.updatedAt,
         stats.lastUsedAt ?? null,
+        stats.updatedAt,
         stats.lastLatencyMs ?? null,
+        stats.updatedAt,
         stats.ewmaLatencyMs ?? null,
-        Math.max(0, Math.floor(stats.requestsDelta)),
-        Math.max(0, Math.floor(stats.errorsDelta)),
+        requestsDelta,
+        errorsDelta,
+        stats.updatedAt,
         stats.updatedAt,
         id,
       )

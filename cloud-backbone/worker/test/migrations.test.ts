@@ -173,7 +173,6 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       'admin_audit_logs',
       'server_error_logs',
       'rate_limit_buckets',
-      'provider_api_keys',
     ];
     const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
     const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
@@ -225,11 +224,42 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain('idx_ai_models_single_default_deep');
     expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
-    expect(sql).not.toMatch(/GRANT\s+[^;]*ON\s+public\.provider_api_keys\s+TO\s+authenticated/i);
-    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?public\.provider_api_keys[\s\S]*?FROM\s+anon;/i);
   });
 
-  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 15 tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
+  test('0004_provider_key_pool.sql adds provider_api_keys incrementally with ENABLE+FORCE RLS, 4 deny policies, REVOKE ALL, and keyPoolStrategy backfill', async () => {
+    const rawSql = await readRelativeText('../../supabase/migrations/0004_provider_key_pool.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).toMatch(/\bBEGIN\s*;/i);
+    expect(sql).toMatch(/\bCOMMIT\s*;/i);
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+public\.provider_api_keys\b/i);
+    expect(sql).toContain("encrypted_secret LIKE 'v1:%'");
+
+    expect(sql).toMatch(/ALTER\s+TABLE\s+public\.provider_api_keys\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY;/i);
+    expect(sql).toMatch(/ALTER\s+TABLE\s+public\.provider_api_keys\s+FORCE\s+ROW\s+LEVEL\s+SECURITY;/i);
+    for (const op of ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const) {
+      expect(sql).toMatch(
+        new RegExp(
+          `CREATE\\s+POLICY\\s+[a-z0-9_]+\\s+ON\\s+public\\.provider_api_keys[\\s\\S]{0,160}?FOR\\s+${op}\\s+TO\\s+authenticated[\\s\\S]{0,120}?false`,
+          'i',
+        ),
+      );
+    }
+
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON\s+public\.provider_api_keys\s+FROM\s+PUBLIC;/i);
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON\s+public\.provider_api_keys\s+FROM\s+anon;/i);
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON\s+public\.provider_api_keys\s+FROM\s+authenticated;/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*ON\s+public\.provider_api_keys\s+TO\s+(?:PUBLIC|anon|authenticated)/i);
+    expect(sql).toMatch(/ALTER\s+TABLE\s+public\.system_config[\s\S]*?keyPoolStrategy/i);
+    expect(sql).toMatch(/jsonb_set\s*\([\s\S]*?keyPoolStrategy/i);
+
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(rawSql)).toBe(false);
+    }
+  });
+
+  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 14 base tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
     const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
     const sql = rawSql.replace(/--[^\r\n]*/g, '');
 
@@ -255,11 +285,11 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       'server_error_logs',
       'rate_limit_buckets',
       'refresh_tokens',
-      'provider_api_keys',
     ];
     for (const table of expectedD1Tables) {
       expect(sql).toMatch(new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table}\\b`, 'i'));
     }
+    expect(sql).not.toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+provider_api_keys\b/i);
     expect(sql).toContain("'gemini-flash-lite-latest'");
 
     const { SqliteD1TestDatabase } = await import('./d1Harness');

@@ -27,9 +27,106 @@ import { AdminTable, type AdminTableColumn } from './AdminTable';
 
 const MAX_BULK_KEYS = 50;
 
+const SECRET_KEY_PATTERNS: readonly RegExp[] = [
+  /AIza[0-9A-Za-z\-_]{10,}/,
+  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/,
+];
+
+export function looksLikeSecretKey(value: string): boolean {
+  for (const pattern of SECRET_KEY_PATTERNS) {
+    if (pattern.test(value)) return true;
+  }
+  return false;
+}
+
+export interface BulkGeminiKeyAnalysis {
+  entries: AddGeminiKeyEntry[];
+  totalParsedCount: number;
+  exceededLimit: boolean;
+  error: string | null;
+}
+
 export interface GeminiKeyPoolSectionProps {
   onPoolCountChange?: (count: number) => void;
   onPoolMutated?: () => void;
+}
+
+export function analyzeBulkGeminiKeys(
+  rawText: string,
+  defaultWeight: number,
+  enabled: boolean,
+): BulkGeminiKeyAnalysis {
+  const entries: AddGeminiKeyEntry[] = [];
+  let totalParsedCount = 0;
+  let error: string | null = null;
+  const lines = rawText.split(/\r?\n/);
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const line = lines[i]!.trim();
+    if (!line || line.startsWith('#')) continue;
+
+    const segments = line
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (segments.length === 0) continue;
+
+    if (segments.length === 1) {
+      totalParsedCount += 1;
+      if (entries.length < MAX_BULK_KEYS) {
+        entries.push({ apiKey: segments[0]!, label: undefined, weight: defaultWeight, enabled });
+      }
+      continue;
+    }
+
+    // Standard comma-separated key list (e.g. `AIzaKey1, AIzaKey2, AIzaKey3`) -> split into separate unlabeled entries.
+    if (segments.every((seg) => looksLikeSecretKey(seg))) {
+      for (const seg of segments) {
+        totalParsedCount += 1;
+        if (entries.length < MAX_BULK_KEYS) {
+          entries.push({ apiKey: seg, label: undefined, weight: defaultWeight, enabled });
+        }
+      }
+      continue;
+    }
+
+    if (segments.length === 2) {
+      const first = segments[0]!;
+      const second = segments[1]!;
+      if (looksLikeSecretKey(first)) {
+        error ??= `Line ${lineNum} puts an access key before the label. Use "Label, Key" or paste one key per line.`;
+        continue;
+      }
+      const lowerFirst = first.toLowerCase();
+      const lowerSecond = second.toLowerCase();
+      if (
+        lowerFirst.includes(lowerSecond) ||
+        (first.length >= 16 && lowerSecond.includes(lowerFirst))
+      ) {
+        error ??= `Line ${lineNum}: label cannot contain an access key or secret value.`;
+        continue;
+      }
+      totalParsedCount += 1;
+      if (entries.length < MAX_BULK_KEYS) {
+        entries.push({ apiKey: second, label: first, weight: defaultWeight, enabled });
+      }
+      continue;
+    }
+
+    error ??= `Line ${lineNum} has multiple commas. Use "Label, Key" or comma-separated keys only.`;
+  }
+
+  const exceededLimit = totalParsedCount > MAX_BULK_KEYS;
+  if (exceededLimit && !error) {
+    error = `Found ${totalParsedCount} keys. Paste at most ${MAX_BULK_KEYS} keys per import.`;
+  }
+
+  return { entries, totalParsedCount, exceededLimit, error };
 }
 
 export function parseBulkGeminiKeys(
@@ -37,23 +134,94 @@ export function parseBulkGeminiKeys(
   defaultWeight: number,
   enabled: boolean,
 ): AddGeminiKeyEntry[] {
-  const entries: AddGeminiKeyEntry[] = [];
-  const lines = rawText.split(/\r?\n/);
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    let label: string | undefined;
-    let apiKey = line;
-    const commaIdx = line.indexOf(',');
-    if (commaIdx > 0) {
-      label = line.slice(0, commaIdx).trim() || undefined;
-      apiKey = line.slice(commaIdx + 1).trim();
-    }
-    if (!apiKey) continue;
-    entries.push({ apiKey, label, weight: defaultWeight, enabled });
-    if (entries.length >= MAX_BULK_KEYS) break;
-  }
-  return entries;
+  return analyzeBulkGeminiKeys(rawText, defaultWeight, enabled).entries;
+}
+
+interface GeminiKeyActionButtonsProps {
+  record: AdminProviderKeyRecord;
+  needsReset: boolean;
+  isEnv: boolean;
+  testingKeyId: string | null;
+  busyKeyId: string | null;
+  resetTooltip?: boolean;
+  onTest: (record: AdminProviderKeyRecord) => void;
+  onResetHealth: (record: AdminProviderKeyRecord) => void;
+  onEdit: (record: AdminProviderKeyRecord) => void;
+  onDelete: (record: AdminProviderKeyRecord) => void;
+}
+
+function GeminiKeyActionButtons({
+  record,
+  needsReset,
+  isEnv,
+  testingKeyId,
+  busyKeyId,
+  resetTooltip = false,
+  onTest,
+  onResetHealth,
+  onEdit,
+  onDelete,
+}: GeminiKeyActionButtonsProps) {
+  const resetButton = (
+    <CustomButton
+      variant="ghost"
+      visualSize="xs"
+      loading={busyKeyId === record.id}
+      onClick={() => onResetHealth(record)}
+    >
+      <Icon name="rotate-ccw" size={13} />
+      <span>Reset</span>
+    </CustomButton>
+  );
+
+  return (
+    <>
+      <CustomButton
+        variant="outline"
+        visualSize="xs"
+        loading={testingKeyId === record.id}
+        onClick={() => onTest(record)}
+      >
+        <Icon name="play" size={13} />
+        <span>Test</span>
+      </CustomButton>
+      {needsReset ? (
+        resetTooltip ? (
+          <CustomTooltip content="Clear cooldown and error counter">{resetButton}</CustomTooltip>
+        ) : (
+          resetButton
+        )
+      ) : null}
+      <CustomTooltip
+        content={isEnv ? 'Managed in worker environment' : `Edit ${record.label}`}
+        tapToggle={isEnv}
+      >
+        <CustomButton
+          variant="icon"
+          visualSize="xs"
+          disabled={isEnv}
+          aria-label={`Edit ${record.label}`}
+          onClick={() => onEdit(record)}
+        >
+          <Icon name="edit" size={14} />
+        </CustomButton>
+      </CustomTooltip>
+      <CustomTooltip
+        content={isEnv ? 'Remove from worker secrets instead' : `Delete ${record.label}`}
+        tapToggle={isEnv}
+      >
+        <CustomButton
+          variant="icon"
+          visualSize="xs"
+          disabled={isEnv}
+          aria-label={`Delete ${record.label}`}
+          onClick={() => onDelete(record)}
+        >
+          <Icon name="trash" size={14} />
+        </CustomButton>
+      </CustomTooltip>
+    </>
+  );
 }
 
 function formatCooldownRemaining(cooldownUntil: number | string | null): string | null {
@@ -154,9 +322,9 @@ export function GeminiKeyPoolSection({
     return () => controller.abort();
   }, [loadPool, refreshNonce]);
 
-  const parsedBulkPreview = useMemo(() => {
+  const bulkAnalysis = useMemo(() => {
     const w = Math.max(1, Math.min(10, Math.round(Number(addWeight) || 1)));
-    return parseBulkGeminiKeys(bulkText, w, addEnabled);
+    return analyzeBulkGeminiKeys(bulkText, w, addEnabled);
   }, [addEnabled, addWeight, bulkText]);
 
   const columns: readonly AdminTableColumn[] = useMemo(
@@ -238,20 +406,35 @@ export function GeminiKeyPoolSection({
     let entries: AddGeminiKeyEntry[] = [];
     if (addMode === 'single') {
       const secret = singleKey.trim();
+      const trimmedLabel = singleLabel.trim();
       if (!secret) {
         setAddError('Enter a Gemini access key.');
+        return;
+      }
+      if (
+        trimmedLabel &&
+        (looksLikeSecretKey(trimmedLabel) ||
+          trimmedLabel.toLowerCase().includes(secret.toLowerCase()) ||
+          (trimmedLabel.length >= 16 && secret.toLowerCase().includes(trimmedLabel.toLowerCase())))
+      ) {
+        setAddError('Label cannot contain an access key or secret value.');
         return;
       }
       entries = [
         {
           apiKey: secret,
-          label: singleLabel.trim() || undefined,
+          label: trimmedLabel || undefined,
           weight: weightNum,
           enabled: addEnabled,
         },
       ];
     } else {
-      entries = parseBulkGeminiKeys(bulkText, weightNum, addEnabled);
+      const analysis = analyzeBulkGeminiKeys(bulkText, weightNum, addEnabled);
+      if (analysis.error) {
+        setAddError(analysis.error);
+        return;
+      }
+      entries = analysis.entries;
       if (entries.length === 0) {
         setAddError('Paste at least one access key (one per line).');
         return;
@@ -366,6 +549,11 @@ export function GeminiKeyPoolSection({
     event.preventDefault();
     if (!editTarget) return;
     setEditError(null);
+    const trimmedEditLabel = editLabel.trim();
+    if (trimmedEditLabel && looksLikeSecretKey(trimmedEditLabel)) {
+      setEditError('Label cannot contain an access key or secret value.');
+      return;
+    }
     const weightNum = Number(editWeight);
     if (!Number.isInteger(weightNum) || weightNum < 1 || weightNum > 10) {
       setEditError('Weight must be a whole number from 1 to 10.');
@@ -598,58 +786,21 @@ export function GeminiKeyPoolSection({
                   }}
                 />
                 <div className="flex flex-wrap items-center gap-1">
-                  <CustomButton
-                    variant="outline"
-                    visualSize="xs"
-                    loading={testingKeyId === key.id}
-                    onClick={() => {
-                      void handleTestKey(key);
+                  <GeminiKeyActionButtons
+                    record={key}
+                    needsReset={needsReset}
+                    isEnv={isEnv}
+                    testingKeyId={testingKeyId}
+                    busyKeyId={busyKeyId}
+                    onTest={(record) => {
+                      void handleTestKey(record);
                     }}
-                  >
-                    <Icon name="play" size={13} />
-                    <span>Test</span>
-                  </CustomButton>
-                  {needsReset ? (
-                    <CustomButton
-                      variant="ghost"
-                      visualSize="xs"
-                      loading={busyKeyId === key.id}
-                      onClick={() => {
-                        void handleResetHealth(key);
-                      }}
-                    >
-                      <Icon name="rotate-ccw" size={13} />
-                      <span>Reset</span>
-                    </CustomButton>
-                  ) : null}
-                  <CustomTooltip
-                    content={isEnv ? 'Managed in worker environment' : `Edit ${key.label}`}
-                    tapToggle={isEnv}
-                  >
-                    <CustomButton
-                      variant="icon"
-                      visualSize="xs"
-                      disabled={isEnv}
-                      aria-label={`Edit ${key.label}`}
-                      onClick={() => openEdit(key)}
-                    >
-                      <Icon name="edit" size={14} />
-                    </CustomButton>
-                  </CustomTooltip>
-                  <CustomTooltip
-                    content={isEnv ? 'Remove from worker secrets instead' : `Delete ${key.label}`}
-                    tapToggle={isEnv}
-                  >
-                    <CustomButton
-                      variant="icon"
-                      visualSize="xs"
-                      disabled={isEnv}
-                      aria-label={`Delete ${key.label}`}
-                      onClick={() => setDeleteTarget(key)}
-                    >
-                      <Icon name="trash" size={14} />
-                    </CustomButton>
-                  </CustomTooltip>
+                    onResetHealth={(record) => {
+                      void handleResetHealth(record);
+                    }}
+                    onEdit={openEdit}
+                    onDelete={setDeleteTarget}
+                  />
                 </div>
               </div>
             </div>
@@ -741,60 +892,22 @@ export function GeminiKeyPoolSection({
 
                 <td className="px-4 py-3.5 align-top">
                   <div className="flex flex-nowrap items-center justify-end gap-0.5">
-                    <CustomButton
-                      variant="outline"
-                      visualSize="xs"
-                      loading={testingKeyId === key.id}
-                      onClick={() => {
-                        void handleTestKey(key);
+                    <GeminiKeyActionButtons
+                      record={key}
+                      needsReset={needsReset}
+                      isEnv={isEnv}
+                      testingKeyId={testingKeyId}
+                      busyKeyId={busyKeyId}
+                      resetTooltip
+                      onTest={(record) => {
+                        void handleTestKey(record);
                       }}
-                    >
-                      <Icon name="play" size={13} />
-                      <span>Test</span>
-                    </CustomButton>
-                    {needsReset ? (
-                      <CustomTooltip content="Clear cooldown and error counter">
-                        <CustomButton
-                          variant="ghost"
-                          visualSize="xs"
-                          loading={busyKeyId === key.id}
-                          onClick={() => {
-                            void handleResetHealth(key);
-                          }}
-                        >
-                          <Icon name="rotate-ccw" size={13} />
-                          <span>Reset</span>
-                        </CustomButton>
-                      </CustomTooltip>
-                    ) : null}
-                    <CustomTooltip
-                      content={isEnv ? 'Managed in worker environment' : `Edit ${key.label}`}
-                      tapToggle={isEnv}
-                    >
-                      <CustomButton
-                        variant="icon"
-                        visualSize="xs"
-                        disabled={isEnv}
-                        aria-label={`Edit ${key.label}`}
-                        onClick={() => openEdit(key)}
-                      >
-                        <Icon name="edit" size={14} />
-                      </CustomButton>
-                    </CustomTooltip>
-                    <CustomTooltip
-                      content={isEnv ? 'Remove from worker secrets instead' : `Delete ${key.label}`}
-                      tapToggle={isEnv}
-                    >
-                      <CustomButton
-                        variant="icon"
-                        visualSize="xs"
-                        disabled={isEnv}
-                        aria-label={`Delete ${key.label}`}
-                        onClick={() => setDeleteTarget(key)}
-                      >
-                        <Icon name="trash" size={14} />
-                      </CustomButton>
-                    </CustomTooltip>
+                      onResetHealth={(record) => {
+                        void handleResetHealth(record);
+                      }}
+                      onEdit={openEdit}
+                      onDelete={setDeleteTarget}
+                    />
                   </div>
                 </td>
               </tr>
@@ -823,7 +936,7 @@ export function GeminiKeyPoolSection({
               }}
             >
               {addMode === 'bulk'
-                ? `Add ${parsedBulkPreview.length || ''} Keys`.trim()
+                ? `Add ${bulkAnalysis.entries.length || ''} Keys`.trim()
                 : 'Add Key'}
             </CustomButton>
           </>
@@ -884,11 +997,23 @@ export function GeminiKeyPoolSection({
                 onChange={(e) => setBulkText(e.target.value)}
               />
               <div className="flex items-center justify-between text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                <span className="font-mono tabular-nums">
-                  {parsedBulkPreview.length} / {MAX_BULK_KEYS} ready
+                <span
+                  className="font-mono tabular-nums"
+                  style={bulkAnalysis.exceededLimit ? { color: 'var(--danger-text)' } : undefined}
+                >
+                  {bulkAnalysis.totalParsedCount} / {MAX_BULK_KEYS} ready
                 </span>
                 <span>AES-256 encrypted in vault</span>
               </div>
+              {bulkAnalysis.error && !addError ? (
+                <div
+                  role="alert"
+                  className="rounded-[8px] px-3 py-2 text-[12px]"
+                  style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger-text)' }}
+                >
+                  {bulkAnalysis.error}
+                </div>
+              ) : null}
             </div>
           )}
 

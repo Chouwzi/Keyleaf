@@ -1851,22 +1851,26 @@ export class InMemoryAdminStore implements ControlPlaneStore {
   async updateProviderKeyStats(id: string, stats: UpdateProviderKeyStatsInput): Promise<void> {
     const existing = this.providerKeys.get(id);
     if (!existing) return;
-    existing.status = existing.enabled ? stats.status : 'disabled';
-    existing.cooldownUntil = existing.enabled ? stats.cooldownUntil : null;
-    existing.consecutiveErrors = stats.consecutiveErrors;
-    existing.lastErrorCode = stats.lastErrorCode;
-    if (stats.lastUsedAt !== undefined && stats.lastUsedAt !== null) {
-      existing.lastUsedAt = stats.lastUsedAt;
-    }
-    if (stats.lastLatencyMs !== undefined && stats.lastLatencyMs !== null) {
-      existing.lastLatencyMs = stats.lastLatencyMs;
-    }
-    if (stats.ewmaLatencyMs !== undefined && stats.ewmaLatencyMs !== null) {
-      existing.ewmaLatencyMs = stats.ewmaLatencyMs;
+    if (existing.updatedAt <= stats.updatedAt) {
+      const nextStatus: ProviderKeyStatus =
+        !existing.enabled && stats.status !== 'invalid' ? 'disabled' : stats.status;
+      existing.status = nextStatus;
+      existing.cooldownUntil = nextStatus === 'cooldown' ? stats.cooldownUntil : null;
+      existing.consecutiveErrors = Math.max(0, Math.floor(stats.consecutiveErrors));
+      existing.lastErrorCode = stats.lastErrorCode;
+      if (stats.lastUsedAt !== undefined && stats.lastUsedAt !== null) {
+        existing.lastUsedAt = stats.lastUsedAt;
+      }
+      if (stats.lastLatencyMs !== undefined && stats.lastLatencyMs !== null) {
+        existing.lastLatencyMs = stats.lastLatencyMs;
+      }
+      if (stats.ewmaLatencyMs !== undefined && stats.ewmaLatencyMs !== null) {
+        existing.ewmaLatencyMs = stats.ewmaLatencyMs;
+      }
+      existing.updatedAt = stats.updatedAt;
     }
     existing.totalRequests += Math.max(0, Math.floor(stats.requestsDelta));
     existing.totalErrors += Math.max(0, Math.floor(stats.errorsDelta));
-    existing.updatedAt = stats.updatedAt;
   }
 
   async deleteProviderKey(id: string): Promise<boolean> {

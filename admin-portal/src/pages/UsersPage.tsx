@@ -37,6 +37,34 @@ import {
 } from '../utils/format';
 import { useDebouncedValue } from '../utils/hooks';
 
+function UserQuotaMeters({ user }: { user: AdminUserRecord }) {
+  return (
+    <>
+      <QuotaMeterBar
+        label="Requests"
+        used={user.usage.monthlyRequestsUsed}
+        limit={user.quotas.monthlyRequestLimit}
+        usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
+        limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
+      />
+      <QuotaMeterBar
+        label="AI Units"
+        used={user.usage.monthlyTokensUsed}
+        limit={user.quotas.monthlyTokenLimit}
+        usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
+        limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
+      />
+      <QuotaMeterBar
+        label="Audio"
+        used={user.usage.r2StorageUsedBytes}
+        limit={user.quotas.r2StorageLimitBytes}
+        usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
+        limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
+      />
+    </>
+  );
+}
+
 function parseQuotaFields(
   reqRaw: string,
   unitRaw: string,
@@ -631,27 +659,7 @@ export function UsersPage() {
 
                       <td className="w-[216px] px-2.5 py-3.5 align-top">
                         <div className="flex flex-col gap-2">
-                          <QuotaMeterBar
-                            label="Requests"
-                            used={user.usage.monthlyRequestsUsed}
-                            limit={user.quotas.monthlyRequestLimit}
-                            usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
-                            limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
-                          />
-                          <QuotaMeterBar
-                            label="AI Units"
-                            used={user.usage.monthlyTokensUsed}
-                            limit={user.quotas.monthlyTokenLimit}
-                            usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
-                            limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
-                          />
-                          <QuotaMeterBar
-                            label="Audio"
-                            used={user.usage.r2StorageUsedBytes}
-                            limit={user.quotas.r2StorageLimitBytes}
-                            usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
-                            limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
-                          />
+                          <UserQuotaMeters user={user} />
                         </div>
                       </td>
 
@@ -811,27 +819,7 @@ export function UsersPage() {
                       className="flex flex-col gap-2 rounded-[8px] p-2.5"
                       style={{ backgroundColor: 'var(--bg-sidebar)', border: '1px solid var(--border-hairline)' }}
                     >
-                      <QuotaMeterBar
-                        label="Requests"
-                        used={user.usage.monthlyRequestsUsed}
-                        limit={user.quotas.monthlyRequestLimit}
-                        usedLabel={formatCompactNumber(user.usage.monthlyRequestsUsed)}
-                        limitLabel={formatCompactNumber(user.quotas.monthlyRequestLimit)}
-                      />
-                      <QuotaMeterBar
-                        label="AI Units"
-                        used={user.usage.monthlyTokensUsed}
-                        limit={user.quotas.monthlyTokenLimit}
-                        usedLabel={formatCompactNumber(user.usage.monthlyTokensUsed)}
-                        limitLabel={formatCompactNumber(user.quotas.monthlyTokenLimit)}
-                      />
-                      <QuotaMeterBar
-                        label="Audio"
-                        used={user.usage.r2StorageUsedBytes}
-                        limit={user.quotas.r2StorageLimitBytes}
-                        usedLabel={formatBytes(user.usage.r2StorageUsedBytes)}
-                        limitLabel={formatBytes(user.quotas.r2StorageLimitBytes)}
-                      />
+                      <UserQuotaMeters user={user} />
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1">

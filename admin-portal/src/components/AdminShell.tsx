@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useAdmin } from '../api/AdminContext';
 import type { AdminRoutePath } from '../api/types';
 import {
@@ -68,6 +68,36 @@ export function AdminShell({
   });
 
   useBodyScrollLock(mobileNavOpen);
+
+  useEffect(() => {
+    if (!mobileNavOpen || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const handleChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        setMobileNavOpen(false);
+      }
+    };
+    const handleResize = () => {
+      if (mq.matches) {
+        setMobileNavOpen(false);
+      }
+    };
+    window.addEventListener('resize', handleResize);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleChange);
+      return () => {
+        window.removeEventListener('resize', handleResize);
+        mq.removeEventListener('change', handleChange);
+      };
+    }
+    mq.addListener(handleChange);
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      mq.removeListener(handleChange);
+    };
+  }, [mobileNavOpen]);
 
   const title = ROUTE_TITLES[route] ?? ROUTE_TITLES['/'];
 
@@ -332,9 +362,10 @@ export function AdminShell({
                 placement="bottom"
                 tapToggle
               >
-                <span
-                  tabIndex={0}
-                  className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
+                <button
+                  type="button"
+                  aria-label={`Default fast model: ${activeDefaultModel}`}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
                   style={{
                     backgroundColor: 'var(--bg-subtle)',
                     border: '1px solid var(--border-hairline)',
@@ -343,7 +374,7 @@ export function AdminShell({
                 >
                   <Icon name="sparkles" size={13} />
                   <span>{activeDefaultModel}</span>
-                </span>
+                </button>
               </CustomTooltip>
             </span>
 
@@ -353,13 +384,14 @@ export function AdminShell({
                 placement="bottom"
                 tapToggle
               >
-                <span
-                  tabIndex={0}
-                  className="font-mono text-[11.5px] whitespace-nowrap tabular-nums"
+                <button
+                  type="button"
+                  aria-label={`Last refreshed ${formatTimestamp(lastRefreshedAt)} UTC`}
+                  className="cursor-pointer border-0 bg-transparent p-0 font-mono text-[11.5px] whitespace-nowrap tabular-nums"
                   style={{ color: 'var(--text-muted)' }}
                 >
                   {formatTimestamp(lastRefreshedAt)} UTC
-                </span>
+                </button>
               </CustomTooltip>
             </span>
 

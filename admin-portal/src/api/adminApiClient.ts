@@ -201,7 +201,10 @@ export function normalizeGeminiKeyPoolResponse(raw: Record<string, unknown>): Ge
     strategy: normalizeKeyPoolStrategy(raw.strategy),
     summary: {
       total: toNumber(rawSummary.total, items.length),
-      active: toNumber(rawSummary.active, items.filter((k) => k.enabled).length),
+      active: toNumber(
+        rawSummary.active,
+        items.filter((k) => k.status === 'healthy' || k.status === 'cooldown').length,
+      ),
       healthy: toNumber(rawSummary.healthy, items.filter((k) => k.status === 'healthy').length),
       cooldown: toNumber(rawSummary.cooldown, items.filter((k) => k.status === 'cooldown').length),
       invalid: toNumber(rawSummary.invalid, items.filter((k) => k.status === 'invalid').length),

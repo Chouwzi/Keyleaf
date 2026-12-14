@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { formatNumber, formatShortDate } from '../../utils/format';
 import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
+import { useMeasuredChartWidth } from './useMeasuredChartWidth';
 
 export interface StackedSeriesDef {
   id: string;
@@ -26,23 +27,8 @@ export function StackedBarChart({
   points,
   height = 204,
 }: StackedBarChartProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [measuredWidth, setMeasuredWidth] = useState<number>(560);
+  const { containerRef, measuredWidth } = useMeasuredChartWidth(560);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  useEffect(() => {
-    const node = containerRef.current;
-    if (!node) return;
-    const syncWidth = () => {
-      const w = node.getBoundingClientRect().width;
-      if (w > 120) setMeasuredWidth(Math.round(w));
-    };
-    syncWidth();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncWidth);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, []);
 
   const isCompact = measuredWidth < 460;
   const width = Math.max(300, Math.min(680, measuredWidth));
