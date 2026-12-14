@@ -2575,5 +2575,23 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     const beforeChecked = noiseSwitch?.getAttribute('aria-checked');
     act(() => descEl!.click());
     expect(noiseSwitch?.getAttribute('aria-checked')).not.toBe(beforeChecked);
+
+    // 6. DesktopStudioRail resize handle supports keyboard resizing, clamping & storage persistence
+    localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    const rail = el.querySelector<HTMLElement>('aside[aria-label="Lecture overview"]');
+    const resizer = el.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]');
+    expect(rail).not.toBeNull();
+    expect(resizer?.getAttribute('role')).toBe('separator');
+    expect(resizer?.getAttribute('aria-orientation')).toBe('vertical');
+    const initialWidth = Number(resizer?.getAttribute('aria-valuenow'));
+    expect(initialWidth).toBeGreaterThanOrEqual(300);
+    act(() => {
+      resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+    });
+    const widened = Number(resizer?.getAttribute('aria-valuenow'));
+    expect(widened).toBeGreaterThan(initialWidth);
+    expect(rail?.style.width).toBe(`${widened}px`);
+    expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(widened));
+    localStorage.removeItem('keyleaf_studio_rail_width_v1');
   });
 });
