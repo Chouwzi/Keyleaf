@@ -48,6 +48,16 @@
     box-shadow: none;
   }
 
+  [data-android-ui] .kl-dock-review {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(min-content, 1fr)) var(--android-target);
+  }
+
+  [data-android-ui] .kl-dock-review > button.kl-dock-primary {
+    width: 100%;
+    padding-inline: 8px;
+  }
+
   [data-android-ui] .kl-dock-primary,
   [data-android-ui] .kl-dock-icon,
   [data-android-ui] .kl-capture-pair > button,

@@ -948,10 +948,10 @@ function WorkspaceShellInner() {
       runBooleanAssistantAction(
         'rebuild',
         lectureId,
-        'Could not rebuild notes',
+        isAndroid ? 'Could not generate notes' : 'Could not rebuild notes',
         'Could not rebuild notes right now.',
       ),
-    [runBooleanAssistantAction],
+    [isAndroid, runBooleanAssistantAction],
   );
 
   const handleSelectCaptureSource = useCallback(
@@ -2283,16 +2283,13 @@ function WorkspaceShellInner() {
                   captureBusy={captureBusy}
                   canContinueSavedRecording={!isAndroid}
                   showListenLabel={isAndroid}
-                  onImportFile={activeCourse ? () => {
-                    void handlePickAndroidAudio(activeCourse.id, activeLecture?.id);
-                  } : undefined}
-                  importingFile={androidImporting}
+                  lectureFilesMenu={exportCourse !== null}
                   player={showPlayer ? renderAudioPlayer(true) : null}
                   onPlaySavedAudio={playSavedAudio}
                   pendingCaptureSourceKind={pendingCaptureSourceKind}
                   onQuickMark={handleQuickMark}
                   exportResult={exportResult}
-                  supportsLectureQa={supportsLectureQa}
+                  supportsLectureQa={false}
                   onOpenOutline={isAndroid ? undefined : () => setSidebarOpen(true)}
                   onOpenAsk={() => {
                     if (activeLecture) {
@@ -2703,7 +2700,7 @@ function WorkspaceShellInner() {
       />
 
       <ExportShareModal
-        open={exportModalOpen && activeLecture !== null}
+        open={exportModalOpen && (activeLecture !== null || (isAndroid && exportCourse !== null))}
         isCompact={isCompact}
         course={exportCourse}
         lecture={activeLecture}
@@ -2711,9 +2708,9 @@ function WorkspaceShellInner() {
         hasSavedAudio={savedAudioAvailable}
         onClose={() => setExportModalOpen(false)}
         onExportBridge={handleExportMarkdown}
-        onImportFile={isAndroid && activeLecture && !isCapturing ? () => {
+        onImportFile={isAndroid && exportCourse && !isCapturing ? () => {
           setExportModalOpen(false);
-          void handlePickAndroidAudio(activeLecture.courseId, activeLecture.id);
+          void handlePickAndroidAudio(exportCourse.id, activeLecture?.id);
         } : undefined}
         importingFile={androidImporting}
         onDownloadAudio={handleDownloadAudio}

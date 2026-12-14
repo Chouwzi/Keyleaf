@@ -32,8 +32,7 @@ export type MobileFloatingDockProps = Readonly<{
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onOpenExportModal?: () => void;
-  onImportFile?: () => void;
-  importingFile?: boolean;
+  lectureFilesMenu?: boolean;
   onQuickMark?: (kind: QuickMarkKind) => void;
 }>;
 
@@ -216,7 +215,7 @@ function renderDockCaptureControls({
       style={PRIMARY_ACTION_STYLE}
     >
       <Icon name="play" size={14} className="shrink-0" />
-      <span className="min-w-0 truncate">Record</span>
+      <span className="whitespace-nowrap">Record</span>
     </button>
   );
 }
@@ -242,8 +241,7 @@ export function MobileFloatingDock({
   onRequestStopLecture,
   onExport,
   onOpenExportModal,
-  onImportFile,
-  importingFile = false,
+  lectureFilesMenu = false,
   onQuickMark,
 }: MobileFloatingDockProps) {
   const [exportOpen, setExportOpen] = useState(false);
@@ -256,10 +254,14 @@ export function MobileFloatingDock({
     activeLecture !== null &&
     (activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED');
   const exportStatusText = resolveExportStatusText(exportResult);
-  const exportTitle = canExport
-    ? (exportStatusText ?? 'Export')
+  const canOpenExport = canExport || (lectureFilesMenu && onOpenExportModal !== undefined);
+  const exportLabel = lectureFilesMenu ? 'Export & Share' : 'Export';
+  const exportTitle = canOpenExport
+    ? (exportStatusText ?? exportLabel)
     : 'Add notes or audio to enable export';
-  const exportIconName = exportResult?.ok ? 'check' : onImportFile ? 'download' : 'export';
+  const exportIconName = exportResult?.ok ? 'check' : lectureFilesMenu ? 'download' : 'export';
+  const showListen = !isCapturing && onPlaySavedAudio !== undefined && !player;
+  const balanceReviewActions = lectureFilesMenu && showListen && activeCourse !== null;
 
   return (
     <div ref={dockRef} className={dockRef
@@ -272,7 +274,7 @@ export function MobileFloatingDock({
       ) : null}
       <nav
         aria-label="Lecture quick actions"
-        className="kl-floating-dock mx-auto flex w-full max-w-[420px] flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5"
+        className={`kl-floating-dock mx-auto flex w-full max-w-[420px] flex-wrap items-center justify-between gap-1.5 rounded-2xl p-1.5 ${balanceReviewActions ? 'kl-dock-review' : ''}`}
       >
         {onOpenOutline ? (
           <button
@@ -316,10 +318,11 @@ export function MobileFloatingDock({
           onRequestStopLecture,
         })}
 
-        {!isCapturing && onPlaySavedAudio && !player ? (
+        {showListen ? (
           <CustomButton
             variant={showListenLabel ? 'secondary' : 'icon'}
-            className={showListenLabel ? 'kl-dock-primary shrink-0' : 'kl-dock-icon'}
+            className={showListenLabel ? 'kl-dock-primary' : 'kl-dock-icon'}
+            pillClassName={showListenLabel ? 'w-full whitespace-nowrap' : undefined}
             aria-label="Play saved recording"
             onClick={onPlaySavedAudio}
           >
@@ -328,28 +331,15 @@ export function MobileFloatingDock({
           </CustomButton>
         ) : null}
 
-        {!isCapturing && onImportFile ? (
-          <CustomButton
-            variant="icon"
-            className="kl-dock-icon"
-            aria-label="Import File"
-            loading={importingFile}
-            disabled={importingFile}
-            onClick={onImportFile}
-          >
-            <Icon name="upload" size={18} />
-          </CustomButton>
-        ) : null}
-
-        {!isCapturing && (canExport || !onImportFile) ? (
+        {!isCapturing ? (
           <Tooltip content={exportTitle} placement="top">
             <button
               ref={exportBtnRef}
               type="button"
-              disabled={!canExport}
-              aria-label={exportStatusText ?? 'Export'}
+              disabled={!canOpenExport}
+              aria-label={exportStatusText ?? exportLabel}
               onClick={() => {
-                if (!canExport) return;
+                if (!canOpenExport) return;
                 if (onOpenExportModal) {
                   onOpenExportModal();
                 } else {

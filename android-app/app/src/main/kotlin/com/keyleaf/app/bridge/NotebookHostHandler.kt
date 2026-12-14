@@ -1,6 +1,7 @@
 package com.keyleaf.app.bridge
 
 import com.keyleaf.app.ui.MediaImportException
+import com.keyleaf.app.ui.canSummarizeWord
 import com.keyleaf.aipipeline.AiAdapterException
 import com.keyleaf.core.model.LectureMediaPayload
 import com.keyleaf.core.model.NotebookImportAudioPayload
@@ -216,6 +217,7 @@ internal class NotebookHostHandler(
                     put("id", it.id)
                     put("title", it.title)
                     put("durationMs", it.durationMs)
+                    put("canGenerateNotes", it.durationMs != null || it.canSummarizeWord)
                     put("summary", platformActions.lectureMediaSummary(payload.lectureId, it.id))
                 }
             }

@@ -7,6 +7,10 @@ import java.io.File
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+internal val LectureMedia.canSummarizeWord: Boolean
+    get() = title.endsWith(".docx", ignoreCase = true) ||
+        mimeType.equals("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ignoreCase = true)
+
 internal class LectureMediaStore(
     private val root: File,
     private val repository: NotebookRepository,

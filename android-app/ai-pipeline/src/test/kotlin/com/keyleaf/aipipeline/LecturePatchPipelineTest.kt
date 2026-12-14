@@ -19,6 +19,8 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import java.io.File
 import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -46,7 +48,7 @@ class LecturePatchPipelineTest {
     }
 
     @Test
-    fun summarizesSavedAudioAndReplacesAudioOnlyBookmarksWithoutDuplicatingNotes() = runTest {
+    fun retriesTemporarySummaryErrorAndReplacesAudioOnlyBookmarksWithoutDuplicatingNotes() = runTest {
         val course = repo.createCourse("Lecture topics", "#2563EB", "")
         val master = File(tempDir, "master.ogg").apply { writeText("audio-fixture") }
         val lecture = repo.createLecture(course.id, "Lecture 1", master.absolutePath)
@@ -60,11 +62,15 @@ class LecturePatchPipelineTest {
                 targetStatus = BlockStatus.STABLE,
             ),
         ), "")
+        var requests = 0
         val pipeline = LecturePatchPipeline(
             repository = repo,
             settingsRepository = settingsRepo,
             aiPort = FakeAiCompletionPort(onAudio = { _, _, audio ->
                 assertEquals("audio-fixture", audio.decodeToString())
+                if (++requests == 1) {
+                    throw AiAdapterException("Server had a temporary problem. Please try again.", 529)
+                }
                 AiRawResponse(
                     rawContent = """{"verbatim_heard":"Three parts","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Three parts: setup, practice, and review."}]}""",
                     model = "fixture-model",
@@ -78,7 +84,48 @@ class LecturePatchPipelineTest {
         val blocks = repo.getLectureSnapshot(lecture.id).blocks.filter { it.status != BlockStatus.RETRACTED }
         assertEquals(listOf("Three parts: setup, practice, and review."), blocks.map { it.contentMd })
         assertFalse(pipeline.summarizeSavedAudio(lecture.id))
+        assertEquals(2, requests)
         assertTrue(master.exists())
+    }
+
+    @Test
+    fun summarizesWordDocumentTextWithoutChangingTheLecture() = runTest {
+        val course = repo.createCourse("Project", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Meeting", "/saved-audio.ogg")
+        val file = File(tempDir, "proposal.docx")
+        ZipOutputStream(file.outputStream()).use { archive ->
+            archive.putNextEntry(ZipEntry("word/document.xml"))
+            archive.write(
+                """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body><w:p><w:r><w:t>Server proposal</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Budget: 48 million VND.</w:t></w:r></w:p></w:body>
+                    </w:document>""".encodeToByteArray(),
+            )
+            archive.closeEntry()
+            archive.putNextEntry(ZipEntry("word/media/example.txt"))
+            archive.write("Unrelated embedded file".encodeToByteArray())
+            archive.closeEntry()
+        }
+        var textSent = ""
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onConsolidate = { _, text ->
+                textSent = text
+                AiRawResponse(
+                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"The proposed budget is 48 million VND."}]}""",
+                    model = "test",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("A Word document does not have audio tracks.") },
+        )
+
+        assertEquals("The proposed budget is 48 million VND.", pipeline.summarizeWordDocument(file))
+        assertEquals("Server proposal\nBudget: 48 million VND.", textSent)
+        val original = repo.getLectureSnapshot(lecture.id)
+        assertEquals(lecture.audioPath, original.lecture.audioPath)
+        assertTrue(original.blocks.isEmpty())
     }
 
     @Test

@@ -345,6 +345,40 @@ describe('Resumable & interrupted-recovery recording UI', () => {
   });
 
   describe('MobileFloatingDock', () => {
+    it('keeps Android review actions to Record, Listen and Export & Share', () => {
+      const openExport = vi.fn();
+      const el = mount(
+        <MobileFloatingDock
+          activeCourse={SAMPLE_COURSE}
+          activeLecture={COMPLETED_LECTURE}
+          audioStatus={IDLE_AUDIO}
+          exportResult={null}
+          supportsLectureQa={false}
+          canContinueSavedRecording={false}
+          showListenLabel
+          lectureFilesMenu
+          onPlaySavedAudio={vi.fn()}
+          onOpenAsk={vi.fn()}
+          onStartLecture={vi.fn()}
+          onPauseLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onExport={vi.fn()}
+          onOpenExportModal={openExport}
+        />,
+      );
+      const dock = el.querySelector('nav[aria-label="Lecture quick actions"]')!;
+      const buttons = [...dock.querySelectorAll<HTMLButtonElement>('button')];
+      expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
+        'Start Lecture', 'Play saved recording', 'Export & Share',
+      ]);
+      expect(buttons[0]?.textContent?.trim()).toBe('Record');
+      expect(buttons[1]?.textContent?.trim()).toBe('Listen');
+      expect(dock.classList.contains('kl-dock-review')).toBe(true);
+      act(() => buttons[2]!.click());
+      expect(openExport).toHaveBeenCalledOnce();
+    });
+
     it('shows Continue (subtle) and Record (primary) for a COMPLETED lecture while IDLE and wires both callbacks', () => {
       const onStartLecture = vi.fn();
       const onResumeLecture = vi.fn();

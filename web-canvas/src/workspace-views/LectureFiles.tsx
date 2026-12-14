@@ -107,14 +107,14 @@ export function LectureFiles({
               >
                 {file.durationMs === null ? 'Open file' : 'Listen'}
               </CustomButton>
-              {file.durationMs !== null && !file.summary ? (
+              {(file.canGenerateNotes ?? (file.durationMs !== null)) && !file.summary ? (
                 <CustomButton
                   variant="secondary"
                   visualSize="sm"
                   disabled={summarizing !== null}
                   onClick={() => canSummarize ? void summarize(file.id) : onSettings()}
                 >
-                  {summarizing === file.id ? 'Generating notes...' : canSummarize ? 'Generate notes' : 'Set up notes'}
+                  {summarizing === file.id ? 'Generating notes...' : 'Generate notes'}
                 </CustomButton>
               ) : null}
             </div>

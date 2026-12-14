@@ -2,6 +2,7 @@ package com.keyleaf.app
 
 import androidx.core.content.FileProvider
 import com.keyleaf.app.ui.LectureMediaStore
+import com.keyleaf.app.ui.canSummarizeWord
 import kotlinx.coroutines.sync.Mutex
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -160,9 +161,16 @@ class MainActivity : AppCompatActivity() {
                     return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         mediaStore.summary(lectureId, mediaId)?.let { return@withContext it }
                         val (media, path) = mediaStore.find(lectureId, mediaId) ?: return@withContext null
-                        val duration = media.durationMs ?: return@withContext null
-                        val lecture = appGraph.repository.getLectureSnapshot(lectureId).lecture
-                        val summary = appGraph.pipeline.summarizeImportedMedia(lecture.courseId, File(path), duration)
+                        val file = File(path)
+                        val duration = media.durationMs
+                        val summary = when {
+                            duration != null -> {
+                                val lecture = appGraph.repository.getLectureSnapshot(lectureId).lecture
+                                appGraph.pipeline.summarizeImportedMedia(lecture.courseId, file, duration)
+                            }
+                            media.canSummarizeWord -> appGraph.pipeline.summarizeWordDocument(file)
+                            else -> return@withContext null
+                        }
                         mediaStore.saveSummary(lectureId, mediaId, summary)
                         summary
                     }

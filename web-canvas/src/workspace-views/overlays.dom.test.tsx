@@ -9,10 +9,12 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
+import type { HostRuntime } from '../bridge-client';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { ToastProvider, ToastViewport } from '../ui-primitives';
 import { ExportShareModal } from './ExportShareModal';
 import { GlobalSearchModal } from './GlobalSearchModal';
+import { LectureFiles } from './LectureFiles';
 import { SettingsDialog } from './SettingsDialog';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -393,6 +395,33 @@ describe('GlobalSearchModal', () => {
     });
     expect(onSelectCourse).toHaveBeenCalledWith('c_os204');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('LectureFiles', () => {
+  it('offers Generate notes next to Open file for an existing Word attachment', async () => {
+    const submit = vi.fn(async () => ({ ok: true, data: { summary: 'Budget approved.' } }));
+    const onRefresh = vi.fn();
+    const el = mount(
+      <LectureFiles
+        runtime={{ submit } as unknown as HostRuntime}
+        lectureId="lecture-1"
+        files={[{ id: 'word-1', title: 'Report.docx', durationMs: null, summary: null, canGenerateNotes: true }]}
+        canSummarize
+        isRecording={false}
+        onSettings={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    );
+    const buttons = [...el.querySelectorAll('li button')];
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual(['Open file', 'Generate notes']);
+    await act(async () => buttons[1]!.click());
+    expect(submit).toHaveBeenCalledWith(
+      'notebook.summarizeMedia',
+      { lectureId: 'lecture-1', mediaId: 'word-1' },
+      { timeoutMs: 60 * 60_000 },
+    );
+    expect(onRefresh).toHaveBeenCalledOnce();
   });
 });
 

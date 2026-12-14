@@ -112,6 +112,7 @@ export interface LectureFile {
   id: string;
   title: string;
   durationMs: number | null;
+  canGenerateNotes?: boolean;
   summary: string | null;
 }
 
