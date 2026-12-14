@@ -42,6 +42,33 @@ const VALID_STYLES: ReadonlySet<string> = new Set(['auto', 'study', 'meeting', '
 const VALID_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
 const VALID_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
+function extractEndpointOrigin(rawBaseUrl: string): string | null {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin === 'null' ? null : parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function didEndpointOriginChange(prevBaseUrl: string, nextBaseUrl: string): boolean {
+  if (prevBaseUrl.trim() === nextBaseUrl.trim()) return false;
+  const prevOrigin = extractEndpointOrigin(prevBaseUrl);
+  if (prevOrigin === null) return false;
+  return extractEndpointOrigin(nextBaseUrl) !== prevOrigin;
+}
+
+function resolveWriteOnlySecret(
+  override: string | null | undefined,
+  fallback: string,
+): string {
+  if (override === null) return '';
+  if (typeof override === 'string') return override;
+  return fallback;
+}
+
 function toSearchHit(
   lecture: Lecture,
   course: Course | undefined,
@@ -1138,8 +1165,12 @@ export class NotebookStore {
   }
 
   updateEndpoint(config: EndpointConfigPatch, writeOnlySecrets?: WriteOnlySecrets): void {
+    const prevBaseUrl = this.state.endpoint.baseUrl;
+    const nextBaseUrl = config.baseUrl !== undefined ? config.baseUrl : prevBaseUrl;
+    const originChanged = didEndpointOriginChange(prevBaseUrl, nextBaseUrl);
+
     this.state.endpoint = {
-      baseUrl: config.baseUrl !== undefined ? config.baseUrl : this.state.endpoint.baseUrl,
+      baseUrl: nextBaseUrl,
       liveModel: config.liveModel !== undefined ? config.liveModel : this.state.endpoint.liveModel,
       consolidatorModel:
         config.consolidatorModel !== undefined
@@ -1152,29 +1183,31 @@ export class NotebookStore {
     };
 
     let secretsChanged = false;
-    if (writeOnlySecrets) {
-      if (writeOnlySecrets.apiKey === null) {
-        this.secrets.apiKey = '';
-        secretsChanged = true;
-      } else if (typeof writeOnlySecrets.apiKey === 'string') {
-        this.secrets.apiKey = writeOnlySecrets.apiKey;
-        secretsChanged = true;
-      }
+    const nextApiKey = resolveWriteOnlySecret(
+      writeOnlySecrets?.apiKey,
+      originChanged ? '' : this.secrets.apiKey,
+    );
+    if (nextApiKey !== this.secrets.apiKey || writeOnlySecrets?.apiKey !== undefined) {
+      this.secrets.apiKey = nextApiKey;
+      secretsChanged = true;
+    }
 
-      if (writeOnlySecrets.cfAccessClientSecret === null) {
-        this.secrets.cfAccessClientSecret = '';
-        secretsChanged = true;
-      } else if (typeof writeOnlySecrets.cfAccessClientSecret === 'string') {
-        this.secrets.cfAccessClientSecret = writeOnlySecrets.cfAccessClientSecret;
-        secretsChanged = true;
-      }
-
-      if (secretsChanged && this.state.vaultStatus === 'corrupted') {
-        this.state.vaultStatus = 'ok';
-      }
+    const nextCfSecret = resolveWriteOnlySecret(
+      writeOnlySecrets?.cfAccessClientSecret,
+      originChanged ? '' : this.secrets.cfAccessClientSecret,
+    );
+    if (
+      nextCfSecret !== this.secrets.cfAccessClientSecret ||
+      writeOnlySecrets?.cfAccessClientSecret !== undefined
+    ) {
+      this.secrets.cfAccessClientSecret = nextCfSecret;
+      secretsChanged = true;
     }
 
     if (secretsChanged) {
+      if (writeOnlySecrets && this.state.vaultStatus === 'corrupted') {
+        this.state.vaultStatus = 'ok';
+      }
       this.persistSecrets();
     }
     this.persistSnapshot();
@@ -1188,21 +1221,16 @@ export class NotebookStore {
     if (!overrides) return base;
     const cfg = overrides.config ?? {};
     const sec = overrides.writeOnlySecrets;
-    const apiKey =
-      sec?.apiKey === null
-        ? ''
-        : typeof sec?.apiKey === 'string'
-          ? sec.apiKey
-          : base.apiKey;
-    const cfAccessClientSecret =
-      sec?.cfAccessClientSecret === null
-        ? ''
-        : typeof sec?.cfAccessClientSecret === 'string'
-          ? sec.cfAccessClientSecret
-          : base.cfAccessClientSecret;
+    const nextBaseUrl = cfg.baseUrl !== undefined ? cfg.baseUrl : base.baseUrl;
+    const originChanged = didEndpointOriginChange(base.baseUrl, nextBaseUrl);
+    const apiKey = resolveWriteOnlySecret(sec?.apiKey, originChanged ? '' : base.apiKey);
+    const cfAccessClientSecret = resolveWriteOnlySecret(
+      sec?.cfAccessClientSecret,
+      originChanged ? '' : base.cfAccessClientSecret,
+    );
     return {
       ...base,
-      baseUrl: cfg.baseUrl !== undefined ? cfg.baseUrl : base.baseUrl,
+      baseUrl: nextBaseUrl,
       liveModel: cfg.liveModel !== undefined ? cfg.liveModel : base.liveModel,
       consolidatorModel:
         cfg.consolidatorModel !== undefined ? cfg.consolidatorModel : base.consolidatorModel,

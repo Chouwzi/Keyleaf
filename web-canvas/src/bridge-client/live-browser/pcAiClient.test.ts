@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleAiProxyRequest, type AiProxyTimeouts } from '../../../vite.config';
+import { stripTrailingChar } from '../pwa/cloudSyncClient';
 import type { AppSettings, NoteBlock } from '../types';
 import {
   classifyHttpErrorPayload,
@@ -2520,7 +2521,7 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
         'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
       );
 
-      const dottedHost = `a${'.'.repeat(50_000)}b`;
+      const dottedHost = `a${'.'.repeat(900)}b`;
       const t0 = performance.now();
       expect(normalizeCompletionsUrl(`https://${dottedHost}/v1`)).toBe(
         `https://${dottedHost}/v1/chat/completions`,
@@ -2528,6 +2529,10 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(normalizeCompletionsUrl(`https://${dottedHost}.../v1`)).toBe(
         `https://${dottedHost}/v1/chat/completions`,
       );
+      // Oversized hosts (> 1024 chars) are rejected immediately while stripTrailingChar stays linear-time.
+      const hugeDottedHost = `a${'.'.repeat(50_000)}b`;
+      expect(normalizeCompletionsUrl(`https://${hugeDottedHost}/v1`)).toBeNull();
+      expect(stripTrailingChar(`${hugeDottedHost}...`, 0x2e)).toBe(hugeDottedHost);
       expect(performance.now() - t0).toBeLessThan(150);
     });
   });
@@ -2596,11 +2601,15 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
       expect(
         normalizeCompletionsUrl('https://generativelanguage.googleapis.com/v1beta///'),
       ).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
-      const adversarial = `https://example.com/${'/'.repeat(50_000)}chat`;
+      const adversarial = `https://example.com/${'/'.repeat(900)}chat`;
       const start = performance.now();
       const normalized = normalizeCompletionsUrl(adversarial);
-      const elapsedMs = performance.now() - start;
       expect(normalized).toBe(`${adversarial}/v1/chat/completions`);
+      // Oversized paths (> 1024 chars) are rejected immediately while stripTrailingChar stays linear-time.
+      const hugePath = `https://example.com/${'/'.repeat(50_000)}chat`;
+      expect(normalizeCompletionsUrl(hugePath)).toBeNull();
+      expect(stripTrailingChar(`${'/'.repeat(50_000)}chat///`, 0x2f)).toBe(`${'/'.repeat(50_000)}chat`);
+      const elapsedMs = performance.now() - start;
       expect(elapsedMs).toBeLessThan(150);
     });
 
@@ -2927,6 +2936,214 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
         });
         // These payloads carry no capability-rejection words, so no fallback round trip is needed.
         expect(fakeFetch, label).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('rejects cloud-metadata hosts, secret query params, fragments, control chars, and oversized URLs in normalizeCompletionsUrl', () => {
+      const rejected = [
+        'http://169.254.169.254/v1',
+        'http://[::ffff:169.254.169.254]/v1',
+        'https://metadata.google.internal/v1',
+        'http://[fd00:ec2::254]/v1',
+        'http://[fe80::1]/v1',
+        'https://generativelanguage.googleapis.com/v1beta/openai?key=AIzaSecretKey',
+        'https://api.example.com/v1?API_KEY=sk-secret',
+        'https://api.example.com/v1?apikey=sk-secret',
+        'https://api.example.com/v1?x-goog-api-key=AIzaSecret',
+        'https://api.example.com/v1?access_token=tok-1',
+        'https://api.example.com/v1?token=tok-1',
+        'https://api.example.com/v1#fragment',
+        'https://api.example.com\\evil/v1',
+        'https://api.example.com/v1\r\nX-Injected: 1',
+        `https://api.example.com/${'a'.repeat(1025)}`,
+      ];
+      for (const badUrl of rejected) {
+        expect(normalizeCompletionsUrl(badUrl), badUrl).toBeNull();
+      }
+      // Legitimate non-secret query parameters remain allowed.
+      expect(
+        normalizeCompletionsUrl('https://generativelanguage.googleapis.com/v1beta/openai?api-version=2025'),
+      ).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions?api-version=2025');
+      expect(normalizeCompletionsUrl('https://gateway.example.com/v1/?tenant=cs101')).toBe(
+        'https://gateway.example.com/v1/chat/completions?tenant=cs101',
+      );
+    });
+
+    it('enforces redirect:error, credentials:omit, cache:no-store, and HTTPS/loopback-only credentials on direct PcAiClient fetches', async () => {
+      const captured: Array<{ url: string; init: RequestInit | undefined }> = [];
+      const fakeFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured.push({ url: String(input), init });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+
+      // 1. Non-loopback http:// MUST NOT transmit Authorization or CF Access secrets in cleartext
+      await client.testConnection({
+        ...GOOGLE_SETTINGS,
+        baseUrl: 'http://api.openai.com/v1',
+        apiKey: 'sk-cleartext-should-not-leak',
+        cfAccessClientId: 'cf-id-cleartext',
+        cfAccessClientSecret: 'cf-secret-cleartext',
+      });
+      expect(captured).toHaveLength(1);
+      expect(captured[0]?.init?.cache).toBe('no-store');
+      expect(captured[0]?.init?.redirect).toBe('error');
+      expect(captured[0]?.init?.credentials).toBe('omit');
+      const cleartextHeaders = (captured[0]?.init?.headers ?? {}) as Record<string, string>;
+      expect(cleartextHeaders.Authorization).toBeUndefined();
+      expect(cleartextHeaders['CF-Access-Client-Id']).toBeUndefined();
+      expect(cleartextHeaders['CF-Access-Client-Secret']).toBeUndefined();
+
+      // 2. HTTPS transmits printable credentials and preserves hardened fetch options
+      await client.testConnection({
+        ...GOOGLE_SETTINGS,
+        apiKey: 'AIzaValidHeaderKey',
+        cfAccessClientId: 'cf-id-https',
+        cfAccessClientSecret: 'cf-secret-https',
+      });
+      const httpsHeaders = (captured[1]?.init?.headers ?? {}) as Record<string, string>;
+      expect(captured[1]?.init?.redirect).toBe('error');
+      expect(captured[1]?.init?.credentials).toBe('omit');
+      expect(httpsHeaders.Authorization).toBe('Bearer AIzaValidHeaderKey');
+      expect(httpsHeaders['CF-Access-Client-Id']).toBe('cf-id-https');
+      expect(httpsHeaders['CF-Access-Client-Secret']).toBe('cf-secret-https');
+
+      // 3. Loopback http://127.0.0.1 still transmits valid credentials while rejecting non-printable header values
+      await client.testConnection({
+        ...GOOGLE_SETTINGS,
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        apiKey: 'sk-loopback-ok',
+        cfAccessClientId: 'cf-bad\r\ninjected',
+        cfAccessClientSecret: 'cf-loopback-secret',
+      });
+      const loopbackHeaders = (captured[2]?.init?.headers ?? {}) as Record<string, string>;
+      expect(loopbackHeaders.Authorization).toBe('Bearer sk-loopback-ok');
+      expect(loopbackHeaders['CF-Access-Client-Id']).toBeUndefined();
+      expect(loopbackHeaders['CF-Access-Client-Secret']).toBe('cf-loopback-secret');
+    });
+
+    it('maps gRPC errObj.status on HTTP 400 even when Google details[] is omitted', () => {
+      const permDenied = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: 'PERMISSION_DENIED',
+            message: 'Requests from this API key are blocked.',
+          },
+        }),
+      );
+      expect(permDenied.kind).toBe('auth');
+      expect(permDenied.status).toBe(400);
+      expect(permDenied.retryable).toBe(false);
+      expect(permDenied.message).toBe('Access denied. Check your access key.');
+
+      const unauthenticated = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: 'UNAUTHENTICATED',
+            message: 'Request had invalid authentication credentials.',
+          },
+        }),
+      );
+      expect(unauthenticated.kind).toBe('auth');
+      expect(unauthenticated.message).toBe('Invalid access key.');
+
+      const notFound = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({
+          error: {
+            code: 400,
+            status: 'NOT_FOUND',
+            message: 'Requested entity was not found.',
+          },
+        }),
+      );
+      expect(notFound.kind).toBe('not_found');
+      expect(notFound.message).toBe('Selected note mode was not found on the server.');
+
+      const rootStatus = classifyHttpErrorPayload(
+        400,
+        JSON.stringify({ status: 'PERMISSION_DENIED', error: 'Blocked by gateway' }),
+      );
+      expect(rootStatus.kind).toBe('auth');
+      expect(rootStatus.message).toBe('Access denied. Check your access key.');
+    });
+
+    it('breaks out of HTTP 400 fallback loops on fatal auth/model errors without retrying or poisoning reasoning cache', async () => {
+      // 1. Non-streaming path: "Invalid model: gemini-2.5-flash-thinking" contains "invalid" + "thinking"
+      const sentNonStreamBodies: Array<Record<string, unknown>> = [];
+      let nonStreamCall = 0;
+      const nonStreamFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        nonStreamCall += 1;
+        sentNonStreamBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+        if (nonStreamCall === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Invalid model: gemini-2.5-flash-thinking' } }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: nonStreamFetch });
+      const thinkingModelSettings: AppSettings = {
+        ...GOOGLE_SETTINGS,
+        liveModel: 'gemini-2.5-flash-thinking',
+      };
+      const firstResult = await client.testConnection(thinkingModelSettings);
+      expect(firstResult.ok).toBe(false);
+      expect(firstResult.error).toBe('Selected note mode was not found on the server.');
+      // Must NOT retry after fatal 400 not_found
+      expect(nonStreamFetch).toHaveBeenCalledTimes(1);
+
+      // Reasoning cache must NOT be poisoned: next request for the same model still attaches reasoning_effort
+      const secondResult = await client.testConnection(thinkingModelSettings);
+      expect(secondResult.ok).toBe(true);
+      expect(sentNonStreamBodies).toHaveLength(2);
+      expect(sentNonStreamBodies[1]?.reasoning_effort).toBe('low');
+
+      // 2. Streaming path: 400 auth/model errors containing "streaming" or "thinking" must make 1 call total
+      const streamFatalCases: Array<[string, string, string, string]> = [
+        [
+          'invalid key mentioning streaming',
+          'Invalid API key for streaming endpoint',
+          'auth',
+          'Invalid access key.',
+        ],
+        [
+          'invalid thinking model name',
+          'Invalid model: gemini-2.5-flash-thinking',
+          'not_found',
+          'Selected note mode was not found on the server.',
+        ],
+      ];
+      for (const [label, errorMsg, expectedKind, expectedMessage] of streamFatalCases) {
+        const streamFetch = vi.fn(
+          async () =>
+            new Response(JSON.stringify({ error: { message: errorMsg } }), {
+              status: 400,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+        ) as unknown as typeof fetch;
+        const streamClient = new PcAiClient({ fetchImpl: streamFetch });
+        await expect(
+          streamClient.completeAudioChunk(thinkingModelSettings, 'sys', 'ctx', SAMPLE_WAV),
+          label,
+        ).rejects.toMatchObject({
+          kind: expectedKind,
+          message: expectedMessage,
+        });
+        expect(streamFetch, label).toHaveBeenCalledTimes(1);
       }
     });
   });
