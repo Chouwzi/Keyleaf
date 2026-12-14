@@ -18,6 +18,8 @@ internal class MediaAudioTrack private constructor(
     private var buffer = ByteBuffer.allocateDirect(64 * 1024)
     val extension: String get() = container.extension
     val mimeType: String get() = container.mimeType
+    val durationMs: Long? get() =
+        format.getLong(MediaFormat.KEY_DURATION, 0L).takeIf { it > 0L }?.div(1_000L)
     val hasSample: Boolean get() = extractor.sampleSize > 0
 
     data class Interval(val startMs: Long, val endMs: Long)

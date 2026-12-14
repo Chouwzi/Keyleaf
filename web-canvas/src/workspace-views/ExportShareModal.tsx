@@ -50,6 +50,8 @@ export type ExportShareModalProps = Readonly<{
   hasSavedAudio: boolean;
   subtitleCues?: readonly TranscriptCue[];
   onClose: () => void;
+  onImportFile?: () => void;
+  importingFile?: boolean;
   onExportBridge: (lectureId: string, mode: ExportMode) => void;
   onDownloadAudio?: (lectureId: string) => Promise<boolean>;
   onOpenFileSummary?: (lecture: Lecture) => void;
@@ -183,6 +185,8 @@ export function ExportShareModal({
   hasSavedAudio: sourceHasAudio,
   subtitleCues,
   onClose,
+  onImportFile,
+  importingFile = false,
   onExportBridge,
   onDownloadAudio,
   onOpenFileSummary,
@@ -648,6 +652,21 @@ export function ExportShareModal({
     >
       <Icon name="file-text" size={15} />
       <span>Import File & Video</span>
+    </CustomButton>
+  ) : null;
+
+  const importFileAction = onImportFile ? (
+    <CustomButton
+      variant="secondary"
+      visualSize="md"
+      className={isCompact ? 'w-full' : undefined}
+      pillClassName={isCompact ? 'min-h-[44px] w-full rounded-[12px] text-[13.5px]' : undefined}
+      onClick={onImportFile}
+      loading={importingFile}
+      disabled={importingFile}
+    >
+      <Icon name="upload" size={15} />
+      <span>Import File</span>
     </CustomButton>
   ) : null;
 
@@ -1337,7 +1356,7 @@ export function ExportShareModal({
                   <Icon name="copy" size={15} />
                   <span>Copy Notes</span>
                 </CustomButton>
-                {fileSummaryAction}
+                {importFileAction ?? fileSummaryAction}
               </>
             ) : (
               <CustomButton
@@ -1354,7 +1373,7 @@ export function ExportShareModal({
           ) : (
             <>
               <div className="flex items-center gap-2">
-                {activeTab === 'export' ? fileSummaryAction : null}
+                {activeTab === 'export' ? importFileAction ?? fileSummaryAction : null}
               </div>
 
               <div className="flex items-center gap-2">

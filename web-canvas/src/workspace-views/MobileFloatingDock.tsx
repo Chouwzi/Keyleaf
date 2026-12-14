@@ -32,6 +32,8 @@ export type MobileFloatingDockProps = Readonly<{
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onOpenExportModal?: () => void;
+  onImportFile?: () => void;
+  importingFile?: boolean;
   onQuickMark?: (kind: QuickMarkKind) => void;
 }>;
 
@@ -240,6 +242,8 @@ export function MobileFloatingDock({
   onRequestStopLecture,
   onExport,
   onOpenExportModal,
+  onImportFile,
+  importingFile = false,
   onQuickMark,
 }: MobileFloatingDockProps) {
   const [exportOpen, setExportOpen] = useState(false);
@@ -255,7 +259,7 @@ export function MobileFloatingDock({
   const exportTitle = canExport
     ? (exportStatusText ?? 'Export')
     : 'Add notes or audio to enable export';
-  const exportIconName = exportResult?.ok ? 'check' : 'export';
+  const exportIconName = exportResult?.ok ? 'check' : onImportFile ? 'download' : 'export';
 
   return (
     <div ref={dockRef} className={dockRef
@@ -324,7 +328,21 @@ export function MobileFloatingDock({
           </CustomButton>
         ) : null}
 
-        {!isCapturing ? (
+        {!isCapturing && onImportFile ? (
+          <CustomButton
+            variant="icon"
+            className="kl-dock-icon"
+            aria-label="Import File"
+            title="Import File"
+            loading={importingFile}
+            disabled={importingFile}
+            onClick={onImportFile}
+          >
+            <Icon name="upload" size={18} />
+          </CustomButton>
+        ) : null}
+
+        {!isCapturing && (canExport || !onImportFile) ? (
           <Tooltip content={exportTitle} placement="top">
             <button
               ref={exportBtnRef}

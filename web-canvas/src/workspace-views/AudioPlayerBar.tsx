@@ -181,7 +181,8 @@ export function AudioPlayerBar({
   }, []);
 
   const lectureId = playback.lectureId;
-  const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
+  const matchedTel = telemetry?.lectureId === lectureId && telemetry.mediaId === ('mediaId' in playback ? playback.mediaId : undefined)
+    ? telemetry : null;
   const duration = Math.max(1000, matchedTel?.durationMs || playback.durationMs);
   const livePosition = Math.min(
     duration,
@@ -241,7 +242,6 @@ export function AudioPlayerBar({
 
   if (!lectureId) return null;
 
-  const displayTime = formatExportTimestampMs(position) + ' / ' + formatExportTimestampMs(duration);
   const statusText =
     label ??
     `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatExportTimestampMs(position)} · Saved audio moment`;

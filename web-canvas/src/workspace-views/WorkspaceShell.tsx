@@ -73,6 +73,7 @@ import { LectureHeader } from './LectureHeader';
 import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import type { NotebookImportAudioResult } from '../bridge-client/types';
+import { LectureFiles, useLectureFiles } from './LectureFiles';
 import { AndroidAudioNotes } from './AndroidAudioNotes';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { selectReviewSegments } from './reviewSegments';
@@ -286,6 +287,8 @@ function WorkspaceShellInner() {
   const isCompact = !isWide;
 
   const [androidImporting, setAndroidImporting] = useState(false);
+  const [lectureFilesRevision, setLectureFilesRevision] = useState(0);
+  const refreshLectureFiles = () => setLectureFilesRevision((version) => version + 1);
   const [activeView, setActiveView] = useState<WorkspaceView>(readInitialViewFromLocation);
   const [homeLibraryTab, setHomeLibraryTab] = useState<'all' | 'starred'>('all');
   const [viewingCourseId, setViewingCourseId] = useState<string | null>(
@@ -579,6 +582,10 @@ function WorkspaceShellInner() {
     () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
     [doc.state.lectures, doc.state.activeLectureId],
   );
+  const lectureFiles = useLectureFiles(
+    runtime, isAndroid ? activeLecture?.id ?? null : null, lectureFilesRevision,
+  );
+
 
   const interruptedLecture = useMemo(() => {
     if (capture.state.captureState !== 'IDLE') return null;
@@ -909,7 +916,7 @@ function WorkspaceShellInner() {
     ): Promise<boolean> => {
       const reply =
         isAndroid && action === 'rebuild'
-          ? await runtime.submit('notebook.runAssistant', { action, lectureId }, { timeoutMs: 30 * 60_000 })
+          ? await runtime.submit('notebook.runAssistant', { action, lectureId }, { timeoutMs: 60 * 60_000 })
           : await doc.runAssistant({ action, lectureId });
       if (!reply.ok) {
         pushToast({
@@ -1304,28 +1311,29 @@ function WorkspaceShellInner() {
   );
 
   const handlePickAndroidAudio = useCallback(
-    async (courseId: string) => {
+    async (courseId: string, lectureId?: string) => {
       if (androidImporting) return;
       setAndroidImporting(true);
       try {
         const reply = await runtime.submit<'notebook.importAudio', NotebookImportAudioResult>(
           'notebook.importAudio',
-          { courseId },
+          { courseId, ...(lectureId ? { lectureId } : {}) },
           { timeoutMs: 30 * 60_000 },
         );
         if (!reply.ok) {
           pushToast({
             kind: 'error',
-            title: 'Could not import media',
-            description: sanitizePlainError(reply.error?.userMessage, 'Choose a playable audio or video file up to 2 GB.'),
+            title: 'Could not import file',
+            description: sanitizePlainError(reply.error?.userMessage, 'Check available storage and try again.'),
           });
         } else if (reply.data?.lectureId) {
-          if (runtime.read().document.activeLectureId === reply.data.lectureId) {
+          setLectureFilesRevision((version) => version + 1);
+          if (!lectureId && runtime.read().document.activeLectureId === reply.data.lectureId) {
             setSidebarOpen(false);
             setEditorMode('live');
             setActiveView('lecture');
           }
-          pushToast({ kind: 'success', title: 'Media imported' });
+          pushToast({ kind: 'success', title: lectureId ? 'File added to lecture' : 'File imported' });
         }
       } finally {
         setAndroidImporting(false);
@@ -1776,24 +1784,35 @@ function WorkspaceShellInner() {
     : undefined;
   const renderAudioPlayer = (embedded = false) => (
     <AudioPlayerBar
-      key={activeLecture?.id}
+      key={playback.state.mediaId ?? activeLecture?.id}
       playback={{
         ...playback.state,
-        durationMs: playback.state.durationMs || activeLecture?.durationMs || 0,
+        durationMs: playback.state.durationMs ||
+          (playback.state.mediaId
+            ? lectureFiles.find((file) => file.id === playback.state.mediaId)?.durationMs
+            : activeLecture?.durationMs) || 0,
       }}
       theme={vault.state.theme}
       isCompact={isCompact}
       embedded={embedded}
-      reviewSegments={reviewSegments}
+      reviewSegments={playback.state.mediaId ? [] : reviewSegments}
       reviewInterruptKey={reviewInterruptKey}
       onTogglePlayPause={(lectureId) => {
         if (runtime.read().document.activeLectureId === lectureId) {
-          void playback.togglePlayPause(lectureId);
+          if (playback.state.mediaId) {
+            void runtime.submit('playback.togglePlayPause', { lectureId, mediaId: playback.state.mediaId });
+          } else {
+            void playback.togglePlayPause(lectureId);
+          }
         }
       }}
       onSeek={(lectureId, ms) => {
         if (runtime.read().document.activeLectureId === lectureId) {
-          void playback.seek(lectureId, ms);
+          if (playback.state.mediaId) {
+            void runtime.submit('playback.seek', { lectureId, positionMs: ms, mediaId: playback.state.mediaId });
+          } else {
+            void playback.seek(lectureId, ms);
+          }
         }
       }}
       onChangeSpeed={(speed) => void playback.setSpeed(speed)}
@@ -2264,6 +2283,10 @@ function WorkspaceShellInner() {
                   captureBusy={captureBusy}
                   canContinueSavedRecording={!isAndroid}
                   showListenLabel={isAndroid}
+                  onImportFile={activeCourse ? () => {
+                    void handlePickAndroidAudio(activeCourse.id, activeLecture?.id);
+                  } : undefined}
+                  importingFile={androidImporting}
                   player={showPlayer ? renderAudioPlayer(true) : null}
                   onPlaySavedAudio={playSavedAudio}
                   pendingCaptureSourceKind={pendingCaptureSourceKind}
@@ -2366,6 +2389,20 @@ function WorkspaceShellInner() {
                 />
               )}
               <main className="flex min-h-0 flex-1 flex-col">
+                {isAndroid && activeLecture && lectureFiles.length > 0 ? (
+                  <div className="shrink-0 overflow-y-auto px-3" style={{ maxHeight: '36dvh' }}>
+                    <LectureFiles
+                      key={activeLecture.id}
+                      runtime={runtime}
+                      lectureId={activeLecture.id}
+                      files={lectureFiles}
+                      canSummarize={notesConfigured}
+                      isRecording={isCapturing}
+                      onSettings={() => setSettingsOpen(true)}
+                      onRefresh={refreshLectureFiles}
+                    />
+                  </div>
+                ) : null}
                 {isCompact && showRecordingNotice && (
                   <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
                 )}
@@ -2674,6 +2711,11 @@ function WorkspaceShellInner() {
         hasSavedAudio={savedAudioAvailable}
         onClose={() => setExportModalOpen(false)}
         onExportBridge={handleExportMarkdown}
+        onImportFile={isAndroid && activeLecture && !isCapturing ? () => {
+          setExportModalOpen(false);
+          void handlePickAndroidAudio(activeLecture.courseId, activeLecture.id);
+        } : undefined}
+        importingFile={androidImporting}
         onDownloadAudio={handleDownloadAudio}
         onOpenFileSummary={!isCapturing && runtime.importLectureFile ? (lecture) => {
           setExportModalOpen(false);

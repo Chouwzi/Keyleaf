@@ -105,6 +105,14 @@ export type PermissionKind = 'microphone' | 'notifications' | 'battery' | 'all';
 
 export interface NotebookImportAudioPayload {
   courseId: string;
+  lectureId?: string | null;
+}
+
+export interface LectureFile {
+  id: string;
+  title: string;
+  durationMs: number | null;
+  summary: string | null;
 }
 
 export interface NotebookImportAudioResult {

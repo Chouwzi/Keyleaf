@@ -172,6 +172,7 @@ class WebBridge(
         repository = repository,
         player = player,
         sessionStateStore = sessionStateStore,
+        platformActions = platformActions,
         emitter = emitter,
         ioDispatcher = ioDispatcher,
     )
@@ -304,6 +305,7 @@ class WebBridge(
             request.op == HostIntentOp.NOTEBOOK_SEARCH ||
             request.op == HostIntentOp.NOTEBOOK_RUN_ASSISTANT ||
             request.op == HostIntentOp.NOTEBOOK_IMPORT_AUDIO ||
+            request.op == HostIntentOp.NOTEBOOK_SUMMARIZE_MEDIA ||
             request.op == HostIntentOp.NOTEBOOK_SEARCH_TASKS
         ) {
             scope.launch {

@@ -125,6 +125,51 @@ class LecturePatchPipelineTest {
     }
 
     @Test
+    fun resumesTheSummaryOfA70MinuteRecordingWithoutSendingCompletedPartsAgain() = runTest {
+        val course = repo.createCourse("History", "#2563EB", "")
+        val master = File(tempDir, "70-minute.ogg").apply { writeText("compressed recording") }
+        val parts = (0..8).map { index ->
+            val start = index * 480_000L
+            val file = File(tempDir, "part-$index.ogg").apply { writeText("Section $index") }
+            SavedAudioPart(file, "audio/ogg", start, minOf(start + 480_000L, 4_200_000L))
+        }
+        val received = mutableListOf<String>()
+        var quotaReached = true
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, payload ->
+                val title = payload.decodeToString()
+                received += title
+                if (title == "Section 1" && quotaReached) {
+                    throw AiAdapterException("Usage limit reached for this note mode.", 429)
+                }
+                AiRawResponse(
+                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"$title"}]}""",
+                    model = "fixture",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("Recorded file should be read in parts.") },
+            audioFileReader = { file ->
+                check(file != master)
+                file.readBytes()
+            },
+            savedAudioSummaryCacheDir = File(tempDir, "checkpoint"),
+            readSavedAudioParts = { _, consume -> parts.forEach { consume(it) } },
+        )
+
+        assertTrue(runCatching {
+            pipeline.summarizeImportedMedia(course.id, master, 4_200_000L)
+        }.exceptionOrNull() is AiAdapterException)
+        quotaReached = false
+        val summary = pipeline.summarizeImportedMedia(course.id, master, 4_200_000L)
+        assertEquals((0..8).map { "Section $it" }, summary.split("\n\n"))
+        assertEquals(1, received.count { it == "Section 0" })
+        assertEquals(2, received.count { it == "Section 1" })
+    }
+
+    @Test
     fun drainsOutboxInStrictFifoOrderAndBypassesCoalescerFor4OrFewerChunks() = runTest {
         val course = repo.createCourse("Algorithms", "#2563EB", "BST, AVL")
         val lecture = repo.createLecture(course.id, "Lecture 1", File(tempDir, "master.ogg").absolutePath)

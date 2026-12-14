@@ -10,6 +10,7 @@
       "required": ["lectureId", "durationMs", "isPlaying", "speed", "available"],
       "properties": {
         "lectureId": { "type": ["string", "null"] },
+        "mediaId": { "type": ["string", "null"] },
         "durationMs": { "type": "number", "minimum": 0 },
         "isPlaying": { "type": "boolean" },
         "speed": { "type": "number", "exclusiveMinimum": 0 },
@@ -21,6 +22,7 @@
       "additionalProperties": false,
       "properties": {
         "lectureId": { "type": ["string", "null"] },
+        "mediaId": { "type": ["string", "null"] },
         "durationMs": { "type": "number", "minimum": 0 },
         "isPlaying": { "type": "boolean" },
         "speed": { "type": "number", "exclusiveMinimum": 0 },
@@ -63,6 +65,7 @@
       "required": ["lectureId", "positionMs", "durationMs", "isPlaying", "speed"],
       "properties": {
         "lectureId": { "type": ["string", "null"] },
+        "mediaId": { "type": ["string", "null"] },
         "positionMs": { "type": "number", "minimum": 0 },
         "durationMs": { "type": "number", "minimum": 0 },
         "isPlaying": { "type": "boolean" },
@@ -86,7 +89,8 @@
               "required": ["lectureId", "positionMs"],
               "properties": {
                 "lectureId": { "type": "string", "minLength": 1 },
-                "positionMs": { "type": "number", "minimum": 0 }
+                "positionMs": { "type": "number", "minimum": 0 },
+                "mediaId": { "type": ["string", "null"] }
               }
             }
           }
@@ -104,7 +108,8 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "lectureId": { "type": ["string", "null"] }
+                "lectureId": { "type": ["string", "null"] },
+                "mediaId": { "type": ["string", "null"] }
               }
             }
           }

@@ -129,6 +129,7 @@ class AppGraph(context: Context) {
             settingsRepository = settingsRepository,
             aiPort = aiPort,
             oggCoalescer = oggCoalescer,
+            savedAudioSummaryCacheDir = File(appContext.cacheDir, "saved-audio-summary"),
             readSavedAudioParts = { audio, consume -> readSavedAudioParts(audio, appContext.cacheDir, consume) },
         )
     }

@@ -20,7 +20,7 @@ internal suspend fun readSavedAudioParts(
         while (track.hasSample) {
             val part = File.createTempFile("keyleaf-notes-", "." + track.extension, cacheDir)
             try {
-                val interval = track.writeNext(part, maxDurationUs = 180_000_000, maxPayloadBytes = 5_000_000)
+                val interval = track.writeNext(part, maxDurationUs = 480_000_000, maxPayloadBytes = 6_000_000)
                 consume(SavedAudioPart(part, track.mimeType, interval.startMs, interval.endMs))
             } finally {
                 part.delete()

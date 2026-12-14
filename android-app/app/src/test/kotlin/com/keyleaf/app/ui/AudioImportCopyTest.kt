@@ -28,6 +28,19 @@ class AudioImportCopyTest {
         assertTrue(destination.bytes in (2_000_000_000L - 64 * 1024)..2_000_000_000L)
     }
 
+    @Test
+    fun appliesThe500MbLimitWhileStreamingDocuments() = runTest {
+        val limit = 500_000_000L
+        val valid = CountingOutputStream()
+        assertEquals(limit, copyImportedMedia(CountingInputStream(limit), valid, limit))
+        val oversized = CountingOutputStream()
+        val result = runCatching {
+            copyImportedMedia(CountingInputStream(limit + 1), oversized, limit)
+        }
+        assertEquals("Choose a file up to 500 MB.", (result.exceptionOrNull() as MediaImportException).userMessage)
+        assertTrue(oversized.bytes <= limit)
+    }
+
     private class CountingInputStream(private var remaining: Long) : InputStream() {
         override fun read(): Int = error("Use buffered reads.")
 

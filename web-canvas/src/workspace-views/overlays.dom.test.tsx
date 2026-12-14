@@ -427,6 +427,29 @@ describe('ExportShareModal', () => {
     }
   });
 
+  it('puts Import File directly after Copy Notes in the compact export sheet', () => {
+    const onImportFile = vi.fn();
+    mount(
+      <ExportShareModal
+        open
+        isCompact
+        course={SAMPLE_COURSES[0]!}
+        lecture={SAMPLE_LECTURES[0]!}
+        blocks={SAMPLE_BLOCKS}
+        onClose={vi.fn()}
+        onExportBridge={vi.fn()}
+        onImportFile={onImportFile}
+      />,
+    );
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] footer button'));
+    const copyIndex = buttons.findIndex((button) => button.textContent?.trim() === 'Copy Notes');
+    expect(copyIndex).toBeGreaterThanOrEqual(0);
+    const importButton = buttons[copyIndex + 1]!;
+    expect(importButton.textContent?.trim()).toBe('Import File');
+    act(() => importButton.click());
+    expect(onImportFile).toHaveBeenCalledOnce();
+  });
+
   it('renders single unique Copy Notes and Save Note File buttons, radiogroup format selector, switches, and triggers real export actions + toasts', async () => {
     const onClose = vi.fn();
     const onExportBridge = vi.fn();

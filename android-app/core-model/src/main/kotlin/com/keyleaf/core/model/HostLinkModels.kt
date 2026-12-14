@@ -455,6 +455,7 @@ data class CaptureDeltaPatch(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class PlaybackProjection(
     val lectureId: String? = null,
@@ -462,6 +463,8 @@ data class PlaybackProjection(
     val isPlaying: Boolean = false,
     val speed: Float = 1.0f,
     val available: Boolean = false,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mediaId: String? = null,
 ) {
     init {
         require(durationMs >= 0L) { "durationMs must be non-negative" }
@@ -654,6 +657,7 @@ data class CaptureTelemetryPayload(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class PlaybackTelemetryPayload(
     val lectureId: String? = null,
@@ -661,6 +665,8 @@ data class PlaybackTelemetryPayload(
     val durationMs: Long,
     val isPlaying: Boolean,
     val speed: Float,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mediaId: String? = null,
 ) {
     init {
         require(positionMs >= 0L) { "positionMs must be non-negative" }
@@ -919,10 +925,13 @@ data class CaptureRequestPermissionsPayload(
     val kind: HostPermissionKind,
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class PlaybackSeekPayload(
     val lectureId: String,
     val positionMs: Long,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mediaId: String? = null,
 ) {
     init {
         require(lectureId.isNotEmpty()) { "lectureId must not be empty" }
@@ -935,7 +944,32 @@ data class PlaybackSeekPayload(
 data class PlaybackTogglePlayPausePayload(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val lectureId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val mediaId: String? = null,
 )
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+data class NotebookImportAudioPayload(
+    val courseId: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val lectureId: String? = null,
+) {
+    init {
+        require(courseId.isNotBlank())
+        require(lectureId == null || lectureId.isNotBlank())
+    }
+}
+
+@Serializable
+data class LectureMedia(val id: String, val title: String, val durationMs: Long?, val mimeType: String)
+
+@Serializable
+data class LectureMediaPayload(val lectureId: String, val mediaId: String) {
+    init {
+        require(lectureId.isNotBlank() && mediaId.isNotBlank())
+    }
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
@@ -1062,6 +1096,9 @@ data class TelemetryFrame(
 object HostIntentOp {
     const val NOTEBOOK_READY = "notebook.ready"
     const val NOTEBOOK_IMPORT_AUDIO = "notebook.importAudio"
+    const val NOTEBOOK_LIST_MEDIA = "notebook.listMedia"
+    const val NOTEBOOK_OPEN_MEDIA = "notebook.openMedia"
+    const val NOTEBOOK_SUMMARIZE_MEDIA = "notebook.summarizeMedia"
     const val NOTEBOOK_SELECT_COURSE = "notebook.selectCourse"
     const val NOTEBOOK_SAVE_COURSE = "notebook.saveCourse"
     const val NOTEBOOK_DELETE_COURSE = "notebook.deleteCourse"
@@ -1128,7 +1165,13 @@ object HostLinkCodec {
         when (req.domain) {
             HostDomain.NOTEBOOK -> when (req.op) {
                 HostIntentOp.NOTEBOOK_READY -> strictJson.decodeFromJsonElement<NotebookReadyPayload>(req.payload)
-                HostIntentOp.NOTEBOOK_IMPORT_AUDIO,
+                HostIntentOp.NOTEBOOK_IMPORT_AUDIO ->
+                    strictJson.decodeFromJsonElement<NotebookImportAudioPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_LIST_MEDIA ->
+                    strictJson.decodeFromJsonElement<LectureIdPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_OPEN_MEDIA,
+                HostIntentOp.NOTEBOOK_SUMMARIZE_MEDIA,
+                -> strictJson.decodeFromJsonElement<LectureMediaPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_SELECT_COURSE,
                 HostIntentOp.NOTEBOOK_DELETE_COURSE,
                 -> strictJson.decodeFromJsonElement<CourseIdPayload>(req.payload)

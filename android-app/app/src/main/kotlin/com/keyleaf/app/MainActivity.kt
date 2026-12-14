@@ -1,5 +1,8 @@
 package com.keyleaf.app
 
+import androidx.core.content.FileProvider
+import com.keyleaf.app.ui.LectureMediaStore
+import kotlinx.coroutines.sync.Mutex
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -87,7 +90,9 @@ class MainActivity : AppCompatActivity() {
                 webBridge.refreshPermissions()
             }
         }
-        val audioImportPicker = AudioImportPicker(this, appGraph.repository)
+        val mediaStore = LectureMediaStore(File(filesDir, "lecture-media"), appGraph.repository)
+        val audioImportPicker = AudioImportPicker(this, appGraph.repository, mediaStore)
+        val mediaSummaryLock = Mutex()
         exportHelper = ExportHelper(this) { ok ->
             if (::webBridge.isInitialized) {
                 webBridge.onFileExportCompleted(ok)
@@ -117,6 +122,54 @@ class MainActivity : AppCompatActivity() {
             }
 
             override suspend fun importAudio(courseId: String) = audioImportPicker.importAudio(courseId)
+
+            override suspend fun attachMedia(lectureId: String) = audioImportPicker.attachMedia(lectureId)
+
+            override suspend fun deleteLectureMedia(lectureId: String) {
+                mediaStore.delete(lectureId)
+            }
+
+            override fun listLectureMedia(lectureId: String) = mediaStore.list(lectureId)
+
+            override fun findLectureMedia(lectureId: String, mediaId: String) =
+                mediaStore.find(lectureId, mediaId)
+
+            override fun lectureMediaSummary(lectureId: String, mediaId: String) =
+                mediaStore.summary(lectureId, mediaId)
+
+            override fun openLectureFile(filePath: String, mimeType: String, displayName: String): Boolean {
+                val uri = FileProvider.getUriForFile(
+                    this@MainActivity, "${this@MainActivity.packageName}.lecture-files", File(filePath), displayName,
+                )
+                val viewer = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                    .setDataAndType(uri, mimeType)
+                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                return try {
+                    startActivity(viewer)
+                    true
+                } catch (_: android.content.ActivityNotFoundException) {
+                    false
+                }
+            }
+
+            override suspend fun summarizeLectureMedia(lectureId: String, mediaId: String): String? {
+                if (!mediaSummaryLock.tryLock()) {
+                    throw com.keyleaf.aipipeline.AiAdapterException("Notes are already being generated.")
+                }
+                try {
+                    return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        mediaStore.summary(lectureId, mediaId)?.let { return@withContext it }
+                        val (media, path) = mediaStore.find(lectureId, mediaId) ?: return@withContext null
+                        val duration = media.durationMs ?: return@withContext null
+                        val lecture = appGraph.repository.getLectureSnapshot(lectureId).lecture
+                        val summary = appGraph.pipeline.summarizeImportedMedia(lecture.courseId, File(path), duration)
+                        mediaStore.saveSummary(lectureId, mediaId, summary)
+                        summary
+                    }
+                } finally {
+                    mediaSummaryLock.unlock()
+                }
+            }
 
             override fun copyToClipboard(text: String): Boolean =
                 exportHelper.copyToClipboard(text)
