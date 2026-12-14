@@ -39,7 +39,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     expect(el.textContent).toContain('Preview Mode');
     expect(el.textContent).toContain('Daily Active Usage & AI Requests');
     expect(el.textContent).not.toContain('Hover or use arrow keys to inspect daily volume');
-    expect(el.textContent).toContain('Hosted Server vs Free Personal Mode');
+    expect(el.textContent).toContain('Hosted vs Free Personal');
     expect(el.textContent).toContain('Requests & Estimated Spend by Model');
     expect(el.textContent).toContain('Audio Storage Growth');
     expect(el.textContent).toContain('Request Outcomes & Error Breakdown');

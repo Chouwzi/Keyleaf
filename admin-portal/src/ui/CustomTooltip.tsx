@@ -191,11 +191,19 @@ export function CustomTooltip({
     };
   }, [closeAll, isVisible, updatePosition]);
 
+  const hasHiddenWrapper = Boolean(
+    wrapperClassName && /(?:^|\s)hidden(?:\s|$)/.test(wrapperClassName),
+  );
+
   return (
     <>
       <span
         ref={triggerRef}
-        className={cn('inline-flex max-w-full items-center', wrapperClassName)}
+        className={cn(
+          !hasHiddenWrapper && 'inline-flex',
+          'max-w-full items-center',
+          wrapperClassName,
+        )}
         aria-describedby={isVisible ? tooltipId : undefined}
         onMouseEnter={isActive ? scheduleHoverOpen : undefined}
         onMouseLeave={() => {

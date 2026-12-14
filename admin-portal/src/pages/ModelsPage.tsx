@@ -501,7 +501,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
         }}
       >
         <div className="kl-scroll-subtle hidden overflow-x-auto md:block">
-          <table className="w-full min-w-[920px] border-collapse text-left text-[13px]">
+          <table className="w-full min-w-[840px] border-collapse text-left text-[13px]">
             <thead>
               <tr
                 style={{
@@ -571,17 +571,19 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
                           <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
                             {model.displayName}
                           </span>
-                          {model.description ? (
-                            <InfoTooltip label={`Notes for ${model.displayName}`} content={model.description} />
-                          ) : null}
                           {isDefaultFast ? <Badge tone="accent">Default Fast</Badge> : null}
                           {isDefaultDeep ? <Badge tone="success">Default Deep</Badge> : null}
                         </div>
                         <div
-                          className="mt-0.5 font-mono text-[12px] tabular-nums"
+                          className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[12px] tabular-nums"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          {model.id} · P{model.priority}
+                          <span>
+                            {model.id} · P{model.priority}
+                          </span>
+                          {model.description ? (
+                            <InfoTooltip label={`Notes for ${model.displayName}`} content={model.description} />
+                          ) : null}
                         </div>
                       </td>
 

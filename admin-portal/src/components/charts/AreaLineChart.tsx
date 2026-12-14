@@ -92,8 +92,8 @@ export function AreaLineChart({
     y: padTop + plotH - ratio * plotH,
   }));
 
-  const targetXLabels = isCompact ? 4 : 6;
-  const labelStep = Math.max(1, Math.ceil(count / targetXLabels));
+  const maxLabels = Math.max(2, Math.floor(plotW / 76));
+  const labelStep = Math.max(1, Math.ceil(Math.max(1, count - 1) / Math.max(1, maxLabels - 1)));
   const activeIdx = hoverIdx !== null && hoverIdx < count ? hoverIdx : null;
 
   return (
@@ -234,15 +234,19 @@ export function AreaLineChart({
         })}
 
         {dates.map((d, idx) => {
+          const isFirst = idx === 0;
           const isLast = idx === count - 1;
-          if (idx % labelStep !== 0 && !isLast) return null;
-          if (!isLast && count - 1 - idx < Math.max(1, Math.floor(labelStep * 0.55))) return null;
+          if (!isFirst && !isLast) {
+            if (idx % labelStep !== 0) return null;
+            const x = xAt(idx);
+            if (x - xAt(0) < 68 || xAt(count - 1) - x < 72) return null;
+          }
           return (
             <text
               key={d}
               x={xAt(idx)}
               y={chartHeight - 8}
-              textAnchor={idx === 0 ? 'start' : isLast ? 'end' : 'middle'}
+              textAnchor={isFirst ? 'start' : isLast ? 'end' : 'middle'}
               fill="var(--text-muted)"
               fontSize={axisFontSize}
               fontFamily="var(--font-mono)"

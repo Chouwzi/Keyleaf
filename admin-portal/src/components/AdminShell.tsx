@@ -286,7 +286,7 @@ export function AdminShell({
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
             <span className="inline-flex shrink-0 lg:hidden">
               <CustomButton
                 variant="icon"
@@ -308,7 +308,7 @@ export function AdminShell({
                 <Icon name="panel-left" size={17} />
               </CustomButton>
             </span>
-            <h1 className="m-0 truncate text-[15.5px] font-semibold leading-[1.25] tracking-[-0.015em] text-balance sm:text-[16px]">
+            <h1 className="m-0 min-w-0 truncate text-[15.5px] font-semibold leading-[1.25] tracking-[-0.015em] text-balance sm:text-[16px]">
               {title}
             </h1>
           </div>
@@ -326,40 +326,42 @@ export function AdminShell({
               </Badge>
             )}
 
-            <CustomTooltip
-              content="Active default Fast note model served to clients"
-              placement="bottom"
-              tapToggle
-              wrapperClassName="hidden xl:inline-flex"
-            >
-              <span
-                tabIndex={0}
-                className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  border: '1px solid var(--border-hairline)',
-                  color: 'var(--text-secondary)',
-                }}
+            <span className="hidden xl:inline-flex">
+              <CustomTooltip
+                content="Active default Fast note model served to clients"
+                placement="bottom"
+                tapToggle
               >
-                <Icon name="sparkles" size={13} />
-                <span>{activeDefaultModel}</span>
-              </span>
-            </CustomTooltip>
+                <span
+                  tabIndex={0}
+                  className="inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-hairline)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon name="sparkles" size={13} />
+                  <span>{activeDefaultModel}</span>
+                </span>
+              </CustomTooltip>
+            </span>
 
-            <CustomTooltip
-              content="Last refreshed timestamp (UTC)"
-              placement="bottom"
-              tapToggle
-              wrapperClassName="hidden md:inline-flex"
-            >
-              <span
-                tabIndex={0}
-                className="font-mono text-[11.5px] whitespace-nowrap tabular-nums"
-                style={{ color: 'var(--text-muted)' }}
+            <span className="hidden md:inline-flex">
+              <CustomTooltip
+                content="Last refreshed timestamp (UTC)"
+                placement="bottom"
+                tapToggle
               >
-                {formatTimestamp(lastRefreshedAt)} UTC
-              </span>
-            </CustomTooltip>
+                <span
+                  tabIndex={0}
+                  className="font-mono text-[11.5px] whitespace-nowrap tabular-nums"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {formatTimestamp(lastRefreshedAt)} UTC
+                </span>
+              </CustomTooltip>
+            </span>
 
             <CustomButton
               variant="outline"

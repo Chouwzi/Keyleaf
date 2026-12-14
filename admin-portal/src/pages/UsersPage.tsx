@@ -525,7 +525,7 @@ export function UsersPage() {
         }}
       >
         <div className="kl-scroll-subtle hidden overflow-x-auto md:block">
-          <table className="w-full min-w-[980px] border-collapse text-left text-[13px]">
+          <table className="w-full min-w-[820px] border-collapse text-left text-[13px]">
             <thead>
               <tr
                 style={{
@@ -534,8 +534,8 @@ export function UsersPage() {
                   color: 'var(--text-secondary)',
                 }}
               >
-                <th className="px-4 py-3 font-medium whitespace-nowrap">Account</th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">
+                <th className="px-3.5 py-3 font-medium whitespace-nowrap">Account</th>
+                <th className="px-2.5 py-3 font-medium whitespace-nowrap">
                   <span className="inline-flex items-center gap-1.5">
                     <span>Role & Mode</span>
                     <InfoTooltip
@@ -544,8 +544,8 @@ export function UsersPage() {
                     />
                   </span>
                 </th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">Status</th>
-                <th className="w-[240px] px-3 py-3 font-medium whitespace-nowrap">
+                <th className="px-2.5 py-3 font-medium whitespace-nowrap">Status</th>
+                <th className="w-[216px] px-2.5 py-3 font-medium whitespace-nowrap">
                   <span className="inline-flex items-center gap-1.5">
                     <span>Quotas & Storage</span>
                     <InfoTooltip
@@ -554,8 +554,8 @@ export function UsersPage() {
                     />
                   </span>
                 </th>
-                <th className="px-3 py-3 font-medium whitespace-nowrap">Last Active</th>
-                <th className="px-4 py-3 text-right font-medium whitespace-nowrap">Actions</th>
+                <th className="px-2.5 py-3 font-medium whitespace-nowrap">Last Active</th>
+                <th className="px-3.5 py-3 text-right font-medium whitespace-nowrap">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -577,15 +577,15 @@ export function UsersPage() {
                     user.id.toLowerCase() === (adminUser?.userId ?? '').toLowerCase();
                   return (
                     <tr key={user.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
-                      <td className="px-4 py-3.5 align-top">
+                      <td className="max-w-[235px] px-3.5 py-3.5 align-top">
                         <button
                           type="button"
                           onClick={() => {
                             void openInspector(user.id);
                           }}
-                          className="cursor-pointer border-0 bg-transparent p-0 text-left"
+                          className="max-w-full cursor-pointer border-0 bg-transparent p-0 text-left"
                         >
-                          <div className="font-semibold hover:underline" style={{ color: 'var(--text-primary)' }}>
+                          <div className="truncate font-semibold hover:underline" style={{ color: 'var(--text-primary)' }}>
                             {user.displayName}
                             {isSelf ? (
                               <span
@@ -596,20 +596,19 @@ export function UsersPage() {
                               </span>
                             ) : null}
                           </div>
-                          <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                          <div className="truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                             {user.email}
                           </div>
                           <div
-                            className="mt-0.5 font-mono text-[11px] tabular-nums"
+                            className="mt-0.5 truncate font-mono text-[11px] tabular-nums"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            {shortId(user.id)} · {user.usage.courseCount} courses ·{' '}
-                            {user.usage.lectureCount} lectures
+                            {shortId(user.id)} · {user.usage.courseCount}c · {user.usage.lectureCount}l
                           </div>
                         </button>
                       </td>
 
-                      <td className="px-3 py-3.5 align-top">
+                      <td className="px-2.5 py-3.5 align-top">
                         <div className="flex flex-col items-start gap-1.5">
                           <Badge tone={user.role === 'admin' ? 'accent' : 'neutral'}>
                             {user.role === 'admin' ? 'Admin' : 'User'}
@@ -624,13 +623,13 @@ export function UsersPage() {
                         </div>
                       </td>
 
-                      <td className="px-3 py-3.5 align-top">
+                      <td className="px-2.5 py-3.5 align-top">
                         <Badge tone={user.status === 'active' ? 'success' : 'danger'} dot>
                           {user.status === 'active' ? 'Active' : 'Suspended'}
                         </Badge>
                       </td>
 
-                      <td className="px-3 py-3.5 align-top">
+                      <td className="w-[216px] px-2.5 py-3.5 align-top">
                         <div className="flex flex-col gap-2">
                           <QuotaMeterBar
                             label="Requests"
@@ -657,53 +656,77 @@ export function UsersPage() {
                       </td>
 
                       <td
-                        className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums"
+                        className="px-2.5 py-3.5 align-top font-mono text-[11.5px] whitespace-nowrap tabular-nums"
                         style={{ color: 'var(--text-secondary)' }}
                       >
                         {formatTimestamp(user.lastActiveAt)}
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex flex-nowrap items-center justify-end gap-0.5">
+                      <td className="px-3.5 py-3.5 align-top">
+                        <div className="flex flex-nowrap items-center justify-end gap-0">
                           <CustomButton
                             variant="outline"
                             visualSize="xs"
+                            className="mr-1"
                             onClick={() => {
                               void openInspector(user.id);
                             }}
                           >
                             Inspect
                           </CustomButton>
-                          <CustomButton
-                            variant="ghost"
-                            visualSize="xs"
-                            onClick={() => openEditModal(user)}
-                          >
-                            Edit
-                          </CustomButton>
-                          <CustomTooltip content="Reset monthly quota usage">
+                          <CustomTooltip content={`Edit ${user.displayName}`}>
                             <CustomButton
-                              variant="ghost"
+                              variant="icon"
                               visualSize="xs"
+                              className="-mx-1"
+                              onClick={() => openEditModal(user)}
+                            >
+                              <Icon name="edit" size={14} />
+                              <span className="sr-only">Edit</span>
+                            </CustomButton>
+                          </CustomTooltip>
+                          <CustomTooltip content="Reset monthly quota">
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              className="-mx-1"
+                              aria-label={`Reset quota for ${user.email}`}
                               onClick={() => {
                                 setResetTarget(user);
                                 setResetScope('all');
                               }}
                             >
-                              Reset
+                              <Icon name="rotate-ccw" size={14} />
                             </CustomButton>
                           </CustomTooltip>
-                          <CustomButton
-                            variant="ghost"
-                            visualSize="xs"
-                            disabled={isSelf}
-                            onClick={() => {
-                              setSuspendTarget(user);
-                              setSuspendReason(user.suspendedReason ?? '');
-                            }}
+                          <CustomTooltip
+                            content={
+                              isSelf
+                                ? 'Cannot suspend your own account'
+                                : user.status === 'active'
+                                  ? `Suspend ${user.email}`
+                                  : `Activate ${user.email}`
+                            }
+                            tapToggle={isSelf}
                           >
-                            {user.status === 'active' ? 'Suspend' : 'Activate'}
-                          </CustomButton>
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              className="-mx-1"
+                              disabled={isSelf}
+                              aria-label={
+                                user.status === 'active'
+                                  ? `Suspend ${user.email}`
+                                  : `Activate ${user.email}`
+                              }
+                              onClick={() => {
+                                setSuspendTarget(user);
+                                setSuspendReason(user.suspendedReason ?? '');
+                              }}
+                            >
+                              <Icon name={user.status === 'active' ? 'lock' : 'check-circle'} size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
                           <CustomTooltip
                             content={isSelf ? 'Cannot delete your own account' : `Delete ${user.email}`}
                             tapToggle={isSelf}
@@ -711,6 +734,7 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
+                              className="-mx-1"
                               disabled={isSelf}
                               aria-label={`Delete ${user.email}`}
                               onClick={() => {

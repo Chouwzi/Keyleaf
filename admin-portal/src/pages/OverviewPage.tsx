@@ -411,7 +411,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
         >
           <div className="mb-3 flex items-center gap-1.5">
             <h2 className="m-0 text-[15px] font-semibold leading-[1.3] text-balance">
-              Hosted Server vs Free Personal Mode
+              Hosted vs Free Personal
             </h2>
             <InfoTooltip
               label="About service modes"

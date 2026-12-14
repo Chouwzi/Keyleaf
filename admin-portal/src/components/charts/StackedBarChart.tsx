@@ -71,8 +71,11 @@ export function StackedBarChart({
   const maxTotal = Math.max(1, ...totals) * 1.15;
   const slotW = plotW / points.length;
   const barW = Math.max(5, Math.min(18, slotW * 0.64));
-  const targetXLabels = isCompact ? 4 : 6;
-  const labelStep = Math.max(1, Math.ceil(points.length / targetXLabels));
+  const maxLabels = Math.max(2, Math.floor(plotW / 76));
+  const labelStep = Math.max(
+    1,
+    Math.ceil(Math.max(1, points.length - 1) / Math.max(1, maxLabels - 1)),
+  );
   const activeIdx = hoverIdx !== null && hoverIdx < points.length ? hoverIdx : null;
 
   return (
@@ -160,11 +163,15 @@ export function StackedBarChart({
           const x = padLeft + idx * slotW + (slotW - barW) / 2;
           let yBottom = padTop + plotH;
           const isHovered = activeIdx === idx;
+          const isFirst = idx === 0;
           const isLast = idx === points.length - 1;
+          const centerX = padLeft + idx * slotW + slotW / 2;
           const showLabel =
+            isFirst ||
             isLast ||
             (idx % labelStep === 0 &&
-              points.length - 1 - idx >= Math.max(1, Math.floor(labelStep * 0.55)));
+              centerX - padLeft >= 68 &&
+              width - padRight - centerX >= 72);
           return (
             <g
               key={pt.date}
@@ -200,9 +207,9 @@ export function StackedBarChart({
               })}
               {showLabel ? (
                 <text
-                  x={padLeft + idx * slotW + slotW / 2}
+                  x={isFirst ? padLeft : isLast ? width - padRight : centerX}
                   y={chartHeight - 8}
-                  textAnchor={idx === 0 ? 'start' : isLast ? 'end' : 'middle'}
+                  textAnchor={isFirst ? 'start' : isLast ? 'end' : 'middle'}
                   fill="var(--text-muted)"
                   fontSize="11"
                   fontFamily="var(--font-mono)"
