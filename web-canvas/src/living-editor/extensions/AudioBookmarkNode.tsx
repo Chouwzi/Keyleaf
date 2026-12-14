@@ -7,6 +7,7 @@ import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface AudioBookmarkNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSeekTimestamp: (audioStartMs: number) => void;
 }
 
 function AudioBookmarkView({ node, extension }: NodeViewProps) {
@@ -58,7 +59,7 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
         contentEditable={false}
         className="vn-ts-chip"
         aria-label={`Play audio from ${formattedTs}`}
-        onClick={() => opts.onSeekAudio(audioStartMs)}
+        onClick={() => opts.onSeekTimestamp(audioStartMs)}
       >
         {formattedTs}
       </button>
@@ -74,6 +75,7 @@ export const AudioBookmarkNode = Node.create<AudioBookmarkNodeOptions>({
   addOptions() {
     return {
       onSeekAudio: () => {},
+      onSeekTimestamp: () => {},
     };
   },
 
