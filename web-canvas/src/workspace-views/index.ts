@@ -24,11 +24,10 @@ export {
 } from './MobileStudioControlsSheet';
 export {
   DesktopStudioRail,
-  extractCleanOutlineItems,
   type DesktopStudioRailProps,
-  type OutlineItem,
   type StudioInspectorView,
 } from './DesktopStudioRail';
+export { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 export {
   DEFAULT_STUDIO_PREFERENCES,
   useStudioPreferences,

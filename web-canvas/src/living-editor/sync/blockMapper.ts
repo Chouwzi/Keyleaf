@@ -6,7 +6,7 @@ import { normalizeHighlightColor, type HighlightColor } from '../extensions/High
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`]+`\*\*\*|\*\*`[^`]+`\*\*|\*`[^`]+`\*|\*\*\*[^*\n]+\*\*\*|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)[^$\n]+?(?<!\$)\$(?!\$)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>|<fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)>[^\n]+?<\/fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)>|<fc-(?:red|orange|green|blue|purple|gray)>[^\n]+?<\/fc-(?:red|orange|green|blue|purple|gray)>|<draw>[a-zML0-9:; ]+<\/draw>)/g;
 
 const HIGHLIGHT_COLOR_PREFIX_RE =
   /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
@@ -329,6 +329,20 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
     } else {
       nodes.push({ type: 'text', text: inner, marks: [{ type: 'strike' }] });
     }
+  } else if (token.startsWith('<draw>')) {
+    nodes.push({ type: 'inlineDrawing', attrs: { data: token.slice(6, -7) } });
+  } else if (/^<f[sc]-/.test(token)) {
+    const open = token.indexOf('>');
+    const inner = token.slice(open + 1, token.lastIndexOf('</'));
+    const mark: InlineMark = {
+      type: token.startsWith('<fs-') ? 'fontSize' : 'textColor',
+      attrs: { value: token.slice(4, open) },
+    };
+    if (depth < MAX_INLINE_NESTING_DEPTH) {
+      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+    } else {
+      nodes.push({ type: 'text', text: inner, marks: [mark] });
+    }
   } else if (token.startsWith('<u>') && token.endsWith('</u>') && token.length > 7) {
     const inner = token.slice(3, -4);
     if (depth < MAX_INLINE_NESTING_DEPTH) {
@@ -589,10 +603,16 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
             ? `==${text}==`
             : `==[${color}]${text}==`;
       }
+      for (const [markName, tag] of [['textColor', 'fc'], ['fontSize', 'fs']] as const) {
+        const value = child.marks.find((m) => m.type.name === markName)?.attrs?.value;
+        if (value) text = `<${tag}-${value}>${text}</${tag}-${value}>`;
+      }
       if (linkMark?.attrs?.href) text = `[${text}](${String(linkMark.attrs.href)})`;
       out += text;
     } else if (child.type.name === 'inlineMath') {
       out += `$${String(child.attrs.latex ?? '')}$`;
+    } else if (child.type.name === 'inlineDrawing') {
+      out += `<draw>${String(child.attrs.data ?? '')}</draw>`;
     } else if (child.type.name === 'hardBreak') {
       out += '\n';
     } else if (child.childCount > 0) {

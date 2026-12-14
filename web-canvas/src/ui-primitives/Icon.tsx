@@ -39,6 +39,7 @@ export type IconName =
   | 'download'
   | 'code'
   | 'highlighter'
+  | 'grip-vertical'
   | 'bold'
   | 'italic'
   | 'underline'
@@ -324,6 +325,17 @@ function renderPaths(name: IconName) {
           <path d="m8 7-5 5 5 5" />
           <path d="m16 7 5 5-5 5" />
           <path d="m14 4-4 16" />
+        </>
+      );
+    case 'grip-vertical':
+      return (
+        <>
+          <circle cx="9" cy="6" r="1" />
+          <circle cx="15" cy="6" r="1" />
+          <circle cx="9" cy="12" r="1" />
+          <circle cx="15" cy="12" r="1" />
+          <circle cx="9" cy="18" r="1" />
+          <circle cx="15" cy="18" r="1" />
         </>
       );
     case 'highlighter':

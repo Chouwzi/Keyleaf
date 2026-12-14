@@ -191,6 +191,7 @@ export interface NotebookIntentPayloads {
   'notebook.deleteCourse': { courseId: string };
   'notebook.selectLecture': { lectureId: string };
   'notebook.deleteLecture': { lectureId: string };
+  'notebook.renameLecture': { lectureId: string; title: string };
   'notebook.editBlock': {
     lectureId: string;
     blockId: string;
@@ -1102,6 +1103,7 @@ const READY_KEYS = new Set(['anchorBlockId']);
 const COURSE_ID_KEYS = new Set(['courseId']);
 const SAVE_COURSE_KEYS = new Set(['id', 'title', 'colorHex', 'glossaryHint']);
 const LECTURE_ID_KEYS = new Set(['lectureId']);
+const RENAME_LECTURE_KEYS = new Set(['lectureId', 'title']);
 const EDIT_BLOCK_KEYS = new Set(['lectureId', 'blockId', 'type', 'contentMd', 'codeLang']);
 const CREATE_BLOCK_KEYS = new Set([
   'lectureId',
@@ -1143,6 +1145,12 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
       case 'notebook.selectLecture':
       case 'notebook.deleteLecture':
         return hasOnlyKeys(payload, LECTURE_ID_KEYS) && isMinLen1String(payload.lectureId);
+      case 'notebook.renameLecture':
+        return (
+          hasOnlyKeys(payload, RENAME_LECTURE_KEYS) &&
+          isMinLen1String(payload.lectureId) &&
+          isMinLen1String(payload.title)
+        );
       case 'notebook.editBlock':
         return (
           hasOnlyKeys(payload, EDIT_BLOCK_KEYS) &&

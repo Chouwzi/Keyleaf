@@ -482,6 +482,20 @@ export function parseTutorResponseWithOps(rawAnswerMd: string): ParsedTutorTurnP
 }
 
 /**
+ * Whether a block is the recap's own root heading. Matching the trimmed text
+ * exactly (after dropping `#` markers) keeps a lecture heading that merely
+ * mentions "ôn tập sau giờ giảng" from being collected into the recap scope.
+ */
+export function isStudyRecapRootHeading(block: NoteBlock): boolean {
+  if (block.type !== 'h1' && block.type !== 'h2') return false;
+  const text = stripInlineFormatting(block.contentMd)
+    .replace(/^\s*#{1,6}\s*/, '')
+    .trim()
+    .toLowerCase();
+  return text === STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+}
+
+/**
  * What a recap turn may write. The two sets are deliberately separate: the
  * anchor set also contains the ordinary last block (which the previous recap
  * is chained behind), while the retract set contains only the old recap. An
@@ -505,7 +519,6 @@ export function studyRecapWritePlan(blocks: readonly NoteBlock[]): StudyRecapWri
   const last = active[active.length - 1];
   if (last) anchors.add(last.id);
 
-  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
   let insideRecap = false;
   // The block a rebuild inserts behind: whatever came right before the old
   // recap. Without it a rebuild could not put the new recap back in place.
@@ -514,8 +527,7 @@ export function studyRecapWritePlan(blocks: readonly NoteBlock[]): StudyRecapWri
     if (b.status === 'retracted') continue;
     const isTopHeading = b.type === 'h1' || b.type === 'h2';
     if (isTopHeading || b.type === 'h3') {
-      const text = stripInlineFormatting(b.contentMd).toLowerCase();
-      if (isTopHeading && text.includes(rootTitle)) {
+      if (isStudyRecapRootHeading(b)) {
         insideRecap = true;
         if (precedingId) anchors.add(precedingId);
         anchors.add(b.id);
@@ -1038,13 +1050,14 @@ export function planStudyRecapBlocks(
   const recap = parseStudyRecapFromBlocks(blocks);
 
   // Retract an existing recap first: its root heading and everything after it
-  // up to the next h1/h2, so the note never holds two recaps.
-  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+  // up to the next h1/h2, so the note never holds two recaps. A user-locked
+  // block is never collectable — the fallback path deletes through the store,
+  // which would permanently destroy a block the user chose to protect.
   const retractIds: string[] = [];
   let insideOldRecap = false;
   for (const b of blocks) {
-    if (b.status === 'retracted') continue;
-    if ((b.type === 'h1' || b.type === 'h2') && stripInlineFormatting(b.contentMd).toLowerCase().includes(rootTitle)) {
+    if (b.status === 'retracted' || b.status === 'user_locked') continue;
+    if (isStudyRecapRootHeading(b)) {
       insideOldRecap = true;
       retractIds.push(b.id);
       continue;
@@ -1056,8 +1069,11 @@ export function planStudyRecapBlocks(
   const made: StudyRecapPlan['blocks'] = [];
   const push = (type: NoteBlock['type'], contentMd: string) => made.push({ type, contentMd });
 
-  push('h2', `## ${STUDY_RECAP_SECTION_TITLES.root}`);
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.missed}`);
+  // A heading block carries plain text: the editor renders `contentMd` as the
+  // heading and the markdown export adds the `##` itself, so a prefix here would
+  // show up as "## ## Ôn tập sau giờ giảng".
+  push('h2', STUDY_RECAP_SECTION_TITLES.root);
+  push('h3', STUDY_RECAP_SECTION_TITLES.missed);
   const missed = recap.bookmarks.filter((m) => m.needsReview).slice(0, 3);
   if (missed.length === 0) {
     push('bullet', '- Chưa có đoạn nào được đánh dấu "chưa hiểu" trong buổi này.');
@@ -1068,7 +1084,7 @@ export function planStudyRecapBlocks(
       `- [${formatCitationTimestamp(mark.audioStartMs)}] ${mark.label} — nên xem lại đoạn này; mở lại đúng phút đó và đọc chậm phần định nghĩa trước khi làm bài tập.`,
     );
   }
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.exam}`);
+  push('h3', STUDY_RECAP_SECTION_TITLES.exam);
   const examHints = blocks
     .filter((b) => b.status !== 'retracted' && b.calloutKind === 'exam_tip')
     .slice(0, 3);
@@ -1079,7 +1095,7 @@ export function planStudyRecapBlocks(
     const firstLine = stripInlineFormatting(hint.contentMd).split('\n')[0]!.slice(0, 160);
     push('bullet', `- [${formatCitationTimestamp(hint.audioStartMs)}] ${firstLine}`);
   }
-  push('h3', `### ${STUDY_RECAP_SECTION_TITLES.questions}`);
+  push('h3', STUDY_RECAP_SECTION_TITLES.questions);
   push('numbered', `1. Thầy/cô có thể giải thích lại phần khó nhất của buổi "${lectureTitle}" không ạ?`);
   push('numbered', '2. Phần nào trong bài hôm nay sẽ có trong bài kiểm tra tới?');
   return { retractIds, blocks: made };
@@ -1100,16 +1116,16 @@ function buildMockStudyRecapBlocks(
   const { blocks: specs } = planStudyRecapBlocks(blocks, lectureTitle);
 
   // Retract an existing recap first: its root heading and everything after it
-  // up to the next h1/h2, so the note never holds two recaps.
-  const rootTitle = STUDY_RECAP_SECTION_TITLES.root.toLowerCase();
+  // up to the next h1/h2, so the note never holds two recaps. A user-locked
+  // block stays untouched for the same reason as in `planStudyRecapBlocks`.
   const base: NoteBlock[] = [];
   let insideOldRecap = false;
   for (const b of blocks) {
-    if (b.status === 'retracted') {
+    if (b.status === 'retracted' || b.status === 'user_locked') {
       base.push(b);
       continue;
     }
-    if ((b.type === 'h1' || b.type === 'h2') && stripInlineFormatting(b.contentMd).toLowerCase().includes(rootTitle)) {
+    if (isStudyRecapRootHeading(b)) {
       insideOldRecap = true;
       base.push({ ...b, status: 'retracted', updatedAt: now });
       continue;

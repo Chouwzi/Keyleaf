@@ -820,7 +820,7 @@ export function CourseDetailView({
                           variant="icon"
                           visualSize="xs"
                           aria-label={`Delete ${lecture.title}`}
-                          disabled={lecture.status !== 'COMPLETED'}
+                          disabled={lecture.status === 'RECORDING'}
                           onClick={() => setPendingDeleteLecture(lecture)}
                           style={{ color: 'var(--danger-text)' }}
                         >

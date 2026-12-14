@@ -11,6 +11,8 @@ export type FluidDropletOrbProps = Readonly<{
   audioLevel?: number;
   showRipples?: boolean;
   interactive?: boolean;
+  /** Drop the white pedestal (background, border, shadow) and show only the droplet. */
+  bare?: boolean;
   onClick?: () => void;
   children?: ReactNode;
   className?: string;
@@ -121,6 +123,7 @@ export function FluidDropletOrb({
   audioLevel = 0,
   showRipples,
   interactive = false,
+  bare = false,
   onClick,
   children,
   className,
@@ -295,7 +298,7 @@ export function FluidDropletOrb({
       <div
         className="relative flex items-center justify-center overflow-visible rounded-full"
         style={
-          size === 'mobile-auth'
+          size === 'mobile-auth' || bare
             ? {
                 width: `${preset.pedestalPx}px`,
                 height: `${preset.pedestalPx}px`,

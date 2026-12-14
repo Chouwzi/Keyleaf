@@ -31,7 +31,8 @@ import {
   WORKSPACE_UI_PREFS_STORAGE_KEY,
   writeStarredLectureIds,
 } from './useWorkspaceStorage';
-import { isValidEmailAddress, WelcomeSignInView } from './WelcomeSignInView';
+import { isValidEmailAddress } from './emailValidation';
+import { WelcomeSignInView } from './WelcomeSignInView';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

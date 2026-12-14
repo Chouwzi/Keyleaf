@@ -56,4 +56,41 @@ describe('planStudyRecapBlocks — the recap a block-only host applies', () => {
     expect(all).toContain('chưa hiểu');
     expect(all).toContain('nhấn mạnh');
   });
+
+  it('never lists a user-locked block for deletion', () => {
+    const oldRoot = makeNoteBlock('h2', '## Ôn tập sau giờ giảng', { lectureId: 'l1' });
+    const lockedLine = {
+      ...makeNoteBlock('bullet', '- Ghi chú người dùng đã khoá', { lectureId: 'l1' }),
+      status: 'user_locked' as const,
+    };
+    const plan = planStudyRecapBlocks(
+      [makeAnchorBlock('l1'), oldRoot, lockedLine],
+      'Buổi 1',
+    );
+    // Deleting through the store is permanent, and a locked block is exactly the
+    // block the user asked us never to touch.
+    expect(plan.retractIds).not.toContain(lockedLine.id);
+    expect(plan.retractIds).toContain(oldRoot.id);
+  });
+
+  it('writes headings as plain text, without markdown hashes', () => {
+    const plan = planStudyRecapBlocks([makeAnchorBlock('l1')], 'Buổi 1');
+    const headings = plan.blocks.filter((b) => b.type === 'h2' || b.type === 'h3');
+    expect(headings.length).toBeGreaterThan(0);
+    for (const heading of headings) {
+      // The editor renders contentMd as the heading and the markdown export adds
+      // the hashes, so a prefix here would show as "## ## Ôn tập sau giờ giảng".
+      expect(heading.contentMd.startsWith('#')).toBe(false);
+    }
+    expect(headings[0]!.contentMd).toBe(STUDY_RECAP_SECTION_TITLES.root);
+  });
+
+  it('does not treat a lecture heading that merely mentions the recap as the recap', () => {
+    const decoy = makeNoteBlock('h2', '## Kế hoạch ôn tập sau giờ giảng tuần này', {
+      lectureId: 'l1',
+    });
+    const decoyLine = makeNoteBlock('bullet', '- Ý của giảng viên', { lectureId: 'l1' });
+    const plan = planStudyRecapBlocks([makeAnchorBlock('l1'), decoy, decoyLine], 'Buổi 1');
+    expect(plan.retractIds).toEqual([]);
+  });
 });

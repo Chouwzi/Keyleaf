@@ -1,3 +1,4 @@
+import { useI18n, type TranslationKey } from '../i18n';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
@@ -14,37 +15,38 @@ import {
   parseFormattedAnswerSegments,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
-import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
+import { hasStudyRecapContent, parseStudyRecapFromBlocks } from '../shared/noteFormatting';
+import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
-import { isStudyRecapPrompt, StudyRecapPanel } from './StudyRecapPanel';
+import { isStudyRecapPrompt } from './studyRecapPrompt';
 
-const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }> = [
+const STARTER_QUESTIONS: ReadonlyArray<{ label: TranslationKey; questionValue: TranslationKey }> = [
   {
-    label: 'Explain key points',
-    questionValue: 'Explain the key points covered in this session so far.',
+    label: 'lectureAssistantPanel.explainKeyPoints',
+    questionValue: 'lectureAssistantPanel.explainTheKeyPoints',
   },
   {
-    label: 'Check formulas',
-    questionValue: 'List and explain the key formulas or definitions from this session.',
+    label: 'lectureAssistantPanel.checkFormulas',
+    questionValue: 'lectureAssistantPanel.listAndExplainThe',
   },
   {
-    label: 'Practice questions',
-    questionValue: 'Create 3 short practice questions with answers based on this session.',
+    label: 'lectureAssistantPanel.practiceQuestions',
+    questionValue: 'lectureAssistantPanel.create3ShortPractice',
   },
   {
-    label: 'Create visual summary',
+    label: 'lectureAssistantPanel.createVisualSummary',
     questionValue:
-      'Tạo bảng so sánh hoặc sơ đồ SVG minh họa các ý chính và mối liên hệ trong buổi này rồi chèn vào cuối ghi chú.',
+      'starter.visualPrompt',
   },
   {
-    label: 'Translate to Vietnamese',
+    label: 'starter.translate',
     questionValue:
-      'Dịch toàn bộ bài ghi chú sang tiếng Việt tự nhiên, giữ nguyên công thức và thuật ngữ chuyên ngành.',
+      'starter.translatePrompt',
   },
   {
-    label: 'Make notes concise',
+    label: 'starter.concise',
     questionValue:
-      'Rewrite the session notes to be tighter and clearer while keeping every key fact and formula.',
+      'starter.concisePrompt',
   },
 ];
 
@@ -492,11 +494,14 @@ export function LectureAssistantPanel({
   studyRecapBuilding = false,
   className,
 }: LectureAssistantPanelProps) {
+  const { t } = useI18n();
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastConsumedQueuedIdRef = useRef<number | null>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const actionsRef = useRef<HTMLSpanElement | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -606,7 +611,7 @@ export function LectureAssistantPanel({
                 className="m-0 text-[14px] font-semibold leading-[1.35]"
                 style={{ color: 'var(--text-primary)' }}
               >
-                Ask anything about this session
+                {t('lectureAssistantPanel.askAnythingAboutThis')}
               </h3>
               <p
                 className="m-0 mt-1 text-[13px] leading-[1.48]"
@@ -614,7 +619,7 @@ export function LectureAssistantPanel({
               >
                 {isCapturing
                   ? 'Recording continues uninterrupted while you ask.'
-                  : 'Ask questions, translate, rewrite, or edit your notes directly.'}
+                  : t('lectureAssistantPanel.askQuestionsTranslateRewrite')}
               </p>
             </div>
 
@@ -627,10 +632,10 @@ export function LectureAssistantPanel({
                   className="-my-0.5 w-full"
                   pillClassName="w-full justify-start text-left"
                   onClick={() => {
-                    void submitQuestion(starter.questionValue);
+                    void submitQuestion(t(starter.questionValue));
                   }}
                 >
-                  <span>{starter.label}</span>
+                  <span>{t(starter.label)}</span>
                 </CustomButton>
               ))}
             </div>
@@ -774,25 +779,6 @@ export function LectureAssistantPanel({
         )}
       </div>
 
-      {studyRecapEnabled ? (
-        <StudyRecapPanel
-          lecture={lecture}
-          blocks={blocks}
-          isBuilding={studyRecapBuilding}
-          // Only pass a handler when one exists: an inline arrow would always be
-          // truthy, so the panel's disabled state could never trigger, and the
-          // rejection from the ask would go unhandled.
-          onBuild={
-            onBuildStudyRecap
-              ? () => {
-                  void onBuildStudyRecap(lectureId).catch(() => undefined);
-                }
-              : undefined
-          }
-          onSelectCitation={onSelectCitation}
-        />
-      ) : null}
-
       {errorText ? (
         <p
           role="alert"
@@ -805,15 +791,58 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-1.5 pt-3"
+        className="mt-3 flex items-center gap-1 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
+        {studyRecapEnabled && lecture?.status === 'COMPLETED' && onBuildStudyRecap ? (
+          <>
+            <span ref={actionsRef} className="inline-flex shrink-0">
+              <button
+                type="button"
+                aria-label={t('assistantActions.open')}
+                aria-haspopup="dialog"
+                aria-expanded={actionsOpen}
+                aria-busy={studyRecapBuilding ? 'true' : undefined}
+                disabled={studyRecapBuilding}
+                onClick={() => setActionsOpen((open) => !open)}
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Icon name="plus" size={16} />
+              </button>
+            </span>
+            <Popover
+              open={actionsOpen}
+              onClose={() => setActionsOpen(false)}
+              anchorRef={actionsRef}
+              ariaLabel={t('assistantActions.open')}
+              align="start"
+              placement="top"
+              className="p-1.5"
+            >
+              <button
+                type="button"
+                className="inline-flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-3 text-left text-[13px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                onClick={() => {
+                  setActionsOpen(false);
+                  void onBuildStudyRecap(lecture.id).catch(() => undefined);
+                }}
+              >
+                <Icon name="sparkles" size={14} />
+                <span>
+                  {hasStudyRecapContent(parseStudyRecapFromBlocks(blocks))
+                    ? t('assistantActions.rebuildRecap')
+                    : t('assistantActions.buildRecap')}
+                </span>
+              </button>
+            </Popover>
+          </>
+        ) : null}
         <div className="min-w-0 flex-1">
           <CustomInput
             id={inputId}
-            label="Ask a question"
+            label={t('lectureAssistantPanel.askAQuestion')}
             hideLabelVisually
-            placeholder="Ask a question about this session..."
+            placeholder={t('lectureAssistantPanel.askAQuestionAbout')}
             className="px-2.5 text-[12px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
@@ -829,7 +858,7 @@ export function LectureAssistantPanel({
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label="Send question"
         >
-          <span>Send</span>
+          <span>{t('lectureAssistantPanel.send')}</span>
         </CustomButton>
       </form>
     </div>

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useI18n } from '../i18n';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import type {
   AppTheme,
   Course,
@@ -7,8 +8,8 @@ import type {
   SearchHit,
 } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { decodeMarkdownText } from '../shared/markdownText';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
+import { renderHighlightedSnippet } from './lectureDisplay';
 import { sanitizePlainError } from './plainErrors';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -44,39 +45,6 @@ export type TopCourseStripProps = Readonly<{
   onSelectSearchHit: (hit: SearchHit) => void;
 }>;
 
-export function formatLectureShortMeta(lecture: Lecture): string {
-  const dateLabel = new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-  }).format(new Date(lecture.startedAt));
-  const mins = Math.max(1, Math.round(lecture.durationMs / 60_000));
-  return `${dateLabel} · ${mins}m`;
-}
-
-export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
-  const displayed = decodeMarkdownText(snippet);
-  const trimmed = query.trim();
-  if (!trimmed) return displayed;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'ig');
-  const parts = displayed.split(regex);
-  if (parts.length <= 1) return displayed;
-
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <mark
-        key={idx}
-        className="rounded px-0.5"
-        style={{ backgroundColor: 'var(--highlight-bg)', color: 'var(--text-primary)' }}
-      >
-        {part}
-      </mark>
-    ) : (
-      <span key={idx}>{part}</span>
-    ),
-  );
-}
-
 export function TopCourseStrip({
   courses,
   activeCourseId,
@@ -108,6 +76,7 @@ export function TopCourseStrip({
   onSearchChange,
   onSelectSearchHit,
 }: TopCourseStripProps) {
+  const { t } = useI18n();
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -168,14 +137,14 @@ export function TopCourseStrip({
       : sanitizePlainError(
           exportResult.message,
           exportResult.mode === 'clipboard'
-            ? 'Could not copy notes.'
-            : 'Could not save note file. Please try again.',
+            ? t('topCourseStrip.couldNotCopyNotes')
+            : t('topCourseStrip.couldNotSaveNote'),
         )
-    : 'Export';
+    : t('topCourseStrip.export');
 
   return (
     <aside
-      aria-label="Course navigation"
+      aria-label={t('topCourseStrip.courseNavigation')}
       data-layout="top-course-strip"
       className="relative flex h-[52px] w-full shrink-0 items-center justify-between gap-4 px-6"
       style={{
@@ -188,7 +157,7 @@ export function TopCourseStrip({
         {onOpenHome ? (
           <button
             type="button"
-            aria-label="Keyleaf home"
+            aria-label={t('topCourseStrip.keyleafHome')}
             onClick={onOpenHome}
             className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center rounded-[8px] px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
           >
@@ -234,7 +203,7 @@ export function TopCourseStrip({
             );
           })}
 
-          <CustomButton variant="icon" visualSize="xs" aria-label="New course" onClick={onNewCourse}>
+          <CustomButton variant="icon" visualSize="xs" aria-label={t('topCourseStrip.newCourse')} onClick={onNewCourse}>
             <Icon name="plus" size={15} />
           </CustomButton>
         </nav>
@@ -242,7 +211,7 @@ export function TopCourseStrip({
 
       <div className="flex shrink-0 items-center gap-1">
         <label htmlFor="sidebar-search" className="sr-only">
-          Search notes
+          {t('topCourseStrip.searchNotes')}
         </label>
         <div
           className="kl-focus-ring flex h-[32px] w-[200px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
@@ -253,7 +222,7 @@ export function TopCourseStrip({
           {onOpenGlobalSearch ? (
             <button
               type="button"
-              aria-label="Open global search"
+              aria-label={t('topCourseStrip.openGlobalSearch')}
               onClick={() => onOpenGlobalSearch(localSearch)}
               className="-ml-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
               style={{ color: 'var(--text-secondary)' }}
@@ -269,7 +238,7 @@ export function TopCourseStrip({
             ref={searchInputRef}
             id="sidebar-search"
             type="text"
-            placeholder="Search notes..."
+            placeholder={t('topCourseStrip.searchNotesX')}
             value={localSearch}
             onChange={(e) => handleSearchInput(e.target.value)}
             onKeyDown={(e) => {
@@ -285,7 +254,7 @@ export function TopCourseStrip({
             <CustomButton
               variant="icon"
               visualSize="xs"
-              aria-label="Clear search"
+              aria-label={t('topCourseStrip.clearSearch')}
               className="-mr-2"
               onClick={handleClearSearch}
             >
@@ -299,7 +268,7 @@ export function TopCourseStrip({
             variant="secondary"
             visualSize="sm"
             disabled={exportDisabled}
-            title={exportDisabled ? 'Add notes or audio to enable export' : undefined}
+            title={exportDisabled ? t('topCourseStrip.addNotesOrAudio') : undefined}
             onClick={onOpenExport}
             style={{
               backgroundColor: 'var(--bg-subtle)',
@@ -319,7 +288,7 @@ export function TopCourseStrip({
         <CustomButton
           variant="secondary"
           visualSize="sm"
-          aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+          aria-label={theme === 'light' ? t('topCourseStrip.switchToDarkMode') : t('topCourseStrip.switchToLightMode')}
           onClick={onToggleTheme}
           style={{
             backgroundColor: 'var(--bg-subtle)',
@@ -327,13 +296,13 @@ export function TopCourseStrip({
           }}
         >
           <Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />
-          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+          <span>{theme === 'light' ? t('topCourseStrip.dark') : t('topCourseStrip.light')}</span>
         </CustomButton>
 
         <CustomButton
           variant="icon"
           visualSize="sm"
-          aria-label="Settings"
+          aria-label={t('topCourseStrip.settings')}
           onClick={onOpenSettings}
         >
           <Icon name="settings" size={16} />
@@ -343,7 +312,7 @@ export function TopCourseStrip({
       {isSearching && !suppressSearchDropdown ? (
         <div
           role="region"
-          aria-label="Search results"
+          aria-label={t('topCourseStrip.searchResults')}
           className="absolute right-4 top-[54px] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
           style={{
             maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.68)',
@@ -356,14 +325,14 @@ export function TopCourseStrip({
           {onOpenGlobalSearch ? (
             <div className="mb-2 flex items-center justify-between gap-2 px-1">
               <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Quick matches
+                {t('topCourseStrip.quickMatches')}
               </span>
               <CustomButton
                 variant="ghost"
                 size="sm"
                 onClick={() => onOpenGlobalSearch(localSearch)}
               >
-                <span>Open full search</span>
+                <span>{t('topCourseStrip.openFullSearch')}</span>
               </CustomButton>
             </div>
           ) : null}
@@ -424,20 +393,20 @@ export function TopCourseStrip({
           ) : searchSettled ? (
             <div className="flex flex-col items-center px-3 py-6 text-center">
               <p className="m-0 text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                No matching notes
+                {t('topCourseStrip.noMatchingNotes')}
               </p>
               <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Try fewer words or check spelling.
+                {t('topCourseStrip.tryFewerWordsOr')}
               </p>
               <div className="mt-3">
                 <CustomButton variant="secondary" size="sm" onClick={handleClearSearch}>
-                  Clear search
+                  {t('topCourseStrip.clearSearch')}
                 </CustomButton>
               </div>
             </div>
           ) : (
             <div className="px-3 py-5 text-center text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              Searching...
+              {t('topCourseStrip.searching')}
             </div>
           )}
         </div>

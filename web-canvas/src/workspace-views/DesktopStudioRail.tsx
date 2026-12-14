@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n';
 import { useEffect, useRef, useState, type RefObject } from 'react';
 import {
   useOptionalHostRuntime,
@@ -18,7 +19,6 @@ import {
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { decodeMarkdownText } from '../shared/markdownText';
 import {
   CustomButton,
   CustomSelect,
@@ -30,44 +30,13 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
-import { formatLectureShortMeta } from './TopCourseStrip';
+import { extractCleanOutlineItems } from './studioOutline';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
-
-export interface OutlineItem {
-  id: string;
-  level: 1 | 2 | 3;
-  title: string;
-  audioStartMs: number;
-}
-
-export function extractCleanOutlineItems(blocks: readonly NoteBlock[]): OutlineItem[] {
-  const items: OutlineItem[] = [];
-  for (const block of blocks) {
-    if (block.status === 'retracted') continue;
-    if (block.type !== 'h1' && block.type !== 'h2' && block.type !== 'h3') continue;
-    const rawTitle = block.contentMd
-      .replace(/\$\$?([^$]+)\$\$?/g, '$1')
-      .replace(/\\vec\{([^}]+)\}/g, '$1')
-      .replace(/\\[a-zA-Z]+/g, ' ')
-      .replace(/^[ \t]{0,3}#{1,6}(?=[ \t]|$)/gm, '')
-      .replace(/[*_`~]+/g, '')
-      .replace(/\s+/g, ' ');
-    const cleaned = decodeMarkdownText(rawTitle).trim();
-    if (!cleaned) continue;
-    items.push({
-      id: block.id,
-      level: block.type === 'h1' ? 1 : block.type === 'h2' ? 2 : 3,
-      title: cleaned,
-      audioStartMs: block.audioStartMs,
-    });
-  }
-  return items;
-}
 
 export type StudioInspectorView = 'outline' | 'ask';
 
@@ -97,7 +66,6 @@ export type DesktopStudioRailProps = Readonly<{
   onResumeLecture?: (lectureId: string) => void;
   onRequestStopLecture?: (lectureId: string, requiresConfirm: boolean) => void;
   onSelectHeading: (blockId: string) => void;
-  onSelectLecture?: (lectureId: string) => void;
   onDeleteLecture?: (lecture: Lecture) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
@@ -112,6 +80,10 @@ export type DesktopStudioRailProps = Readonly<{
   onSelectCitation?: (citation: QaCitation) => void;
   onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
   studyRecapBuilding?: boolean;
+  /** Collapses the whole form into the floating recorder pill. */
+  onCollapse?: () => void;
+  /** Fill the parent's width (mobile sheet) instead of the fixed desktop rail width. */
+  fluid?: boolean;
 }>;
 
 function StudioVoiceMonitor({
@@ -125,6 +97,7 @@ function StudioVoiceMonitor({
   showSessionUtility,
   sessionBtnRef,
   onToggleSessionMenu,
+  onCollapse,
 }: {
   theme: AppTheme;
   activeLecture: Lecture | null;
@@ -136,7 +109,9 @@ function StudioVoiceMonitor({
   showSessionUtility: boolean;
   sessionBtnRef: RefObject<HTMLButtonElement | null>;
   onToggleSessionMenu: () => void;
+  onCollapse?: () => void;
 }) {
+  const { t } = useI18n();
   const runtime = useOptionalHostRuntime();
   const [previewUntilMs, setPreviewUntilMs] = useState(0);
   const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
@@ -205,15 +180,15 @@ function StudioVoiceMonitor({
 
   const statusLabel = isRecording
     ? isMeetingSource
-      ? 'Listening to meeting'
-      : 'Listening live'
+      ? t('desktopStudioRail.listeningToMeeting')
+      : t('desktopStudioRail.listeningLive')
     : isPaused
-      ? 'Recording paused'
+      ? t('desktopStudioRail.recordingPaused')
       : isRefiningActive
         ? refinementStatus!.label
         : isPlayingAudio
-          ? 'Playing audio'
-          : 'Voice monitor ready';
+          ? t('desktopStudioRail.playingAudio')
+          : t('desktopStudioRail.voiceMonitorReady');
 
   const timerText = isCapturing
     ? formatTimestampMs(liveElapsed)
@@ -304,6 +279,20 @@ function StudioVoiceMonitor({
               <Icon name="more-horizontal" size={15} />
             </CustomButton>
           ) : null}
+
+          {onCollapse ? (
+            <CustomButton
+              variant="icon"
+              visualSize="xs"
+              data-testid="studio-rail-collapse"
+              className="opacity-70 hover:opacity-100"
+              aria-label={t('desktopStudioRail.collapseToPill')}
+              title={t('desktopStudioRail.collapseToPill')}
+              onClick={onCollapse}
+            >
+              <Icon name="chevron-right" size={15} />
+            </CustomButton>
+          ) : null}
         </div>
       </div>
 
@@ -327,7 +316,7 @@ export function DesktopStudioRail({
   theme,
   activeLecture,
   activeCourse = null,
-  courseLectures = [],
+  courseLectures: _courseLectures = [],
   blocks,
   audioStatus,
   playback,
@@ -349,7 +338,6 @@ export function DesktopStudioRail({
   onResumeLecture,
   onRequestStopLecture,
   onSelectHeading,
-  onSelectLecture,
   onDeleteLecture,
   onPolishLecture,
   onRebuildFromAudio,
@@ -364,7 +352,10 @@ export function DesktopStudioRail({
   onSelectCitation,
   onBuildStudyRecap,
   studyRecapBuilding = false,
+  onCollapse,
+  fluid = false,
 }: DesktopStudioRailProps) {
+  const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
@@ -408,20 +399,25 @@ export function DesktopStudioRail({
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
   const showSessionUtility =
     activeLecture !== null &&
-    (Boolean(onSaveStudioPreferences) || courseLectures.length > 1 || Boolean(onDeleteLecture));
+    (Boolean(onSaveStudioPreferences) || Boolean(onDeleteLecture));
 
   return (
     <aside
-      aria-label="Lecture overview"
+      aria-label={t('desktopStudioRail.lectureOverview')}
       data-inspector-mode={studioTab}
-      className="flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]"
+      data-fluid={fluid ? 'true' : undefined}
+      className={
+        fluid
+          ? 'flex h-full w-full min-w-0 flex-col gap-3 overflow-y-auto p-3 pb-[max(12px,env(safe-area-inset-bottom))]'
+          : 'flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]'
+      }
       style={{
         backgroundColor: 'var(--bg-rail)',
-        borderLeft: '1px solid var(--border-hairline)',
+        borderLeft: fluid ? undefined : '1px solid var(--border-hairline)',
       }}
     >
       {/* Card 1: Unified Recording & Audio Source Card */}
-      <section aria-label="Voice recording" className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
+      <section aria-label={t('desktopStudioRail.voiceRecording')} className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
         <StudioVoiceMonitor
           theme={theme}
           activeLecture={activeLecture}
@@ -433,32 +429,33 @@ export function DesktopStudioRail({
           showSessionUtility={showSessionUtility}
           sessionBtnRef={sessionBtnRef}
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
+          onCollapse={onCollapse}
         />
 
         <div className="flex flex-col gap-2">
           {hasHostCaptureSources ? (
             <SegmentedControl<string>
-              ariaLabel="Audio source"
+              ariaLabel={t('desktopStudioRail.audioSource')}
               fullWidth
               size="sm"
               value={selectedSourceId}
               onChange={onSelectSource!}
               options={captureSources.map((src) => ({
                 value: src.id,
-                label: src.kind === 'meeting' ? 'Meeting' : src.label,
+                label: src.kind === 'meeting' ? t('desktopStudioRail.meeting') : src.label,
                 ariaLabel: src.label,
               }))}
             />
           ) : hasLegacyCaptureMode ? (
             <SegmentedControl<'mic' | 'meeting'>
-              ariaLabel="Audio source"
+              ariaLabel={t('desktopStudioRail.audioSource')}
               fullWidth
               size="sm"
               value={captureMode}
               onChange={onChangeCaptureMode!}
               options={[
-                { value: 'mic', label: 'Microphone', ariaLabel: 'Microphone' },
-                { value: 'meeting', label: 'Meeting', ariaLabel: 'Online meeting' },
+                { value: 'mic', label: t('desktopStudioRail.microphone'), ariaLabel: t('desktopStudioRail.microphone') },
+                { value: 'meeting', label: t('desktopStudioRail.meeting'), ariaLabel: t('desktopStudioRail.onlineMeeting') },
               ]}
             />
           ) : null}
@@ -473,7 +470,7 @@ export function DesktopStudioRail({
                   onClick={() => onPauseLecture(audioStatus.lectureId!)}
                 >
                   <Icon name="pause" size={14} />
-                  <span>Pause</span>
+                  <span>{t('desktopStudioRail.pause')}</span>
                 </CustomButton>
                 <CustomButton
                   variant="danger"
@@ -482,7 +479,7 @@ export function DesktopStudioRail({
                   onClick={() => onRequestStopLecture(audioStatus.lectureId!, true)}
                 >
                   <Icon name="stop" size={14} />
-                  <span>End</span>
+                  <span>{t('desktopStudioRail.end')}</span>
                 </CustomButton>
               </div>
             ) : isPaused && audioStatus.lectureId && onResumeLecture && onRequestStopLecture ? (
@@ -494,7 +491,7 @@ export function DesktopStudioRail({
                   onClick={() => onResumeLecture(audioStatus.lectureId!)}
                 >
                   <Icon name="play" size={14} />
-                  <span>Resume</span>
+                  <span>{t('desktopStudioRail.resume')}</span>
                 </CustomButton>
                 <CustomButton
                   variant="secondary"
@@ -503,7 +500,7 @@ export function DesktopStudioRail({
                   onClick={() => onRequestStopLecture(audioStatus.lectureId!, false)}
                 >
                   <Icon name="stop" size={14} />
-                  <span>End</span>
+                  <span>{t('desktopStudioRail.end')}</span>
                 </CustomButton>
               </div>
             ) : (
@@ -511,16 +508,16 @@ export function DesktopStudioRail({
                 variant="primary"
                 visualSize="md"
                 className="w-full"
-                aria-label={showEmptyInspector ? 'Start recording' : undefined}
+                aria-label={showEmptyInspector ? t('desktopStudioRail.startRecording') : undefined}
                 onClick={() => onStartLecture(activeCourse.id)}
               >
                 <Icon name="play" size={14} />
-                <span>Start Lecture</span>
+                <span>{t('desktopStudioRail.startLecture')}</span>
               </CustomButton>
             )
           ) : showEmptyInspector ? (
             <p className="m-0 text-[12.5px] leading-[1.45]" style={{ color: 'var(--text-secondary)' }}>
-              Ready to listen when you start a lecture.
+              {t('desktopStudioRail.readyToListenWhen')}
             </p>
           ) : null}
         </div>
@@ -528,11 +525,11 @@ export function DesktopStudioRail({
 
       {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}
       <section
-        aria-label="Outline and AI assistant"
+        aria-label={t('desktopStudioRail.outlineAndAiAssistant')}
         className="kl-inspector-card flex min-h-[260px] flex-1 flex-col p-3.5"
       >
         <SegmentedControl<StudioInspectorView>
-          ariaLabel="Studio view"
+          ariaLabel={t('desktopStudioRail.studioView')}
           fullWidth
           size="sm"
           value={studioTab}
@@ -541,14 +538,14 @@ export function DesktopStudioRail({
           options={[
             {
               value: 'outline',
-              label: 'Outline',
-              ariaLabel: 'Outline',
+              label: t('desktopStudioRail.outline'),
+              ariaLabel: t('desktopStudioRail.outline'),
               badge: outlineItems.length,
             },
             {
               value: 'ask',
-              label: 'Ask AI',
-              ariaLabel: 'Ask',
+              label: t('desktopStudioRail.askAi'),
+              ariaLabel: t('desktopStudioRail.ask'),
             },
           ]}
         />
@@ -576,17 +573,17 @@ export function DesktopStudioRail({
                   className="m-0 text-[13px] font-medium"
                   style={{ color: 'var(--text-primary)' }}
                 >
-                  No sections yet
+                  {t('desktopStudioRail.noSectionsYet')}
                 </p>
                 <p
                   className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Headings and timestamped topics will appear here as you record or write.
+                  {t('desktopStudioRail.headingsAndTimestampedTopics')}
                 </p>
               </div>
             ) : (
-              <nav aria-label="Section outline" className="flex flex-col gap-0.5">
+              <nav aria-label={t('desktopStudioRail.sectionOutline')} className="flex flex-col gap-0.5">
                 {outlineItems.map((item) => {
                   const isHighlighted = highlightedBlockId === item.id;
                   const indentClass =
@@ -662,13 +659,13 @@ export function DesktopStudioRail({
                   <Icon name="sparkles" size={16} />
                 </span>
                 <p className="m-0 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                  Ask AI is waiting
+                  {t('desktopStudioRail.askAiIsWaiting')}
                 </p>
                 <p
                   className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Record a lecture or add notes first to ask questions and generate summaries.
+                  {t('desktopStudioRail.recordALectureOr')}
                 </p>
               </div>
             )}
@@ -681,16 +678,16 @@ export function DesktopStudioRail({
           open={sessionMenuOpen && showSessionUtility}
           onClose={() => setSessionMenuOpen(false)}
           anchorRef={sessionBtnRef}
-          ariaLabel="Lecture options"
+          ariaLabel={t('desktopStudioRail.lectureOptions')}
           align="end"
-          className="w-[300px]"
+          className="w-[min(300px,calc(100vw-32px))]"
         >
           <div className="flex flex-col gap-1.5">
             {onSaveStudioPreferences ? (
               <div className="flex flex-col gap-2 pb-1">
                 <CustomSelect
                   id="studio-note-style"
-                  label="Note style"
+                  label={t('desktopStudioRail.noteStyle')}
                   value={studioPreferences.summaryStyle}
                   options={NOTE_STYLE_OPTIONS}
                   onChange={(val) => {
@@ -703,10 +700,10 @@ export function DesktopStudioRail({
                 {studioPreferences.summaryStyle === 'custom' ? (
                   <CustomTextarea
                     id="studio-custom-instructions"
-                    label="Your instructions"
+                    label={t('desktopStudioRail.yourInstructions')}
                     rows={2}
                     className="min-h-[68px] text-[13px]"
-                    placeholder="Write how you want notes summarized in plain words..."
+                    placeholder={t('desktopStudioRail.writeHowYouWant')}
                     value={studioPreferences.customSummaryPrompt}
                     onChange={(e) =>
                       onSaveStudioPreferences({
@@ -739,7 +736,7 @@ export function DesktopStudioRail({
                       });
                     }}
                   >
-                    {refiningKind === 'polish' ? 'Polishing notes...' : 'Polish Notes'}
+                    {refiningKind === 'polish' ? t('desktopStudioRail.polishingNotes') : t('desktopStudioRail.polishNotes')}
                   </CustomButton>
                 ) : null}
 
@@ -763,58 +760,13 @@ export function DesktopStudioRail({
                     {refiningKind === 'rebuild'
                       ? audioStatus.pendingChunks > 0
                         ? `Rebuilding · ${audioStatus.pendingChunks} left`
-                        : 'Rebuilding...'
-                      : 'Rebuild from Audio'}
+                        : t('desktopStudioRail.rebuilding')
+                      : t('desktopStudioRail.rebuildFromAudio')}
                   </CustomButton>
                 ) : null}
               </div>
             ) : null}
 
-            {courseLectures.length > 0 ? (
-              <>
-                {onSaveStudioPreferences || (!isCapturing && (onPolishLecture || onRebuildFromAudio)) ? (
-                  <div
-                    className="my-0.5 h-px w-full"
-                    style={{ backgroundColor: 'var(--border-hairline)' }}
-                  />
-                ) : null}
-                {courseLectures.map((lecture) => {
-                  const selected = lecture.id === activeLecture.id;
-                  return (
-                    <button
-                      key={lecture.id}
-                      type="button"
-                      data-lecture-id={lecture.id}
-                      onClick={() => {
-                        setSessionMenuOpen(false);
-                        onSelectLecture?.(lecture.id);
-                      }}
-                      className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                      style={{
-                        backgroundColor: selected ? 'var(--accent-soft)' : 'transparent',
-                      }}
-                    >
-                      <span
-                        className="min-w-0 flex-1 truncate text-[13px] font-medium"
-                        style={{ color: selected ? 'var(--accent-text)' : 'var(--text-primary)' }}
-                      >
-                        {lecture.title}
-                      </span>
-                      <span
-                        className="shrink-0 font-mono text-[11px] tabular-nums"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {lecture.status === 'RECORDING'
-                          ? 'Recording'
-                          : lecture.status === 'PAUSED'
-                            ? 'Paused'
-                            : formatLectureShortMeta(lecture)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </>
-            ) : null}
             {onDeleteLecture ? (
               <>
                 <div
@@ -823,8 +775,8 @@ export function DesktopStudioRail({
                 />
                 <CustomButton
                   variant="ghost"
-                  className="w-full justify-start"
-                  disabled={activeLecture.status !== 'COMPLETED'}
+                  className="w-full justify-start hover:!bg-[var(--bg-hover)]"
+                  disabled={activeLecture.status === 'RECORDING'}
                   style={{ color: 'var(--danger-text)' }}
                   onClick={() => {
                     setSessionMenuOpen(false);
@@ -832,11 +784,11 @@ export function DesktopStudioRail({
                   }}
                 >
                   <Icon name="trash" size={16} />
-                  <span>Delete</span>
+                  <span>{t('desktopStudioRail.delete')}</span>
                 </CustomButton>
-                {activeLecture.status !== 'COMPLETED' ? (
+                {activeLecture.status === 'RECORDING' ? (
                   <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                    Stop recording before deleting
+                    {t('desktopStudioRail.stopRecordingBeforeDeleting')}
                   </span>
                 ) : null}
               </>

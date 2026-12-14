@@ -3,22 +3,11 @@ import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
-import type { AppTheme, BlockDelta, BlockType, NoteBlock } from '../bridge-client/types';
+import type { BlockDelta, NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
-import { EditFormattingBar } from './EditFormattingBar';
-import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
-import { BlockSchemaExtension } from './extensions/blockSchema';
-import { CalloutNode } from './extensions/CalloutNode';
-import { CodeBlockNode } from './extensions/CodeBlockNode';
-import { HighlightMark } from './extensions/HighlightMark';
-import { InlineMathNode } from './extensions/InlineMathNode';
-import { MathBlockNode } from './extensions/MathBlockNode';
-import { createStarterExtension } from './extensions/starterConfig';
-import { TableBlockNode } from './extensions/TableBlockNode';
-import { TelexGuardExtension } from './extensions/telexGuard';
+import { EditFormattingBar, useToolbarDock } from './EditFormattingBar';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorThemeContext } from './extensions/useEditorTheme';
-import { VisualBlockNode } from './extensions/VisualBlockNode';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -37,6 +26,7 @@ import {
   type DeferredInsertEntry,
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
+import { buildLivingEditorExtensions } from './createLivingEditor';
 import type { LivingEditorProps } from './types';
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
@@ -140,73 +130,6 @@ function mergeBlocksPreservingLocked(
       };
     }
     return block;
-  });
-}
-
-export interface CreateLivingEditorOptions {
-  element?: HTMLElement;
-  blocks: NoteBlock[];
-  editable: boolean;
-  theme?: AppTheme;
-  onSeekAudio: (audioStartMs: number) => void;
-  onEditBlock?: (input: {
-    blockId: string;
-    type?: BlockType | null;
-    contentMd: string;
-    codeLang?: string | null;
-  }) => void;
-}
-
-export function buildLivingEditorExtensions(options: {
-  onSeekAudio: (audioStartMs: number) => void;
-  getTheme: () => AppTheme;
-  onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
-}) {
-  return [
-    createStarterExtension(),
-    HighlightMark,
-    BlockSchemaExtension.configure({
-      onSeekAudio: options.onSeekAudio,
-    }),
-    TelexGuardExtension,
-    InlineMathNode,
-    MathBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
-      onEditBlock: options.onEditBlock,
-    }),
-    CodeBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
-      getTheme: options.getTheme,
-      onEditBlock: options.onEditBlock,
-    }),
-    CalloutNode.configure({
-      onSeekAudio: options.onSeekAudio,
-    }),
-    AudioBookmarkNode.configure({
-      onSeekAudio: options.onSeekAudio,
-    }),
-    TableBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
-      onEditBlock: options.onEditBlock,
-    }),
-    VisualBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
-      getTheme: options.getTheme,
-      onEditBlock: options.onEditBlock,
-    }),
-  ];
-}
-
-export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
-  return new Editor({
-    element: options.element,
-    editable: options.editable,
-    content: noteBlocksToDoc(options.blocks),
-    extensions: buildLivingEditorExtensions({
-      onSeekAudio: options.onSeekAudio,
-      getTheme: () => options.theme ?? 'light',
-      onEditBlock: options.onEditBlock,
-    }),
   });
 }
 
@@ -1162,10 +1085,36 @@ export function LivingEditor({
     };
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
 
+  const [toolbarDock, setToolbarDock] = useToolbarDock();
+  const toolbarBoundsRef = useRef<HTMLDivElement | null>(null);
+  const toolbarSide = toolbarDock === 'left' || toolbarDock === 'right';
+
+  const [jumpVisible, setJumpVisible] = useState(false);
+  useEffect(() => {
+    const target = !isPinned && mode === 'live';
+    if (typeof requestAnimationFrame !== 'function') {
+      setJumpVisible(target);
+      return;
+    }
+    const id = requestAnimationFrame(() => setJumpVisible(target));
+    return () => cancelAnimationFrame(id);
+  }, [isPinned, mode]);
+
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
-      {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
-      <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
+    <div
+      ref={toolbarBoundsRef}
+      data-toolbar-dock={mode === 'edit' ? toolbarDock : undefined}
+      className={`relative flex min-h-0 min-w-0 flex-1 ${mode === 'edit' && toolbarSide ? 'flex-row' : 'flex-col'}`}
+    >
+      {mode === 'edit' ? (
+        <EditFormattingBar
+          editor={editor}
+          dock={toolbarDock}
+          onDockChange={setToolbarDock}
+          boundsRef={toolbarBoundsRef}
+        />
+      ) : null}
+      <div ref={scrollContainerRef} className="vn-canvas-scroll min-w-0 flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
           {headerSlot}
           <EditorEditableContext.Provider value={mode === 'edit'}>
@@ -1176,15 +1125,27 @@ export function LivingEditor({
         </div>
       </div>
 
-      {!isPinned && mode === 'live' ? (
+      {mode === 'live' ? (
         <div
           className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center"
           style={{ zIndex: 'var(--z-chrome)' }}
         >
-          <div className="pointer-events-auto">
+          <div
+            aria-hidden={!jumpVisible}
+            className="motion-reduce:!transition-none"
+            style={{
+              pointerEvents: jumpVisible ? 'auto' : 'none',
+              opacity: jumpVisible ? 1 : 0,
+              transform: jumpVisible ? 'translateY(0)' : 'translateY(24px)',
+              transition:
+                'opacity 220ms cubic-bezier(0.32, 0.72, 0, 1), transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
+              willChange: 'transform, opacity',
+            }}
+          >
             <CustomButton
               variant="secondary"
               size="sm"
+              tabIndex={jumpVisible ? 0 : -1}
               onClick={() => scrollAnchorRef.current?.scrollToBottom('smooth')}
               style={{ boxShadow: 'var(--shadow-popover)' }}
             >

@@ -59,6 +59,12 @@ export interface SubmitOptions {
 
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  /**
+   * Whether an assistant turn can also write note blocks. The browser host
+   * applies the model's ops itself; the desktop and Android hosts only answer
+   * the question, so a note-editing prompt there returns prose and no blocks.
+   */
+  readonly assistantEditsNotes: boolean;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -91,6 +97,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly assistantEditsNotes: boolean;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -101,6 +108,11 @@ export class DefaultHostRuntime implements HostRuntime {
 
   constructor(link: HostLink, options: DefaultHostRuntimeOptions = {}) {
     this.link = link;
+    // Only the in-process hosts (browser live, in-memory demo) run the model's
+    // ops against the note. Every bridged host answers the question and applies
+    // no ops, so a note-editing prompt there produces prose and nothing else.
+    this.assistantEditsNotes =
+      link instanceof BrowserLiveHostLink || link instanceof InMemoryHostLink;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
     }
@@ -291,6 +303,7 @@ export interface DocumentFacet {
   deleteCourse(courseId: string): Promise<IntentReply>;
   selectLecture(lectureId: string): Promise<IntentReply>;
   deleteLecture(lectureId: string): Promise<IntentReply>;
+  renameLecture(lectureId: string, title: string): Promise<IntentReply>;
   editBlock(input: {
     lectureId: string;
     blockId: string;
@@ -473,6 +486,8 @@ export function useDocumentFacet(): DocumentFacet {
       deleteCourse: (courseId: string) => runtime.submit('notebook.deleteCourse', { courseId }),
       selectLecture: (lectureId: string) => runtime.submit('notebook.selectLecture', { lectureId }),
       deleteLecture: (lectureId: string) => runtime.submit('notebook.deleteLecture', { lectureId }),
+      renameLecture: (lectureId: string, title: string) =>
+        runtime.submit('notebook.renameLecture', { lectureId, title }),
       editBlock: (input: {
         lectureId: string;
         blockId: string;

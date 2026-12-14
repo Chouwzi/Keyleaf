@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n';
 import { useMemo, useState } from 'react';
 import type { QaCitation } from '../bridge-client/transport';
 import type { Lecture, NoteBlock } from '../bridge-client/types';
@@ -9,17 +10,6 @@ import {
   type StudyRecapLine,
 } from '../shared/noteFormatting';
 import { CustomButton, Icon } from '../ui-primitives';
-
-/**
- * The prompt the panel sends to build the recap. Exported so the assistant
- * mount point can recognise it and swap in the study-recap directive instead
- * of treating it as a normal question.
- */
-export const STUDY_RECAP_PROMPT = '[STUDY_RECAP]';
-
-export function isStudyRecapPrompt(question: string): boolean {
-  return question.trim() === STUDY_RECAP_PROMPT;
-}
 
 function StudyRecapLineItem({
   line,
@@ -100,6 +90,7 @@ export function StudyRecapPanel({
   onBuild?: () => void;
   onSelectCitation?: (citation: QaCitation) => void;
 }) {
+  const { t } = useI18n();
   const [showMarks, setShowMarks] = useState(false);
   const recap = useMemo(() => parseStudyRecapFromBlocks(blocks), [blocks]);
 
@@ -111,7 +102,7 @@ export function StudyRecapPanel({
     <section
       className="flex flex-col gap-2 rounded-lg p-3"
       data-testid="study-recap"
-      aria-label="Study recap"
+      aria-label={t('studyRecapPanel.studyRecap')}
       style={{ backgroundColor: 'var(--bg-subtle)', border: '1px solid var(--border-hairline)' }}
     >
       <div className="flex items-center gap-2">
@@ -129,7 +120,7 @@ export function StudyRecapPanel({
             disabled={isBuilding || !onBuild}
             onClick={onBuild}
           >
-            {isBuilding ? 'Building...' : 'Build recap'}
+            {isBuilding ? t('studyRecapPanel.building') : t('studyRecapPanel.buildRecap')}
           </CustomButton>
         ) : (
           <CustomButton
@@ -139,7 +130,7 @@ export function StudyRecapPanel({
             disabled={isBuilding || !onBuild}
             onClick={onBuild}
           >
-            {isBuilding ? 'Updating...' : 'Rebuild'}
+            {isBuilding ? t('studyRecapPanel.updating') : t('studyRecapPanel.rebuild')}
           </CustomButton>
         )}
       </div>
@@ -182,7 +173,7 @@ export function StudyRecapPanel({
             onClick={() => setShowMarks((prev) => !prev)}
           >
             <Icon name={showMarks ? 'chevron-down' : 'chevron-right'} size={12} />
-            <span>{showMarks ? 'Hide marks' : `Marks you dropped (${recap.bookmarks.length})`}</span>
+            <span>{showMarks ? t('studyRecapPanel.hideMarks') : `Marks you dropped (${recap.bookmarks.length})`}</span>
           </CustomButton>
           {showMarks ? (
             <ul className="m-0 flex list-none flex-col gap-1 pl-0">

@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n';
 import { useEffect, useState } from 'react';
 import {
   useOptionalHostRuntime,
@@ -8,22 +9,13 @@ import {
   type Course,
   type ExportMode,
   type ExportResultPayload,
-  type HostCaptureState,
   type Lecture,
   type RefinementStatus,
 } from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo } from '../ui-primitives';
-import { formatLectureShortMeta } from './TopCourseStrip';
-
-export interface HeaderCaptureSummary {
-  lectureId: string | null;
-  captureState: HostCaptureState;
-  pendingChunks: number;
-  isSilenced: boolean;
-  elapsedMs?: number;
-  rmsDb?: number;
-}
+import { formatLectureShortMeta } from './lectureDisplay';
+import { resolveSyncLabel, type HeaderCaptureSummary } from './lectureHeaderSync';
 
 export type LectureHeaderProps = Readonly<{
   isCompact?: boolean;
@@ -43,6 +35,8 @@ export type LectureHeaderProps = Readonly<{
   isStarred?: boolean;
   onOpenSidebar: () => void;
   onOpenStudioControls?: () => void;
+  /** Mobile only: opens the full studio rail (recorder, outline, Ask AI) as a sheet. */
+  onOpenStudioRail?: () => void;
   onOpenCourseDetail?: (courseId: string) => void;
   onOpenExportModal?: () => void;
   onToggleStarred?: (lectureId: string) => void;
@@ -52,44 +46,13 @@ export type LectureHeaderProps = Readonly<{
   onResumeLecture: (lectureId: string) => void;
   onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => void;
   onChangeEditorMode: (mode: EditorMode) => void;
+  /** Hide the pen next to the star (the floating recorder pill has its own). */
+  hideEditToggle?: boolean;
   onSelectSource?: (sourceId: string) => void;
   onOpenAsk?: () => void;
   onExport: (lectureId: string, mode: ExportMode) => void;
   onClearExportResult: () => void;
 }>;
-
-export function resolveSyncLabel(
-  audioStatus: HeaderCaptureSummary,
-  activeLecture: Lecture | null,
-  isOnline: boolean,
-  refinementStatus?: RefinementStatus,
-): string | null {
-  if (audioStatus.isSilenced) return 'Microphone paused';
-  if (!isOnline && audioStatus.pendingChunks > 0) {
-    return `Saving locally · ${audioStatus.pendingChunks} waiting`;
-  }
-  if (!isOnline) {
-    return audioStatus.captureState !== 'IDLE' ? 'Offline — Saved locally' : null;
-  }
-  if (
-    refinementStatus &&
-    refinementStatus.phase !== 'idle' &&
-    (refinementStatus.lectureId === null ||
-      (activeLecture !== null && refinementStatus.lectureId === activeLecture.id))
-  ) {
-    return refinementStatus.label;
-  }
-  if (activeLecture?.status === 'COMPLETED' && audioStatus.pendingChunks > 0) {
-    return 'Finishing notes...';
-  }
-  if (audioStatus.pendingChunks > 0) {
-    return `Syncing · ${audioStatus.pendingChunks} left`;
-  }
-  if (audioStatus.captureState !== 'IDLE') {
-    return 'Connected';
-  }
-  return null;
-}
 
 function useHeaderCaptureTelemetry(fallbackElapsedMs?: number, fallbackRmsDb?: number): {
   elapsedMs: number;
@@ -142,11 +105,14 @@ export function LectureHeader({
   isStarred = false,
   onOpenSidebar,
   onOpenStudioControls,
+  onOpenStudioRail,
   onOpenCourseDetail,
   onToggleStarred,
   onChangeEditorMode,
+  hideEditToggle = false,
   onClearExportResult,
 }: LectureHeaderProps) {
+  const { t } = useI18n();
   useEffect(() => {
     if (!exportResult) return;
     const timer = setTimeout(() => {
@@ -165,18 +131,18 @@ export function LectureHeader({
     const mobileTitle = activeLecture
       ? activeLecture.title
       : activeCourse
-        ? 'Untitled Lecture'
+        ? t('lectureHeader.untitledLecture')
         : 'Keyleaf';
 
     const mobileStaticSubtitle = syncLabel
       ? syncLabel
       : activeLecture
         ? isEditing
-          ? 'Editing notes'
-          : 'Saved · Ready'
+          ? t('lectureHeader.editingNotes')
+          : t('lectureHeader.savedReady')
         : activeCourse
-          ? 'Empty · Ready'
-          : 'Spoken flow, living clarity.';
+          ? t('lectureHeader.emptyReady')
+          : t('lectureHeader.spokenFlowLivingClarity');
 
     const dotColor = isRecording
       ? 'var(--record-dot)'
@@ -192,7 +158,7 @@ export function LectureHeader({
         className="kl-mobile-glass-header relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
         style={{ zIndex: 'var(--z-chrome)' }}
       >
-        <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
+        <CustomButton variant="icon" aria-label={t('lectureHeader.showSidebar')} onClick={onOpenSidebar}>
           <Icon name="menu" size={20} />
         </CustomButton>
 
@@ -230,17 +196,29 @@ export function LectureHeader({
           </span>
         </div>
 
-        {onOpenStudioControls ? (
-          <CustomButton
-            variant="icon"
-            aria-label="Studio controls"
-            onClick={onOpenStudioControls}
-          >
-            <Icon name="sliders" size={19} />
-          </CustomButton>
-        ) : (
-          <span aria-hidden="true" className="size-11 shrink-0" />
-        )}
+        <div className="flex shrink-0 items-center">
+          {onOpenStudioRail ? (
+            <CustomButton
+              variant="icon"
+              data-testid="mobile-open-studio-rail"
+              aria-label={t('lectureHeader.openStudioRail')}
+              onClick={onOpenStudioRail}
+            >
+              <Icon name="list" size={19} />
+            </CustomButton>
+          ) : null}
+          {onOpenStudioControls ? (
+            <CustomButton
+              variant="icon"
+              aria-label={t('lectureHeader.studioControls')}
+              onClick={onOpenStudioControls}
+            >
+              <Icon name="sliders" size={19} />
+            </CustomButton>
+          ) : (
+            <span aria-hidden="true" className="size-11 shrink-0" />
+          )}
+        </div>
 
         <div
           aria-hidden="true"
@@ -328,7 +306,7 @@ export function LectureHeader({
                   className="kl-status-dot"
                   style={{ backgroundColor: 'var(--success)' }}
                 />
-                <span>Saved</span>
+                <span>{t('lectureHeader.saved')}</span>
               </span>
             )}
 
@@ -336,7 +314,7 @@ export function LectureHeader({
               <CustomButton
                 variant="icon"
                 visualSize="xs"
-                aria-label={isStarred ? 'Remove star from lecture' : 'Star lecture'}
+                aria-label={isStarred ? t('lectureHeader.removeStarFromLecture') : t('lectureHeader.starLecture')}
                 aria-pressed={isStarred}
                 onClick={() => onToggleStarred(activeLecture.id)}
               >
@@ -345,6 +323,24 @@ export function LectureHeader({
                   size={14}
                   filled={isStarred}
                   style={{ color: isStarred ? 'var(--warning)' : 'var(--text-secondary)' }}
+                />
+              </CustomButton>
+            ) : null}
+
+            {!hideEditToggle && !isCapturing && activeLecture.status === 'COMPLETED' ? (
+              <CustomButton
+                variant="icon"
+                visualSize="xs"
+                data-testid="edit-notes-toggle"
+                aria-label={isEditing ? t('lectureHeader.doneEditing') : t('lectureHeader.editNotes')}
+                title={isEditing ? t('lectureHeader.doneEditing') : t('lectureHeader.editNotes')}
+                aria-pressed={isEditing}
+                onClick={() => onChangeEditorMode(isEditing ? 'live' : 'edit')}
+              >
+                <Icon
+                  name={isEditing ? 'check' : 'pencil'}
+                  size={14}
+                  style={{ color: isEditing ? 'var(--accent-text)' : 'var(--text-secondary)' }}
                 />
               </CustomButton>
             ) : null}
@@ -368,7 +364,7 @@ export function LectureHeader({
                 className="kl-status-dot"
                 style={{ backgroundColor: 'var(--border-strong)' }}
               />
-              <span>Empty</span>
+              <span>{t('lectureHeader.empty')}</span>
             </span>
           </>
         ) : (
@@ -378,32 +374,13 @@ export function LectureHeader({
           >
             <span>Keyleaf</span>
             <span aria-hidden="true">·</span>
-            <span>Lecture Studio</span>
+            <span>{t('lectureHeader.lectureStudio')}</span>
           </span>
         )}
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
-          <button
-            type="button"
-            data-testid="edit-notes-toggle"
-            aria-pressed={isEditing}
-            onClick={() => onChangeEditorMode(isEditing ? 'live' : 'edit')}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center bg-transparent py-1.5"
-          >
-            <span
-              className="inline-flex h-[32px] items-center gap-1.5 rounded-lg px-3 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-              style={{
-                backgroundColor: isEditing ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                color: isEditing ? 'var(--accent-text)' : 'var(--text-primary)',
-              }}
-            >
-              <Icon name={isEditing ? 'check' : 'pencil'} size={13} />
-              <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
-            </span>
-          </button>
-        ) : isCapturing ? (
+        {isCapturing ? (
           <span
             className="font-mono text-[12px] tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
@@ -412,7 +389,7 @@ export function LectureHeader({
           </span>
         ) : activeCourse && !activeLecture ? (
           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            No audio recorded
+            {t('lectureHeader.noAudioRecorded')}
           </span>
         ) : null}
       </div>

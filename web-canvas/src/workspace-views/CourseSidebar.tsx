@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import type { AppTheme, Course, Lecture, NoteBlock, SearchHit } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, getFocusableElements, Icon, KeyleafLogo, Popover, trapTabKey } from '../ui-primitives';
-import { extractCleanOutlineItems } from './DesktopStudioRail';
-import { formatLectureShortMeta, renderHighlightedSnippet } from './TopCourseStrip';
+import { extractCleanOutlineItems } from './studioOutline';
+import { formatLectureShortMeta, renderHighlightedSnippet } from './lectureDisplay';
 import type { UserProfile } from './useWorkspaceStorage';
 
 export type CourseSidebarProps = Readonly<{
@@ -685,7 +685,7 @@ export function CourseSidebar({
             <CustomButton
               variant="ghost"
               className="w-full justify-start"
-              disabled={menuTarget.lecture.status !== 'COMPLETED'}
+              disabled={menuTarget.lecture.status === 'RECORDING'}
               style={{ color: 'var(--danger-text)' }}
               onClick={() => {
                 const target = menuTarget.lecture;
@@ -697,7 +697,7 @@ export function CourseSidebar({
               <Icon name="trash" size={16} />
               <span>Delete</span>
             </CustomButton>
-            {menuTarget.lecture.status !== 'COMPLETED' ? (
+            {menuTarget.lecture.status === 'RECORDING' ? (
               <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                 Stop recording before deleting
               </span>

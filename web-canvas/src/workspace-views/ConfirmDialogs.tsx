@@ -3,6 +3,7 @@ import { CustomAlertDialog } from '../ui-primitives';
 export type ConfirmDialogKind =
   | { type: 'end-lecture'; lectureId: string }
   | { type: 'delete-lecture'; lectureId: string; title: string }
+  | { type: 'delete-lectures'; lectureIds: readonly string[] }
   | { type: 'delete-course'; courseId: string; title: string }
   | null;
 
@@ -11,6 +12,7 @@ export interface ConfirmDialogsProps {
   onCancel: () => void;
   onConfirmEndLecture: (lectureId: string) => void;
   onConfirmDeleteLecture: (lectureId: string) => void;
+  onConfirmDeleteLectures?: (lectureIds: readonly string[]) => void;
   onConfirmDeleteCourse: (courseId: string) => void;
 }
 
@@ -19,6 +21,7 @@ export function ConfirmDialogs({
   onCancel,
   onConfirmEndLecture,
   onConfirmDeleteLecture,
+  onConfirmDeleteLectures,
   onConfirmDeleteCourse,
 }: ConfirmDialogsProps) {
   if (!dialog) return null;
@@ -48,6 +51,22 @@ export function ConfirmDialogs({
         description="This permanently removes the notes and saved audio from this tablet."
         cancelLabel="Cancel"
         confirmLabel="Delete"
+        confirmVariant="danger"
+      />
+    );
+  }
+
+  if (dialog.type === 'delete-lectures') {
+    const count = dialog.lectureIds.length;
+    return (
+      <CustomAlertDialog
+        open
+        onCancel={onCancel}
+        onConfirm={() => onConfirmDeleteLectures?.(dialog.lectureIds)}
+        title={`Delete ${count} sessions?`}
+        description="This permanently removes their notes and saved audio from this device."
+        cancelLabel="Cancel"
+        confirmLabel={`Delete ${count}`}
         confirmVariant="danger"
       />
     );

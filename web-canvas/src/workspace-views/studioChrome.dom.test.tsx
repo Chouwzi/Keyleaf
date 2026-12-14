@@ -363,7 +363,9 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(onToggleStarred).toHaveBeenCalledWith('lec_1');
 
     const editBtn = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
-    expect(editBtn.textContent).toContain('Edit notes');
+    // Icon-only control: the label lives on aria-label/title, not in the text content.
+    expect(editBtn.getAttribute('aria-label')).toBe('Edit notes');
+    expect(editBtn.getAttribute('title')).toBe('Edit notes');
     expect(editBtn.getAttribute('aria-pressed')).toBe('false');
     act(() => editBtn.click());
     expect(onChangeEditorMode).toHaveBeenCalledWith('edit');
@@ -519,9 +521,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
           activeLecture={SAMPLE_LECTURE}
           audioStatus={IDLE_AUDIO}
           exportResult={null}
-          supportsLectureQa={true}
           onOpenOutline={vi.fn()}
-          onOpenAsk={vi.fn()}
           onStartLecture={vi.fn()}
           onPauseLecture={vi.fn()}
           onResumeLecture={vi.fn()}
@@ -552,9 +552,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
           activeLecture={null}
           audioStatus={IDLE_AUDIO}
           exportResult={null}
-          supportsLectureQa={true}
           onOpenOutline={vi.fn()}
-          onOpenAsk={vi.fn()}
           onStartLecture={vi.fn()}
           onPauseLecture={vi.fn()}
           onResumeLecture={vi.fn()}

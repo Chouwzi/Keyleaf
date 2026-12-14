@@ -1001,7 +1001,11 @@ export type FormattedAnswerSegment =
 
 const INLINE_HIGHLIGHT_PREFIX_RE = /^\[(amber|blue|green|rose|purple)\]([\s\S]+)$/;
 
-export function parseFormattedInlines(input: string): FormattedInline[] {
+export function parseFormattedInlines(source: string): FormattedInline[] {
+  // Size, color and drawings are editor-only styling; hide their tags elsewhere.
+  const input = source
+    .replace(/<draw>[a-zML0-9:; ]+<\/draw>/g, '')
+    .replace(/<\/?(?:fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)|fc-(?:red|orange|green|blue|purple|gray))>/g, '');
   const out: FormattedInline[] = [];
   const pattern =
     /(\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\$)\$(?!\$)(?:\\.|[^$\\])+(?<!\$)\$(?!\$)|\\\((?:[^\\\n]|\\(?!\)))+\\\)|`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;

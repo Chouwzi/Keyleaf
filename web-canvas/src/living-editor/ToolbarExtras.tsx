@@ -1,0 +1,283 @@
+import type { Editor } from '@tiptap/core';
+import { useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { useI18n } from '../i18n';
+import { CustomButton, Icon, Popover } from '../ui-primitives';
+import {
+  FONT_COLORS,
+  FONT_COLOR_CSS,
+  FONT_SIZES,
+  normalizePointSize,
+  parseStrokes,
+} from './extensions/richTextExtras';
+
+const keepFocus = (event: MouseEvent) => event.preventDefault();
+
+export function Tip({ name, text, children }: { name: string; text: string; children: ReactNode }) {
+  return (
+    <span className="vn-tip">
+      {children}
+      <span role="tooltip" className="vn-tip-bubble">
+        <strong>{name}</strong>
+        <span>{text}</span>
+      </span>
+    </span>
+  );
+}
+
+interface ToolProps {
+  name: string;
+  tip: string;
+  onClick: () => void;
+  children: ReactNode;
+  active?: boolean;
+  disabled?: boolean;
+}
+
+function Tool({ name, tip, onClick, children, active, disabled }: ToolProps) {
+  return (
+    <Tip name={name} text={tip}>
+      <CustomButton
+        variant="icon"
+        aria-label={name}
+        aria-pressed={active}
+        data-active={active ? 'true' : undefined}
+        className="vn-edit-toolbar-btn"
+        disabled={disabled}
+        onMouseDown={keepFocus}
+        onClick={onClick}
+      >
+        {children}
+      </CustomButton>
+    </Tip>
+  );
+}
+
+function Glyph({ d }: { d: string }) {
+  return (
+    <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  );
+}
+
+function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
+  const { t } = useI18n();
+  const [strokes, setStrokes] = useState<string[]>([]);
+  const [color, setColor] = useState<string>('blue');
+  const drawing = useRef(false);
+
+  const point = (event: PointerEvent<SVGSVGElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    const x = Math.round(((event.clientX - box.left) / box.width) * 320);
+    const y = Math.round(((event.clientY - box.top) / box.height) * 160);
+    return `${Math.min(320, Math.max(0, x))} ${Math.min(160, Math.max(0, y))}`;
+  };
+  const stop = () => {
+    drawing.current = false;
+  };
+
+  return (
+    <div className="flex flex-col gap-2">
+      <svg
+        className="vn-drawing-pad"
+        viewBox="0 0 320 160"
+        aria-label={t('toolbar.drawingArea')}
+        onPointerDown={(event) => {
+          event.currentTarget.setPointerCapture(event.pointerId);
+          drawing.current = true;
+          const p = point(event);
+          setStrokes((prev) => [...prev, `${color}:M${p} L${p}`]);
+        }}
+        onPointerMove={(event) => {
+          if (!drawing.current) return;
+          const p = point(event);
+          setStrokes((prev) => [...prev.slice(0, -1), `${prev[prev.length - 1]} L${p}`]);
+        }}
+        onPointerUp={stop}
+        onPointerCancel={stop}
+      >
+        {parseStrokes(strokes.join(';')).map((stroke, index) => (
+          <path key={index} d={stroke.d} stroke={FONT_COLOR_CSS[stroke.color]} />
+        ))}
+      </svg>
+      <div className="flex items-center gap-1">
+        {FONT_COLORS.map((c) => (
+          <button key={c} type="button" aria-label={t('toolbar.colorPencil', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
+            className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }}
+            onClick={() => setColor(c)} />
+        ))}
+      </div>
+      <div className="flex justify-end gap-2">
+        <CustomButton variant="ghost" size="sm" disabled={!strokes.length}
+          onClick={() => setStrokes((prev) => prev.slice(0, -1))}>
+          {t('toolbar.undoStroke')}
+        </CustomButton>
+        <CustomButton variant="ghost" size="sm" disabled={!strokes.length} onClick={() => setStrokes([])}>
+          {t('toolbar.clearDrawing')}
+        </CustomButton>
+        <CustomButton variant="ghost" size="sm" disabled={!strokes.length}
+          onClick={() => onInsert(strokes.join(';'))}>
+          {t('toolbar.insertDrawing')}
+        </CustomButton>
+      </div>
+    </div>
+  );
+}
+
+type Panel = 'size' | 'color' | 'draw' | 'link';
+
+export function ToolbarExtras({ editor }: { editor: Editor }) {
+  const { t } = useI18n();
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [sizeInput, setSizeInput] = useState('');
+  const [url, setUrl] = useState('');
+  const sizeRef = useRef<HTMLSpanElement>(null);
+  const colorRef = useRef<HTMLSpanElement>(null);
+  const drawRef = useRef<HTMLSpanElement>(null);
+  const linkRef = useRef<HTMLSpanElement>(null);
+
+  const close = () => setPanel(null);
+  const toggle = (next: Panel) => setPanel((prev) => (prev === next ? null : next));
+  const size = editor.getAttributes('fontSize').value as string | undefined;
+  const color = editor.getAttributes('textColor').value as string | undefined;
+
+  const setStyle = (mark: 'fontSize' | 'textColor', value: string | null) => {
+    const chain = editor.chain().focus();
+    if (value) chain.setMark(mark, { value }).run();
+    else chain.unsetMark(mark).run();
+    close();
+  };
+
+  const applySize = () => {
+    const value = normalizePointSize(sizeInput);
+    if (value) setStyle('fontSize', value);
+  };
+
+  const applyLink = () => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    const href = /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const chain = editor.chain().focus();
+    if (editor.state.selection.empty && !editor.isActive('link')) {
+      chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).run();
+    } else {
+      chain.extendMarkRange('link').setLink({ href }).run();
+    }
+    close();
+  };
+
+  return (
+    <>
+      <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+      <span ref={sizeRef}>
+        <Tool name={t('toolbar.fontSize')} tip={t('toolbar.fontSize.tip')} onClick={() => {
+          setSizeInput(size?.endsWith('pt') ? size.slice(0, -2) : '');
+          toggle('size');
+        }}>
+          <span className="text-sm font-semibold">Aa</span>
+        </Tool>
+      </span>
+      <span ref={colorRef}>
+        <Tool name={t('toolbar.fontColor')} tip={t('toolbar.fontColor.tip')} onClick={() => toggle('color')}>
+          <span className="text-sm font-semibold"
+            style={{ borderBottom: `3px solid ${color ? FONT_COLOR_CSS[color] : 'currentColor'}` }}>
+            A
+          </span>
+        </Tool>
+      </span>
+      <span ref={drawRef}>
+        <Tool name={t('toolbar.pencil')} tip={t('toolbar.pencil.tip')} onClick={() => toggle('draw')}>
+          <Icon name="pencil" size={16} />
+        </Tool>
+      </span>
+      <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+      <span ref={linkRef}>
+        <Tool name={t('toolbar.link')} tip={t('toolbar.link.tip')} active={editor.isActive('link')}
+          onClick={() => {
+            setUrl(String(editor.getAttributes('link').href ?? ''));
+            toggle('link');
+          }}>
+          <Glyph d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" />
+        </Tool>
+      </span>
+      <Tool name={t('toolbar.undo')} tip={t('toolbar.undo.tip')} disabled={!editor.can().undo()}
+        onClick={() => editor.chain().focus().undo().run()}>
+        <Glyph d="M9 7L4 12l5 5M4 12h10a6 6 0 0 1 6 6" />
+      </Tool>
+      <Tool name={t('toolbar.redo')} tip={t('toolbar.redo.tip')} disabled={!editor.can().redo()}
+        onClick={() => editor.chain().focus().redo().run()}>
+        <Glyph d="M15 7l5 5-5 5M20 12H10a6 6 0 0 0-6 6" />
+      </Tool>
+
+      <Popover open={panel === 'size'} onClose={close} anchorRef={sizeRef} ariaLabel={t('toolbar.fontSizes')}>
+        <div className="flex flex-col items-start gap-1">
+          <div className="flex items-center gap-2">
+            <input
+              className="vn-link-input"
+              style={{ width: '72px' }}
+              type="text"
+              inputMode="decimal"
+              aria-label={t('toolbar.fontSizeInput')}
+              placeholder="18 pt"
+              value={sizeInput}
+              autoFocus
+              onChange={(event) => setSizeInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') applySize();
+              }}
+            />
+            <CustomButton variant="ghost" size="sm" disabled={!normalizePointSize(sizeInput)}
+              onMouseDown={keepFocus} onClick={applySize}>
+              {t('toolbar.fontSizeApply')}
+            </CustomButton>
+          </div>
+          {[null, ...FONT_SIZES].map((value) => (
+            <CustomButton key={value ?? 'normal'} variant="ghost" size="sm" aria-pressed={(size ?? null) === value}
+              onMouseDown={keepFocus} onClick={() => setStyle('fontSize', value)}>
+              {value ? t(`toolbar.size.${value}`) : t('toolbar.size.normal')}
+            </CustomButton>
+          ))}
+        </div>
+      </Popover>
+      <Popover open={panel === 'color'} onClose={close} anchorRef={colorRef} ariaLabel={t('toolbar.fontColors')}>
+        <div className="flex items-center gap-2">
+          {FONT_COLORS.map((c) => (
+            <button key={c} type="button" aria-label={t('toolbar.colorText', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
+              className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }}
+              onMouseDown={keepFocus} onClick={() => setStyle('textColor', c)} />
+          ))}
+          <CustomButton variant="ghost" size="sm" onMouseDown={keepFocus} onClick={() => setStyle('textColor', null)}>
+            {t('toolbar.color.default')}
+          </CustomButton>
+        </div>
+      </Popover>
+      <Popover open={panel === 'draw'} onClose={close} anchorRef={drawRef} ariaLabel={t('toolbar.drawingPad')}>
+        <DrawingPad
+          onInsert={(data) => {
+            // Insert after the selection so selected text is not replaced.
+            editor.chain().focus().insertContentAt(editor.state.selection.to, { type: 'inlineDrawing', attrs: { data } }).run();
+            close();
+          }}
+        />
+      </Popover>
+      <Popover open={panel === 'link'} onClose={close} anchorRef={linkRef} ariaLabel={t('toolbar.editLink')}>
+        <div className="flex items-center gap-2">
+          <input className="vn-link-input" aria-label={t('toolbar.linkAddress')} placeholder="https://" value={url} autoFocus
+            onChange={(event) => setUrl(event.target.value)}
+            onKeyDown={(event) => event.key === 'Enter' && applyLink()} />
+          <CustomButton variant="ghost" size="sm" onClick={applyLink}>{t('toolbar.linkApply')}</CustomButton>
+          {editor.isActive('link') ? (
+            <CustomButton variant="ghost" size="sm"
+              onClick={() => {
+                editor.chain().focus().extendMarkRange('link').unsetLink().run();
+                close();
+              }}>
+              {t('toolbar.linkRemove')}
+            </CustomButton>
+          ) : null}
+        </div>
+      </Popover>
+    </>
+  );
+}
