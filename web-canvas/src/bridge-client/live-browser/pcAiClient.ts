@@ -1,3 +1,4 @@
+import { isBlockedMetadataHost, isLoopbackHost, stripTrailingChar } from '../pwa/cloudSyncClient';
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
@@ -137,6 +138,43 @@ const API_KEY_BLOCKED_REASONS: ReadonlySet<string> = new Set([
   'API_KEY_IOS_APP_BLOCKED',
 ]);
 
+const MAX_COMPLETIONS_URL_LENGTH = 1024;
+const SECRET_QUERY_PARAM_NAMES: ReadonlySet<string> = new Set([
+  'key',
+  'api_key',
+  'api-key',
+  'apikey',
+  'x-goog-api-key',
+  'access_token',
+  'access-token',
+  'token',
+]);
+
+function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isPrintableHeaderValue(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) return false;
+  }
+  return true;
+}
+
+function mapGrpcStatusTo400Override(rawStatus: unknown): 401 | 403 | 404 | null {
+  if (typeof rawStatus !== 'string') return null;
+  const grpcKey = rawStatus.trim().toUpperCase();
+  if (!Object.hasOwn(GRPC_STATUS_TO_HTTP, grpcKey)) return null;
+  const mapped = GRPC_STATUS_TO_HTTP[grpcKey];
+  return mapped === 401 || mapped === 403 || mapped === 404 ? mapped : null;
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== 'undefined') {
     return Buffer.from(bytes).toString('base64');
@@ -150,17 +188,16 @@ function uint8ToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function stripTrailingChar(value: string, charCode: number): string {
-  let end = value.length;
-  while (end > 0 && value.charCodeAt(end - 1) === charCode) {
-    end -= 1;
-  }
-  return end === value.length ? value : value.slice(0, end);
-}
-
 export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   const trimmed = rawBaseUrl.trim();
-  if (!trimmed) return null;
+  if (
+    !trimmed ||
+    trimmed.length > MAX_COMPLETIONS_URL_LENGTH ||
+    trimmed.includes('\\') ||
+    hasAsciiControlChars(trimmed)
+  ) {
+    return null;
+  }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
@@ -169,10 +206,16 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
   if (parsed.username || parsed.password) return null;
+  if (parsed.hash !== '') return null;
+  for (const [paramName] of parsed.searchParams) {
+    if (SECRET_QUERY_PARAM_NAMES.has(paramName.trim().toLowerCase())) {
+      return null;
+    }
+  }
 
   const lowerHost = parsed.hostname.toLowerCase();
   const normalizedHost = stripTrailingChar(lowerHost, 0x2e);
-  if (!normalizedHost) return null;
+  if (!normalizedHost || isBlockedMetadataHost(normalizedHost)) return null;
   if (normalizedHost !== lowerHost) {
     parsed.hostname = normalizedHost;
   }
@@ -398,6 +441,10 @@ function inferSpecificStatusFrom400(
     // authentic but not allowed to make this call, so map them together to a permission error.
     if (API_KEY_BLOCKED_REASONS.has(upper)) return 403;
   }
+
+  const grpcMapped =
+    mapGrpcStatusTo400Override(errObj?.status) ?? mapGrpcStatusTo400Override(root?.status);
+  if (grpcMapped !== null) return grpcMapped;
 
   if (INVALID_API_KEY_400_RE.test(errMessage)) return 401;
   if (MODEL_NOT_FOUND_400_RE.test(errMessage)) return 404;
@@ -1166,18 +1213,26 @@ export class PcAiClient implements PcAiClientLike {
     acceptStream: boolean,
     signal: AbortSignal,
   ): Promise<Response> {
+    const parsedTarget = new URL(targetUrl);
+    const canSendCredentials =
+      parsedTarget.protocol === 'https:' || isLoopbackHost(parsedTarget.hostname);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: acceptStream ? 'text/event-stream, application/json' : 'application/json',
     };
-    if (settings.apiKey.trim()) {
-      headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
-    }
-    if (settings.cfAccessClientId.trim()) {
-      headers['CF-Access-Client-Id'] = settings.cfAccessClientId.trim();
-    }
-    if (settings.cfAccessClientSecret.trim()) {
-      headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
+    if (canSendCredentials) {
+      const apiKey = settings.apiKey.trim();
+      if (isPrintableHeaderValue(apiKey)) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+      const cfId = settings.cfAccessClientId.trim();
+      if (isPrintableHeaderValue(cfId)) {
+        headers['CF-Access-Client-Id'] = cfId;
+      }
+      const cfSecret = settings.cfAccessClientSecret.trim();
+      if (isPrintableHeaderValue(cfSecret)) {
+        headers['CF-Access-Client-Secret'] = cfSecret;
+      }
     }
 
     const bodyStr = JSON.stringify(payload);
@@ -1216,6 +1271,9 @@ export class PcAiClient implements PcAiClientLike {
       method: 'POST',
       headers,
       body: bodyStr,
+      cache: 'no-store',
+      redirect: 'error',
+      credentials: 'omit',
       signal,
     });
   }
@@ -1334,6 +1392,9 @@ export class PcAiClient implements PcAiClientLike {
       let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
 
       for (let attempt = 0; attempt < 2 && res.status === 400; attempt += 1) {
+        if (classifyHttpErrorPayload(400, bodyText).kind !== 'bad_request') {
+          break;
+        }
         const rejectFormat = withFormat && /response_format/i.test(bodyText);
         const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(bodyText);
         if (!rejectFormat && !rejectReasoning) break;
@@ -1402,6 +1463,9 @@ export class PcAiClient implements PcAiClientLike {
 
       for (let attempt = 0; attempt < 3 && res.status === 400; attempt += 1) {
         lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+        if (classifyHttpErrorPayload(400, lastErrText).kind !== 'bad_request') {
+          break;
+        }
         const rejectFormat = withFormat && /response_format/i.test(lastErrText);
         const rejectStream = withStream && STREAM_REJECT_RE.test(lastErrText);
         const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(lastErrText);

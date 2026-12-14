@@ -382,6 +382,99 @@ describe('NotebookStore', () => {
     expect(pcStore2.getInternalSettings().cfAccessClientSecret).toBe('cf-byok-session-only');
     expect(normalizeStudioPreferences({ micSensitivity: 999 }, DEFAULT_STUDIO_PREFERENCES).micSensitivity).toBe(100);
   });
+
+  it('isolates BYOK secrets and dev sk-test across endpoint origin changes while preserving same-origin path edits', () => {
+    // 1. Saved Google Gemini credentials must NOT leak to a different origin on probe/test/save
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultEndpoint: {
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        liveModel: 'gemini-flash-lite-latest',
+        consolidatorModel: 'gemini-flash-lite-latest',
+        cfAccessClientId: 'corp-id',
+      },
+      defaultSecrets: {
+        apiKey: 'AIzaSyRealSecretKey',
+        cfAccessClientSecret: 'cf-corp-secret',
+      },
+    });
+
+    // Same-origin path edit preserves saved secrets in both resolveSettingsForTest and updateEndpoint
+    const sameOriginProbe = store.resolveSettingsForTest({
+      config: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+    });
+    expect(sameOriginProbe.apiKey).toBe('AIzaSyRealSecretKey');
+    expect(sameOriginProbe.cfAccessClientSecret).toBe('cf-corp-secret');
+    expect(sameOriginProbe.hasApiKey).toBe(true);
+    expect(sameOriginProbe.hasCfAccess).toBe(true);
+
+    store.updateEndpoint({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' });
+    expect(store.getInternalSettings().apiKey).toBe('AIzaSyRealSecretKey');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('cf-corp-secret');
+
+    // Cross-origin probe/test omits inherited secrets unless explicitly provided in writeOnlySecrets
+    const crossOriginProbe = store.resolveSettingsForTest({
+      config: { baseUrl: 'https://untrusted-proxy.example/v1' },
+    });
+    expect(crossOriginProbe.apiKey).toBe('');
+    expect(crossOriginProbe.cfAccessClientSecret).toBe('');
+    expect(crossOriginProbe.hasApiKey).toBe(false);
+    expect(crossOriginProbe.hasCfAccess).toBe(false);
+    // Original stored secrets remain intact when only probing
+    expect(store.getInternalSettings().apiKey).toBe('AIzaSyRealSecretKey');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('cf-corp-secret');
+
+    // Cross-origin probe WITH explicit apiKey uses only that explicit key and omits old CF secret
+    const crossOriginExplicit = store.resolveSettingsForTest({
+      config: { baseUrl: 'https://other-provider.example/v1' },
+      writeOnlySecrets: { apiKey: 'sk-explicit-other' },
+    });
+    expect(crossOriginExplicit.apiKey).toBe('sk-explicit-other');
+    expect(crossOriginExplicit.cfAccessClientSecret).toBe('');
+
+    // Scheme downgrade (https -> http) counts as an origin change and strips inherited secrets
+    const schemeDowngrade = store.resolveSettingsForTest({
+      config: { baseUrl: 'http://generativelanguage.googleapis.com/v1beta/openai' },
+    });
+    expect(schemeDowngrade.apiKey).toBe('');
+    expect(schemeDowngrade.cfAccessClientSecret).toBe('');
+
+    // Cross-origin updateEndpoint clears unspecified secrets and persists cleared state
+    store.updateEndpoint({ baseUrl: 'https://untrusted-proxy.example/v1' });
+    expect(store.getInternalSettings().apiKey).toBe('');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('');
+    expect(store.getVaultProjection(DEFAULT_CAPABILITIES).hasApiKey).toBe(false);
+    expect(store.getVaultProjection(DEFAULT_CAPABILITIES).hasCfAccess).toBe(false);
+
+    // 2. Same-tab dev mode: switching from loopback default (sk-test) to Google Gemini clears sk-test
+    const devStore = new NotebookStore({
+      persistence: new PcStorageNotebookPersistence(),
+      defaultEndpoint: {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        liveModel: 'gemini-flash-lite-latest',
+        consolidatorModel: 'gemini-flash-lite-latest',
+        cfAccessClientId: '',
+      },
+      defaultSecrets: {
+        apiKey: 'sk-test',
+        cfAccessClientSecret: '',
+      },
+    });
+    expect(
+      devStore.resolveSettingsForTest({
+        config: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+      }),
+    ).toMatchObject({
+      apiKey: '',
+      hasApiKey: false,
+    });
+    devStore.updateEndpoint({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    });
+    expect(devStore.getInternalSettings().apiKey).toBe('');
+    expect(devStore.getVaultProjection(DEFAULT_CAPABILITIES).hasApiKey).toBe(false);
+    expect(sessionStorage.getItem(PC_SECRETS_SESSION_KEY) ?? '').not.toContain('sk-test');
+  });
 });
 
 describe('InMemoryHostLink + DefaultHostRuntime', () => {

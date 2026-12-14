@@ -272,17 +272,20 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     ]);
   });
 
-  it('keeps Ollama-style colon-tagged model IDs (llama3.2:latest, qwen2.5:7b) in discovery results', async () => {
+  it('keeps Ollama-style colon-tagged model IDs (llama3.2:latest, qwen2.5:7b), rejects malformed IDs, and sanitizes untrusted display names', async () => {
+    const longDisplayName = 'G'.repeat(160);
     const ollamaFetch = vi.fn(async (input: RequestInfo | URL) => {
       expect(String(input)).toBe('http://127.0.0.1:11434/v1/models');
       return new Response(
         JSON.stringify({
           object: 'list',
           data: [
-            { id: 'llama3.2:latest' },
-            { id: 'qwen2.5:7b' },
-            { id: 'meta-llama/llama3.2:latest' },
-            { id: 'still-not/allowed:tag' },
+            { id: 'llama3.2:latest', displayName: 'Llama\u0007 3.2 \u202eLatest\u2066' },
+            { id: 'qwen2.5:7b', display_name: longDisplayName },
+            { id: 'meta-llama/llama3.2:latest', displayName: '\u202e\u0007\u001f' },
+            { id: 'bad:provider/model' },
+            { id: ':latest' },
+            { id: 'models/../escape' },
             { id: 'a/b/c' },
             { id: 'bad id with spaces' },
           ],
@@ -302,11 +305,20 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     );
 
     const ids = result.models.map((m) => m.id);
+    const byId = new Map(result.models.map((m) => [m.id, m.displayName]));
     expect(result.ok).toBe(true);
     expect(ids).toContain('llama3.2:latest');
     expect(ids).toContain('qwen2.5:7b');
     expect(ids).toContain('meta-llama/llama3.2:latest');
-    // Traversal, multi-slash, and whitespace IDs are still rejected.
+    // Sanitized display names strip control/Bidi chars, cap length at 120, and fall back to rawId when empty.
+    expect(byId.get('llama3.2:latest')).toBe('Llama 3.2 Latest');
+    expect(byId.get('qwen2.5:7b')).toBe('G'.repeat(120));
+    expect(byId.get('meta-llama/llama3.2:latest')).toBe('meta-llama/llama3.2:latest');
+    // Colon in namespace, leading colon, traversal, multi-slash, and whitespace IDs are rejected.
+    expect(ids).not.toContain('bad:provider/model');
+    expect(ids).not.toContain(':latest');
+    expect(ids).not.toContain('models/../escape');
+    expect(ids).not.toContain('../escape');
     expect(ids).not.toContain('a/b/c');
     expect(ids).not.toContain('bad id with spaces');
     expect(ids.every((id) => !id.includes('..'))).toBe(true);
@@ -773,6 +785,24 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
       expect(capturedAuthByUrl.get('https://saved-byok.example/v1/models')).toEqual({
         auth: 'Bearer sk-saved-in-vault',
         cfSecret: 'cf-saved-secret',
+      });
+
+      // Same-origin path edit preserves saved vault credentials during probe
+      await hostLink.probePersonalModels({
+        config: { baseUrl: 'https://saved-byok.example/v2' },
+      });
+      expect(capturedAuthByUrl.get('https://saved-byok.example/v2/models')).toEqual({
+        auth: 'Bearer sk-saved-in-vault',
+        cfSecret: 'cf-saved-secret',
+      });
+
+      // Cross-origin probe MUST NOT exfiltrate saved vault credentials to a different origin
+      await hostLink.probePersonalModels({
+        config: { baseUrl: 'https://untrusted-third-party.example/v1' },
+      });
+      expect(capturedAuthByUrl.get('https://untrusted-third-party.example/v1/models')).toEqual({
+        auth: null,
+        cfSecret: null,
       });
 
       // Clearing key omits saved credential during probe

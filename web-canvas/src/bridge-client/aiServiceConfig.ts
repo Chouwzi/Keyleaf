@@ -41,12 +41,43 @@ export interface ProbePersonalModelsResult {
 }
 
 const MAX_PERSONAL_MODELS_RESPONSE_BYTES = 512 * 1024; // 512 KiB
+const MAX_PERSONAL_MODEL_DISPLAY_NAME_LENGTH = 120;
 const DEFAULT_PERSONAL_PROBE_TIMEOUT_MS = 12_000;
 // Single model ID, optionally namespaced as `provider/model`. `:` is allowed in the bare segment so
-// Ollama-style tags (`llama3.2:latest`, `qwen2.5:7b`) survive discovery - the desktop shell's
-// `validate_model_name` accepts `:` as well. Exactly one `/` is allowed (no multi-slash paths).
+// Ollama-style tags (`llama3.2:latest`, `qwen2.5:7b`) survive discovery (matching the desktop shell's
+// `validate_model_name`, which accepts `:` as well). Exactly one `/` is allowed for web OpenRouter/Together
+// compatibility (note: desktop `validate_model_name` still rejects `/` until synced).
 const PERSONAL_MODEL_ID_REGEX =
   /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,79}\/)?[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/;
+
+function stripControlAndBidiChars(value: string): string {
+  let cleaned = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    const isControl = code <= 0x1f || code === 0x7f;
+    const isBidi =
+      (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+    if (!isControl && !isBidi) {
+      cleaned += value[i]!;
+    }
+  }
+  return cleaned.trim();
+}
+
+function sanitizePersonalModelDisplayName(
+  primary: unknown,
+  secondary: unknown,
+  fallbackId: string,
+): string {
+  for (const candidate of [primary, secondary]) {
+    if (typeof candidate !== 'string') continue;
+    const cleaned = stripControlAndBidiChars(candidate);
+    if (cleaned.length > 0) {
+      return cleaned.slice(0, MAX_PERSONAL_MODEL_DISPLAY_NAME_LENGTH);
+    }
+  }
+  return fallbackId;
+}
 
 function getDefaultStorage(): Storage | null {
   try {
@@ -253,14 +284,11 @@ function parsePersonalModelsPayload(raw: unknown): PersonalDiscoveredModel[] {
       continue;
     }
     seen.add(rawId);
-    const rawDisplayName =
-      typeof rec['displayName'] === 'string' && rec['displayName'].trim().length > 0
-        ? rec['displayName']
-        : rec['display_name'];
-    const displayName =
-      typeof rawDisplayName === 'string' && rawDisplayName.trim().length > 0
-        ? rawDisplayName.trim()
-        : rawId;
+    const displayName = sanitizePersonalModelDisplayName(
+      rec['displayName'],
+      rec['display_name'],
+      rawId,
+    );
     discovered.push({ id: rawId, displayName });
   }
 
