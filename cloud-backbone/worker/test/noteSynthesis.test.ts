@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
+import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import {
   DEFAULT_GEMINI_MODEL,
@@ -1055,6 +1056,97 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
     expect(observedSystem).toContain('RuleA RuleB');
     expect(observedSystem).not.toContain('\u0085');
     expect(observedOutline).toEqual([{ id: 'h-u', type: 'h2', title: 'Heading' }]);
+  });
+
+  test('rotates across GeminiKeyPool keys automatically on 429/401 failures during synthesize, synthesizeStream, testModel, and checkProviderHealth', async () => {
+    const observedKeys: string[] = [];
+    const runtime = new GeminiKeyPoolRuntime();
+    let now = FIXED_NOW_MS;
+
+    const pool = new GeminiKeyPool({
+      env: {
+        GEMINI_API_KEYS: 'gem-key-rate-limited-1,gem-key-revoked-2,gem-key-healthy-3',
+      },
+      runtime,
+      clock: () => {
+        now += 25;
+        return now;
+      },
+    });
+    await pool.setStrategy('round_robin');
+
+    const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      const usedKey = hdrs['x-goog-api-key'] ?? '';
+      observedKeys.push(usedKey);
+
+      if (usedKey === 'gem-key-rate-limited-1') {
+        return new Response('rate limited', { status: 429, headers: { 'Retry-After': '120' } });
+      }
+      if (usedKey === 'gem-key-revoked-2') {
+        return new Response('unauthorized', { status: 401 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      verbatimTranscript: 'Failover succeeded on key 3.',
+                      mutations: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as typeof fetch;
+
+    const module = new NoteSynthesisModule({
+      geminiKeyPool: pool,
+      fetchFn: mockFetch,
+      clock: () => now,
+    });
+
+    const result = await module.synthesize({
+      action: 'polish',
+      lectureId: 'lec-failover',
+      existingBlocks: [],
+    });
+    expect(result.verbatimTranscript).toBe('Failover succeeded on key 3.');
+    expect(observedKeys).toEqual([
+      'gem-key-rate-limited-1',
+      'gem-key-revoked-2',
+      'gem-key-healthy-3',
+    ]);
+
+    // Subsequent synthesizeStream, testModel, and checkProviderHealth go straight to healthy key 3 (skipping cooldown key 1 and quarantined invalid key 2)
+    observedKeys.length = 0;
+    const streamRes = await module.synthesizeStream({
+      action: 'polish',
+      lectureId: 'lec-failover-stream',
+      existingBlocks: [],
+    });
+    expect(streamRes.status).toBe(200);
+    await streamRes.text();
+
+    const modelProbe = await module.testModel('gemini', DEFAULT_GEMINI_MODEL);
+    expect(modelProbe.ok).toBe(true);
+
+    const healthProbe = await module.checkProviderHealth('gemini');
+    expect(healthProbe.ok).toBe(true);
+
+    expect(observedKeys).toEqual([
+      'gem-key-healthy-3',
+      'gem-key-healthy-3',
+      'gem-key-healthy-3',
+    ]);
   });
 });
 

@@ -173,6 +173,7 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       'admin_audit_logs',
       'server_error_logs',
       'rate_limit_buckets',
+      'provider_api_keys',
     ];
     const tableMatches = [...sql.matchAll(/CREATE\s+TABLE\s+public\.([a-z0-9_]+)/gi)];
     const createdTables = tableMatches.map((m) => m[1]!.toLowerCase());
@@ -224,9 +225,11 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain('idx_ai_models_single_default_deep');
     expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?FROM\s+anon;/i);
     expect(sql).not.toMatch(/GRANT\s+[^;]*(?:UPDATE|DELETE)[^;]*ON\s+public\.admin_audit_logs/i);
+    expect(sql).not.toMatch(/GRANT\s+[^;]*ON\s+public\.provider_api_keys\s+TO\s+authenticated/i);
+    expect(sql).toMatch(/REVOKE\s+ALL\s+ON[\s\S]*?public\.provider_api_keys[\s\S]*?FROM\s+anon;/i);
   });
 
-  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 14 tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
+  test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 15 tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
     const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
     const sql = rawSql.replace(/--[^\r\n]*/g, '');
 
@@ -252,6 +255,7 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       'server_error_logs',
       'rate_limit_buckets',
       'refresh_tokens',
+      'provider_api_keys',
     ];
     for (const table of expectedD1Tables) {
       expect(sql).toMatch(new RegExp(`CREATE\\s+TABLE\\s+IF\\s+NOT\\s+EXISTS\\s+${table}\\b`, 'i'));
@@ -285,6 +289,73 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       expect(uniqueBlocked).toBe(true);
     } finally {
       db.close();
+    }
+  });
+
+  test('d1/migrations/0002_provider_key_pool.sql upgrades pre-0002 D1 databases cleanly without data loss and is idempotent', async () => {
+    const rawSql = await readRelativeText('../../d1/migrations/0002_provider_key_pool.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+provider_api_keys\b/i);
+    expect(sql).toContain('keyPoolStrategy');
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const legacyDb = new SqliteD1TestDatabase();
+    try {
+      // Simulate pre-0002 live keyleaf-db with existing system_config row and no provider_api_keys table
+      legacyDb.sqlite.exec(`
+        CREATE TABLE system_config (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          cors_allowed_origins_json TEXT NOT NULL DEFAULT '["https://app.keyleaf.dev"]',
+          allowed_upstream_hosts_json TEXT NOT NULL DEFAULT '["generativelanguage.googleapis.com"]',
+          rate_limits_json TEXT NOT NULL DEFAULT '{}',
+          default_user_quotas_json TEXT NOT NULL DEFAULT '{}',
+          upload_caps_json TEXT NOT NULL DEFAULT '{}',
+          features_json TEXT NOT NULL DEFAULT '{"hostedSynthesisEnabled":true,"byokAllowed":true,"registrationEnabled":true,"maintenanceMode":false,"maintenanceNotice":"Live notice"}',
+          updated_at INTEGER NOT NULL DEFAULT 0,
+          updated_by TEXT
+        );
+        INSERT INTO system_config (id, updated_at) VALUES (1, 1765450000000);
+      `);
+
+      // Apply 0002 migration onto legacy DB
+      legacyDb.sqlite.exec(rawSql);
+
+      const cfgRow = await legacyDb
+        .prepare(`SELECT features_json FROM system_config WHERE id = 1`)
+        .first<Record<string, unknown>>();
+      const features = JSON.parse(String(cfgRow?.['features_json'])) as Record<string, unknown>;
+      expect(features['keyPoolStrategy']).toBe('smart');
+      expect(features['maintenanceNotice']).toBe('Live notice');
+
+      // Custom strategy survives idempotent re-application of 0002!
+      await legacyDb
+        .prepare(`UPDATE system_config SET features_json = json_set(features_json, '$.keyPoolStrategy', 'round_robin') WHERE id = 1`)
+        .run();
+      legacyDb.sqlite.exec(rawSql);
+
+      const afterRerun = await legacyDb
+        .prepare(`SELECT features_json FROM system_config WHERE id = 1`)
+        .first<Record<string, unknown>>();
+      expect(JSON.parse(String(afterRerun?.['features_json']))['keyPoolStrategy']).toBe('round_robin');
+
+      // provider_api_keys rejects plaintext (non-v1:) encrypted_secret at SQL CHECK layer
+      let plaintextBlocked = false;
+      try {
+        await legacyDb
+          .prepare(
+            `INSERT INTO provider_api_keys (id, provider, label, masked_hint, key_fingerprint, encrypted_secret, created_at, updated_at)
+             VALUES ('k1', 'gemini', 'bad', 'AIza...1234', '${'a'.repeat(64)}', 'plaintext-secret', 1, 1)`,
+          )
+          .run();
+      } catch {
+        plaintextBlocked = true;
+      }
+      expect(plaintextBlocked).toBe(true);
+    } finally {
+      legacyDb.close();
     }
   });
 

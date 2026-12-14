@@ -1,0 +1,890 @@
+import { describe, expect, test } from 'bun:test';
+import { InMemoryAdminStore } from '../src/adminStore';
+import { D1AdminStore } from '../src/d1Storage';
+import {
+  decryptProviderKeySecret,
+  encryptProviderKeySecret,
+  fingerprintProviderKey,
+  GeminiKeyPool,
+  GeminiKeyPoolRuntime,
+  maskProviderKey,
+  parseEnvGeminiKeys,
+  parseRetryAfterSeconds,
+} from '../src/geminiKeyPool';
+import { createCloudBackboneWorker } from '../src/index';
+import { CloudApiError, USER_ERROR_MESSAGES, type WorkerEnv } from '../src/types';
+import { generateTestEs256PrivateJwkJson, SqliteD1TestDatabase } from './d1Harness';
+
+const BASE_NOW = 1_796_200_000_000;
+
+describe('GeminiKeyPool — AES-256-GCM Vault, Env Pool Parsing & Deduplication', () => {
+  test('AES-256-GCM HKDF round-trip produces unique IVs, rejects wrong key or tampering, and never leaks plaintext', async () => {
+    const rawSecret = 'AIzaTestSecretVault9876';
+    const masterA = 'master-vault-secret-alpha-2026';
+    const masterB = 'master-vault-secret-bravo-2026';
+
+    const ct1 = await encryptProviderKeySecret(rawSecret, masterA);
+    const ct2 = await encryptProviderKeySecret(rawSecret, masterA);
+
+    expect(ct1.startsWith('v1:')).toBe(true);
+    expect(ct2.startsWith('v1:')).toBe(true);
+    expect(ct1).not.toBe(ct2); // Fresh random 96-bit IV every encryption
+    expect(ct1).not.toContain(rawSecret);
+    expect(ct2).not.toContain(rawSecret);
+
+    expect(await decryptProviderKeySecret(ct1, masterA)).toBe(rawSecret);
+    expect(await decryptProviderKeySecret(ct2, masterA)).toBe(rawSecret);
+
+    // Wrong master secret MUST fail closed
+    await expect(decryptProviderKeySecret(ct1, masterB)).rejects.toThrow();
+
+    // Tampered ciphertext MUST fail GCM authentication tag verification
+    const parts = ct1.split(':');
+    const tampered = `${parts[0]}:${parts[1]}:${parts[2]!.slice(0, -2)}AA`;
+    await expect(decryptProviderKeySecret(tampered, masterA)).rejects.toThrow();
+
+    // Masking & deterministic SHA-256 fingerprint
+    expect(maskProviderKey(rawSecret)).toBe('AIza...9876');
+    const fp1 = await fingerprintProviderKey(rawSecret);
+    const fp2 = await fingerprintProviderKey(`  ${rawSecret}  `);
+    expect(fp1).toHaveLength(64);
+    expect(fp1).toBe(fp2);
+  });
+
+  test('parses GEMINI_API_KEYS (CSV, newline, JSON array) + legacy GEMINI_API_KEY and deduplicates cleanly', () => {
+    expect(
+      parseEnvGeminiKeys({
+        GEMINI_API_KEYS: 'key-alpha-0001, key-bravo-0002\nkey-charlie-0003',
+        GEMINI_API_KEY: 'key-bravo-0002',
+      }),
+    ).toEqual(['key-alpha-0001', 'key-bravo-0002', 'key-charlie-0003']);
+
+    expect(
+      parseEnvGeminiKeys({
+        GEMINI_API_KEYS: JSON.stringify(['json-key-1111', 'json-key-2222', 'REPLACE_WITH_LOCAL']),
+        GEMINI_API_KEY: 'legacy-key-3333',
+      }),
+    ).toEqual(['json-key-1111', 'json-key-2222', 'legacy-key-3333']);
+  });
+
+  test('fails closed with 503 KEY_VAULT_UNAVAILABLE when writing DB keys without encryption secret', async () => {
+    const store = new InMemoryAdminStore({ clock: () => BASE_NOW });
+    const pool = new GeminiKeyPool({ store, env: {}, clock: () => BASE_NOW });
+
+    try {
+      await pool.addKeys([{ apiKey: 'AIzaTestNoSecret1111', label: 'No Vault' }]);
+      throw new Error('Expected KEY_VAULT_UNAVAILABLE');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(503);
+      expect((err as CloudApiError).code).toBe('KEY_VAULT_UNAVAILABLE');
+    }
+  });
+
+  test('dedups by SHA-256 fingerprint across DB, env keys, and bulk payload, and enforces 50-key bulk cap', async () => {
+    const store = new InMemoryAdminStore({ clock: () => BASE_NOW });
+    const pool = new GeminiKeyPool({
+      store,
+      env: {
+        KEY_ENCRYPTION_SECRET: 'vault-secret-dedup-test',
+        GEMINI_API_KEYS: 'AIzaEnvDupKey0001',
+      },
+      clock: () => BASE_NOW,
+    });
+
+    const first = await pool.addKeys([
+      { apiKey: 'AIzaDbKeyAlpha0001', label: 'Alpha', weight: 3 },
+      { apiKey: 'AIzaDbKeyAlpha0001', label: 'Alpha Dup In Batch' },
+      { apiKey: 'AIzaEnvDupKey0001', label: 'Dup Against Env' },
+      { apiKey: 'AIzaDbKeyBravo0002', label: 'Bravo', weight: 2 },
+    ]);
+    expect(first.created).toHaveLength(2);
+    expect(first.skippedDuplicates).toBe(2);
+
+    const second = await pool.addKeys([
+      { apiKey: 'AIzaDbKeyBravo0002', label: 'Dup Against DB' },
+      { apiKey: 'AIzaDbKeyCharlie03', label: 'Charlie' },
+    ]);
+    expect(second.created).toHaveLength(1);
+    expect(second.skippedDuplicates).toBe(1);
+
+    // 51 keys in one request -> 400 KEY_POOL_LIMIT_EXCEEDED
+    const tooMany = Array.from({ length: 51 }, (_, i) => ({
+      apiKey: `AIzaBulkKeyNumber${String(i).padStart(4, '0')}`,
+    }));
+    try {
+      await pool.addKeys(tooMany);
+      throw new Error('Expected KEY_POOL_LIMIT_EXCEEDED');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(400);
+      expect((err as CloudApiError).code).toBe('KEY_POOL_LIMIT_EXCEEDED');
+    }
+  });
+});
+
+describe('GeminiKeyPool — Smart, Weighted Round-Robin, Least-Loaded & Automatic Failover', () => {
+  test('round_robin distributes proportionally by key weight (3:1 smooth weighted round-robin)', async () => {
+    let now = BASE_NOW;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-rr-secret' };
+    const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
+
+    const { created } = await pool.addKeys([
+      { apiKey: 'AIzaWeightedHeavy01', label: 'Heavy', weight: 3 },
+      { apiKey: 'AIzaWeightedLight02', label: 'Light', weight: 1 },
+    ]);
+    await pool.setStrategy('round_robin');
+
+    const counts: Record<string, number> = {};
+    for (let i = 0; i < 8; i += 1) {
+      now += 100;
+      const res = await pool.executeWithRotation(async (key) => {
+        counts[key] = (counts[key] ?? 0) + 1;
+        return { ok: true, status: 200, value: key };
+      });
+      expect(res.ok).toBe(true);
+    }
+
+    expect(created).toHaveLength(2);
+    expect(counts['AIzaWeightedHeavy01']).toBe(6);
+    expect(counts['AIzaWeightedLight02']).toBe(2);
+  });
+
+  test('least_loaded selects minimum (inFlight + recentRpm) / weight across concurrent & sequential load', async () => {
+    let now = BASE_NOW;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-ll-secret' };
+    const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
+
+    await pool.addKeys([
+      { apiKey: 'AIzaLeastKeyW2_0001', label: 'W2', weight: 2 },
+      { apiKey: 'AIzaLeastKeyW1_0002', label: 'W1', weight: 1 },
+    ]);
+    await pool.setStrategy('least_loaded');
+
+    const picked: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      now += 100;
+      const res = await pool.executeWithRotation(async (key) => {
+        picked.push(key);
+        return { ok: true, status: 200, value: key };
+      });
+      expect(res.ok).toBe(true);
+    }
+
+    // Over 6 sequential calls within 60s window, weight 2 gets 4 requests and weight 1 gets 2 requests!
+    expect(picked.filter((k) => k === 'AIzaLeastKeyW2_0001')).toHaveLength(4);
+    expect(picked.filter((k) => k === 'AIzaLeastKeyW1_0002')).toHaveLength(2);
+  });
+
+  test('smart strategy favors faster healthy keys via EWMA latency and spreads overflow cleanly', async () => {
+    let now = BASE_NOW;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-smart-secret' };
+    const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
+
+    await pool.addKeys([
+      { apiKey: 'AIzaSmartFastKey001', label: 'Fast', weight: 1 },
+      { apiKey: 'AIzaSmartSlowKey002', label: 'Slow', weight: 1 },
+    ]);
+    await pool.setStrategy('smart');
+
+    const picked: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const res = await pool.executeWithRotation(async (key) => {
+        picked.push(key);
+        // Simulate 100ms for Fast key vs 2500ms for Slow key
+        now += key === 'AIzaSmartFastKey001' ? 100 : 2500;
+        return { ok: true, status: 200, value: key };
+      });
+      expect(res.ok).toBe(true);
+    }
+
+    // Initial probes measure both keys; subsequent calls strongly favor the 100ms fast key over 2500ms slow key!
+    const fastCount = picked.filter((k) => k === 'AIzaSmartFastKey001').length;
+    const slowCount = picked.filter((k) => k === 'AIzaSmartSlowKey002').length;
+    expect(fastCount).toBeGreaterThan(slowCount);
+
+    // Verify EWMA latency formula: 0.3 * latency + 0.7 * prev
+    const snap = await pool.getPoolSnapshot();
+    const fastRec = snap.items.find((k) => k.label === 'Fast')!;
+    const slowRec = snap.items.find((k) => k.label === 'Slow')!;
+    expect(fastRec.ewmaLatencyMs).toBe(100);
+    expect(slowRec.ewmaLatencyMs).toBe(2500);
+    expect(fastRec.totalRequests).toBe(fastCount);
+    expect(snap.summary.avgLatencyMs).toBe(1300);
+  });
+
+  test('429 Retry-After clamping + exponential backoff (60s -> 120s -> 300s), 401/403 quarantine, 5xx short backoff, and cooldown recovery', async () => {
+    let now = BASE_NOW;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const runtime = new GeminiKeyPoolRuntime();
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-failover-secret' };
+    const pool = new GeminiKeyPool({ store, env, runtime, clock: () => now });
+
+    // Unit-check Retry-After clamping 15s..3600s
+    expect(parseRetryAfterSeconds('5', now)).toBe(15);
+    expect(parseRetryAfterSeconds('90', now)).toBe(90);
+    expect(parseRetryAfterSeconds('9999', now)).toBe(3600);
+    expect(parseRetryAfterSeconds(new Date(now + 45_000).toUTCString(), now)).toBe(45);
+
+    const { created } = await pool.addKeys([
+      { apiKey: 'AIzaFail429Header01', label: 'Key-429-Header' },
+      { apiKey: 'AIzaFail401Revoke02', label: 'Key-401-Revoked' },
+      { apiKey: 'AIzaFail503Server03', label: 'Key-503-Server' },
+      { apiKey: 'AIzaHealthyBackup04', label: 'Key-Healthy' },
+    ]);
+    await pool.setStrategy('round_robin');
+
+    const k429 = created[0]!;
+    const k401 = created[1]!;
+    const k503 = created[2]!;
+    const kHealthy = created[3]!;
+
+    // 1. Trigger 429 (Retry-After: 90), 401 (quarantine), and 503 (15s backoff) -> caps at 3 attempts per call!
+    let call1Attempts = 0;
+    try {
+      await pool.executeWithRotation(async (key) => {
+        call1Attempts += 1;
+        if (key === 'AIzaFail429Header01') {
+          return { ok: false, status: 429, retryAfterHeader: '90' };
+        }
+        if (key === 'AIzaFail401Revoke02') {
+          return { ok: false, status: 401 };
+        }
+        return { ok: false, status: 503 };
+      });
+      throw new Error('Expected failure after 3 capped attempts');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(502);
+    }
+    expect(call1Attempts).toBe(3); // Capped at min(3, eligibleCount=4)
+
+    let snap = await pool.getPoolSnapshot();
+    const rec429 = snap.items.find((k) => k.id === k429.id)!;
+    const rec401 = snap.items.find((k) => k.id === k401.id)!;
+    const rec503 = snap.items.find((k) => k.id === k503.id)!;
+    expect(rec429.status).toBe('cooldown');
+    expect(rec429.cooldownUntil).toBe(now + 90_000);
+    expect(rec429.consecutiveErrors).toBe(1);
+    expect(rec429.totalErrors).toBe(1);
+    expect(rec401.status).toBe('invalid');
+    expect(rec401.cooldownUntil).toBeNull();
+    expect(rec503.status).toBe('cooldown');
+    expect(rec503.cooldownUntil).toBe(now + 15_000); // 15s * 2^0
+
+    // 2. Next request routes IMMEDIATELY to the 4th healthy key!
+    const okRes = await pool.executeWithRotation(async (key) => {
+      now += 200;
+      return { ok: true, status: 200, value: key };
+    });
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.value).toBe('AIzaHealthyBackup04');
+      expect(okRes.keyId).toBe(kHealthy.id);
+    }
+
+    // 3. Advance clock 16s: k503 recovers from 15s cooldown; next 502 escalates to 30s cooldown (15s * 2^1)!
+    now += 16_000;
+    for (let i = 0; i < 3; i += 1) {
+      await pool.executeWithRotation(async (key) => {
+        if (key === 'AIzaFail503Server03') {
+          return { ok: false, status: 502 };
+        }
+        return { ok: true, status: 200, value: key };
+      });
+      const checkSnap = await pool.getPoolSnapshot();
+      if (checkSnap.items.find((k) => k.id === k503.id)!.consecutiveErrors === 2) {
+        break;
+      }
+    }
+    snap = await pool.getPoolSnapshot();
+    const rec503Second = snap.items.find((k) => k.id === k503.id)!;
+    expect(rec503Second.consecutiveErrors).toBe(2);
+    expect(rec503Second.cooldownUntil).toBe(now + 30_000); // 15s * 2^(2-1)
+
+    // 4. Dedicated 429 backoff without Retry-After: escalates 60s -> 120s -> 300s and fails over to backup key each time!
+    const backoffStore = new InMemoryAdminStore({ clock: () => now });
+    const backoffPool = new GeminiKeyPool({
+      store: backoffStore,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-429-backoff-secret' },
+      clock: () => now,
+    });
+    const { created: backoffKeys } = await backoffPool.addKeys([
+      { apiKey: 'AIzaBackoff429Key01', label: 'Flaky-429' },
+      { apiKey: 'AIzaBackoffGoodKey2', label: 'Good-Backup' },
+    ]);
+    await backoffPool.setStrategy('round_robin');
+    const flakyId = backoffKeys[0]!.id;
+
+    for (const expectedCooldownMs of [60_000, 120_000, 300_000] as const) {
+      let hitFlaky = false;
+      for (let step = 0; step < 2; step += 1) {
+        const res = await backoffPool.executeWithRotation(async (key) => {
+          if (key === 'AIzaBackoff429Key01') {
+            hitFlaky = true;
+            return { ok: false, status: 429 }; // No Retry-After -> exponential backoff
+          }
+          return { ok: true, status: 200, value: key };
+        });
+        expect(res.ok).toBe(true);
+        if (hitFlaky) break;
+      }
+      expect(hitFlaky).toBe(true);
+      const bSnap = await backoffPool.getPoolSnapshot();
+      const flakyRec = bSnap.items.find((k) => k.id === flakyId)!;
+      expect(flakyRec.status).toBe('cooldown');
+      expect(flakyRec.cooldownUntil).toBe(now + expectedCooldownMs);
+      now += expectedCooldownMs + 1000; // Advance past cooldown so next iteration tests escalation
+    }
+
+    // 5. Quarantined invalid key stays invalid even after time passes, until admin calls resetHealth: true!
+    snap = await pool.getPoolSnapshot();
+    expect(snap.items.find((k) => k.id === k401.id)!.status).toBe('invalid');
+    const reset = await pool.updateKey(k401.id, { resetHealth: true });
+    expect(reset.after.status).toBe('healthy');
+    expect(reset.after.consecutiveErrors).toBe(0);
+    expect(reset.after.lastErrorCode).toBeNull();
+
+    // 6. When ALL keys hit 429, next call throws 503 KEY_POOL_EXHAUSTED with Retry-After!
+    const exhaustedPool = new GeminiKeyPool({
+      store: new InMemoryAdminStore({ clock: () => now }),
+      env: { GEMINI_API_KEYS: 'AIzaOnlyExhausted01' },
+      clock: () => now,
+    });
+    try {
+      await exhaustedPool.executeWithRotation(async () => ({
+        ok: false,
+        status: 429,
+        retryAfterHeader: '60',
+      }));
+      throw new Error('Expected KEY_POOL_EXHAUSTED');
+    } catch (err) {
+      expect(err).toBeInstanceOf(CloudApiError);
+      expect((err as CloudApiError).status).toBe(503);
+      expect((err as CloudApiError).code).toBe('KEY_POOL_EXHAUSTED');
+      expect((err as CloudApiError).retryAfterSeconds).toBe(60);
+    }
+  });
+});
+
+describe('D1 Persistence & Locked /v1/admin/providers/gemini/* HTTP Routes, RBAC, Audit & Lexicon', () => {
+  test('full D1 Admin API lifecycle, RBAC, env read-only guards, live key probe, overview alert clearance, CORS safety, and zero secret leaks', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('keypool-e2e-kid');
+    let now = BASE_NOW;
+    const logLines: string[] = [];
+    const pendingBg: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pendingBg.push(p); } };
+
+    const rawDbKey1 = 'AIzaPoolLiveKeyOne1111';
+    const rawDbKey2 = 'AIzaPoolLiveKeyTwo2222';
+    const rawEnvKey = 'AIzaPoolEnvReadOnly3333';
+
+    let probeBehavior: 'ok' | '401' | '429' = 'ok';
+    const worker = createCloudBackboneWorker({
+      clock: () => {
+        now += 50;
+        return now;
+      },
+      logSink: (line) => logLines.push(line),
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const key = hdrs['x-goog-api-key'] ?? '';
+        if (probeBehavior === '401') {
+          return new Response('invalid key', { status: 401 });
+        }
+        if (probeBehavior === '429') {
+          return new Response('quota exceeded', { status: 429, headers: { 'Retry-After': '45' } });
+        }
+        return new Response(
+          JSON.stringify({
+            models: [{ name: 'models/gemini-flash-lite-latest' }],
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: `ok:${key.slice(-4)}`,
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    // Start with ZERO env Gemini keys to test "Provider secret missing" alert clearing when DB key is added!
+    const baseEnvNoGemini: WorkerEnv = {
+      DB: db,
+      ENVIRONMENT: 'live',
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ADMIN_BOOTSTRAP_EMAIL: 'admin@keyleaf.dev',
+      ADMIN_BOOTSTRAP_PASSWORD: 'AdminPoolPassword!2026',
+      ALLOWED_ORIGINS: 'https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev',
+    };
+
+    try {
+      // Login admin + register regular user
+      const adminLogin = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: 'https://keyleaf-cloud-backbone-live.chouwzi.workers.dev',
+            },
+            body: JSON.stringify({
+              email: 'admin@keyleaf.dev',
+              password: 'AdminPoolPassword!2026',
+            }),
+          }),
+          baseEnvNoGemini,
+          ctx,
+        )
+      ).json()) as { accessToken: string };
+      const adminToken = adminLogin.accessToken;
+
+      const userReg = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/register', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              email: 'student-pool@keyleaf.dev',
+              password: 'StudentPoolPassword!2026',
+            }),
+          }),
+          baseEnvNoGemini,
+          ctx,
+        )
+      ).json()) as { accessToken: string };
+      const userToken = userReg.accessToken;
+
+      // 1. RBAC: unauthenticated -> 401; non-admin user -> 403 ADMIN_FORBIDDEN
+      for (const req of [
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/keys'),
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/strategy', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ strategy: 'round_robin' }),
+        }),
+      ]) {
+        expect((await worker.fetch(req, baseEnvNoGemini, ctx)).status).toBe(401);
+        const userAttempt = new Request(req.url, {
+          method: req.method,
+          headers: {
+            Authorization: `Bearer ${userToken}`,
+            ...(req.method === 'PATCH' ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: req.method === 'PATCH' ? JSON.stringify({ strategy: 'round_robin' }) : undefined,
+        });
+        expect((await worker.fetch(userAttempt, baseEnvNoGemini, ctx)).status).toBe(403);
+      }
+
+      // 2. With 0 keys configured, overview reports "Provider secret missing for Google Gemini"
+      const overviewBefore = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/admin/overview?range=7d', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
+          baseEnvNoGemini,
+          ctx,
+        )
+      ).json()) as { recentAlerts: Array<{ id: string; title: string }> };
+      expect(
+        overviewBefore.recentAlerts.some((a) =>
+          a.title.includes('Provider secret missing for Google Gemini'),
+        ),
+      ).toBe(true);
+
+      // 3. POST single + bulk keys (persisted AES-256-GCM encrypted in D1, zero plaintext in DB or HTTP response!)
+      const postSingleRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/keys', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ apiKey: rawDbKey1, label: 'Primary Key', weight: 4 }),
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(postSingleRes.status).toBe(201);
+      const postSingleText = await postSingleRes.text();
+      expect(postSingleText).not.toContain(rawDbKey1);
+      expect(postSingleText).not.toContain('encryptedSecret');
+      const postSingle = JSON.parse(postSingleText) as {
+        created: Array<{ id: string; maskedHint: string; weight: number; source: string; status: string }>;
+        skippedDuplicates: number;
+      };
+      expect(postSingle.created).toHaveLength(1);
+      expect(postSingle.skippedDuplicates).toBe(0);
+      expect(postSingle.created[0]?.maskedHint).toBe('AIza...1111');
+      expect(postSingle.created[0]?.weight).toBe(4);
+      expect(postSingle.created[0]?.source).toBe('db');
+      const dbKey1Id = postSingle.created[0]!.id;
+
+      // Verify SQLite row stores ONLY v1:... ciphertext and NEVER raw plaintext!
+      const rawRow = await db
+        .prepare(`SELECT * FROM provider_api_keys WHERE id = ?`)
+        .bind(dbKey1Id)
+        .first<Record<string, unknown>>();
+      expect(String(rawRow?.['encrypted_secret'])).toMatch(/^v1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/);
+      expect(JSON.stringify(rawRow)).not.toContain(rawDbKey1);
+
+      // Bulk import with 1 duplicate + 1 new key
+      const postBulkRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/keys', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            keys: [
+              { apiKey: rawDbKey1, label: 'Duplicate' },
+              { apiKey: rawDbKey2, label: 'Secondary Key', weight: 2 },
+            ],
+          }),
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(postBulkRes.status).toBe(201);
+      const postBulk = (await postBulkRes.json()) as {
+        created: Array<{ id: string; maskedHint: string }>;
+        skippedDuplicates: number;
+      };
+      expect(postBulk.created).toHaveLength(1);
+      expect(postBulk.skippedDuplicates).toBe(1);
+      const dbKey2Id = postBulk.created[0]!.id;
+
+      // 4. Overview alert "Provider secret missing for Google Gemini" CLEARS once DB key is added!
+      const overviewAfter = (await (
+        await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/admin/overview?range=7d', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
+          baseEnvNoGemini,
+          ctx,
+        )
+      ).json()) as {
+        recentAlerts: Array<{ id: string; title: string }>;
+        activeDefaults: {
+          providerStatus: Array<{
+            id: string;
+            secretConfigured: boolean;
+            keyCount?: number;
+            healthyKeyCount?: number;
+            strategy?: string;
+          }>;
+        };
+      };
+      expect(
+        overviewAfter.recentAlerts.some((a) =>
+          a.title.includes('Provider secret missing for Google Gemini'),
+        ),
+      ).toBe(false);
+      const geminiOverviewStatus = overviewAfter.activeDefaults.providerStatus.find(
+        (p) => p.id === 'gemini',
+      );
+      expect(geminiOverviewStatus?.secretConfigured).toBe(true);
+      expect(geminiOverviewStatus?.keyCount).toBe(2);
+      expect(geminiOverviewStatus?.healthyKeyCount).toBe(2);
+      expect(geminiOverviewStatus?.strategy).toBe('smart');
+
+      // 5. PATCH /v1/admin/providers/gemini/strategy persists in D1 AND does NOT break live Origin CORS!
+      const strategyRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/strategy', {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+            Origin: 'https://keyleaf-cloud-backbone-live.chouwzi.workers.dev',
+          },
+          body: JSON.stringify({ strategy: 'least_loaded' }),
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(strategyRes.status).toBe(200);
+      expect((await strategyRes.json()) as { strategy: string }).toEqual({
+        strategy: 'least_loaded',
+      });
+
+      // Subsequent request with live Origin STILL succeeds (CORS regression check!)
+      const sysCfgRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/system/config', {
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            Origin: 'https://keyleaf-cloud-backbone-live.chouwzi.workers.dev',
+          },
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(sysCfgRes.status).toBe(200);
+      const sysCfg = (await sysCfgRes.json()) as {
+        providers: Array<{
+          id: string;
+          keyCount?: number;
+          healthyKeyCount?: number;
+          strategy?: string;
+          secretConfigured: boolean;
+        }>;
+      };
+      const geminiCfg = sysCfg.providers.find((p) => p.id === 'gemini');
+      expect(geminiCfg?.secretConfigured).toBe(true);
+      expect(geminiCfg?.keyCount).toBe(2);
+      expect(geminiCfg?.healthyKeyCount).toBe(2);
+      expect(geminiCfg?.strategy).toBe('least_loaded');
+
+      // Invalid strategy -> 400 CONFIG_INVALID
+      const badStrategyRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/strategy', {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ strategy: 'random_invalid' }),
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(badStrategyRes.status).toBe(400);
+
+      // 6. Live key probe (`POST /v1/admin/providers/gemini/keys/:keyId/test`) — OK, 401, and 429
+      probeBehavior = 'ok';
+      const testOkRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${dbKey1Id}/test`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(testOkRes.status).toBe(200);
+      const testOkBody = (await testOkRes.json()) as {
+        keyId: string;
+        ok: boolean;
+        status: string;
+        latencyMs: number;
+        checkedAt: number;
+        summary: string;
+      };
+      expect(testOkBody.keyId).toBe(dbKey1Id);
+      expect(testOkBody.ok).toBe(true);
+      expect(testOkBody.status).toBe('healthy');
+      expect(testOkBody.latencyMs).toBeGreaterThanOrEqual(0);
+      expect(testOkBody.summary).not.toContain(rawDbKey1);
+
+      probeBehavior = '401';
+      const test401Res = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${dbKey2Id}/test`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(test401Res.status).toBe(200);
+      const test401Body = (await test401Res.json()) as { ok: boolean; status: string; summary: string };
+      expect(test401Body.ok).toBe(false);
+      expect(test401Body.status).toBe('invalid');
+
+      // 7. PATCH DB key (update label/weight/enabled + resetHealth)
+      const patchDbRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${dbKey2Id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ label: 'Recovered Secondary', weight: 7, resetHealth: true }),
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(patchDbRes.status).toBe(200);
+      const patchDbBody = (await patchDbRes.json()) as {
+        key: { id: string; label: string; weight: number; status: string; consecutiveErrors: number };
+      };
+      expect(patchDbBody.key.label).toBe('Recovered Secondary');
+      expect(patchDbBody.key.weight).toBe(7);
+      expect(patchDbBody.key.status).toBe('healthy');
+      expect(patchDbBody.key.consecutiveErrors).toBe(0);
+
+      // 8. Env-provisioned read-only key behavior (`GEMINI_API_KEYS` surfaced as `source: 'env'`)
+      const envWithReadOnlyKey: WorkerEnv = {
+        ...baseEnvNoGemini,
+        GEMINI_API_KEYS: rawEnvKey,
+      };
+      const listWithEnvRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/providers/gemini/keys', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envWithReadOnlyKey,
+        ctx,
+      );
+      expect(listWithEnvRes.status).toBe(200);
+      const listWithEnvText = await listWithEnvRes.text();
+      expect(listWithEnvText).not.toContain(rawDbKey1);
+      expect(listWithEnvText).not.toContain(rawDbKey2);
+      expect(listWithEnvText).not.toContain(rawEnvKey);
+      const listWithEnv = JSON.parse(listWithEnvText) as {
+        strategy: string;
+        summary: { total: number; active: number; healthy: number };
+        items: Array<{ id: string; source: string; maskedHint: string; rpmWindowCount: number }>;
+      };
+      expect(listWithEnv.strategy).toBe('least_loaded');
+      expect(listWithEnv.summary.total).toBe(3);
+      const envKeyItem = listWithEnv.items.find((k) => k.source === 'env')!;
+      expect(envKeyItem).toBeDefined();
+      expect(envKeyItem.id).toMatch(/^env-[0-9a-f]{8}$/);
+      expect(envKeyItem.maskedHint).toBe('AIza...3333');
+
+      // Editing label/weight/enabled on source === 'env' -> 400 KEY_READ_ONLY
+      const patchEnvBlocked = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${envKeyItem.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ weight: 5 }),
+        }),
+        envWithReadOnlyKey,
+        ctx,
+      );
+      expect(patchEnvBlocked.status).toBe(400);
+      expect(((await patchEnvBlocked.json()) as { error: { code: string } }).error.code).toBe(
+        'KEY_READ_ONLY',
+      );
+
+      // Deleting source === 'env' -> 400 KEY_READ_ONLY
+      const delEnvBlocked = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${envKeyItem.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envWithReadOnlyKey,
+        ctx,
+      );
+      expect(delEnvBlocked.status).toBe(400);
+
+      // Probe env key with 429 -> cooldown, then resetHealth: true IS allowed on source === 'env'!
+      probeBehavior = '429';
+      const probeEnvRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${envKeyItem.id}/test`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        envWithReadOnlyKey,
+        ctx,
+      );
+      expect(((await probeEnvRes.json()) as { status: string }).status).toBe('cooldown');
+
+      const resetEnvRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${envKeyItem.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${adminToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ resetHealth: true }),
+        }),
+        envWithReadOnlyKey,
+        ctx,
+      );
+      expect(resetEnvRes.status).toBe(200);
+      expect(((await resetEnvRes.json()) as { key: { status: string } }).key.status).toBe('healthy');
+
+      // 9. DELETE DB key -> 200 { deleted: true, id }
+      const delDbRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/providers/gemini/keys/${dbKey2Id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      expect(delDbRes.status).toBe(200);
+      expect((await delDbRes.json()) as { deleted: boolean; id: string }).toEqual({
+        deleted: true,
+        id: dbKey2Id,
+      });
+
+      // Verify D1 persistence directly via fresh D1AdminStore instance
+      await Promise.all(pendingBg.splice(0));
+      const freshStore = new D1AdminStore(db, { env: baseEnvNoGemini, clock: () => now });
+      const persistedKeys = await freshStore.listProviderKeys('gemini');
+      expect(persistedKeys).toHaveLength(1);
+      expect(persistedKeys[0]?.id).toBe(dbKey1Id);
+      expect(persistedKeys[0]?.totalRequests).toBe(1);
+
+      // 10. 5W Audit Logs & Structured Logs contain ZERO raw provider keys!
+      const auditRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/audit-logs?pageSize=50', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        baseEnvNoGemini,
+        ctx,
+      );
+      const auditText = await auditRes.text();
+      expect(auditText).toContain('provider_key.create');
+      expect(auditText).toContain('provider_key.update');
+      expect(auditText).toContain('provider_key.test');
+      expect(auditText).toContain('provider_key.delete');
+      expect(auditText).toContain('provider_key.update_strategy');
+
+      const combinedLogsAndAudit = `${auditText}\n${logLines.join('\n')}`;
+      expect(combinedLogsAndAudit).not.toContain(rawDbKey1);
+      expect(combinedLogsAndAudit).not.toContain(rawDbKey2);
+      expect(combinedLogsAndAudit).not.toContain(rawEnvKey);
+
+      // 11. UX Lexicon gate on all new USER_ERROR_MESSAGES and probe summaries!
+      const lexiconUrl = new URL('../../../contracts/lexicon/ux-rules.json', import.meta.url);
+      const lexicon = (await Bun.file(lexiconUrl).json()) as {
+        bannedJargon: Array<{ term: string; source: string; flags: string }>;
+        bannedEmoji: { source: string; flags: string };
+      };
+      const emojiRegex = new RegExp(lexicon.bannedEmoji.source, lexicon.bannedEmoji.flags);
+      const jargonRules = lexicon.bannedJargon.map((r) => ({
+        term: r.term,
+        regex: new RegExp(r.source, r.flags),
+      }));
+
+      const stringsToCheck = [
+        ...Object.values(USER_ERROR_MESSAGES),
+        testOkBody.summary,
+        test401Body.summary,
+      ];
+      for (const msg of stringsToCheck) {
+        expect(emojiRegex.test(msg)).toBe(false);
+        for (const rule of jargonRules) {
+          if (rule.regex.test(msg)) {
+            throw new Error(`Banned jargon "${rule.term}" leaked in: ${msg}`);
+          }
+        }
+      }
+    } finally {
+      db.close();
+    }
+  });
+});

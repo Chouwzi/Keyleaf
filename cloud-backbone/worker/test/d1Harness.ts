@@ -68,9 +68,10 @@ export class SqliteD1TestDatabase implements D1DatabaseLike {
 
   static async createMigrated(): Promise<SqliteD1TestDatabase> {
     const instance = new SqliteD1TestDatabase();
-    const schemaUrl = new URL('../../d1/migrations/0001_keyleaf_d1_schema.sql', import.meta.url);
-    const sql = await Bun.file(schemaUrl).text();
-    instance.sqlite.exec(sql);
+    const schema0001Url = new URL('../../d1/migrations/0001_keyleaf_d1_schema.sql', import.meta.url);
+    const schema0002Url = new URL('../../d1/migrations/0002_provider_key_pool.sql', import.meta.url);
+    instance.sqlite.exec(await Bun.file(schema0001Url).text());
+    instance.sqlite.exec(await Bun.file(schema0002Url).text());
     return instance;
   }
 
