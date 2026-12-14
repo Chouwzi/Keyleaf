@@ -7,10 +7,13 @@ export interface PopoverProps {
   onClose: () => void;
   onEscapeDismiss?: () => void;
   anchorRef: RefObject<HTMLElement | null>;
+  arrowAnchorRef?: RefObject<HTMLElement | null>;
   ariaLabel: string;
   align?: 'start' | 'center' | 'end';
   placement?: 'bottom' | 'top';
   focusFirst?: boolean;
+  showArrow?: boolean;
+  floating?: boolean;
   className?: string;
   children: ReactNode;
 }
@@ -20,15 +23,23 @@ export function Popover({
   onClose,
   onEscapeDismiss,
   anchorRef,
+  arrowAnchorRef,
   ariaLabel,
   align = 'end',
   placement = 'bottom',
   focusFirst = false,
+  showArrow = false,
+  floating = false,
   className,
   children,
 }: PopoverProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [coords, setCoords] = useState<{ top: number; left: number }>({ top: 16, left: 16 });
+  const [coords, setCoords] = useState<{
+    top: number;
+    left: number;
+    resolvedPlacement: 'bottom' | 'top';
+    arrowLeft: number;
+  }>({ top: 16, left: 16, resolvedPlacement: placement, arrowLeft: 24 });
 
   useLayoutEffect(() => {
     if (!open || !anchorRef.current || !panelRef.current) return;
@@ -37,27 +48,34 @@ export function Popover({
     const vw = window.visualViewport?.width || window.innerWidth || 1024;
     const vh = window.visualViewport?.height || window.innerHeight || 768;
     const margin = 12;
+    const gap = showArrow ? 10 : 6;
     const width = panelRect.width || 240;
     const height = panelRect.height || 120;
 
+    let resolvedPlacement: 'bottom' | 'top' = placement;
     let top =
-      placement === 'top' ? anchorRect.top - height - 6 : anchorRect.bottom + 6;
-    if (top + height > vh - margin && anchorRect.top - height - 6 >= margin) {
-      top = anchorRect.top - height - 6;
+      placement === 'top' ? anchorRect.top - height - gap : anchorRect.bottom + gap;
+    if (top + height > vh - margin && anchorRect.top - height - gap >= margin) {
+      top = anchorRect.top - height - gap;
+      resolvedPlacement = 'top';
     } else if (top < margin) {
-      top = Math.min(vh - height - margin, anchorRect.bottom + 6);
+      top = Math.min(vh - height - margin, anchorRect.bottom + gap);
+      resolvedPlacement = 'bottom';
     }
     top = Math.max(margin, Math.min(top, vh - height - margin));
 
+    const arrowRect = arrowAnchorRef?.current?.getBoundingClientRect() ?? anchorRect;
     let left =
       align === 'center'
-        ? anchorRect.left + (anchorRect.width - width) / 2
+        ? arrowRect.left + arrowRect.width / 2 - width / 2
         : align === 'end'
-          ? anchorRect.right - width
-          : anchorRect.left;
+          ? arrowRect.right - width
+          : arrowRect.left;
     left = Math.max(margin, Math.min(left, vw - width - margin));
-    setCoords({ top, left });
-  }, [open, anchorRef, align, placement]);
+    const anchorCenterX = arrowRect.left + arrowRect.width / 2;
+    const arrowLeft = Math.max(18, Math.min(width - 18, anchorCenterX - left));
+    setCoords({ top, left, resolvedPlacement, arrowLeft });
+  }, [open, anchorRef, arrowAnchorRef, align, placement, showArrow]);
 
   useLayoutEffect(() => {
     if (!open || !focusFirst) return;
@@ -73,7 +91,10 @@ export function Popover({
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) {
+        if (
+          !floating &&
+          document.querySelector('[data-vn-floating="true"], [role="listbox"]')
+        ) {
           return;
         }
         event.preventDefault();
@@ -86,12 +107,15 @@ export function Popover({
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       const insideFloatingChild =
-        target instanceof Element && Boolean(target.closest('[data-vn-floating="true"]'));
+        !floating &&
+        target instanceof Element &&
+        Boolean(target.closest('[data-vn-floating="true"]'));
       if (
         target &&
         !insideFloatingChild &&
         !panelRef.current?.contains(target) &&
-        !anchorRef.current?.contains(target)
+        !anchorRef.current?.contains(target) &&
+        !arrowAnchorRef?.current?.contains(target)
       ) {
         onClose();
       }
@@ -103,7 +127,7 @@ export function Popover({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [open, onClose, onEscapeDismiss, anchorRef]);
+  }, [open, onClose, onEscapeDismiss, anchorRef, arrowAnchorRef, floating]);
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -113,20 +137,71 @@ export function Popover({
       role="dialog"
       aria-label={ariaLabel}
       tabIndex={-1}
-      className={cn('fixed rounded-xl p-3', className)}
+      data-vn-floating={floating ? 'true' : undefined}
+      data-placement={coords.resolvedPlacement}
+      className={cn('kl-popover-enter fixed rounded-xl p-3', className)}
       style={{
         top: `${coords.top}px`,
         left: `${coords.left}px`,
         maxWidth: 'calc(100vw - 24px)',
         maxHeight: 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
-        overflowY: 'auto',
-        zIndex: 'var(--z-popover)',
+        overflowY: showArrow ? 'visible' : 'auto',
+        zIndex: floating ? 'calc(var(--z-modal) + 5)' : 'var(--z-popover)',
         backgroundColor: 'var(--bg-elevated)',
         color: 'var(--text-primary)',
         border: '1px solid var(--border-hairline)',
         boxShadow: 'var(--shadow-popover)',
       }}
     >
+      {showArrow ? (
+        <svg
+          aria-hidden="true"
+          focusable="false"
+          width="16"
+          height="9"
+          viewBox="0 0 16 9"
+          className="pointer-events-none absolute select-none overflow-visible"
+          style={{
+            left: `${coords.arrowLeft - 8}px`,
+            ...(coords.resolvedPlacement === 'bottom'
+              ? { top: '-8px' }
+              : { bottom: '-8px' }),
+            caretColor: 'transparent',
+          }}
+        >
+          {coords.resolvedPlacement === 'bottom' ? (
+            <>
+              <path
+                d="M 0.5 9 L 0.5 7.5 L 8 0.5 L 15.5 7.5 L 15.5 9 Z"
+                fill="var(--bg-elevated)"
+              />
+              <path
+                d="M 0.5 7.5 L 8 0.5 L 15.5 7.5"
+                fill="none"
+                stroke="var(--border-hairline)"
+                strokeWidth="1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </>
+          ) : (
+            <>
+              <path
+                d="M 0.5 0 L 0.5 1.5 L 8 8.5 L 15.5 1.5 L 15.5 0 Z"
+                fill="var(--bg-elevated)"
+              />
+              <path
+                d="M 0.5 1.5 L 8 8.5 L 15.5 1.5"
+                fill="none"
+                stroke="var(--border-hairline)"
+                strokeWidth="1"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </>
+          )}
+        </svg>
+      ) : null}
       {children}
     </div>,
     document.body,

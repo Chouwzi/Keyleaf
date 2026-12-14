@@ -1,5 +1,16 @@
 import { buildWordDocument, type WordListItem, type WordSection } from './wordDocument';
 import type { ExportResultPayload, Lecture, NoteBlock } from '../bridge-client/types';
+import {
+  isCustomHighlightHex,
+  isHighlightColor,
+  isPresetHighlightColor,
+  normalizeHighlightColor,
+  PRESET_HIGHLIGHT_COLORS,
+  resolveHighlightCssColors,
+  type CustomHighlightHex,
+  type HighlightColor,
+  type PresetHighlightColor,
+} from './colorUtils';
 import { decodeMarkdownText } from './markdownText';
 import { filterPrivateNotesForExport } from './notePrivacy';
 
@@ -7,25 +18,18 @@ import { filterPrivateNotesForExport } from './notePrivacy';
 // 1. Semantic Highlight Vocabulary
 // ---------------------------------------------------------------------------
 
-export type HighlightColor = 'amber' | 'blue' | 'green' | 'rose' | 'purple';
+export {
+  isCustomHighlightHex,
+  isHighlightColor,
+  isPresetHighlightColor,
+  normalizeHighlightColor,
+  resolveHighlightCssColors,
+  type CustomHighlightHex,
+  type HighlightColor,
+  type PresetHighlightColor,
+};
 
-export const HIGHLIGHT_COLORS: readonly HighlightColor[] = [
-  'amber',
-  'blue',
-  'green',
-  'rose',
-  'purple',
-] as const;
-
-const HIGHLIGHT_COLOR_SET: ReadonlySet<string> = new Set(HIGHLIGHT_COLORS);
-
-export function isHighlightColor(value: unknown): value is HighlightColor {
-  return typeof value === 'string' && HIGHLIGHT_COLOR_SET.has(value);
-}
-
-export function normalizeHighlightColor(value: unknown): HighlightColor {
-  return isHighlightColor(value) ? value : 'amber';
-}
+export const HIGHLIGHT_COLORS: readonly PresetHighlightColor[] = PRESET_HIGHLIGHT_COLORS;
 
 // ---------------------------------------------------------------------------
 // 2. Note Capture Preferences (Pure Schema & Normalizer — Zero Storage I/O)
@@ -1165,7 +1169,7 @@ export function resolveOrderedListStart(
 }
 
 const COLORED_HIGHLIGHT_EXPORT_RE =
-  /==\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
+  /==\[(amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
   return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
@@ -1218,10 +1222,10 @@ export type FormattedAnswerSegment =
   | { kind: 'divider' };
 
 const INLINE_HIGHLIGHT_PREFIX_RE =
-  /^\[(amber|blue|green|rose|purple)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
+  /^\[(amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)[^)\s\n]+\))([\s\S]+)$/;
 
 const FORMATTED_INLINE_TOKEN_RE =
-  /(\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
+  /(\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
 export function parseFormattedInlines(input: string): FormattedInline[] {
   const out: FormattedInline[] = [];
@@ -2169,7 +2173,7 @@ export function formatLectureDocx(
         break;
       }
       case 'callout':
-        sections.push({ kind: 'paragraph', text: [timestamp, `${resolveCalloutLabel(block.calloutKind)} — ${text}`].filter(Boolean).join('  ') });
+        sections.push({ kind: 'paragraph', text: [timestamp, `${resolveCalloutLabel(block.calloutKind)} - ${text}`].filter(Boolean).join('  ') });
         break;
       case 'paragraph': {
         const table = parseMarkdownTable(raw);

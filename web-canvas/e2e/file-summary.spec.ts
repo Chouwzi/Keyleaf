@@ -31,9 +31,9 @@ async function openFileSummary(page: Page): Promise<void> {
   const exportDialog = page.getByRole('dialog', { name: /^Export & Share/ });
   await expect(exportDialog.getByRole('button', { name: 'Copy Notes' })).toBeVisible();
   await expect(exportDialog.getByRole('button', { name: 'Save Note File' })).toBeVisible();
-  await exportDialog.getByRole('button', { name: 'Up File and Video' }).click();
+  await exportDialog.getByRole('button', { name: 'Import File & Video' }).click();
   await expect(exportDialog).toBeHidden();
-  await expect(page.getByRole('dialog', { name: 'Up File and Video' })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Import File & Video' })).toBeVisible();
 }
 
 test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
@@ -54,7 +54,7 @@ test('imports files from Export, retries failures, and preserves the existing no
   await expect(main.getByText('Original note kept')).toBeVisible();
   await openFileSummary(page);
 
-  const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
+  const dialog = page.getByRole('dialog', { name: 'Import File & Video' });
   const summarize = dialog.getByRole('button', { name: 'Summarize' });
   await expect(summarize).toBeDisabled();
   await dialog.locator('input[type=file]').setInputFiles([
@@ -160,7 +160,7 @@ test('imports through the real Vite preview endpoint when opted in', async ({ pa
     await seedSession(page);
     await page.goto(previewUrl + '/?live=1');
     await openFileSummary(page);
-    const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
+    const dialog = page.getByRole('dialog', { name: 'Import File & Video' });
     const document = Buffer.from('%PDF-1.4\nPreview fixture');
     await dialog.locator('input[type=file]').setInputFiles({
       name: 'lecture_01.pdf', mimeType: 'application/pdf', buffer: document,
@@ -232,7 +232,7 @@ test('shows PDF model fallback and video extraction progress before the summarie
     await seedSession(page);
     await page.goto('http://127.0.0.1:' + address.port + '/?live=1');
     await openFileSummary(page);
-    const dialog = page.getByRole('dialog', { name: 'Up File and Video' });
+    const dialog = page.getByRole('dialog', { name: 'Import File & Video' });
     await dialog.locator('input[type=file]').setInputFiles([
       { name: 'lecture.pdf', mimeType: 'application/pdf', buffer: Buffer.from('pdf') },
       { name: 'lecture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video') },

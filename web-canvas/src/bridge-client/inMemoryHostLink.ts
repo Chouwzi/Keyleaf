@@ -235,7 +235,7 @@ export class InMemoryHostLink implements HostLink {
     this.store.applyUserCreateBlock({
       lectureId: lecture.id,
       type: 'audio_bookmark',
-      contentMd: 'Audio saved — tap to listen',
+      contentMd: 'Audio saved - tap to listen',
     });
     this.importedAudioBlobs.set(lecture.id, file);
     this.emitNotebookReset();

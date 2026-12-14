@@ -7,6 +7,7 @@ import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type AppTheme, type BlockDelta, type BlockType, type NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
+import { EditorContextMenu } from './EditorContextMenu';
 import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { BlockSchemaExtension } from './extensions/blockSchema';
 import { CalloutNode } from './extensions/CalloutNode';
@@ -396,12 +397,14 @@ export function LivingEditor({
   observePlaybackTelemetry,
   getLatestPlaybackTelemetry,
   mode,
+  showJumpToLive,
   theme,
   activePlaybackMs,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
   bottomOverlayRef,
+  onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
   onEditBlock,
@@ -1654,6 +1657,8 @@ export function LivingEditor({
     };
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
 
+  const canShowJumpToLive = showJumpToLive ?? mode === 'live';
+
   return (
     <div ref={editorFrameRef} className="relative flex min-h-0 flex-1 flex-col">
       {slashMenuOpen && editor?.isEditable ? (
@@ -1702,7 +1707,7 @@ export function LivingEditor({
             { label: 'Formula', type: 'math' as const, contentMd: 'E = mc^2' },
             { label: 'Code', type: 'code' as const, contentMd: '', codeLang: 'plaintext' },
             { label: 'Chart', type: 'code' as const, contentMd: '{"chartType":"bar","labels":["A","B"],"series":[{"name":"Series 1","values":[1,2]}]}', codeLang: 'chart' },
-            { label: 'Task', type: 'paragraph' as const, contentMd: '- [ ] Task — Owner: [name] — Due: [date]' },
+            { label: 'Task', type: 'paragraph' as const, contentMd: '- [ ] Task - Owner: [name] - Due: [date]' },
           ].map(({ label, ...input }, index) => <button
             key={label}
             ref={index === 0 ? slashMenuFirstItemRef : undefined}
@@ -1774,7 +1779,10 @@ export function LivingEditor({
           >{label}</button>)}
         </div>
       ) : null}
-      {mode === 'edit' ? <EditFormattingBar editor={editor} /> : null}
+      {mode === 'edit' ? (
+        <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
+      ) : null}
+      <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
         <div ref={proseHostRef} className="vn-editor-prose">
           {headerSlot}
@@ -1786,7 +1794,7 @@ export function LivingEditor({
         </div>
       </div>
 
-      {!isPinned && mode === 'live' ? (
+      {!isPinned && mode === 'live' && canShowJumpToLive ? (
         <div
           className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center"
           style={{ zIndex: 'var(--z-chrome)' }}

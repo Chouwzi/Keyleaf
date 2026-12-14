@@ -491,9 +491,16 @@ export class BridgeDriver {
     colorLabel?: string;
     topicKeywords?: string;
   }): Promise<void> {
-    const newCourseBtn = this.page
+    let newCourseBtn = this.page
       .getByRole('button', { name: /New Course/i })
       .first();
+    if (!(await newCourseBtn.isVisible().catch(() => false))) {
+      const switcher = this.page.locator('[data-testid="top-course-switcher"]');
+      if (await switcher.isVisible().catch(() => false)) {
+        await switcher.click();
+        newCourseBtn = this.page.getByRole('button', { name: /New Course/i }).first();
+      }
+    }
     await expect(newCourseBtn).toBeVisible();
     await newCourseBtn.click();
 
@@ -516,7 +523,25 @@ export class BridgeDriver {
   }
 
   async selectCourseUi(title: string): Promise<void> {
-    await this.page.getByRole('button', { name: new RegExp(title, 'i') }).first().click();
+    const direct = this.page.getByRole('button', { name: new RegExp(title, 'i') }).first();
+    if (await direct.isVisible().catch(() => false)) {
+      const isSwitcher = (await direct.getAttribute('data-testid')) === 'top-course-switcher';
+      if (!isSwitcher) {
+        await direct.click();
+        return;
+      }
+    }
+    const switcher = this.page.locator('[data-testid="top-course-switcher"]');
+    if (await switcher.isVisible().catch(() => false)) {
+      await switcher.click();
+      await this.page
+        .locator('[data-course-option]')
+        .filter({ hasText: new RegExp(title, 'i') })
+        .first()
+        .click();
+      return;
+    }
+    await direct.click();
   }
 
   async startLectureUi(): Promise<void> {

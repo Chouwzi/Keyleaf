@@ -203,19 +203,40 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(elNoCourses.querySelector('[data-testid="fluid-droplet-orb"] canvas[data-testid="fluid-sound-visualizer"]')).not.toBeNull();
   });
 
-  it('TopCourseStrip wires Home logo, active course detail navigation, Ctrl+K global search, Export, and Account pill', () => {
+  it('TopCourseStrip renders interactive Home / Course / Lecture breadcrumb switchers with searchable 20-course popover, Export, and Ctrl+K search', () => {
     const onOpenHome = vi.fn();
     const onOpenCourseDetail = vi.fn();
     const onSelectCourse = vi.fn();
+    const onSelectLecture = vi.fn();
     const onOpenGlobalSearch = vi.fn();
     const onOpenExport = vi.fn();
     const onOpenWelcome = vi.fn();
+    const onNewCourse = vi.fn();
+
+    const secondLecture: Lecture = {
+      ...SAMPLE_LECTURE,
+      id: 'lec_2',
+      title: 'Shortest Path Algorithms',
+      startedAt: SAMPLE_LECTURE.startedAt - 60_000,
+    };
+
+    const manyCourses: Course[] = [
+      ...SAMPLE_COURSES,
+      ...Array.from({ length: 18 }, (_, i) => ({
+        id: `c_extra_${i + 1}`,
+        title: `Elective Course ${i + 1}`,
+        colorHex: '#475569',
+        glossaryHint: '',
+        createdAt: 1_700_000_000_000 + i,
+        updatedAt: 1_700_000_000_000 + i,
+      })),
+    ];
 
     const el = mount(
       <TopCourseStrip
-        courses={SAMPLE_COURSES}
+        courses={manyCourses}
         activeCourseId="c_dsa"
-        lectures={[SAMPLE_LECTURE]}
+        lectures={[SAMPLE_LECTURE, secondLecture]}
         activeLectureId="lec_1"
         theme="light"
         searchQuery=""
@@ -229,27 +250,64 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
         onOpenWelcome={onOpenWelcome}
         onOpenSettings={vi.fn()}
         onToggleTheme={vi.fn()}
-        onNewCourse={vi.fn()}
+        onNewCourse={onNewCourse}
         onEditCourse={vi.fn()}
         onDeleteCourse={vi.fn()}
         onSelectCourse={onSelectCourse}
-        onSelectLecture={vi.fn()}
+        onSelectLecture={onSelectLecture}
         onDeleteLecture={vi.fn()}
         onSearchChange={vi.fn()}
         onSelectSearchHit={vi.fn()}
       />,
     );
 
+    // Clear Back to Home pill button
     const homeBtn = el.querySelector('button[aria-label="Keyleaf home"]') as HTMLButtonElement;
+    expect(homeBtn.textContent).toContain('Home');
     act(() => homeBtn.click());
     expect(onOpenHome).toHaveBeenCalledTimes(1);
 
-    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-course-tab="true"]'));
-    act(() => tabs[0]!.click());
+    // Does NOT flood top bar with 20 horizontal tabs
+    expect(el.querySelectorAll('[data-course-tab="true"]')).toHaveLength(0);
+
+    // Course breadcrumb switcher opens searchable popover with explicit Course details action
+    const courseSwitcher = el.querySelector('[data-testid="top-course-switcher"]') as HTMLButtonElement;
+    expect(courseSwitcher.textContent).toContain('Data Structures & Algorithms');
+    act(() => courseSwitcher.click());
+
+    const courseDetailBtn = document.body.querySelector(
+      '[data-testid="open-active-course-detail"]',
+    ) as HTMLButtonElement;
+    expect(courseDetailBtn).not.toBeNull();
+    act(() => courseDetailBtn.click());
     expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
 
-    act(() => tabs[1]!.click());
+    // Re-open Course switcher -> filter 20 courses -> select Operating Systems
+    act(() => courseSwitcher.click());
+    const courseFilter = document.body.querySelector(
+      '[data-testid="top-course-filter"]',
+    ) as HTMLInputElement;
+    expect(courseFilter).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(courseFilter, 'Operating');
+      courseFilter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.body.querySelectorAll('[data-course-option]')).toHaveLength(1);
+    act(() => {
+      (document.body.querySelector('[data-course-option="c_os"]') as HTMLButtonElement).click();
+    });
     expect(onSelectCourse).toHaveBeenCalledWith('c_os');
+
+    // Lecture breadcrumb switcher lists lectures in active course and switches cleanly
+    const lectureSwitcher = el.querySelector('[data-testid="top-lecture-switcher"]') as HTMLButtonElement;
+    expect(lectureSwitcher.textContent).toContain('Balanced Search Trees');
+    act(() => lectureSwitcher.click());
+    expect(document.body.querySelectorAll('[data-lecture-option]')).toHaveLength(2);
+    act(() => {
+      (document.body.querySelector('[data-lecture-option="lec_2"]') as HTMLButtonElement).click();
+    });
+    expect(onSelectLecture).toHaveBeenCalledWith('lec_2');
 
     const globalSearchBtn = el.querySelector('button[aria-label="Open global search"]') as HTMLButtonElement;
     act(() => globalSearchBtn.click());

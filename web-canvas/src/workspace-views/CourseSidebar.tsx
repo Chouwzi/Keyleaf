@@ -206,9 +206,6 @@ export function CourseSidebar({
         )}
 
         <div className="flex items-center gap-1">
-          <CustomButton variant="icon" aria-label="Settings" onClick={onOpenSettings}>
-            <Icon name="settings" size={18} />
-          </CustomButton>
           <CustomButton variant="icon" aria-label="Hide sidebar" onClick={onClose}>
             <Icon name="x" size={18} />
           </CustomButton>
@@ -247,7 +244,7 @@ export function CourseSidebar({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-3.5 py-3">
+      <div className="kl-scroll-subtle flex-1 overflow-y-auto px-3.5 py-3">
         {isSearching ? (
           publicHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">

@@ -1,12 +1,13 @@
 import { useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react';
 import type {
   AudioStatusPayload,
+  CaptureSourceKind,
   Course,
   ExportMode,
   ExportResultPayload,
   Lecture,
 } from '../bridge-client/types';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { CustomButton, Icon, Popover, Tooltip } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
@@ -14,6 +15,7 @@ export type MobileFloatingDockProps = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   audioStatus: AudioStatusPayload;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
   exportResult: ExportResultPayload | null;
   supportsLectureQa: boolean;
   captureBusy?: boolean;
@@ -59,6 +61,7 @@ type DockCaptureControlsParams = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   audioStatus: AudioStatusPayload;
+  pendingCaptureSourceKind: CaptureSourceKind | null;
   captureBusy: boolean;
   isInterrupted: boolean;
   onStartLecture: (courseId: string) => void;
@@ -71,6 +74,7 @@ function renderDockCaptureControls({
   activeCourse,
   activeLecture,
   audioStatus,
+  pendingCaptureSourceKind,
   captureBusy,
   isInterrupted,
   onStartLecture,
@@ -141,6 +145,28 @@ function renderDockCaptureControls({
 
   if (activeCourse === null) return null;
 
+  if (pendingCaptureSourceKind !== null) {
+    return (
+      <button
+        type="button"
+        disabled
+        aria-busy="true"
+        aria-label={
+          pendingCaptureSourceKind === 'meeting'
+            ? 'Choose screen to start'
+            : 'Waiting for permission'
+        }
+        className="inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-not-allowed items-center justify-center gap-1.5 rounded-full px-4 text-[13px] font-medium opacity-75"
+        style={SUBTLE_ACTION_STYLE}
+      >
+        <Icon name={pendingCaptureSourceKind === 'meeting' ? 'monitor' : 'mic'} size={14} className="shrink-0" />
+        <span className="min-w-0 truncate">
+          {pendingCaptureSourceKind === 'meeting' ? 'Choose screen...' : 'Starting...'}
+        </span>
+      </button>
+    );
+  }
+
   if (activeLecture !== null) {
     const continueWeightClass = isInterrupted ? 'font-semibold' : 'font-medium';
     const recordWeightClass = isInterrupted ? 'font-medium' : 'font-semibold';
@@ -191,6 +217,7 @@ export function MobileFloatingDock({
   activeCourse,
   activeLecture,
   audioStatus,
+  pendingCaptureSourceKind = null,
   exportResult,
   supportsLectureQa,
   captureBusy = false,
@@ -261,6 +288,7 @@ export function MobileFloatingDock({
           activeCourse,
           activeLecture,
           audioStatus,
+          pendingCaptureSourceKind,
           captureBusy,
           isInterrupted,
           onStartLecture,
@@ -270,27 +298,28 @@ export function MobileFloatingDock({
         })}
 
         {!isCapturing ? (
-          <button
-            ref={exportBtnRef}
-            type="button"
-            disabled={!canExport}
-            title={exportTitle}
-            aria-label={exportStatusText ?? 'Export'}
-            onClick={() => {
-              if (!canExport) return;
-              if (onOpenExportModal) {
-                onOpenExportModal();
-              } else {
-                setExportOpen((prev) => !prev);
-              }
-            }}
-            className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-            style={{
-              color: resolveExportIconColor(exportResult),
-            }}
-          >
-            <Icon name={exportIconName} size={18} />
-          </button>
+          <Tooltip content={exportTitle} placement="top">
+            <button
+              ref={exportBtnRef}
+              type="button"
+              disabled={!canExport}
+              aria-label={exportStatusText ?? 'Export'}
+              onClick={() => {
+                if (!canExport) return;
+                if (onOpenExportModal) {
+                  onOpenExportModal();
+                } else {
+                  setExportOpen((prev) => !prev);
+                }
+              }}
+              className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+              style={{
+                color: resolveExportIconColor(exportResult),
+              }}
+            >
+              <Icon name={exportIconName} size={18} />
+            </button>
+          </Tooltip>
         ) : null}
       </nav>
 
