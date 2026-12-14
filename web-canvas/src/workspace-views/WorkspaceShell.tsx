@@ -8,6 +8,7 @@ import {
 import {
   createDefaultHostRuntime,
   HostRuntimeProvider,
+  planStudyRecapBlocks,
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
@@ -874,6 +875,89 @@ function WorkspaceShellInner() {
       }
     },
     [doc, pushToast, runtime],
+  );
+
+  // Tracked per lecture: switching to another session mid-build must not leave
+  // the new one showing a spinner or holding its button disabled.
+  const [studyRecapBuildingLectureId, setStudyRecapBuildingLectureId] = useState<string | null>(null);
+
+  /**
+   * Writes the recap with the ordinary block intents. Used when the assistant
+   * answered the recap prompt without touching the note — the desktop and
+   * Android hosts only answer questions, so a recap asked through them would
+   * leave a reply and no recap blocks.
+   */
+  const applyStudyRecapThroughBlocks = useCallback(
+    async (lectureId: string): Promise<QaTurn[]> => {
+      // The user can switch lectures while this rebuild is awaiting host replies;
+      // every read/write below must be re-checked against the *current* lecture so
+      // recap blocks never land in (or retract blocks from) the wrong note.
+      const isActiveLecture = () => runtime.read().document.activeLectureId === lectureId;
+      if (!isActiveLecture()) return runtime.read().document.qaTurns;
+
+      const snapshot = runtime.read();
+      const lecture = snapshot.document.lectures.find((item) => item.id === lectureId) ?? null;
+      const plan = planStudyRecapBlocks(snapshot.document.blocks, lecture?.title ?? 'this session');
+      for (const blockId of plan.retractIds) {
+        if (!isActiveLecture()) return runtime.read().document.qaTurns;
+        await doc.deleteBlock(lectureId, blockId);
+      }
+      let afterBlockId =
+        runtime
+          .read()
+          .document.blocks.filter((b) => b.status !== 'retracted')
+          .at(-1)?.id ?? null;
+      for (const spec of plan.blocks) {
+        if (!isActiveLecture()) return runtime.read().document.qaTurns;
+        const reply = await doc.createBlock({
+          lectureId,
+          afterBlockId,
+          type: spec.type,
+          contentMd: spec.contentMd,
+        });
+        if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not write the recap.');
+        const created = runtime
+          .read()
+          .document.blocks.filter((b) => b.status !== 'retracted')
+          .at(-1);
+        afterBlockId = created?.id ?? afterBlockId;
+      }
+      return runtime.read().document.qaTurns;
+    },
+    [doc, runtime],
+  );
+
+  const handleBuildStudyRecap = useCallback(
+    async (lectureId: string): Promise<QaTurn[]> => {
+      if (studyRecapBuildingLectureId !== null) return runtime.read().document.qaTurns;
+      setStudyRecapBuildingLectureId(lectureId);
+      try {
+        // The recap is a deterministic client-side summary of the note's bookmarks,
+        // callouts and open questions - it never needed the model. It used to be
+        // requested with the `[STUDY_RECAP]` token through the assistant, but hosts
+        // that do not implement that command (Desktop Tauri, Android, and the hosted
+        // cloud route) forwarded the bare token to the model, which replied with
+        // prose and wrote no blocks. Write the blocks directly instead.
+        await applyStudyRecapThroughBlocks(lectureId);
+        pushToast({
+          kind: 'success',
+          title: 'Study recap added',
+          description: 'The recap is at the end of your notes.',
+        });
+        return runtime.read().document.qaTurns;
+      } catch (err) {
+        const fallback = 'Could not build the recap right now.';
+        pushToast({
+          kind: 'error',
+          title: 'Could not build the recap',
+          description: sanitizePlainError(err instanceof Error ? err.message : fallback, fallback),
+        });
+        throw err;
+      } finally {
+        setStudyRecapBuildingLectureId(null);
+      }
+    },
+    [applyStudyRecapThroughBlocks, handleAskQuestion, pushToast, runtime, studyRecapBuildingLectureId],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -2454,6 +2538,8 @@ function WorkspaceShellInner() {
                 onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
                 onClearQa={supportsLectureQa ? handleClearQa : undefined}
                 onSelectCitation={handleSelectCitation}
+                onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
+                studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
               />
             ) : null}
           </div>
@@ -2505,6 +2591,11 @@ function WorkspaceShellInner() {
             onSelectCitation={handleSelectCitation}
             queuedQuestion={queuedQuestion}
             onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
+            lecture={activeLecture}
+            blocks={doc.state.blocks}
+            studyRecapEnabled={activeLecture.status === 'COMPLETED'}
+            onBuildStudyRecap={handleBuildStudyRecap}
+            studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
             className="max-h-[calc(var(--vn-viewport-height,100dvh)*0.65)]"
           />
         ) : null}

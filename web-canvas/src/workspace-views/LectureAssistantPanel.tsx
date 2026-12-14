@@ -1,18 +1,23 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
-import type { AppTheme } from '../bridge-client/types';
+import type { AppTheme, Lecture, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
 import {
+  buildMeetingDigest,
   extractVisualTitle,
+  formatMeetingChatRecap,
+  formatMeetingClientEmail,
+  formatMeetingTaskList,
   parseFormattedAnswerSegments,
   type ParsedListTree,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
 import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
+import { isStudyRecapPrompt, StudyRecapPanel } from './StudyRecapPanel';
 
 const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }> = [
   {
@@ -52,9 +57,17 @@ export interface LectureAssistantPanelProps {
   onUndoEdit?: (lectureId: string, actionId: string) => boolean;
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  /** When true, the panel exposes the post-lecture study recap (issue #53). */
+  studyRecapEnabled?: boolean;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
   streamState?: QaStreamState | null;
   queuedQuestion?: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
+  /** The open session, so the panel can offer copies built from its notes. */
+  lecture?: Lecture | null;
+  /** Notes of the open session, used by the meeting copies. */
+  blocks?: readonly NoteBlock[];
   className?: string;
 }
 
@@ -431,6 +444,84 @@ function FormattedAnswerBody({
   );
 }
 
+/**
+ * One-tap copies of a finished session. Each button builds its text from the
+ * notes at the moment it is pressed, so it always reflects the latest edits.
+ */
+function MeetingQuickCopies({
+  lecture,
+  blocks,
+}: {
+  lecture: Lecture | null;
+  blocks: readonly NoteBlock[];
+}) {
+  const [copiedKind, setCopiedKind] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const copies = useMemo(
+    () => [
+      { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, blocks) },
+      { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, blocks) },
+      { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, blocks) },
+    ],
+    [lecture, blocks],
+  );
+
+  const hasNotes = blocks.some((block) => block.status !== 'retracted');
+  // These copies are meeting-shaped: they say "Đã chốt", "Việc cần làm", and
+  // "client email". Offering them on a lecture would be confusing, so they only
+  // appear when the note is actually a meeting note.
+  const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
+
+  const handleCopy = (kind: string, build: () => string) => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    const text = build();
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        setCopiedKind(kind);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          setCopiedKind(null);
+          timerRef.current = null;
+        }, 1600);
+      })
+      .catch(() => {
+        // Clipboard access can be refused; nothing to report here.
+      });
+  };
+
+  if (!hasNotes || !isMeeting) return null;
+
+  return (
+    <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
+      <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+        Copy the session
+      </span>
+      {copies.map((copy) => (
+        <CustomButton
+          key={copy.kind}
+          variant="ghost"
+          size="sm"
+          aria-label={copy.label}
+          onClick={() => handleCopy(copy.kind, copy.build)}
+          pillClassName="justify-start"
+        >
+          <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
+          <span>{copiedKind === copy.kind ? 'Copied' : copy.label}</span>
+        </CustomButton>
+      ))}
+    </div>
+  );
+}
+
 export function LectureAssistantPanel({
   lectureId,
   isCapturing,
@@ -442,6 +533,11 @@ export function LectureAssistantPanel({
   streamState,
   queuedQuestion = null,
   onQueuedQuestionConsumed,
+  lecture = null,
+  blocks = [],
+  studyRecapEnabled = false,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
   className,
 }: LectureAssistantPanelProps) {
   const inputId = useId();
@@ -478,12 +574,20 @@ export function LectureAssistantPanel({
         : null
       : liveStreamState;
 
+  // The recap token is an internal trigger; hide it from the visible chat so the
+  // student only sees the recap itself, never a machine string. Every count and
+  // scroll decision below reads from this list, not the raw one.
+  const visibleTurns = useMemo(
+    () => turns.filter((turn) => !(turn.role === 'user' && isStudyRecapPrompt(turn.contentMd))),
+    [turns],
+  );
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
+      el.scrollTop = visibleTurns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
-  }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
+  }, [visibleTurns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
   const submitQuestion = async (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
@@ -519,17 +623,17 @@ export function LectureAssistantPanel({
     void submitQuestion(questionInput);
   };
 
-  const hasMessages = turns.length > 0 || pendingQuestion !== null;
+  const hasMessages = visibleTurns.length > 0 || pendingQuestion !== null;
 
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
-      {turns.length > 0 ? (
+      {visibleTurns.length > 0 ? (
         <div className="mb-2 flex items-center justify-between gap-2">
           <span
             className="text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {turns.length} {turns.length === 1 ? 'message' : 'messages'}
+            {visibleTurns.length} {visibleTurns.length === 1 ? 'message' : 'messages'}
           </span>
           <CustomButton
             variant="ghost"
@@ -578,10 +682,12 @@ export function LectureAssistantPanel({
                 </CustomButton>
               ))}
             </div>
+
+            <MeetingQuickCopies lecture={lecture} blocks={blocks} />
           </div>
         ) : (
           <>
-            {turns.map((turn) =>
+            {visibleTurns.map((turn) =>
               turn.role === 'user' ? (
                 <div
                   key={turn.id}
@@ -715,6 +821,25 @@ export function LectureAssistantPanel({
           </>
         )}
       </div>
+
+      {studyRecapEnabled ? (
+        <StudyRecapPanel
+          lecture={lecture}
+          blocks={blocks}
+          isBuilding={studyRecapBuilding}
+          // Only pass a handler when one exists: an inline arrow would always be
+          // truthy, so the panel's disabled state could never trigger, and the
+          // rejection from the ask would go unhandled.
+          onBuild={
+            onBuildStudyRecap
+              ? () => {
+                  void onBuildStudyRecap(lectureId).catch(() => undefined);
+                }
+              : undefined
+          }
+          onSelectCitation={onSelectCitation}
+        />
+      ) : null}
 
       {errorText ? (
         <p
