@@ -30,6 +30,7 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
+import { useI18n, type Language } from '../i18n';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
@@ -94,6 +95,7 @@ export function SettingsDialog({
   probePersonalModels,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
+  const { t, language, setLanguage } = useI18n();
   const cloudSyncAvailable = capabilities?.cloudSync === true;
   const savedHasPersonalCredentials =
     settings.baseUrl.trim().length > 0 &&
@@ -554,6 +556,39 @@ export function SettingsDialog({
                 </span>
               </button>
             </div>
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
+        {/* Language */}
+        <section className="flex flex-col gap-2.5" data-testid="settings-language-section">
+          <h3
+            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {t('settings.language')}
+          </h3>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                {t('settings.language')}
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                {t('settings.languageDesc')}
+              </span>
+            </div>
+            <SegmentedControl<Language>
+              ariaLabel={t('settings.language')}
+              size="sm"
+              value={language}
+              onChange={setLanguage}
+              options={[
+                { value: 'vi', label: t('settings.languageVi') },
+                { value: 'en', label: t('settings.languageEn') },
+              ]}
+            />
           </div>
         </section>
 

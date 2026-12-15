@@ -19,6 +19,7 @@ import {
   convertTopLevelBlockType,
   getTopLevelBlockConversionState,
 } from './sync/blockTypeConvert';
+import { ToolbarExtras } from './ToolbarExtras';
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
@@ -560,6 +561,8 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
             </svg>
           </CustomButton>
         </Tooltip>
+
+        <ToolbarExtras editor={editor} />
 
         {onFinishEditing ? (
           <>

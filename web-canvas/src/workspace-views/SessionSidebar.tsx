@@ -157,7 +157,7 @@ export function SessionSidebar({
                   className="truncate text-[13.5px] font-semibold"
                   style={{ color: 'var(--text-primary)' }}
                 >
-                  {selectedIds.size} selected
+                  {t('sessionSidebar.selectedCount', { count: selectedIds.size })}
                 </span>
                 <CustomButton variant="ghost" size="sm" onClick={exitSelectMode}>
                   {t('sessionSidebar.cancel')}
@@ -234,7 +234,7 @@ export function SessionSidebar({
                           visualSize="xs"
                           role="checkbox"
                           aria-checked={isChecked}
-                          aria-label={`Select ${lecture.title}`}
+                          aria-label={t('sessionSidebar.selectLecture', { title: lecture.title })}
                           disabled={!canSelect}
                           onClick={() => toggleSelected(lecture.id)}
                           className="mr-1"
@@ -336,7 +336,7 @@ export function SessionSidebar({
                       {!selectMode && !isRenaming ? (
                         <CustomButton
                           variant="icon"
-                          aria-label={`Session options for ${lecture.title}`}
+                          aria-label={t('sessionSidebar.lectureOptions', { title: lecture.title })}
                           aria-haspopup="menu"
                           className="cursor-pointer hover:!bg-[var(--bg-subtle)]"
                           aria-expanded={menuLectureId === lecture.id}
@@ -380,7 +380,7 @@ export function SessionSidebar({
                 }}
               >
                 <Icon name="trash" size={16} />
-                <span>Delete{selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}</span>
+                <span>{t('sessionSidebar.delete')}{selectedIds.size > 0 ? ` (${selectedIds.size})` : ''}</span>
               </CustomButton>
             </div>
           ) : null}

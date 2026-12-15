@@ -165,8 +165,8 @@ export function RecorderPill({
           {isRecording && !open ? <span className="kl-pill-live-dot kl-rec-pulse" /> : null}
         </PillBtn>
 
-        {/* Collapsible tools — the pen lives at the end and is tucked in when collapsed */}
-        <div className="kl-pill-tools" aria-hidden={!open}>
+        {/* Collapsible tools - the pen lives at the end and is tucked in when collapsed */}
+        <div className="kl-pill-tools" aria-hidden={!open} inert={!open}>
           <div className="kl-pill-tools-inner">
             <PillBtn
               label={label(isPaused ? 'recorderPill.resume' : 'recorderPill.pause')}

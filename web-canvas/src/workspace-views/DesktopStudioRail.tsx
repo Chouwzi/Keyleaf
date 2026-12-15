@@ -16,9 +16,9 @@ import {
   type QaTurn,
   type RefinementStatus,
 } from '../bridge-client';
-import type { AudioCaptureMode } from '../bridge-client/transport';
-import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
+import type { AudioCaptureMode } from '../bridge-client/transport';import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
+import { useI18n } from '../i18n';
 import {
   CustomButton,
   CustomSelect,
@@ -866,10 +866,12 @@ function renderSessionLecturesSection(params: Readonly<{
 
 function renderSessionDeleteSection(params: Readonly<{
   activeLecture: Lecture;
+  deleteLabel: string;
+  deleteHint: string;
   onClose: () => void;
   onDeleteLecture?: (lecture: Lecture) => void;
 }>): ReactNode {
-  const { activeLecture, onClose, onDeleteLecture } = params;
+  const { activeLecture, deleteLabel, deleteHint, onClose, onDeleteLecture } = params;
   if (!onDeleteLecture) return null;
 
   return (
@@ -886,11 +888,11 @@ function renderSessionDeleteSection(params: Readonly<{
         }}
       >
         <Icon name="trash" size={16} />
-        <span>Delete</span>
+        <span>{deleteLabel}</span>
       </CustomButton>
       {activeLecture.status !== 'COMPLETED' ? (
         <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-          Stop recording before deleting
+          {deleteHint}
         </span>
       ) : null}
     </>
@@ -917,6 +919,7 @@ function StudioSessionOptionsPopover({
   onDeleteLecture,
   onSetRefiningKind,
 }: StudioSessionOptionsPopoverProps) {
+  const { t } = useI18n();
   const showRefinementRow = !isCapturing && Boolean(onPolishLecture || onRebuildFromAudio);
   const refiningBlocked =
     refiningKind !== null || (isRefiningActive && refinementStatus?.phase !== 'completed');
@@ -952,6 +955,8 @@ function StudioSessionOptionsPopover({
         })}
         {renderSessionDeleteSection({
           activeLecture,
+          deleteLabel: t('sessionSidebar.delete'),
+          deleteHint: t('sessionSidebar.stopRecordingBeforeDeleting'),
           onClose,
           onDeleteLecture,
         })}

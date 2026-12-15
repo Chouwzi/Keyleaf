@@ -1023,6 +1023,8 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   border-radius: 6px;
   background: transparent;
   color: inherit;
+  font-size: 16px;
+  min-height: 44px;
 }
 
 /* Draggable, edge-docking toolbar */

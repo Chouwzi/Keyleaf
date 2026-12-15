@@ -110,6 +110,21 @@
       }
     },
     {
+      "id": "req_notebook_rename_lecture",
+      "frameType": "intent_req",
+      "domain": "notebook",
+      "frame": {
+        "frame": "intent_req",
+        "intentId": "op_nb_rename_1",
+        "domain": "notebook",
+        "op": "notebook.renameLecture",
+        "payload": {
+          "lectureId": "l_1",
+          "title": "Week 4 - Graphs"
+        }
+      }
+    },
+    {
       "id": "req_capture_start",
       "frameType": "intent_req",
       "domain": "capture",

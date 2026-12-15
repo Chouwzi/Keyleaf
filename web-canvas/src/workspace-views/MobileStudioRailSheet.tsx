@@ -84,7 +84,7 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={t('sessionSidebar.cancel')}
             className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >

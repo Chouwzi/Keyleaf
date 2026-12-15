@@ -17,6 +17,7 @@ import {
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
 import { hasStudyRecapContent, parseStudyRecapFromBlocks } from '../shared/noteFormatting';
+import { filterPrivateNotesForExport } from '../shared/notePrivacy';
 import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 import { isStudyRecapPrompt } from './studyRecapPrompt';
@@ -468,11 +469,15 @@ function MeetingQuickCopies({
   );
 
   const copies = useMemo(
-    () => [
-      { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, blocks) },
-      { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, blocks) },
-      { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, blocks) },
-    ],
+    () => {
+      // Private notes must never leave the device through a copy action.
+      const shareableBlocks = filterPrivateNotesForExport(lecture?.id, [...blocks]);
+      return [
+        { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, shareableBlocks) },
+        { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, shareableBlocks) },
+        { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, shareableBlocks) },
+      ];
+    },
     [lecture, blocks],
   );
 
