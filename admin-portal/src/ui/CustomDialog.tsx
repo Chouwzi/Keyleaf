@@ -34,7 +34,7 @@ export function CustomDialog({
       closeButtonLabel="Close dialog"
       initialFocusRef={initialFocusRef}
       panelClassName={cn(
-        'kl-modal-enter flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-[12px]',
+        'kl-modal-enter flex max-h-[92dvh] w-full flex-col overflow-hidden rounded-[12px] sm:max-h-[90dvh]',
         maxWidthClass,
       )}
       panelStyle={{

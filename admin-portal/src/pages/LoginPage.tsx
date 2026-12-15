@@ -66,7 +66,7 @@ export function LoginPage() {
       style={{ backgroundColor: 'var(--bg-sidebar)', color: 'var(--text-primary)' }}
     >
       <header
-        className="flex h-[56px] items-center justify-between px-5"
+        className="flex h-[56px] items-center justify-between px-4 sm:px-5"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           borderBottom: '1px solid var(--border-hairline)',
@@ -84,24 +84,18 @@ export function LoginPage() {
         </CustomButton>
       </header>
 
-      <main className="flex flex-1 items-center justify-center p-5">
+      <main className="flex flex-1 items-center justify-center p-4 sm:p-5">
         <div
-          className="w-full max-w-[440px] rounded-[12px] p-6"
+          className="w-full max-w-[420px] rounded-[12px] p-5 sm:p-6"
           style={{
             backgroundColor: 'var(--bg-card)',
             border: '1px solid var(--border-hairline)',
           }}
         >
-          <div className="mb-5">
-            <h1 className="m-0 text-[20px] font-semibold leading-[1.25] tracking-[-0.02em]">
+          <div className="mb-4">
+            <h1 className="m-0 text-[19px] font-semibold leading-[1.25] tracking-[-0.02em] text-balance">
               Sign in to Operations Studio
             </h1>
-            <p
-              className="m-0 mt-1.5 text-[13.5px] leading-[1.5]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              Manage hosted AI note models, user quotas, lecture storage, and service controls.
-            </p>
           </div>
 
           <SegmentedControl<AuthTab>
@@ -150,7 +144,6 @@ export function LoginPage() {
                 spellCheck={false}
                 revealToggle
                 monospace
-                helperText="Verified immediately against your Keyleaf server."
                 value={sessionCredential}
                 onChange={(e) => setSessionCredential(e.target.value)}
               />
@@ -206,12 +199,9 @@ export function LoginPage() {
           </form>
 
           <div
-            className="mt-5 pt-4"
+            className="mt-4 pt-4"
             style={{ borderTop: '1px solid var(--border-hairline)' }}
           >
-            <p className="m-0 mb-2.5 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-              Evaluating locally without a live server? Explore every chart and workflow offline.
-            </p>
             <CustomButton
               variant="outline"
               visualSize="md"

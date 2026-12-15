@@ -2,6 +2,11 @@
 # In production, provision secrets via `wrangler secret put <NAME>`.
 
 GEMINI_API_KEY=REPLACE_WITH_LOCAL_GEMINI_KEY
+# Optional comma/newline-separated or JSON array of Gemini access keys for multi-key rotation.
+GEMINI_API_KEYS=
+# Optional dedicated encryption master secret (>= 16 chars) for DB-stored provider keys.
+# Falls back to AUTH_JWT_PRIVATE_JWK when unset; rotating the active master secret requires re-adding/re-encrypting stored keys.
+KEY_ENCRYPTION_SECRET=
 OPENAI_API_KEY=REPLACE_WITH_LOCAL_OPENAI_KEY
 
 # Optional Worker-native ES256 P-256 private JWK JSON for self-hosted D1 auth (NEVER commit real keys).

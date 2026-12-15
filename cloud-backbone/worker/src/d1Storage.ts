@@ -8,6 +8,7 @@ import {
   type AppendAuditLogInput,
   type AppendErrorLogInput,
   type ControlPlaneStore,
+  type CreateStoredProviderKeyInput,
   type CreateUserInput,
   type ListAuditLogsQuery,
   type ListCoursesQuery,
@@ -20,6 +21,8 @@ import {
   type RefreshTokenRecord,
   type RotateRefreshTokenParams,
   type RotateRefreshTokenResult,
+  type UpdateProviderKeyStatsInput,
+  type UpdateStoredProviderKeyInput,
 } from './adminStore';
 import { constantTimeEqual } from './auth';
 import { rebalanceKeys, SERVER_REBALANCE_THRESHOLD } from './fractionalIndex';
@@ -56,6 +59,7 @@ import {
 import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
   CloudApiError,
+  isValidKeyPoolStrategy,
   normalizeEmail,
   normalizeUuid,
   type AccessMode,
@@ -74,14 +78,17 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike,
   type ErrorSeverity,
+  type KeyPoolStrategy,
   type ModelProvider,
   type ModelRole,
   type ModelTier,
   type NoteBlockRecord,
   type PaginationMeta,
+  type ProviderKeyStatus,
   type ProviderStatusSummary,
   type RateLimitsConfig,
   type ServerErrorLogRow,
+  type StoredProviderKeyRecord,
   type StoredUserRecord,
   type SystemConfigRecord,
   type SystemFeaturesConfig,
@@ -116,6 +123,12 @@ function asNullableInt(value: unknown): number | null {
   if (value === null || value === undefined) return null;
   const n = Number(value);
   return Number.isFinite(n) ? Math.floor(n) : null;
+}
+
+function asNullableFloat(value: unknown): number | null {
+  if (value === null || value === undefined) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
 }
 
 function asBool(value: unknown): boolean {
@@ -195,6 +208,30 @@ function mapErrorLogRow(r: Record<string, unknown>): ServerErrorLogRow {
     latencyMs: asInt(r['latency_ms']),
     summary: String(r['summary'] ?? ''),
     createdAt: asInt(r['created_at']),
+  };
+}
+
+function mapProviderKeyRow(r: Record<string, unknown>): StoredProviderKeyRecord {
+  return {
+    id: String(r['id']),
+    provider: 'gemini',
+    label: String(r['label'] ?? ''),
+    maskedHint: String(r['masked_hint'] ?? ''),
+    keyFingerprint: String(r['key_fingerprint'] ?? ''),
+    encryptedSecret: String(r['encrypted_secret'] ?? ''),
+    enabled: asBool(r['enabled']),
+    weight: Math.max(1, Math.min(10, asInt(r['weight'], 1))),
+    status: String(r['status'] ?? 'healthy') as ProviderKeyStatus,
+    cooldownUntil: asNullableInt(r['cooldown_until']),
+    consecutiveErrors: asInt(r['consecutive_errors']),
+    lastErrorCode: r['last_error_code'] === null || r['last_error_code'] === undefined ? null : String(r['last_error_code']),
+    lastUsedAt: asNullableInt(r['last_used_at']),
+    lastLatencyMs: asNullableInt(r['last_latency_ms']),
+    ewmaLatencyMs: asNullableFloat(r['ewma_latency_ms']),
+    totalRequests: asInt(r['total_requests']),
+    totalErrors: asInt(r['total_errors']),
+    createdAt: asInt(r['created_at']),
+    updatedAt: asInt(r['updated_at']),
   };
 }
 
@@ -2579,6 +2616,13 @@ export class D1AdminStore implements ControlPlaneStore {
       .first<Record<string, unknown>>();
     const def = createDefaultSystemConfig(this.clock());
     if (!row) return def;
+    const rawFeatures = safeJsonParse<
+      Partial<SystemFeaturesConfig> & { keyPoolStrategy?: unknown }
+    >(row['features_json'], {});
+    const { keyPoolStrategy: rawStrategy, ...featureFields } = rawFeatures;
+    const keyPoolStrategy: KeyPoolStrategy = isValidKeyPoolStrategy(rawStrategy)
+      ? rawStrategy
+      : def.keyPoolStrategy;
     return {
       corsAllowedOrigins: safeJsonParse<string[]>(row['cors_allowed_origins_json'], def.corsAllowedOrigins),
       allowedUpstreamHosts: safeJsonParse<string[]>(row['allowed_upstream_hosts_json'], def.allowedUpstreamHosts),
@@ -2596,8 +2640,9 @@ export class D1AdminStore implements ControlPlaneStore {
       },
       features: {
         ...def.features,
-        ...safeJsonParse<Partial<SystemFeaturesConfig>>(row['features_json'], {}),
+        ...featureFields,
       },
+      keyPoolStrategy,
       updatedAt: asInt(row['updated_at']),
       updatedBy: row['updated_by'] === null ? null : String(row['updated_by']),
     };
@@ -2615,6 +2660,7 @@ export class D1AdminStore implements ControlPlaneStore {
       defaultUserQuotas: { ...current.defaultUserQuotas, ...(patch.defaultUserQuotas ?? {}) },
       uploadCaps: { ...current.uploadCaps, ...(patch.uploadCaps ?? {}) },
       features: { ...current.features, ...(patch.features ?? {}) },
+      keyPoolStrategy: patch.keyPoolStrategy ?? current.keyPoolStrategy,
       updatedAt: this.clock(),
       updatedBy,
     };
@@ -2637,12 +2683,180 @@ export class D1AdminStore implements ControlPlaneStore {
         JSON.stringify(next.rateLimits),
         JSON.stringify(next.defaultUserQuotas),
         JSON.stringify(next.uploadCaps),
-        JSON.stringify(next.features),
+        JSON.stringify({ ...next.features, keyPoolStrategy: next.keyPoolStrategy }),
         next.updatedAt,
         next.updatedBy,
       )
       .run();
     return next;
+  }
+
+  async setKeyPoolStrategy(strategy: KeyPoolStrategy): Promise<KeyPoolStrategy> {
+    await this.ensureSeeded();
+    // Update only $.keyPoolStrategy inside features_json without touching updated_by or CORS overrides.
+    await this.db
+      .prepare(
+        `UPDATE system_config
+         SET features_json = json_set(features_json, '$.keyPoolStrategy', ?),
+             updated_at = ?
+         WHERE id = 1`,
+      )
+      .bind(strategy, this.clock())
+      .run();
+    return strategy;
+  }
+
+  async listProviderKeys(provider: 'gemini'): Promise<StoredProviderKeyRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM provider_api_keys
+         WHERE provider = ?
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .bind(provider)
+      .all<Record<string, unknown>>();
+    return res.results.map(mapProviderKeyRow);
+  }
+
+  async getProviderKey(id: string): Promise<StoredProviderKeyRecord | null> {
+    const row = await this.db
+      .prepare(`SELECT * FROM provider_api_keys WHERE id = ?`)
+      .bind(id)
+      .first<Record<string, unknown>>();
+    return row ? mapProviderKeyRow(row) : null;
+  }
+
+  async createProviderKey(input: CreateStoredProviderKeyInput): Promise<StoredProviderKeyRecord> {
+    await this.db
+      .prepare(
+        `INSERT INTO provider_api_keys (
+           id, provider, label, masked_hint, key_fingerprint, encrypted_secret,
+           enabled, weight, status, cooldown_until, consecutive_errors, last_error_code,
+           last_used_at, last_latency_ms, ewma_latency_ms, total_requests, total_errors,
+           created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, NULL, 0, 0, ?, ?)`,
+      )
+      .bind(
+        input.id,
+        input.provider,
+        input.label,
+        input.maskedHint,
+        input.keyFingerprint,
+        input.encryptedSecret,
+        input.enabled ? 1 : 0,
+        input.weight,
+        input.status,
+        input.createdAt,
+        input.updatedAt,
+      )
+      .run();
+    return (await this.getProviderKey(input.id))!;
+  }
+
+  async updateProviderKey(
+    id: string,
+    patch: UpdateStoredProviderKeyInput,
+  ): Promise<StoredProviderKeyRecord> {
+    const existing = await this.getProviderKey(id);
+    if (!existing) {
+      throw new CloudApiError(404, 'KEY_NOT_FOUND');
+    }
+    const nextLabel = patch.label !== undefined ? patch.label : existing.label;
+    const nextWeight = patch.weight !== undefined ? patch.weight : existing.weight;
+    const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
+    const nextStatus = patch.status !== undefined ? patch.status : existing.status;
+    const nextCooldown =
+      patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil;
+    const nextConsecutiveErrors =
+      patch.consecutiveErrors !== undefined ? patch.consecutiveErrors : existing.consecutiveErrors;
+    const nextLastError =
+      patch.lastErrorCode !== undefined ? patch.lastErrorCode : existing.lastErrorCode;
+
+    await this.db
+      .prepare(
+        `UPDATE provider_api_keys
+         SET label = ?,
+             weight = ?,
+             enabled = ?,
+             status = ?,
+             cooldown_until = ?,
+             consecutive_errors = ?,
+             last_error_code = ?,
+             updated_at = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        nextLabel,
+        nextWeight,
+        nextEnabled ? 1 : 0,
+        nextStatus,
+        nextCooldown,
+        nextConsecutiveErrors,
+        nextLastError,
+        patch.updatedAt,
+        id,
+      )
+      .run();
+    return (await this.getProviderKey(id))!;
+  }
+
+  async updateProviderKeyStats(id: string, stats: UpdateProviderKeyStatsInput): Promise<void> {
+    const consecutiveErrors = Math.max(0, Math.floor(stats.consecutiveErrors));
+    const requestsDelta = Math.max(0, Math.floor(stats.requestsDelta));
+    const errorsDelta = Math.max(0, Math.floor(stats.errorsDelta));
+    await this.db
+      .prepare(
+        `UPDATE provider_api_keys
+         SET status = CASE
+               WHEN updated_at <= ? THEN (CASE WHEN enabled = 0 AND ? != 'invalid' THEN 'disabled' ELSE ? END)
+               ELSE status
+             END,
+             cooldown_until = CASE
+               WHEN updated_at <= ? THEN (CASE WHEN enabled = 0 OR ? != 'cooldown' THEN NULL ELSE ? END)
+               ELSE cooldown_until
+             END,
+             consecutive_errors = CASE WHEN updated_at <= ? THEN ? ELSE consecutive_errors END,
+             last_error_code = CASE WHEN updated_at <= ? THEN ? ELSE last_error_code END,
+             last_used_at = CASE WHEN updated_at <= ? THEN COALESCE(?, last_used_at) ELSE last_used_at END,
+             last_latency_ms = CASE WHEN updated_at <= ? THEN COALESCE(?, last_latency_ms) ELSE last_latency_ms END,
+             ewma_latency_ms = CASE WHEN updated_at <= ? THEN COALESCE(?, ewma_latency_ms) ELSE ewma_latency_ms END,
+             total_requests = total_requests + ?,
+             total_errors = total_errors + ?,
+             updated_at = CASE WHEN updated_at <= ? THEN ? ELSE updated_at END
+         WHERE id = ?`,
+      )
+      .bind(
+        stats.updatedAt,
+        stats.status,
+        stats.status,
+        stats.updatedAt,
+        stats.status,
+        stats.cooldownUntil,
+        stats.updatedAt,
+        consecutiveErrors,
+        stats.updatedAt,
+        stats.lastErrorCode,
+        stats.updatedAt,
+        stats.lastUsedAt ?? null,
+        stats.updatedAt,
+        stats.lastLatencyMs ?? null,
+        stats.updatedAt,
+        stats.ewmaLatencyMs ?? null,
+        requestsDelta,
+        errorsDelta,
+        stats.updatedAt,
+        stats.updatedAt,
+        id,
+      )
+      .run();
+  }
+
+  async deleteProviderKey(id: string): Promise<boolean> {
+    const res = await this.db
+      .prepare(`DELETE FROM provider_api_keys WHERE id = ?`)
+      .bind(id)
+      .run();
+    return asInt(res.meta?.changes, 0) > 0;
   }
 
   async appendAuditLog(entry: AppendAuditLogInput): Promise<AdminAuditLogRow> {

@@ -21,6 +21,7 @@ import {
   type VerifiedSupabaseClaims,
 } from './auth';
 import { D1AdminStore, D1SyncStorageBackend } from './d1Storage';
+import { GeminiKeyPool, GeminiKeyPoolRuntime } from './geminiKeyPool';
 import {
   buildPublicModelCatalogResponse,
   estimateUsageCostUsd,
@@ -81,7 +82,7 @@ const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 const BOOTSTRAP_ADMIN_UUID = '00000000-0000-4000-8000-000000000001';
 const BOOTSTRAP_SYSTEM_EMAIL = 'bootstrap-system@keyleaf.local';
 const STATIC_ASSET_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 
 const SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<SynthesisAction>([
   'chunk_synthesis',
@@ -406,6 +407,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
   }
 
   const jwksFetcherCache = new Map<string, JwksResolverFn>();
+  const keyPoolRuntime = new GeminiKeyPoolRuntime();
   let cachedLocalSigningKey: Promise<Es256SigningKeyBundle> | null = null;
   let cachedPrivateJwkSource: string | undefined;
 
@@ -895,15 +897,30 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           nowMs: clock(),
         });
 
-      const buildSynthesisModule = () => {
+      const resolveAllowedUpstreamHosts = () =>
+        sysConfig.updatedBy !== null
+          ? sysConfig.allowedUpstreamHosts
+          : parseCsvAllowlist(env.ALLOWED_UPSTREAM_HOSTS, DEFAULT_ALLOWED_UPSTREAM_HOSTS);
+
+      const buildGeminiKeyPool = (storeForPool: ControlPlaneStore) =>
+        new GeminiKeyPool({
+          store: storeForPool,
+          env,
+          runtime: keyPoolRuntime,
+          clock,
+          fetchFn: deps.fetchFn,
+          allowedUpstreamHosts: resolveAllowedUpstreamHosts(),
+          scheduleBackground: (work) => scheduleBackground(ctx, work),
+        });
+
+      const buildSynthesisModule = (storeForSynth: ControlPlaneStore = initialStores!.adminStore) => {
         if (deps.synthesisModule) return deps.synthesisModule;
-        const allowedUpstreamHosts =
-          sysConfig.updatedBy !== null
-            ? sysConfig.allowedUpstreamHosts
-            : parseCsvAllowlist(env.ALLOWED_UPSTREAM_HOSTS, DEFAULT_ALLOWED_UPSTREAM_HOSTS);
+        const allowedUpstreamHosts = resolveAllowedUpstreamHosts();
+        const geminiKeyPool = buildGeminiKeyPool(storeForSynth);
         return new NoteSynthesisModule({
           allowedUpstreamHosts,
           geminiApiKey: env.GEMINI_API_KEY,
+          geminiKeyPool,
           openaiApiKey: env.OPENAI_API_KEY,
           defaultGeminiModel: resolveDefaultGeminiModel(env.DEFAULT_GEMINI_MODEL),
           fetchFn: deps.fetchFn,
@@ -1255,7 +1272,8 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           logUserId = actor.userId;
           await applyLimit('admin', actor.userId);
 
-          const synthesisModule = buildSynthesisModule();
+          const geminiKeyPool = buildGeminiKeyPool(initialStores.adminStore);
+          const synthesisModule = buildSynthesisModule(initialStores.adminStore);
 
           const res = await handleAdminRequest({
             request,
@@ -1266,6 +1284,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             store: initialStores.adminStore,
             syncEngine: initialStores.syncEngine,
             synthesisModule,
+            geminiKeyPool,
             bucket: env.R2_AUDIO,
             readJsonBody: () => readJsonBody(request, maxJsonBytes),
             clock,
@@ -1514,7 +1533,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           }
           logModel = resolvedModel.id;
 
-          const synthesisModule = buildSynthesisModule();
+          const synthesisModule = buildSynthesisModule(adminStore);
 
           const synthesisInput: SynthesisRequestInput = {
             action: action as SynthesisAction,

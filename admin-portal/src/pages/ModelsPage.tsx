@@ -19,7 +19,9 @@ import {
   CustomSelect,
   CustomSwitch,
   CustomTextarea,
+  CustomTooltip,
   Icon,
+  InfoTooltip,
   SegmentedControl,
   SlideOverDrawer,
   useToast,
@@ -431,9 +433,9 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
       </section>
 
       {/* Filters Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
-          <div className="w-full min-w-[220px] max-w-[300px]">
+      <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+          <div className="w-full sm:max-w-[260px]">
             <CustomInput
               id="models-search"
               label="Search models"
@@ -456,31 +458,33 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             ]}
           />
 
-          <CustomSelect
-            id="models-provider-filter"
-            ariaLabel="Filter by provider"
-            value={providerFilter}
-            onChange={setProviderFilter}
-            options={[
-              { value: 'all', label: 'All providers' },
-              { value: 'gemini', label: 'Google Gemini' },
-              { value: 'openai_transcriptions', label: 'OpenAI Speech' },
-              { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
-            ]}
-          />
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+            <CustomSelect
+              id="models-provider-filter"
+              ariaLabel="Filter by provider"
+              value={providerFilter}
+              onChange={setProviderFilter}
+              options={[
+                { value: 'all', label: 'All providers' },
+                { value: 'gemini', label: 'Google Gemini' },
+                { value: 'openai_transcriptions', label: 'OpenAI Speech' },
+                { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
+              ]}
+            />
 
-          <CustomSelect
-            id="models-tier-filter"
-            ariaLabel="Filter by tier"
-            value={tierFilter}
-            onChange={setTierFilter}
-            options={[
-              { value: 'all', label: 'All tiers' },
-              { value: 'fast', label: 'Fast' },
-              { value: 'balanced', label: 'Balanced' },
-              { value: 'deep', label: 'Deep' },
-            ]}
-          />
+            <CustomSelect
+              id="models-tier-filter"
+              ariaLabel="Filter by tier"
+              value={tierFilter}
+              onChange={setTierFilter}
+              options={[
+                { value: 'all', label: 'All tiers' },
+                { value: 'fast', label: 'Fast' },
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'deep', label: 'Deep' },
+              ]}
+            />
+          </div>
         </div>
 
         <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
@@ -488,119 +492,248 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
         </span>
       </div>
 
-      {/* Catalog Table */}
+      {/* Catalog Table (Desktop) + Stacked Cards (Mobile) */}
       <div
-        className="overflow-x-auto rounded-[10px]"
+        className="overflow-hidden rounded-[10px]"
         style={{
           backgroundColor: 'var(--bg-card)',
           border: '1px solid var(--border-hairline)',
         }}
       >
-        <table className="w-full min-w-[920px] border-collapse text-left text-[13px]">
-          <thead>
-            <tr
-              style={{
-                backgroundColor: 'var(--bg-sidebar)',
-                borderBottom: '1px solid var(--border-hairline)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <th className="px-4 py-3 font-medium">Model & Defaults</th>
-              <th className="px-3 py-3 font-medium">Provider & Tier</th>
-              <th className="px-3 py-3 font-medium">Capabilities</th>
-              <th className="px-3 py-3 font-medium">Pricing (per 1M)</th>
-              <th className="px-3 py-3 font-medium">30d Usage</th>
-              <th className="px-3 py-3 font-medium">Enabled</th>
-              <th className="px-4 py-3 text-right font-medium">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {loading && items.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                  Loading model catalog...
-                </td>
+        <div className="kl-scroll-subtle hidden overflow-x-auto md:block">
+          <table className="w-full min-w-[840px] border-collapse text-left text-[13px]">
+            <thead>
+              <tr
+                style={{
+                  backgroundColor: 'var(--bg-sidebar)',
+                  borderBottom: '1px solid var(--border-hairline)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <th className="px-4 py-3 font-medium whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Model & Priority</span>
+                    <InfoTooltip
+                      label="About priority order"
+                      content="Lower priority numbers appear first in client model pickers."
+                    />
+                  </span>
+                </th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">Provider & Tier</th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Capabilities</span>
+                    <InfoTooltip
+                      label="About direct audio capability"
+                      content="Direct Audio processes compressed mobile recordings without server conversion."
+                    />
+                  </span>
+                </th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Pricing (per 1M)</span>
+                    <InfoTooltip
+                      label="About model pricing"
+                      content="Estimated USD cost per 1 million input and output AI units."
+                    />
+                  </span>
+                </th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">30d Usage</th>
+                <th className="px-3 py-3 font-medium whitespace-nowrap">Enabled</th>
+                <th className="px-4 py-3 text-right font-medium whitespace-nowrap">Actions</th>
               </tr>
-            ) : items.length === 0 ? (
-              <tr>
-                <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
-                  No models match the active filters.
-                </td>
-              </tr>
-            ) : (
-              items.map((model) => {
+            </thead>
+            <tbody>
+              {loading && items.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                    Loading model catalog...
+                  </td>
+                </tr>
+              ) : items.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                    No models match the active filters.
+                  </td>
+                </tr>
+              ) : (
+                items.map((model) => {
+                  const isDefaultFast = model.id === data?.defaultFastModelId || model.isDefaultFast;
+                  const isDefaultDeep = model.id === data?.defaultDeepModelId || model.isDefaultDeep;
+                  const isAnyDefault = Boolean(isDefaultFast || isDefaultDeep);
+                  return (
+                    <tr
+                      key={model.id}
+                      style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                    >
+                      <td className="px-4 py-3.5 align-top">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {model.displayName}
+                          </span>
+                          {isDefaultFast ? <Badge tone="accent">Default Fast</Badge> : null}
+                          {isDefaultDeep ? <Badge tone="success">Default Deep</Badge> : null}
+                        </div>
+                        <div
+                          className="mt-0.5 inline-flex items-center gap-1.5 font-mono text-[12px] tabular-nums"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <span>
+                            {model.id} · P{model.priority}
+                          </span>
+                          {model.description ? (
+                            <InfoTooltip label={`Notes for ${model.displayName}`} content={model.description} />
+                          ) : null}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex flex-col items-start gap-1.5">
+                          <Badge tone="neutral">{PROVIDER_LABELS[model.provider]}</Badge>
+                          <Badge
+                            tone={
+                              model.tier === 'fast'
+                                ? 'success'
+                                : model.tier === 'balanced'
+                                  ? 'accent'
+                                  : 'warning'
+                            }
+                          >
+                            {TIER_LABELS[model.tier]}
+                          </Badge>
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex flex-wrap gap-1.5">
+                          {model.supportsAudio ? <Badge tone="neutral">Audio</Badge> : null}
+                          {model.supportsNativeOgg ? <Badge tone="neutral">Direct Audio</Badge> : null}
+                          {model.supportsStreaming ? <Badge tone="neutral">Streaming</Badge> : null}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
+                        <div>In: {formatUsd(model.inputCostPer1mUsd)}</div>
+                        <div style={{ color: 'var(--text-secondary)' }}>
+                          Out: {formatUsd(model.outputCostPer1mUsd)}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
+                        <div>{formatCompactNumber(model.requests30d ?? 0)} req</div>
+                        <div style={{ color: 'var(--text-secondary)' }}>
+                          {formatUsd(model.estimatedCost30dUsd ?? 0)}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-3.5 align-top">
+                        <CustomSwitch
+                          label={`Enable ${model.displayName}`}
+                          hideLabel
+                          checked={model.enabled}
+                          disabled={(isAnyDefault && model.enabled) || togglingModelId === model.id}
+                          onCheckedChange={(checked) => {
+                            void handleToggleEnabled(model, checked);
+                          }}
+                        />
+                      </td>
+
+                      <td className="px-4 py-3.5 align-top">
+                        <div className="flex flex-nowrap items-center justify-end gap-0.5">
+                          <CustomButton
+                            variant="outline"
+                            visualSize="xs"
+                            disabled={!model.enabled}
+                            onClick={() => {
+                              setDefaultTarget(model);
+                              setDefaultSlot('both');
+                            }}
+                          >
+                            Set Default
+                          </CustomButton>
+                          <CustomButton
+                            variant="ghost"
+                            visualSize="xs"
+                            onClick={() => {
+                              void handleRunTest(model);
+                            }}
+                          >
+                            <Icon name="play" size={13} />
+                            <span>Test</span>
+                          </CustomButton>
+                          <CustomTooltip content={`Edit ${model.displayName}`}>
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              aria-label={`Edit ${model.displayName}`}
+                              onClick={() => openEdit(model)}
+                            >
+                              <Icon name="edit" size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
+                          <CustomTooltip
+                            content={
+                              isAnyDefault
+                                ? 'Reassign active default before deleting this model'
+                                : `Delete ${model.displayName}`
+                            }
+                            tapToggle={isAnyDefault}
+                          >
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              disabled={isAnyDefault}
+                              aria-label={`Delete ${model.displayName}`}
+                              onClick={() => setDeleteTarget(model)}
+                            >
+                              <Icon name="trash" size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Mobile Stacked Cards (< 768px) */}
+        <div className="md:hidden">
+          {loading && items.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              Loading model catalog...
+            </div>
+          ) : items.length === 0 ? (
+            <div className="px-4 py-10 text-center text-[13px]" style={{ color: 'var(--text-muted)' }}>
+              No models match the active filters.
+            </div>
+          ) : (
+            <div className="flex flex-col divide-y divide-[var(--border-hairline)]">
+              {items.map((model) => {
                 const isDefaultFast = model.id === data?.defaultFastModelId || model.isDefaultFast;
                 const isDefaultDeep = model.id === data?.defaultDeepModelId || model.isDefaultDeep;
                 const isAnyDefault = Boolean(isDefaultFast || isDefaultDeep);
                 return (
-                  <tr
-                    key={model.id}
-                    style={{ borderBottom: '1px solid var(--border-hairline)' }}
-                  >
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
-                          {model.displayName}
-                        </span>
-                        {isDefaultFast ? <Badge tone="accent">Default Fast</Badge> : null}
-                        {isDefaultDeep ? <Badge tone="success">Default Deep</Badge> : null}
-                      </div>
-                      <div
-                        className="mt-0.5 font-mono text-[12px] tabular-nums"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        {model.id} · Priority {model.priority}
-                      </div>
-                      {model.description ? (
-                        <div
-                          className="mt-1 max-w-[340px] text-[12px] leading-[1.4]"
-                          style={{ color: 'var(--text-muted)' }}
-                        >
-                          {model.description}
+                  <div key={model.id} className="flex flex-col gap-3 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[14px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                            {model.displayName}
+                          </span>
+                          {model.description ? (
+                            <InfoTooltip label={`Notes for ${model.displayName}`} content={model.description} />
+                          ) : null}
                         </div>
-                      ) : null}
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top">
-                      <div className="flex flex-col items-start gap-1.5">
-                        <Badge tone="neutral">{PROVIDER_LABELS[model.provider]}</Badge>
-                        <Badge
-                          tone={
-                            model.tier === 'fast'
-                              ? 'success'
-                              : model.tier === 'balanced'
-                                ? 'accent'
-                                : 'warning'
-                          }
+                        <div
+                          className="mt-0.5 break-all font-mono text-[11.5px] tabular-nums"
+                          style={{ color: 'var(--text-secondary)' }}
                         >
-                          {TIER_LABELS[model.tier]}
-                        </Badge>
+                          {model.id} · P{model.priority}
+                        </div>
                       </div>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top">
-                      <div className="flex flex-wrap gap-1.5">
-                        {model.supportsAudio ? <Badge tone="neutral">Audio</Badge> : null}
-                        {model.supportsNativeOgg ? <Badge tone="neutral">Direct Audio</Badge> : null}
-                        {model.supportsStreaming ? <Badge tone="neutral">Streaming</Badge> : null}
-                      </div>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
-                      <div>In: {formatUsd(model.inputCostPer1mUsd)}</div>
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        Out: {formatUsd(model.outputCostPer1mUsd)}
-                      </div>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
-                      <div>{formatCompactNumber(model.requests30d ?? 0)} req</div>
-                      <div style={{ color: 'var(--text-secondary)' }}>
-                        {formatUsd(model.estimatedCost30dUsd ?? 0)}
-                      </div>
-                    </td>
-
-                    <td className="px-3 py-3.5 align-top">
                       <CustomSwitch
                         label={`Enable ${model.displayName}`}
                         hideLabel
@@ -610,61 +743,104 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
                           void handleToggleEnabled(model, checked);
                         }}
                       />
-                    </td>
+                    </div>
 
-                    <td className="px-4 py-3.5 align-top">
-                      <div className="flex flex-nowrap items-center justify-end gap-0.5">
-                        <CustomButton
-                          variant="outline"
-                          visualSize="xs"
-                          disabled={!model.enabled}
-                          onClick={() => {
-                            setDefaultTarget(model);
-                            setDefaultSlot('both');
-                          }}
-                        >
-                          Set Default
-                        </CustomButton>
-                        <CustomButton
-                          variant="ghost"
-                          visualSize="xs"
-                          onClick={() => {
-                            void handleRunTest(model);
-                          }}
-                        >
-                          <Icon name="play" size={13} />
-                          <span>Test</span>
-                        </CustomButton>
-                        <CustomButton
-                          variant="icon"
-                          visualSize="xs"
-                          aria-label={`Edit ${model.displayName}`}
-                          onClick={() => openEdit(model)}
-                        >
-                          <Icon name="edit" size={14} />
-                        </CustomButton>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {isDefaultFast ? <Badge tone="accent">Default Fast</Badge> : null}
+                      {isDefaultDeep ? <Badge tone="success">Default Deep</Badge> : null}
+                      <Badge tone="neutral">{PROVIDER_LABELS[model.provider]}</Badge>
+                      <Badge
+                        tone={
+                          model.tier === 'fast'
+                            ? 'success'
+                            : model.tier === 'balanced'
+                              ? 'accent'
+                              : 'warning'
+                        }
+                      >
+                        {TIER_LABELS[model.tier]}
+                      </Badge>
+                      {model.supportsNativeOgg ? <Badge tone="neutral">Direct Audio</Badge> : null}
+                    </div>
+
+                    <div
+                      className="grid grid-cols-2 gap-2 rounded-[8px] p-2.5 font-mono text-[12px] tabular-nums"
+                      style={{ backgroundColor: 'var(--bg-sidebar)', border: '1px solid var(--border-hairline)' }}
+                    >
+                      <div>
+                        <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          Pricing / 1M
+                        </div>
+                        <div>
+                          {formatUsd(model.inputCostPer1mUsd)} / {formatUsd(model.outputCostPer1mUsd)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="font-sans text-[11px]" style={{ color: 'var(--text-muted)' }}>
+                          30d Usage
+                        </div>
+                        <div>
+                          {formatCompactNumber(model.requests30d ?? 0)} · {formatUsd(model.estimatedCost30dUsd ?? 0)}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      <CustomButton
+                        variant="outline"
+                        visualSize="xs"
+                        disabled={!model.enabled}
+                        onClick={() => {
+                          setDefaultTarget(model);
+                          setDefaultSlot('both');
+                        }}
+                      >
+                        Set Default
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
+                        onClick={() => {
+                          void handleRunTest(model);
+                        }}
+                      >
+                        <Icon name="play" size={13} />
+                        <span>Test</span>
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
+                        aria-label={`Edit ${model.displayName}`}
+                        onClick={() => openEdit(model)}
+                      >
+                        <Icon name="edit" size={13} />
+                        <span>Edit</span>
+                      </CustomButton>
+                      <CustomTooltip
+                        content={
+                          isAnyDefault
+                            ? 'Reassign active default before deleting this model'
+                            : `Delete ${model.displayName}`
+                        }
+                        tapToggle={isAnyDefault}
+                      >
                         <CustomButton
                           variant="icon"
                           visualSize="xs"
                           disabled={isAnyDefault}
-                          title={
-                            isAnyDefault
-                              ? 'Reassign default before deleting this model'
-                              : `Delete ${model.displayName}`
-                          }
                           aria-label={`Delete ${model.displayName}`}
                           onClick={() => setDeleteTarget(model)}
                         >
                           <Icon name="trash" size={14} />
                         </CustomButton>
-                      </div>
-                    </td>
-                  </tr>
+                      </CustomTooltip>
+                    </div>
+                  </div>
                 );
-              })
-            )}
-          </tbody>
-        </table>
+              })}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Create / Edit Model Dialog */}
@@ -672,11 +848,6 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
         open={formOpen}
         onClose={() => setFormOpen(false)}
         title={editingModel ? `Edit ${editingModel.displayName}` : 'Add AI Model'}
-        description={
-          editingModel
-            ? 'Adjust model routing tier, pricing estimates, and audio capabilities.'
-            : 'Register a server-hosted note model exposed to Keyleaf clients.'
-        }
         maxWidthClass="max-w-[580px]"
         footer={
           <>
@@ -745,6 +916,12 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             <CustomInput
               id="model-form-priority"
               label="Priority"
+              labelSuffix={
+                <InfoTooltip
+                  label="About priority"
+                  content="Lower numbers sort earlier in client pickers (0-10000)."
+                />
+              }
               type="number"
               monospace
               value={form.priority}
@@ -753,6 +930,12 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             <CustomInput
               id="model-form-context"
               label="Input Capacity"
+              labelSuffix={
+                <InfoTooltip
+                  label="About input capacity"
+                  content="Maximum AI input units accepted in a single request."
+                />
+              }
               type="number"
               monospace
               value={form.maxContextTokens}
@@ -795,10 +978,13 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
           >
             <CustomSwitch
               label="Enabled in public catalog"
-              description={
-                isEditingDefault
-                  ? 'Active default models must stay enabled until another default is assigned.'
-                  : 'Visible to authenticated and guest Keyleaf clients.'
+              labelSuffix={
+                isEditingDefault ? (
+                  <InfoTooltip
+                    label="About locked default status"
+                    content="Active default models stay enabled until another default is assigned."
+                  />
+                ) : undefined
               }
               checked={form.enabled}
               disabled={isEditingDefault && form.enabled}
@@ -806,19 +992,22 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             />
             <CustomSwitch
               label="Supports audio capture"
-              description="Accepts recorded lecture audio directly."
               checked={form.supportsAudio}
               onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsAudio: checked }))}
             />
             <CustomSwitch
               label="Direct compressed audio"
-              description="Processes mobile compressed lecture recordings without conversion."
+              labelSuffix={
+                <InfoTooltip
+                  label="About direct compressed audio"
+                  content="Processes compressed mobile lecture recordings directly without server conversion."
+                />
+              }
               checked={form.supportsNativeOgg}
               onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsNativeOgg: checked }))}
             />
             <CustomSwitch
               label="Supports live streaming"
-              description="Delivers progressive note updates while speaking."
               checked={form.supportsStreaming}
               onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsStreaming: checked }))}
             />
@@ -854,12 +1043,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
       <CustomDialog
         open={Boolean(defaultTarget)}
         onClose={() => setDefaultTarget(null)}
-        title="Assign Default Note Mode"
-        description={
-          defaultTarget
-            ? `Choose which client default slot should use ${defaultTarget.displayName} (${defaultTarget.id}).`
-            : undefined
-        }
+        title={defaultTarget ? `Set Default: ${defaultTarget.id}` : 'Assign Default'}
         maxWidthClass="max-w-[440px]"
         footer={
           <>

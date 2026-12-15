@@ -24,5 +24,7 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: false,
+    // Keep font subsets as static 'self' files so strict `font-src 'self'` CSP never blocks data: font URIs.
+    assetsInlineLimit: 0,
   },
 });

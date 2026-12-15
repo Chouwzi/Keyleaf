@@ -10,6 +10,7 @@ import type {
   ProviderHealthCheckResult,
 } from '../api/types';
 import { AdminTable, type AdminTableColumn } from '../components/AdminTable';
+import { GeminiKeyPoolSection } from '../components/GeminiKeyPoolSection';
 import {
   Badge,
   CustomAlertDialog,
@@ -18,6 +19,7 @@ import {
   CustomSelect,
   CustomSwitch,
   Icon,
+  InfoTooltip,
   SegmentedControl,
   SlideOverDrawer,
   useToast,
@@ -26,7 +28,7 @@ import { formatTimestamp } from '../utils/format';
 import { useDebouncedValue } from '../utils/hooks';
 import { isPrivateOrBlockedHost, normalizeWebOrigin } from '../utils/url';
 
-type SystemTab = 'settings' | 'providers' | 'audit' | 'errors';
+type SystemTab = 'settings' | 'keypool' | 'providers' | 'audit' | 'errors';
 
 const MAX_RATE_LIMIT = 1_000_000;
 const MIN_UPLOAD_CAP_BYTES = 1024;
@@ -38,7 +40,17 @@ const AUDIT_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'action', label: 'Action & Target' },
   { key: 'outcome', label: 'Outcome' },
   { key: 'summary', label: 'Summary' },
-  { key: 'diff', label: 'State Diff', className: 'text-right' },
+  {
+    key: 'diff',
+    label: 'State Diff',
+    className: 'text-right',
+    tooltip: (
+      <InfoTooltip
+        label="About state diff"
+        content="Shows recorded field values before and after each admin change."
+      />
+    ),
+  },
 ];
 
 const ERROR_COLUMNS: readonly AdminTableColumn[] = [
@@ -163,6 +175,7 @@ export function SystemPage() {
   const [providerResults, setProviderResults] = useState<
     Record<string, ProviderHealthCheckResult>
   >({});
+  const [geminiPoolCount, setGeminiPoolCount] = useState<number | undefined>(undefined);
 
   // Audit logs state
   const [auditLogs, setAuditLogs] = useState<AdminAuditLogRow[]>([]);
@@ -192,6 +205,10 @@ export function SystemPage() {
       if (reqId !== configReqIdRef.current) return;
       setConfig(res);
       setWorkingConfig(structuredClone(res));
+      const geminiProv = res.providers.find((p) => p.id === 'gemini');
+      if (typeof geminiProv?.keyCount === 'number') {
+        setGeminiPoolCount(geminiProv.keyCount);
+      }
     } catch (err) {
       if (reqId !== configReqIdRef.current || isAbortError(err)) return;
       pushToast({
@@ -419,17 +436,22 @@ export function SystemPage() {
 
   return (
     <div className="flex flex-col gap-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
         <SegmentedControl<SystemTab>
           ariaLabel="System administration tabs"
           size="md"
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'settings', label: 'Service Settings' },
+            { value: 'settings', label: 'Settings' },
+            {
+              value: 'keypool',
+              label: 'Key Pool',
+              badge: geminiPoolCount,
+            },
             {
               value: 'providers',
-              label: 'Provider Health',
+              label: 'Providers',
               badge: config?.providers.length ?? 2,
             },
             {
@@ -446,8 +468,8 @@ export function SystemPage() {
         />
 
         {config ? (
-          <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-            Last saved {formatTimestamp(config.updatedAt)} UTC
+          <span className="font-mono text-[12px] whitespace-nowrap tabular-nums" style={{ color: 'var(--text-muted)' }}>
+            Saved {formatTimestamp(config.updatedAt)} UTC
           </span>
         ) : null}
       </div>
@@ -457,17 +479,25 @@ export function SystemPage() {
         <form noValidate onSubmit={handleSaveConfig} className="flex flex-col gap-5">
           {/* Feature Toggles */}
           <section
-            className="rounded-[10px] p-5"
+            className="rounded-[10px] p-4 sm:p-5"
             style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
           >
-            <h2 className="m-0 text-[15px] font-semibold">Service Modes & Maintenance</h2>
-            <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-              Control Keyleaf Hosted synthesis and Free Personal Service access across clients.
-            </p>
-            <div className="mt-4 flex flex-col gap-3.5">
+            <div className="flex items-center gap-1.5">
+              <h2 className="m-0 text-[15px] font-semibold">Service Modes & Maintenance</h2>
+              <InfoTooltip
+                label="About service modes"
+                content="Controls hosted synthesis, free personal service mode, new sign-ups, and maintenance pauses."
+              />
+            </div>
+            <div className="mt-4 flex flex-col gap-3">
               <CustomSwitch
                 label="Hosted Server Mode"
-                description="Allow accounts to synthesize lecture notes using Keyleaf server-managed models."
+                labelSuffix={
+                  <InfoTooltip
+                    label="About hosted server mode"
+                    content="Allows accounts to generate notes using Keyleaf server-managed models and keys."
+                  />
+                }
                 checked={workingConfig.features.hostedSynthesisEnabled}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
@@ -478,7 +508,12 @@ export function SystemPage() {
               />
               <CustomSwitch
                 label="Free Personal Service Mode"
-                description="Allow users to attach their own Server Address and Access Key with zero hosted fees."
+                labelSuffix={
+                  <InfoTooltip
+                    label="About free personal mode"
+                    content="Allows users to connect their own server address and access key with zero hosted cost."
+                  />
+                }
                 checked={workingConfig.features.byokAllowed}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
@@ -489,7 +524,6 @@ export function SystemPage() {
               />
               <CustomSwitch
                 label="New Account Registration"
-                description="Allow new users to create accounts on this Keyleaf server."
                 checked={workingConfig.features.registrationEnabled}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
@@ -500,7 +534,12 @@ export function SystemPage() {
               />
               <CustomSwitch
                 label="Maintenance Mode"
-                description="Temporarily pause hosted note synthesis and display a notice banner."
+                labelSuffix={
+                  <InfoTooltip
+                    label="About maintenance mode"
+                    content="Pauses hosted synthesis across clients and shows the maintenance banner."
+                  />
+                }
                 checked={workingConfig.features.maintenanceMode}
                 onCheckedChange={(checked) =>
                   setWorkingConfig({
@@ -513,7 +552,7 @@ export function SystemPage() {
                 <CustomInput
                   id="maintenance-notice"
                   label="Maintenance Notice"
-                  placeholder="Scheduled maintenance in progress. Please try again in 15 minutes."
+                  placeholder="Scheduled maintenance in progress."
                   value={workingConfig.features.maintenanceNotice}
                   onChange={(e) =>
                     setWorkingConfig({
@@ -529,13 +568,16 @@ export function SystemPage() {
           {/* Rate Limits & Upload Caps */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <section
-              className="rounded-[10px] p-5"
+              className="rounded-[10px] p-4 sm:p-5"
               style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
             >
-              <h2 className="m-0 text-[15px] font-semibold">Rate Limits by Route Group</h2>
-              <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Per-user and global request pacing limits enforced at the server edge.
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="m-0 text-[15px] font-semibold">Rate Limits</h2>
+                <InfoTooltip
+                  label="About rate limits"
+                  content="Per-user and global request pacing limits enforced at the server edge."
+                />
+              </div>
               <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <CustomInput
                   id="rl-synth-min"
@@ -667,13 +709,16 @@ export function SystemPage() {
             </section>
 
             <section
-              className="rounded-[10px] p-5"
+              className="rounded-[10px] p-4 sm:p-5"
               style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
             >
-              <h2 className="m-0 text-[15px] font-semibold">Default User Quotas & Upload Caps</h2>
-              <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Applied automatically to newly registered hosted accounts.
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="m-0 text-[15px] font-semibold">Default User Quotas & Upload Caps</h2>
+                <InfoTooltip
+                  label="About default quotas and caps"
+                  content="Applied to newly registered hosted accounts and per-request upload size checks."
+                />
+              </div>
               <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <CustomInput
                   id="dq-req"
@@ -809,29 +854,32 @@ export function SystemPage() {
           {/* Allowed Origins & Upstream Hosts */}
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
             <section
-              className="rounded-[10px] p-5"
+              className="rounded-[10px] p-4 sm:p-5"
               style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
             >
-              <h2 className="m-0 text-[15px] font-semibold">Allowed Web Origins</h2>
-              <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Strict allowlist for browser clients. Wildcards are rejected.
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="m-0 text-[15px] font-semibold">Allowed Web Origins</h2>
+                <InfoTooltip
+                  label="About allowed web origins"
+                  content="Strict browser CORS allowlist. Explicit HTTPS or localhost origins only; wildcards are rejected."
+                />
+              </div>
               <div className="mt-3 flex flex-wrap gap-2">
                 {workingConfig.corsAllowedOrigins.map((origin) => (
                   <span
                     key={origin}
-                    className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-mono text-[12px]"
+                    className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
                     style={{
                       backgroundColor: 'var(--bg-subtle)',
                       border: '1px solid var(--border-hairline)',
                     }}
                   >
-                    <span>{origin}</span>
+                    <span className="truncate">{origin}</span>
                     <button
                       type="button"
                       aria-label={`Remove origin ${origin}`}
                       onClick={() => handleRemoveOrigin(origin)}
-                      className="cursor-pointer border-0 bg-transparent p-0.5"
+                      className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
                       style={{ color: 'var(--text-secondary)' }}
                     >
                       <Icon name="x" size={13} />
@@ -845,6 +893,7 @@ export function SystemPage() {
                   label="Add Web Origin"
                   placeholder="https://studio.keyleaf.dev"
                   monospace
+                  className="min-w-0 flex-1"
                   value={newOrigin}
                   onChange={(e) => setNewOrigin(e.target.value)}
                 />
@@ -855,30 +904,33 @@ export function SystemPage() {
             </section>
 
             <section
-              className="rounded-[10px] p-5"
+              className="rounded-[10px] p-4 sm:p-5"
               style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
             >
-              <h2 className="m-0 text-[15px] font-semibold">Allowed Upstream Hosts</h2>
-              <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Pinned public AI provider hosts permitted for outbound server synthesis.
-              </p>
+              <div className="flex items-center gap-1.5">
+                <h2 className="m-0 text-[15px] font-semibold">Allowed Upstream Hosts</h2>
+                <InfoTooltip
+                  label="About upstream hosts"
+                  content="Pinned public AI provider domains permitted for outbound server synthesis."
+                />
+              </div>
               <div className="mt-3 flex flex-wrap gap-2">
                 {workingConfig.allowedUpstreamHosts.map((host) => (
                   <span
                     key={host}
-                    className="inline-flex items-center gap-1.5 rounded-[7px] px-2.5 py-1 font-mono text-[12px]"
+                    className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
                     style={{
                       backgroundColor: 'var(--bg-subtle)',
                       border: '1px solid var(--border-hairline)',
                     }}
                   >
-                    <span>{host}</span>
+                    <span className="truncate">{host}</span>
                     <button
                       type="button"
                       aria-label={`Remove host ${host}`}
                       disabled={workingConfig.allowedUpstreamHosts.length <= 1}
                       onClick={() => handleRemoveHost(host)}
-                      className="cursor-pointer border-0 bg-transparent p-0.5 disabled:cursor-not-allowed disabled:opacity-40"
+                      className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
                       style={{ color: 'var(--text-secondary)' }}
                     >
                       <Icon name="x" size={13} />
@@ -892,6 +944,7 @@ export function SystemPage() {
                   label="Add Upstream Host"
                   placeholder="generativelanguage.googleapis.com"
                   monospace
+                  className="min-w-0 flex-1"
                   value={newHost}
                   onChange={(e) => setNewHost(e.target.value)}
                 />
@@ -929,7 +982,18 @@ export function SystemPage() {
         </form>
       ) : null}
 
-      {/* TAB 2: PROVIDER HEALTH */}
+      {/* TAB 2: GEMINI KEY POOL */}
+      {tab === 'keypool' ? (
+        <GeminiKeyPoolSection
+          onPoolCountChange={setGeminiPoolCount}
+          onPoolMutated={() => {
+            void loadConfig();
+            void loadAuditLogs();
+          }}
+        />
+      ) : null}
+
+      {/* TAB 3: PROVIDER HEALTH */}
       {tab === 'providers' && config ? (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {config.providers.map((provider) => {
@@ -937,15 +1001,15 @@ export function SystemPage() {
             return (
               <section
                 key={provider.id}
-                className="flex flex-col justify-between gap-4 rounded-[10px] p-5"
+                className="flex flex-col justify-between gap-4 rounded-[10px] p-4 sm:p-5"
                 style={{
                   backgroundColor: 'var(--bg-card)',
                   border: '1px solid var(--border-hairline)',
                 }}
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
                       <h2 className="m-0 text-[15.5px] font-semibold">{provider.displayName}</h2>
                       <Badge
                         tone={
@@ -965,38 +1029,58 @@ export function SystemPage() {
                       </Badge>
                     </div>
                     <div
-                      className="mt-1 font-mono text-[12px]"
+                      className="mt-1 break-all font-mono text-[12px]"
                       style={{ color: 'var(--text-secondary)' }}
                     >
                       {provider.pinnedHost} · {provider.enabledModelCount} enabled{' '}
                       {provider.enabledModelCount === 1 ? 'model' : 'models'}
                     </div>
                   </div>
-                  <CustomButton
-                    variant="outline"
-                    visualSize="sm"
-                    loading={checkingProvider === provider.id}
-                    onClick={() => {
-                      void handleHealthCheck(provider.id);
-                    }}
-                  >
-                    <Icon name="activity" size={14} />
-                    <span>Run Health Check</span>
-                  </CustomButton>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {provider.id === 'gemini' ? (
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="sm"
+                        onClick={() => setTab('keypool')}
+                      >
+                        <Icon name="key" size={14} />
+                        <span>Key Pool</span>
+                      </CustomButton>
+                    ) : null}
+                    <CustomButton
+                      variant="outline"
+                      visualSize="sm"
+                      loading={checkingProvider === provider.id}
+                      onClick={() => {
+                        void handleHealthCheck(provider.id);
+                      }}
+                    >
+                      <Icon name="activity" size={14} />
+                      <span>Run Health Check</span>
+                    </CustomButton>
+                  </div>
                 </div>
 
                 <div
-                  className="grid grid-cols-2 gap-3 rounded-[8px] p-3.5 text-[12.5px]"
+                  className="grid grid-cols-1 gap-3 rounded-[8px] p-3.5 text-[12.5px] sm:grid-cols-2"
                   style={{
                     backgroundColor: 'var(--bg-sidebar)',
                     border: '1px solid var(--border-hairline)',
                   }}
                 >
                   <div>
-                    <div style={{ color: 'var(--text-secondary)' }}>Provider Secret</div>
-                    <div className="mt-1 flex items-center gap-2">
+                    <div style={{ color: 'var(--text-secondary)' }}>
+                      {provider.id === 'gemini' && provider.keyCount !== undefined
+                        ? 'Gemini Key Pool'
+                        : 'Provider Secret'}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
                       <Badge tone={provider.secretConfigured ? 'success' : 'danger'}>
-                        {provider.secretConfigured ? 'Configured' : 'Not configured'}
+                        {provider.id === 'gemini' && provider.keyCount !== undefined
+                          ? `${provider.healthyKeyCount ?? 0}/${provider.keyCount} Healthy`
+                          : provider.secretConfigured
+                            ? 'Configured'
+                            : 'Not configured'}
                       </Badge>
                       {provider.secretHint ? (
                         <span className="font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
@@ -1030,11 +1114,11 @@ export function SystemPage() {
         </div>
       ) : null}
 
-      {/* TAB 3: AUDIT LOG */}
+      {/* TAB 4: AUDIT LOG */}
       {tab === 'audit' ? (
         <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="w-full min-w-[220px] max-w-[300px]">
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="w-full sm:max-w-[280px]">
               <CustomInput
                 id="audit-search"
                 label="Search audit log"
@@ -1048,41 +1132,45 @@ export function SystemPage() {
                 }}
               />
             </div>
-            <CustomSelect
-              id="audit-target-filter"
-              ariaLabel="Filter by target area"
-              value={auditTargetFilter}
-              onChange={(v) => {
-                setAuditTargetFilter(v);
-                setAuditPage(1);
-              }}
-              options={[
-                { value: 'all', label: 'All targets' },
-                { value: 'ai_model', label: 'AI Models' },
-                { value: 'user', label: 'Users' },
-                { value: 'course', label: 'Courses' },
-                { value: 'lecture', label: 'Lectures' },
-                { value: 'audio_object', label: 'Audio Files' },
-                { value: 'audio_storage', label: 'Audio Storage' },
-                { value: 'system_config', label: 'System Settings' },
-                { value: 'provider', label: 'Providers' },
-              ]}
-            />
-            <CustomSelect
-              id="audit-outcome-filter"
-              ariaLabel="Filter by outcome"
-              value={auditOutcomeFilter}
-              onChange={(v) => {
-                setAuditOutcomeFilter(v);
-                setAuditPage(1);
-              }}
-              options={[
-                { value: 'all', label: 'All outcomes' },
-                { value: 'success', label: 'Success' },
-                { value: 'denied', label: 'Denied' },
-                { value: 'error', label: 'Error' },
-              ]}
-            />
+            <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+              <CustomSelect
+                id="audit-target-filter"
+                ariaLabel="Filter by target area"
+                value={auditTargetFilter}
+                onChange={(v) => {
+                  setAuditTargetFilter(v);
+                  setAuditPage(1);
+                }}
+                options={[
+                  { value: 'all', label: 'All targets' },
+                  { value: 'ai_model', label: 'AI Models' },
+                  { value: 'user', label: 'Users' },
+                  { value: 'course', label: 'Courses' },
+                  { value: 'lecture', label: 'Lectures' },
+                  { value: 'audio_object', label: 'Audio Files' },
+                  { value: 'audio_storage', label: 'Audio Storage' },
+                  { value: 'system_config', label: 'System Settings' },
+                  { value: 'provider', label: 'Providers' },
+                  { value: 'provider_key', label: 'Gemini Keys' },
+                  { value: 'provider_key_pool', label: 'Key Pool' },
+                ]}
+              />
+              <CustomSelect
+                id="audit-outcome-filter"
+                ariaLabel="Filter by outcome"
+                value={auditOutcomeFilter}
+                onChange={(v) => {
+                  setAuditOutcomeFilter(v);
+                  setAuditPage(1);
+                }}
+                options={[
+                  { value: 'all', label: 'All outcomes' },
+                  { value: 'success', label: 'Success' },
+                  { value: 'denied', label: 'Denied' },
+                  { value: 'error', label: 'Error' },
+                ]}
+              />
+            </div>
           </div>
 
           <AdminTable
@@ -1092,11 +1180,47 @@ export function SystemPage() {
             pagination={auditPagination}
             itemLabel="audit records"
             onPageChange={setAuditPage}
+            mobileCards={auditLogs.map((row) => (
+              <div key={row.id} className="flex flex-col gap-2 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Badge tone="neutral" mono>
+                    {row.action}
+                  </Badge>
+                  <Badge
+                    tone={
+                      row.outcome === 'success'
+                        ? 'success'
+                        : row.outcome === 'denied'
+                          ? 'warning'
+                          : 'danger'
+                    }
+                    dot
+                  >
+                    {row.outcome}
+                  </Badge>
+                </div>
+                <div className="text-[13px]" style={{ color: 'var(--text-primary)' }}>
+                  {row.summary}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                    {row.actorEmail} · {formatTimestamp(row.createdAt)}
+                  </div>
+                  <CustomButton
+                    variant="outline"
+                    visualSize="xs"
+                    onClick={() => setSelectedAudit(row)}
+                  >
+                    View Diff
+                  </CustomButton>
+                </div>
+              </div>
+            ))}
           >
             {auditLogs.map((row) => (
               <tr key={row.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
                 <td
-                  className="px-4 py-3 font-mono text-[12px] tabular-nums"
+                  className="px-4 py-3 font-mono text-[12px] whitespace-nowrap tabular-nums"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {formatTimestamp(row.createdAt)}
@@ -1148,10 +1272,10 @@ export function SystemPage() {
         </div>
       ) : null}
 
-      {/* TAB 4: ERROR FEED */}
+      {/* TAB 5: ERROR FEED */}
       {tab === 'errors' ? (
         <div className="flex flex-col gap-4">
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2.5">
             <CustomSelect
               id="errors-code-filter"
               ariaLabel="Filter by error code"
@@ -1165,6 +1289,7 @@ export function SystemPage() {
                 { value: 'RATE_LIMITED', label: 'Rate Limited' },
                 { value: 'QUOTA_EXCEEDED', label: 'Quota Exceeded' },
                 { value: 'SYNTHESIS_UNAVAILABLE', label: 'Synthesis Unavailable' },
+                { value: 'KEY_POOL_EXHAUSTED', label: 'Key Pool Cooling Down' },
                 { value: 'ADMIN_FORBIDDEN', label: 'Admin Forbidden' },
               ]}
             />
@@ -1192,11 +1317,46 @@ export function SystemPage() {
             pagination={errorPagination}
             itemLabel="error events"
             onPageChange={setErrorPage}
+            mobileCards={errorLogs.map((row) => (
+              <div key={row.id} className="flex flex-col gap-2 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <Badge
+                      tone={
+                        row.severity === 'error'
+                          ? 'danger'
+                          : row.severity === 'warn'
+                            ? 'warning'
+                            : 'neutral'
+                      }
+                      mono
+                    >
+                      {row.errorCode}
+                    </Badge>
+                    <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                      {row.statusCode}
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {row.latencyMs} ms
+                  </span>
+                </div>
+                <div className="font-mono text-[12px] break-all" style={{ color: 'var(--text-primary)' }}>
+                  {row.route}
+                </div>
+                <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                  {row.summary}
+                </div>
+                <div className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  {formatTimestamp(row.createdAt)} · {row.modelId ?? '—'}
+                </div>
+              </div>
+            ))}
           >
             {errorLogs.map((row) => (
               <tr key={row.id} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
                 <td
-                  className="px-4 py-3 font-mono text-[12px] tabular-nums"
+                  className="px-4 py-3 font-mono text-[12px] whitespace-nowrap tabular-nums"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {formatTimestamp(row.createdAt)}
@@ -1228,12 +1388,12 @@ export function SystemPage() {
                   </div>
                 </td>
                 <td
-                  className="px-3 py-3 font-mono text-[12px]"
+                  className="px-3 py-3 font-mono text-[12px] whitespace-nowrap"
                   style={{ color: 'var(--text-secondary)' }}
                 >
                   {row.modelId ?? '—'}
                 </td>
-                <td className="px-3 py-3 font-mono text-[12px] tabular-nums">
+                <td className="px-3 py-3 font-mono text-[12px] whitespace-nowrap tabular-nums">
                   {row.latencyMs} ms
                 </td>
                 <td className="px-4 py-3 text-[12.5px]">{row.summary}</td>
@@ -1303,55 +1463,108 @@ export function SystemPage() {
                 No state fields recorded for this event.
               </div>
             ) : (
-              <div
-                className="overflow-hidden rounded-[8px]"
-                style={{ border: '1px solid var(--border-hairline)' }}
-              >
-                <table className="w-full border-collapse text-left text-[12px]">
-                  <thead>
-                    <tr
-                      style={{
-                        backgroundColor: 'var(--bg-sidebar)',
-                        borderBottom: '1px solid var(--border-hairline)',
-                        color: 'var(--text-secondary)',
-                      }}
-                    >
-                      <th className="px-3 py-2 font-medium">Field</th>
-                      <th className="px-3 py-2 font-medium">Before</th>
-                      <th className="px-3 py-2 font-medium">After</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {diffKeys.map((key) => {
-                      const beforeVal = selectedAudit.beforeState?.[key];
-                      const afterVal = selectedAudit.afterState?.[key];
-                      const formatVal = (v: unknown) =>
-                        v === undefined
-                          ? '—'
-                          : typeof v === 'object' && v !== null
-                            ? JSON.stringify(v)
-                            : String(v);
-                      return (
-                        <tr key={key} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
-                          <td className="px-3 py-2 font-mono font-medium">{key}</td>
-                          <td
-                            className="px-3 py-2 font-mono break-all"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {formatVal(beforeVal)}
-                          </td>
-                          <td
-                            className="px-3 py-2 font-mono break-all"
-                            style={{ color: 'var(--text-primary)' }}
-                          >
-                            {formatVal(afterVal)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+              <>
+                <div
+                  className="kl-scroll-subtle hidden overflow-x-auto rounded-[8px] sm:block"
+                  style={{ border: '1px solid var(--border-hairline)' }}
+                >
+                  <table className="w-full min-w-[380px] border-collapse text-left text-[12px]">
+                    <thead>
+                      <tr
+                        style={{
+                          backgroundColor: 'var(--bg-sidebar)',
+                          borderBottom: '1px solid var(--border-hairline)',
+                          color: 'var(--text-secondary)',
+                        }}
+                      >
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">Field</th>
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">Before</th>
+                        <th className="px-3 py-2 font-medium whitespace-nowrap">After</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diffKeys.map((key) => {
+                        const beforeVal = selectedAudit.beforeState?.[key];
+                        const afterVal = selectedAudit.afterState?.[key];
+                        const formatVal = (v: unknown) =>
+                          v === undefined
+                            ? '—'
+                            : typeof v === 'object' && v !== null
+                              ? JSON.stringify(v)
+                              : String(v);
+                        return (
+                          <tr key={key} style={{ borderBottom: '1px solid var(--border-hairline)' }}>
+                            <td className="px-3 py-2 align-top font-mono font-medium whitespace-nowrap">
+                              {key}
+                            </td>
+                            <td className="px-3 py-2 align-top font-mono break-words [overflow-wrap:anywhere]">
+                              <span
+                                className="inline-block rounded-[5px] px-1.5 py-0.5"
+                                style={{
+                                  backgroundColor: beforeVal !== undefined ? 'var(--bg-subtle)' : 'transparent',
+                                  color: 'var(--text-secondary)',
+                                }}
+                              >
+                                {formatVal(beforeVal)}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 align-top font-mono break-words [overflow-wrap:anywhere]">
+                              <span
+                                className="inline-block rounded-[5px] px-1.5 py-0.5"
+                                style={{
+                                  backgroundColor: afterVal !== undefined ? 'var(--accent-soft)' : 'transparent',
+                                  color: afterVal !== undefined ? 'var(--accent-text)' : 'var(--text-primary)',
+                                }}
+                              >
+                                {formatVal(afterVal)}
+                              </span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="flex flex-col gap-2.5 sm:hidden">
+                  {diffKeys.map((key) => {
+                    const beforeVal = selectedAudit.beforeState?.[key];
+                    const afterVal = selectedAudit.afterState?.[key];
+                    const formatVal = (v: unknown) =>
+                      v === undefined
+                        ? '—'
+                        : typeof v === 'object' && v !== null
+                          ? JSON.stringify(v)
+                          : String(v);
+                    return (
+                      <div
+                        key={key}
+                        className="flex flex-col gap-1.5 rounded-[8px] p-3 font-mono text-[12px]"
+                        style={{
+                          backgroundColor: 'var(--bg-canvas)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <div className="font-medium" style={{ color: 'var(--text-primary)' }}>
+                          {key}
+                        </div>
+                        <div
+                          className="rounded-[6px] px-2 py-1 break-words [overflow-wrap:anywhere]"
+                          style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
+                        >
+                          Before: {formatVal(beforeVal)}
+                        </div>
+                        <div
+                          className="rounded-[6px] px-2 py-1 break-words [overflow-wrap:anywhere]"
+                          style={{ backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }}
+                        >
+                          After: {formatVal(afterVal)}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
             )}
           </div>
         ) : null}

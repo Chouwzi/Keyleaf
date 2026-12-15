@@ -16,7 +16,7 @@ export function ToastViewport() {
     <div
       data-testid="toast-viewport"
       aria-label="Notifications"
-      className="pointer-events-none fixed right-5 bottom-5 flex w-full max-w-[360px] flex-col gap-2"
+      className="pointer-events-none fixed right-3 bottom-3 left-3 flex flex-col gap-2 sm:right-5 sm:bottom-5 sm:left-auto sm:w-full sm:max-w-[360px]"
       style={{ zIndex: 'var(--z-toast)' }}
     >
       {toasts.map((toast) => {

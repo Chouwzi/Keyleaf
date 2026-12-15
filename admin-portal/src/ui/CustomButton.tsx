@@ -59,6 +59,7 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
   ) => {
     const [, , , hoverClass] = VARIANT_TABLE[variant];
     const [textCls, iconCls] = SIZE_SPECS[visualSize];
+    const hasHiddenClass = Boolean(className && /(?:^|\s)hidden(?:\s|$)/.test(className));
 
     return (
       <button
@@ -67,7 +68,8 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
         disabled={disabled || loading}
         aria-busy={loading ? 'true' : undefined}
         className={cn(
-          'group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none',
+          'group min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none',
+          !hasHiddenClass && 'inline-flex',
           'disabled:cursor-not-allowed disabled:opacity-45',
           className,
         )}
