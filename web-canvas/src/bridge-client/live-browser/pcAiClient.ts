@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
+import { resolveThinkingEffort, withThinkingEffort } from './pcThinkingOptions';
 
 export type PcAiErrorKind =
   | 'config'
@@ -75,7 +76,7 @@ export const DEFAULT_PC_AI_TIMEOUTS: PcAiTimeouts = {
 };
 
 const REASONING_REJECT_RE =
-  /reasoning_effort|thinking_(?:level|budget|config)|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
+  /reasoning_effort|thinking_(?:level|budget|config)|extra_body|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
 
 const INVALID_API_KEY_400_RE =
   /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_invalid\b/i;
@@ -207,11 +208,11 @@ function isGoogleOpenAiUrl(targetUrl: string): boolean {
   }
 }
 
-function reasoningCacheKey(targetUrl: string, model: string): string {
+function reasoningCacheKey(targetUrl: string, model: string, effort = 'auto-low'): string {
   try {
-    return `${new URL(targetUrl).origin}::${model.trim()}`;
+    return `${new URL(targetUrl).origin}::${model.trim()}::${effort}`;
   } catch {
-    return `${targetUrl}::${model.trim()}`;
+    return `${targetUrl}::${model.trim()}::${effort}`;
   }
 }
 
@@ -623,6 +624,25 @@ function isEmptyOrHeaderOnlyWav(wavBytes: Uint8Array | null | undefined): boolea
     if (view.getUint32(40, true) === 0) return true;
   }
   return false;
+}
+
+function withoutThinkingOptions(payload: Record<string, unknown>): Record<string, unknown> {
+  const { reasoning_effort: _reasoningEffort, ...rest } = payload;
+  if (!isRecord(rest.extra_body)) return rest;
+  const { extra_body: extraBody, ...remaining } = rest;
+  const google = isRecord(extraBody.google) ? extraBody.google : null;
+  if (!google || !isRecord(google.thinking_config)) return rest;
+  const { google: _google, ...extraBodyRest } = extraBody;
+  const { thinking_config: _thinkingConfig, ...googleRest } = google;
+  const nextGoogle = Object.keys(googleRest).length ? { google: googleRest } : {};
+  const nextExtraBody = { ...extraBodyRest, ...nextGoogle };
+  return Object.keys(nextExtraBody).length
+    ? { ...remaining, extra_body: nextExtraBody }
+    : remaining;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function isAbortLikeError(err: unknown): boolean {
@@ -1147,8 +1167,8 @@ export class PcAiClient implements PcAiClientLike {
     return !this.unsupportedReasoningModels.has(reasoningCacheKey(targetUrl, trimmedModel));
   }
 
-  private rememberUnsupportedReasoningModel(targetUrl: string, model: string): void {
-    const key = reasoningCacheKey(targetUrl, model);
+  private rememberUnsupportedReasoningModel(targetUrl: string, model: string, settings?: AppSettings): void {
+    const key = reasoningCacheKey(targetUrl, model, settings ? resolveThinkingEffort(settings) ?? 'auto-low' : 'auto-low');
     if (this.unsupportedReasoningModels.has(key)) return;
     if (this.unsupportedReasoningModels.size >= MAX_UNSUPPORTED_REASONING_MODELS) {
       const oldest = this.unsupportedReasoningModels.values().next().value;
@@ -1165,6 +1185,7 @@ export class PcAiClient implements PcAiClientLike {
     payload: Record<string, unknown>,
     acceptStream: boolean,
     signal: AbortSignal,
+    suppressThinking = false,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -1180,44 +1201,65 @@ export class PcAiClient implements PcAiClientLike {
       headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
     }
 
-    const bodyStr = JSON.stringify(payload);
-
-    if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
-      let proxyRes: Response | null = null;
-      try {
-        proxyRes = await this.fetchImpl('/__ai_proxy', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
-          signal,
-        });
-      } catch (err) {
-        if (signal.aborted) throw err;
-        proxyRes = null;
-      }
-      if (signal.aborted) {
+    const model = String(payload.model ?? '');
+    const effort = resolveThinkingEffort(settings) ?? 'auto-low';
+    const requestPayload = (suppressThinking || this.unsupportedReasoningModels.has(reasoningCacheKey(targetUrl, model, effort)))
+      ? withoutThinkingOptions(payload)
+      : withThinkingEffort(settings, payload);
+    const fetchRequest = async (bodyPayload: Record<string, unknown>): Promise<Response> => {
+      const bodyStr = JSON.stringify(bodyPayload);
+      if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
+        let proxyRes: Response | null = null;
+        try {
+          proxyRes = await this.fetchImpl('/__ai_proxy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
+            signal,
+          });
+        } catch (err) {
+          if (signal.aborted) throw err;
+          proxyRes = null;
+        }
+        if (signal.aborted) {
+          cancelResponseBody(proxyRes);
+          throw createTimeoutError();
+        }
+        if (
+          proxyRes &&
+          (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
+        ) {
+          return proxyRes;
+        }
         cancelResponseBody(proxyRes);
+      }
+
+      if (signal.aborted) {
         throw createTimeoutError();
       }
-      if (
-        proxyRes &&
-        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
-      ) {
-        return proxyRes;
-      }
-      cancelResponseBody(proxyRes);
-    }
 
-    if (signal.aborted) {
-      throw createTimeoutError();
-    }
+      return this.fetchImpl(targetUrl, {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+        signal,
+      });
+    };
 
-    return this.fetchImpl(targetUrl, {
-      method: 'POST',
-      headers,
-      body: bodyStr,
-      signal,
-    });
+    const response = await fetchRequest(requestPayload);
+    const extraBody = isRecord(requestPayload.extra_body) ? requestPayload.extra_body : null;
+    const google = extraBody && isRecord(extraBody.google) ? extraBody.google : null;
+    const hasThinkingOptions =
+      Object.prototype.hasOwnProperty.call(requestPayload, 'reasoning_effort') ||
+      Boolean(google && isRecord(google.thinking_config));
+    // The outer 400 capability loops keep retry state; handle 422 here because
+    // it is not part of those loops.
+    if (response.status === 422 && hasThinkingOptions) {
+      cancelResponseBody(response);
+      this.rememberUnsupportedReasoningModel(targetUrl, model, settings);
+      return fetchRequest(withoutThinkingOptions(requestPayload));
+    }
+    return response;
   }
 
   private async sendWithHeaderTimeout(
@@ -1228,12 +1270,13 @@ export class PcAiClient implements PcAiClientLike {
     controller: AbortController,
     headerMs: number,
     deadlineAt: number,
+    suppressThinking = false,
   ): Promise<Response> {
     const remaining = deadlineAt - Date.now();
     const waitMs = Math.min(headerMs, remaining);
     try {
       return await raceWithTimer(
-        this.sendViaProxyOrDirect(targetUrl, settings, payload, acceptStream, controller.signal),
+        this.sendViaProxyOrDirect(targetUrl, settings, payload, acceptStream, controller.signal, suppressThinking),
         waitMs,
         () => controller.abort(createTimeoutError()),
         (lateRes) => cancelResponseBody(lateRes),
@@ -1322,6 +1365,7 @@ export class PcAiClient implements PcAiClientLike {
     try {
       let withFormat = options.useResponseFormat ?? false;
       let withReasoning = this.shouldAttachLowReasoningEffort(targetUrl, model);
+      let suppressThinking = false;
       let res = await this.sendWithHeaderTimeout(
         targetUrl,
         settings,
@@ -1330,17 +1374,21 @@ export class PcAiClient implements PcAiClientLike {
         controller,
         options.timeouts.headerMs,
         deadlineAt,
+        suppressThinking,
       );
       let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
 
       for (let attempt = 0; attempt < 2 && res.status === 400; attempt += 1) {
         const rejectFormat = withFormat && /response_format/i.test(bodyText);
-        const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(bodyText);
-        if (!rejectFormat && !rejectReasoning) break;
+        const rejectThinking = !suppressThinking &&
+          (withReasoning || settings.thinkingEffortMode !== 'model-default') &&
+          REASONING_REJECT_RE.test(bodyText);
+        if (!rejectFormat && !rejectThinking) break;
         if (rejectFormat) withFormat = false;
-        if (rejectReasoning) {
-          this.rememberUnsupportedReasoningModel(targetUrl, model);
+        if (rejectThinking) {
+          this.rememberUnsupportedReasoningModel(targetUrl, model, settings);
           withReasoning = false;
+          suppressThinking = true;
         }
         res = await this.sendWithHeaderTimeout(
           targetUrl,
@@ -1350,6 +1398,7 @@ export class PcAiClient implements PcAiClientLike {
           controller,
           options.timeouts.headerMs,
           deadlineAt,
+          suppressThinking,
         );
         bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
       }
@@ -1386,6 +1435,7 @@ export class PcAiClient implements PcAiClientLike {
       let withFormat = useResponseFormat;
       let withStream = true;
       let withReasoning = this.shouldAttachLowReasoningEffort(targetUrl, options.model);
+      let suppressThinking = false;
 
       let res = await this.sendWithHeaderTimeout(
         targetUrl,
@@ -1395,6 +1445,7 @@ export class PcAiClient implements PcAiClientLike {
         controller,
         options.timeouts.headerMs,
         deadlineAt,
+        suppressThinking,
       );
 
       let lastErrText: string | null = null;
@@ -1404,20 +1455,24 @@ export class PcAiClient implements PcAiClientLike {
         lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
         const rejectFormat = withFormat && /response_format/i.test(lastErrText);
         const rejectStream = withStream && STREAM_REJECT_RE.test(lastErrText);
-        const rejectReasoning = withReasoning && REASONING_REJECT_RE.test(lastErrText);
+        const rejectReasoning = !suppressThinking &&
+          (withReasoning || settings.thinkingEffortMode !== 'model-default') &&
+          REASONING_REJECT_RE.test(lastErrText);
 
         if (rejectFormat || rejectStream || rejectReasoning) {
           strippedAnyCapability = true;
           if (rejectFormat) withFormat = false;
           if (rejectStream) withStream = false;
           if (rejectReasoning) {
-            this.rememberUnsupportedReasoningModel(targetUrl, options.model);
+            this.rememberUnsupportedReasoningModel(targetUrl, options.model, settings);
             withReasoning = false;
+            suppressThinking = true;
           }
         } else if (strippedAnyCapability && (withFormat || withStream || withReasoning)) {
           withFormat = false;
           withStream = false;
           withReasoning = false;
+          suppressThinking = true;
         } else {
           break;
         }
@@ -1430,6 +1485,7 @@ export class PcAiClient implements PcAiClientLike {
           controller,
           options.timeouts.headerMs,
           deadlineAt,
+          suppressThinking,
         );
         lastErrText = null;
       }
@@ -1604,9 +1660,11 @@ export class PcAiClient implements PcAiClientLike {
     }
 
     try {
+      // A health probe must not be reshaped by the user's thinking preference.
+      const healthSettings = { ...settings, thinkingEffortMode: 'model-default' as const };
       const result = await this.executeWithFormatFallback(
         url,
-        settings,
+        healthSettings,
         model,
         (_withFormat, withReasoning) => ({
           model,

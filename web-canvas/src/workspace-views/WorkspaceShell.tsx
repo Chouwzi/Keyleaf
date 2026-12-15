@@ -191,6 +191,8 @@ function buildRedactedSettingsForDialog(vault: VaultProjection): AppSettings {
     apiKey: '',
     liveModel: vault.endpoint.liveModel,
     consolidatorModel: vault.endpoint.consolidatorModel,
+    thinkingEffortMode: vault.endpoint.thinkingEffortMode,
+    customThinkingEffort: vault.endpoint.customThinkingEffort,
     cfAccessClientId: vault.endpoint.cfAccessClientId,
     cfAccessClientSecret: '',
     theme: vault.theme,
@@ -209,6 +211,8 @@ function mapAppSettingsToVaultUpdate(next: AppSettings): {
     baseUrl: next.baseUrl,
     liveModel: next.liveModel,
     consolidatorModel: next.consolidatorModel,
+    thinkingEffortMode: next.thinkingEffortMode,
+    customThinkingEffort: next.customThinkingEffort,
     cfAccessClientId: next.cfAccessClientId,
   };
   const secrets: WriteOnlySecrets = {};

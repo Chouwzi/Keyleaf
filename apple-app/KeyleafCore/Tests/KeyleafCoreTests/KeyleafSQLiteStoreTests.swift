@@ -441,13 +441,21 @@ final class KeyleafSQLiteStoreTests: XCTestCase {
                 baseUrl: "https://notes.example.com/v1",
                 liveModel: "fast-v1",
                 consolidatorModel: "deep-v1",
-                cfAccessClientId: "svc-id-1"
+                cfAccessClientId: "svc-id-1",
+                thinkingEffortMode: "high",
+                customThinkingEffort: "xhigh"
             )
         )
         let (theme, endpoint) = try store.getThemeAndEndpoint()
         XCTAssertEqual(theme, .dark)
         XCTAssertEqual(endpoint.baseUrl, "https://notes.example.com/v1")
         XCTAssertEqual(endpoint.cfAccessClientId, "svc-id-1")
+        XCTAssertEqual(endpoint.thinkingEffortMode, "high")
+        XCTAssertEqual(endpoint.customThinkingEffort, "xhigh")
+        _ = try store.updateEndpointConfig(EndpointConfigPatch(baseUrl: "https://updated.example.com/v1"))
+        let (_, preservedEndpoint) = try store.getThemeAndEndpoint()
+        XCTAssertEqual(preservedEndpoint.thinkingEffortMode, "high")
+        XCTAssertEqual(preservedEndpoint.customThinkingEffort, "xhigh")
 
         // Outbox idempotency
         XCTAssertTrue(

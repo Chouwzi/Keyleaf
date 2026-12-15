@@ -393,6 +393,8 @@ mod tests {
                 live_model: "fast-model".to_string(),
                 consolidator_model: "deep-model".to_string(),
                 cf_access_client_id: "svc-1".to_string(),
+                thinking_effort_mode: "model-default".to_string(),
+                custom_thinking_effort: String::new(),
             },
             StudioPreferences::default(),
             HostCapabilities::default(),

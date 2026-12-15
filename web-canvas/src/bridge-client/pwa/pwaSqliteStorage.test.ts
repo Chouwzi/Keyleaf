@@ -61,11 +61,17 @@ class InMemoryWebSqliteDatabase {
   readonly qaTurns = new Map<string, SqlRow>();
   studioPreferences: SqlRow | null = null;
   endpointConfig: SqlRow | null = null;
+  readonly endpointColumns = new Set(['theme', 'base_url', 'live_model', 'consolidator_model', 'cf_access_client_id', 'thinking_effort_mode', 'custom_thinking_effort']);
   workspaceMeta: SqlRow | null = null;
 
   execStatement(sql: string, params: readonly SqlValue[] = []): void {
     this.executedStatements.push({ sql, params: [...params] });
     const normalized = sql.trim().replace(/\s+/g, ' ');
+    if (normalized.startsWith('ALTER TABLE endpoint_config ADD COLUMN')) {
+      const column = normalized.split(' ')[5];
+      if (column) this.endpointColumns.add(column);
+      return;
+    }
     if (
       normalized.startsWith('PRAGMA ') ||
       normalized.startsWith('CREATE TABLE') ||
@@ -172,6 +178,8 @@ class InMemoryWebSqliteDatabase {
         live_model: params[2] ?? '',
         consolidator_model: params[3] ?? '',
         cf_access_client_id: params[4] ?? '',
+        thinking_effort_mode: params[5] ?? 'model-default',
+        custom_thinking_effort: params[6] ?? '',
       };
       return;
     }
@@ -241,6 +249,9 @@ class InMemoryWebSqliteDatabase {
     }
     if (normalized.includes('FROM studio_preferences')) {
       return this.studioPreferences ? [this.studioPreferences] : [];
+    }
+    if (normalized.startsWith('PRAGMA table_info(endpoint_config)')) {
+      return [...this.endpointColumns].map((name) => ({ name }));
     }
     if (normalized.includes('FROM endpoint_config')) {
       return this.endpointConfig ? [this.endpointConfig] : [];
@@ -354,6 +365,25 @@ function createFakeLifecycleTargets() {
 }
 
 describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () => {
+  it('migrates an older endpoint table before reading thinking settings', async () => {
+    const db = new InMemoryWebSqliteDatabase();
+    db.endpointColumns.delete('thinking_effort_mode');
+    db.endpointColumns.delete('custom_thinking_effort');
+    db.endpointConfig = {
+      theme: 'light', base_url: 'https://example.com/v1', live_model: 'gemini-2.5-flash',
+      consolidator_model: 'gemini-2.5-pro', cf_access_client_id: '',
+    };
+    const persistence = new PwaSqliteNotebookPersistence({
+      driverFactory: { async open(vfs) { return db.createDriver(vfs); } },
+      targetDocument: null,
+      targetWindow: null,
+    });
+    await persistence.init(DEFAULT_PERSISTENCE_DEFAULTS);
+    expect(db.endpointColumns.has('thinking_effort_mode')).toBe(true);
+    expect(db.endpointColumns.has('custom_thinking_effort')).toBe(true);
+    expect(persistence.load(DEFAULT_PERSISTENCE_DEFAULTS).snapshot.endpoint.thinkingEffortMode).toBe('model-default');
+    await persistence.close();
+  });
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -556,6 +586,8 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
         baseUrl: 'https://cloud.keyleaf.app',
         liveModel: 'gemini-2.5-flash',
         cfAccessClientId: 'public-cf-id',
+        thinkingEffortMode: 'high',
+        customThinkingEffort: 'xhigh',
       },
       {
         apiKey: secretApiKey,
@@ -578,6 +610,8 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
       live_model: 'gemini-2.5-flash',
       consolidator_model: 'gemini-2.5-pro',
       cf_access_client_id: 'public-cf-id',
+      thinking_effort_mode: 'high',
+      custom_thinking_effort: 'xhigh',
     });
     expect(db.studioPreferences).toMatchObject({
       summary_style: 'study',
@@ -600,6 +634,8 @@ describe('PWA SQLite FTS5 Storage (OPFSCoopSyncVFS -> IDBBatchAtomicVFS)', () =>
     });
     expect(reloadedStore.getTheme()).toBe('dark');
     expect(reloadedStore.getEndpointConfig().baseUrl).toBe('https://cloud.keyleaf.app');
+    expect(reloadedStore.getEndpointConfig().thinkingEffortMode).toBe('high');
+    expect(reloadedStore.getEndpointConfig().customThinkingEffort).toBe('xhigh');
     expect(reloadedStore.getPreferences().summaryStyle).toBe('study');
     expect(reloadedStore.getPreferences().micSensitivity).toBe(82);
     expect(reloadedStore.hasApiKey()).toBe(false);

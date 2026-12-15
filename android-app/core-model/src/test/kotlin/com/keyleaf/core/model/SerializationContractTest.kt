@@ -49,9 +49,15 @@ class SerializationContractTest {
         assertTrue(encodedBlock.contains("\"status\":\"user_locked\""))
         assertEquals(block, json.decodeFromString<NoteBlock>(encodedBlock))
 
-        val settings = AppSettings(theme = AppTheme.DARK)
+        val settings = AppSettings(
+            theme = AppTheme.DARK,
+            thinkingEffortMode = ThinkingEffortMode.CUSTOM,
+            customThinkingEffort = "xhigh",
+        )
         val encodedSettings = json.encodeToString(settings)
         assertTrue(encodedSettings.contains("\"theme\":\"dark\""))
+        assertTrue(encodedSettings.contains("\"thinkingEffortMode\":\"custom\""))
+        assertTrue(encodedSettings.contains("\"customThinkingEffort\":\"xhigh\""))
         assertEquals(settings, json.decodeFromString<AppSettings>(encodedSettings))
 
         // Release defaults must never ship hardcoded loopback URL or sk-test key
@@ -381,6 +387,10 @@ class SerializationContractTest {
         assertEquals(
             registries.getValue("appThemes").jsonArray.map { it.jsonPrimitive.content },
             AppTheme.entries.map { json.encodeToString(it).trim('"') },
+        )
+        assertEquals(
+            registries.getValue("thinkingEffortModes").jsonArray.map { it.jsonPrimitive.content },
+            ThinkingEffortMode.entries.map { json.encodeToString(it).trim('"') },
         )
         assertEquals(
             registries.getValue("exportModes").jsonArray.map { it.jsonPrimitive.content },
