@@ -505,7 +505,6 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
     }
 
     @discardableResult
-    @discardableResult
     public func renameLecture(_ lectureId: String, title: String) throws -> Bool {
         try withDB { db in
             let stmt = try prepare(db, sql: "UPDATE lectures SET title = ?2 WHERE id = ?1;")

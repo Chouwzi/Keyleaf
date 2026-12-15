@@ -532,7 +532,7 @@ class FakeSvc {
     expect(report.mismatches, JSON.stringify(report.mismatches, null, 2)).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.checkedCounts.kotlinToWeb).toBe(8);
-    expect(report.checkedCounts.webToKotlin).toBe(23);
+    expect(report.checkedCounts.webToKotlin).toBe(24);
     expect(report.checkedCounts.blockTypes).toBe(11);
     expect(report.checkedCounts.blockStatuses).toBe(4);
     expect(report.checkedCounts.calloutKinds).toBe(4);
