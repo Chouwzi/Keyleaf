@@ -11,7 +11,7 @@
 | Surface | Directory | Tech Stack |
 | :--- | :--- | :--- |
 | **Web Canvas** | `web-canvas/` | Bun, TypeScript 5.9, React 19, TipTap 3, KaTeX, Shiki, Vite 8, Vitest |
-| **Android App** | `android-app/` | Kotlin 2.2, Gradle 8.14, AGP 8.13.2, JDK 21+ HotSpot, Direct 120Hz WebView, Room/FTS5, Media3, NDK 27 + CMake + Opus `v1.5.2` |
+| **Android App** | `android-app/` | Kotlin 2.2, Gradle 9.7.1, AGP 9.5.3, JDK 21+ HotSpot, Direct 120Hz WebView, Room/FTS5, Media3, NDK 27 + CMake + Opus `v1.5.2` |
 | **Chrome Extension** | `chrome-extension/` | Manifest V3 Google Meet Side Panel companion (zero runtime dependencies) |
 | **E2E Suite** | `tests/e2e/` | Bun, Playwright 5-tier verification & Kotlin/TS wire-contract parity checks |
 | **Shared Contracts** | `contracts/` | Canonical UX lexicon (`contracts/lexicon/ux-rules.json`), v2 seam JSON schemas, golden round-trip vectors, lockstep manifest |
