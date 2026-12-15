@@ -684,7 +684,7 @@ export function CourseSidebar({
             <CustomButton
               variant="ghost"
               className="w-full justify-start"
-              disabled={menuTarget.lecture.status === 'RECORDING'}
+              disabled={menuTarget.lecture.status !== 'COMPLETED'}
               style={{ color: 'var(--danger-text)' }}
               onClick={() => {
                 const target = menuTarget.lecture;
@@ -696,9 +696,9 @@ export function CourseSidebar({
               <Icon name="trash" size={16} />
               <span>Delete</span>
             </CustomButton>
-            {menuTarget.lecture.status === 'RECORDING' ? (
+            {menuTarget.lecture.status !== 'COMPLETED' ? (
               <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Stop recording before deleting
+                Only completed sessions can be deleted
               </span>
             ) : null}
           </div>

@@ -1328,13 +1328,30 @@ function WorkspaceShellInner() {
   );
 
   const handleDeleteLecture = useCallback(
-    (lectureId: string) => {
+    async (lectureId: string): Promise<boolean> => {
       clearAnchorForLecture(lectureId);
-      void doc.deleteLecture(lectureId).then((reply) => {
-        if (reply.ok) clearPrivateNotes(lectureId);
-      });
+      try {
+        const reply = await doc.deleteLecture(lectureId);
+        if (!reply.ok) {
+          pushToast({
+            kind: 'error',
+            title: 'Could not delete session',
+            description: reply.error?.userMessage ?? 'Try again.',
+          });
+          return false;
+        }
+        clearPrivateNotes(lectureId);
+        return true;
+      } catch {
+        pushToast({
+          kind: 'error',
+          title: 'Could not delete session',
+          description: 'Try again.',
+        });
+        return false;
+      }
     },
-    [clearAnchorForLecture, doc],
+    [clearAnchorForLecture, clearPrivateNotes, doc, pushToast],
   );
 
   const handleToggleSessionSidebar = useCallback(() => {
@@ -1365,10 +1382,18 @@ function WorkspaceShellInner() {
   );
 
   const handleDeleteLectures = useCallback(
-    (lectureIds: readonly string[]) => {
-      for (const id of lectureIds) handleDeleteLecture(id);
+    async (lectureIds: readonly string[]): Promise<void> => {
+      const results = await Promise.all(lectureIds.map((id) => handleDeleteLecture(id)));
+      const okCount = results.filter(Boolean).length;
+      if (okCount > 0) {
+        pushToast({
+          kind: 'info',
+          title: okCount === lectureIds.length ? `${okCount} sessions deleted` : 'Some sessions could not be deleted',
+          description: okCount === lectureIds.length ? undefined : 'Only completed sessions can be deleted.',
+        });
+      }
     },
-    [handleDeleteLecture],
+    [handleDeleteLecture, pushToast],
   );
 
   const handleDeleteCourse = useCallback(
@@ -2806,23 +2831,20 @@ function WorkspaceShellInner() {
           setConfirmDialog(null);
           handleStopLectureWithFeedback(lectureId);
         }}
-        onConfirmDeleteLecture={(lectureId) => {
+        onConfirmDeleteLecture={async (lectureId) => {
           const title = confirmDialog?.type === 'delete-lecture' ? confirmDialog.title : undefined;
           setConfirmDialog(null);
-          handleDeleteLecture(lectureId);
-          pushToast({
-            kind: 'info',
-            title: 'Lecture deleted',
-            description: title,
-          });
+          if (await handleDeleteLecture(lectureId)) {
+            pushToast({
+              kind: 'info',
+              title: 'Lecture deleted',
+              description: title,
+            });
+          }
         }}
         onConfirmDeleteLectures={(lectureIds) => {
           setConfirmDialog(null);
-          handleDeleteLectures(lectureIds);
-          pushToast({
-            kind: 'info',
-            title: `${lectureIds.length} sessions deleted`,
-          });
+          void handleDeleteLectures(lectureIds);
         }}
         onConfirmDeleteCourse={(courseId) => {
           const title = confirmDialog?.type === 'delete-course' ? confirmDialog.title : undefined;

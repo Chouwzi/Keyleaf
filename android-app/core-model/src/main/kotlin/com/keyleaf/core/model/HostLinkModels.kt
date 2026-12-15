@@ -738,7 +738,6 @@ data class LectureIdPayload(
     }
 }
 
-@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class NotebookRenameLecturePayload(
     val lectureId: String,
@@ -750,6 +749,7 @@ data class NotebookRenameLecturePayload(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class NotebookEditBlockPayload(
     val lectureId: String,

@@ -301,7 +301,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(onRequestStopLecture).toHaveBeenCalledTimes(1);
       expect(onRequestStopLecture).toHaveBeenCalledWith(INTERRUPTED_LECTURE.id, false);
 
-      // Idle PAUSED lecture can be deleted from Lecture options menu
+      // Idle PAUSED lecture cannot be deleted (only COMPLETED sessions are deletable)
       const menuBtn = el.querySelector(
         `button[aria-label="Lecture options for ${INTERRUPTED_LECTURE.title}"]`,
       ) as HTMLButtonElement | null;
@@ -311,12 +311,11 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       });
       const deleteBtn = findButtonByText(document.body, 'Delete');
       expect(deleteBtn).toBeDefined();
-      expect(deleteBtn!.disabled).toBe(false);
+      expect(deleteBtn!.disabled).toBe(true);
       act(() => {
         deleteBtn!.click();
       });
-      expect(onDeleteLecture).toHaveBeenCalledTimes(1);
-      expect(onDeleteLecture).toHaveBeenCalledWith(INTERRUPTED_LECTURE);
+      expect(onDeleteLecture).not.toHaveBeenCalled();
 
       // captureBusy disables capture action buttons
       act(() => {
@@ -341,6 +340,44 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(findButtonByText(recordingCard, 'Continue Recording')!.disabled).toBe(true);
       expect(findButtonByText(recordingCard, 'Finish')!.disabled).toBe(true);
       expect(findButtonByText(recordingCard, 'Start Lecture')!.disabled).toBe(true);
+    });
+
+    it('allows deleting a COMPLETED lecture from Lecture options menu', () => {
+      const onDeleteLecture = vi.fn();
+
+      const el = mount(
+        <DesktopStudioRail
+          theme="light"
+          activeCourse={SAMPLE_COURSE}
+          activeLecture={COMPLETED_LECTURE}
+          courseLectures={[COMPLETED_LECTURE]}
+          blocks={[]}
+          audioStatus={IDLE_AUDIO}
+          playback={IDLE_PLAYBACK}
+          highlightedBlockId={null}
+          onStartLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onDeleteLecture={onDeleteLecture}
+          onSelectHeading={vi.fn()}
+        />,
+      );
+
+      const menuBtn = el.querySelector(
+        `button[aria-label="Lecture options for ${COMPLETED_LECTURE.title}"]`,
+      ) as HTMLButtonElement | null;
+      expect(menuBtn).not.toBeNull();
+      act(() => {
+        menuBtn!.click();
+      });
+      const deleteBtn = findButtonByText(document.body, 'Delete');
+      expect(deleteBtn).toBeDefined();
+      expect(deleteBtn!.disabled).toBe(false);
+      act(() => {
+        deleteBtn!.click();
+      });
+      expect(onDeleteLecture).toHaveBeenCalledTimes(1);
+      expect(onDeleteLecture).toHaveBeenCalledWith(COMPLETED_LECTURE);
     });
   });
 

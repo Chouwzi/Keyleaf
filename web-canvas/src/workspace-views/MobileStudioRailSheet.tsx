@@ -45,6 +45,7 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
 
   return createPortal(
     <div
+      role="presentation"
       className="fixed inset-0 flex items-end justify-center"
       style={{
         zIndex: 'var(--z-modal)',

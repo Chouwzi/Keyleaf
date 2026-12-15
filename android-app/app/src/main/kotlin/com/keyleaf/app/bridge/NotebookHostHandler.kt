@@ -54,8 +54,38 @@ internal class NotebookHostHandler(
     private val ioDispatcher: CoroutineDispatcher,
     private val clock: () -> Long,
 ) {
+
     private val json = HostLinkCodec.strictJson
     private val pendingFileExportIntentId = AtomicReference<String?>(null)
+
+    /** Runs `block` on the IO dispatcher, rethrowing cancellation so a cancelled
+     *  intent never silently continues (e.g. deleting after the coroutine is cancelled). */
+    private suspend fun <T> withIOResult(block: suspend () -> T): T =
+        try {
+            withContext(ioDispatcher) { block() }
+        } catch (ce: CancellationException) {
+            throw ce
+        }
+
+    /** Like [withIOResult] but collapses non-cancellation failures to `null`. */
+    private suspend fun <T> withIOResultOrNull(block: suspend () -> T): T? =
+        try {
+            withIOResult(block)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+
+    /** Like [withIOResult] but collapses non-cancellation failures to [default]. */
+    private suspend fun <T> withIOResultOrDefault(block: suspend () -> T, default: T): T =
+        try {
+            withIOResult(block)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            default
+        }
 
     suspend fun handle(request: IntentRequestFrame) {
         when (request.op) {
@@ -103,9 +133,9 @@ internal class NotebookHostHandler(
         sessionStateStore.activeLectureId = activeLectureId
 
         val snapshot = if (activeLectureId != null) {
-            runCatching {
+            withIOResultOrNull {
                 repository.getLectureSnapshot(activeLectureId, includeReplacementHistory = true)
-            }.getOrNull()
+            }
         } else {
             null
         }
@@ -267,9 +297,7 @@ internal class NotebookHostHandler(
 
     private suspend fun handleSelectLecture(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<LectureIdPayload>(request.payload)
-        val snapshot = withContext(ioDispatcher) {
-            runCatching { repository.getLectureSnapshot(payload.lectureId) }.getOrNull()
-        }
+        val snapshot = withIOResultOrNull { repository.getLectureSnapshot(payload.lectureId) }
         if (snapshot == null) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
@@ -307,7 +335,7 @@ internal class NotebookHostHandler(
             stoppedPlayback = true
         }
         withContext(ioDispatcher) {
-            val snapshot = runCatching { repository.getLectureSnapshot(lectureId) }.getOrNull()
+            val snapshot = withIOResultOrNull { repository.getLectureSnapshot(lectureId) }
             repository.deleteLecture(lectureId)
             sessionStateStore.clearAnchorIfMatches(lectureId)
             if (snapshot != null) {
@@ -339,9 +367,10 @@ internal class NotebookHostHandler(
             )
             return
         }
-        val renamed = withContext(ioDispatcher) {
-            runCatching { repository.renameLecture(payload.lectureId, title) }.getOrDefault(false)
-        }
+        val renamed = withIOResultOrDefault(
+            { repository.renameLecture(payload.lectureId, title) },
+            default = false,
+        )
         if (!renamed) {
             emitter.emitNotebookReset()
             emitter.emitReply(

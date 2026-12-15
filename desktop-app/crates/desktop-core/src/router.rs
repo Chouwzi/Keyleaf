@@ -427,6 +427,9 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentOp::NotebookDeleteLecture(p) => {
                 self.handle_notebook_delete_lecture(intent_id, &p.lecture_id)
             }
+            IntentOp::NotebookRenameLecture(p) => {
+                self.handle_notebook_rename_lecture(intent_id, &p.lecture_id, &p.title)
+            }
             IntentOp::NotebookEditBlock(p) => self.handle_notebook_edit_block(intent_id, p),
             IntentOp::NotebookCreateBlock(p) => self.handle_notebook_create_block(intent_id, p),
             IntentOp::NotebookDeleteBlock(p) => self.handle_notebook_delete_block(intent_id, p),
@@ -974,6 +977,43 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             patches.push(self.make_playback_reset());
         }
         (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_notebook_rename_lecture(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+        title: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::ValidationError, MSG_INVALID_REQUEST),
+                Vec::new(),
+            );
+        }
+        if self.storage.rename_lecture(lecture_id, &title).is_err() {
+            return (
+                IntentReply::err(
+                    intent_id,
+                    HostErrorCode::InternalError,
+                    MSG_SAVE_NOTE_FAILED,
+                ),
+                Vec::new(),
+            );
+        }
+        let now = self.now_ms();
+        let _ = self.storage.record_outbox_op(
+            &intent_id,
+            HostDomain::Notebook,
+            "notebook.renameLecture",
+            &json!({ "lectureId": lecture_id, "title": title }).to_string(),
+            now,
+        );
+        (IntentReply::ok(intent_id, None), vec![self.make_notebook_reset()])
     }
 
     fn handle_notebook_create_block(

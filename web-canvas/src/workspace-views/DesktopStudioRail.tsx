@@ -866,11 +866,10 @@ function renderSessionLecturesSection(params: Readonly<{
 
 function renderSessionDeleteSection(params: Readonly<{
   activeLecture: Lecture;
-  isActiveLectureRecording: boolean;
   onClose: () => void;
   onDeleteLecture?: (lecture: Lecture) => void;
 }>): ReactNode {
-  const { activeLecture, isActiveLectureRecording, onClose, onDeleteLecture } = params;
+  const { activeLecture, onClose, onDeleteLecture } = params;
   if (!onDeleteLecture) return null;
 
   return (
@@ -879,7 +878,7 @@ function renderSessionDeleteSection(params: Readonly<{
       <CustomButton
         variant="ghost"
         className="w-full justify-start"
-        disabled={isActiveLectureRecording}
+        disabled={activeLecture.status !== 'COMPLETED'}
         style={{ color: 'var(--danger-text)' }}
         onClick={() => {
           onClose();
@@ -889,7 +888,7 @@ function renderSessionDeleteSection(params: Readonly<{
         <Icon name="trash" size={16} />
         <span>Delete</span>
       </CustomButton>
-      {isActiveLectureRecording ? (
+      {activeLecture.status !== 'COMPLETED' ? (
         <span className="px-3 pb-1 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
           Stop recording before deleting
         </span>
@@ -918,9 +917,6 @@ function StudioSessionOptionsPopover({
   onDeleteLecture,
   onSetRefiningKind,
 }: StudioSessionOptionsPopoverProps) {
-  const isActiveLectureRecording =
-    (isCapturing && audioStatus.lectureId === activeLecture.id) ||
-    activeLecture.status === 'RECORDING';
   const showRefinementRow = !isCapturing && Boolean(onPolishLecture || onRebuildFromAudio);
   const refiningBlocked =
     refiningKind !== null || (isRefiningActive && refinementStatus?.phase !== 'completed');
@@ -956,7 +952,6 @@ function StudioSessionOptionsPopover({
         })}
         {renderSessionDeleteSection({
           activeLecture,
-          isActiveLectureRecording,
           onClose,
           onDeleteLecture,
         })}

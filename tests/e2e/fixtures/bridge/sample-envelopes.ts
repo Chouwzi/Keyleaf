@@ -359,6 +359,7 @@ export interface NotebookIntentPayloads {
   'notebook.deleteCourse': { courseId: string };
   'notebook.selectLecture': { lectureId: string };
   'notebook.deleteLecture': { lectureId: string };
+  'notebook.renameLecture': { lectureId: string; title: string };
   'notebook.editBlock': {
     lectureId: string;
     blockId: string;

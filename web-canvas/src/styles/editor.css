@@ -1310,7 +1310,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 .kl-pill[data-orient='vertical'] {
   flex-direction: column;
   height: auto;
-  width: 48px;
+  width: 56px;
   transform-origin: top center;
 }
 .kl-pill[data-orient='vertical'] .kl-pill-tools {

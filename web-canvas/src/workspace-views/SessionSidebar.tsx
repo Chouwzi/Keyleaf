@@ -60,7 +60,7 @@ export function SessionSidebar({
   );
   const menuLecture = courseLectures.find((l) => l.id === menuLectureId) ?? null;
   const deletable = useMemo(
-    () => courseLectures.filter((l) => l.status !== 'RECORDING'),
+    () => courseLectures.filter((l) => l.status === 'COMPLETED'),
     [courseLectures],
   );
 
@@ -206,7 +206,7 @@ export function SessionSidebar({
                   const isActive = lecture.id === activeLectureId;
                   const isStarred = Boolean(starredLectureIds?.has(lecture.id));
                   const isRenaming = renamingId === lecture.id;
-                  const canSelect = lecture.status !== 'RECORDING';
+                  const canSelect = lecture.status === 'COMPLETED';
                   const isChecked = selectedIds.has(lecture.id);
                   return (
                     <li
@@ -269,7 +269,7 @@ export function SessionSidebar({
                               setRenamingId(null);
                             }
                           }}
-                          className="my-1 min-h-[36px] min-w-0 flex-1 rounded-lg px-2 text-[14px] outline-none"
+                          className="my-1 min-h-[44px] min-w-0 flex-1 rounded-lg px-2 text-[16px] outline-none focus-visible:outline-2 focus-visible:outline-[var(--accent-text)] focus-visible:outline-offset-2"
                           style={{
                             backgroundColor: 'var(--bg-canvas)',
                             color: 'var(--text-primary)',
@@ -416,7 +416,7 @@ export function SessionSidebar({
                     const id = menuLecture.id;
                     setMenuLectureId(null);
                     setSelectMode(true);
-                    setSelectedIds(menuLecture.status !== 'RECORDING' ? new Set([id]) : new Set());
+                    setSelectedIds(menuLecture.status === 'COMPLETED' ? new Set([id]) : new Set());
                   }}
                 >
                   <Icon name="check" size={16} />
@@ -426,7 +426,7 @@ export function SessionSidebar({
                   variant="ghost"
                   role="menuitem"
                   className="w-full justify-start hover:!bg-[var(--bg-hover)]"
-                  disabled={menuLecture.status === 'RECORDING'}
+                  disabled={menuLecture.status !== 'COMPLETED'}
                   style={{ color: 'var(--danger-text)' }}
                   onClick={() => {
                     const target = menuLecture;
@@ -437,7 +437,7 @@ export function SessionSidebar({
                   <Icon name="trash" size={16} />
                   <span>{t('sessionSidebar.delete')}</span>
                 </CustomButton>
-                {menuLecture.status === 'RECORDING' ? (
+                {menuLecture.status !== 'COMPLETED' ? (
                   <span
                     className="px-3 pb-1 text-[12px]"
                     style={{ color: 'var(--text-secondary)' }}

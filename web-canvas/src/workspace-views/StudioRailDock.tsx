@@ -46,7 +46,12 @@ export type StudioRailDockProps = Readonly<{
 export function StudioRailDock({ open, onOpenChange, pill, children }: StudioRailDockProps) {
   return (
     <div className="kl-rail-dock flex h-full shrink-0" data-open={open ? 'true' : 'false'}>
-      <div className="kl-rail-panel" data-open={open ? 'true' : 'false'} aria-hidden={!open}>
+      <div
+        className="kl-rail-panel"
+        data-open={open ? 'true' : 'false'}
+        aria-hidden={!open}
+        inert={!open}
+      >
         <div className="kl-rail-panel-inner">{children}</div>
       </div>
       {open ? null : (
