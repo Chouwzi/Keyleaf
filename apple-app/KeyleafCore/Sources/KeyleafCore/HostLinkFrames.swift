@@ -3122,9 +3122,11 @@ public enum IntentOp: Sendable, Equatable, CustomStringConvertible, CustomDebugS
             try ensureNonBlank("payload.title", p.title)
             try ensureNonBlank("payload.colorHex", p.colorHex)
         case .notebookSelectLecture(let p), .notebookDeleteLecture(let p),
-             .notebookRenameLecture(let p),
              .capturePause(let p), .captureResume(let p), .captureStop(let p):
             try ensureNonBlank("payload.lectureId", p.lectureId)
+        case .notebookRenameLecture(let p):
+            try ensureNonBlank("payload.lectureId", p.lectureId)
+            try ensureNonBlank("payload.title", p.title)
         case .notebookEditBlock(let p):
             try ensureNonBlank("payload.lectureId", p.lectureId)
             try ensureNonBlank("payload.blockId", p.blockId)
@@ -3279,9 +3281,9 @@ public struct IntentRequest: Sendable, Equatable, Codable, CustomStringConvertib
         case .notebookSelectCourse(let p), .notebookDeleteCourse(let p): try c.encode(p, forKey: .payload)
         case .notebookSaveCourse(let p): try c.encode(p, forKey: .payload)
         case .notebookSelectLecture(let p), .notebookDeleteLecture(let p),
-             .notebookRenameLecture(let p),
              .capturePause(let p), .captureResume(let p), .captureStop(let p):
             try c.encode(p, forKey: .payload)
+        case .notebookRenameLecture(let p): try c.encode(p, forKey: .payload)
         case .notebookEditBlock(let p): try c.encode(p, forKey: .payload)
         case .notebookCreateBlock(let p): try c.encode(p, forKey: .payload)
         case .notebookDeleteBlock(let p): try c.encode(p, forKey: .payload)
