@@ -23,9 +23,9 @@ export function CustomSwitch({
   className,
 }: CustomSwitchProps) {
   const autoId = useId();
-  const baseId = id ?? autoId;
-  const labelId = `${baseId}-label`;
-  const descId = description ? `${baseId}-desc` : undefined;
+  const switchId = id ?? autoId;
+  const labelId = `${switchId}-label`;
+  const descId = description ? `${switchId}-desc` : undefined;
   const isMd = size === 'md';
 
   const handleToggle = () => {
@@ -34,8 +34,8 @@ export function CustomSwitch({
 
   return (
     <div className={cn('flex items-center justify-between gap-3', className)}>
-      <div
-        onClick={handleToggle}
+      <label
+        htmlFor={switchId}
         className={cn(
           'flex min-w-0 flex-1 flex-col select-none',
           disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
@@ -57,10 +57,10 @@ export function CustomSwitch({
             {description}
           </span>
         ) : null}
-      </div>
+      </label>
 
       <button
-        id={id}
+        id={switchId}
         type="button"
         role="switch"
         aria-checked={checked}
