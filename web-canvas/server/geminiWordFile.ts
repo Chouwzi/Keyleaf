@@ -51,6 +51,7 @@ async function checkResponse(response: Response): Promise<void> {
 }
 
 interface GeminiWordFileOptions {
+  displayName?: string;
   source: AsyncIterable<Buffer>;
   mimeType: string;
   apiKey: string;
@@ -60,7 +61,7 @@ interface GeminiWordFileOptions {
 }
 
 export async function withGeminiWordFile<T>(
-  { source, mimeType, apiKey, signal, fetchImpl, onUpload }: GeminiWordFileOptions,
+  { source, mimeType, apiKey, signal, fetchImpl, onUpload, displayName = 'Keyleaf Word document' }: GeminiWordFileOptions,
   useFile: (uri: string) => Promise<T>,
 ): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), 'keyleaf-word-'));
@@ -81,7 +82,7 @@ export async function withGeminiWordFile<T>(
         'X-Goog-Upload-Header-Content-Length': String(file.size),
         'X-Goog-Upload-Header-Content-Type': mimeType,
       },
-      body: JSON.stringify({ file: { display_name: 'Keyleaf Word document' } }),
+      body: JSON.stringify({ file: { display_name: displayName } }),
       redirect: 'error',
       signal,
     });

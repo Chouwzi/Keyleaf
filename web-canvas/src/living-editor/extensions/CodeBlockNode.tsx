@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { AppTheme, BlockType } from '../../bridge-client/types';
 import {
   CustomButton,
@@ -23,6 +24,7 @@ import { useEditorTheme } from './useEditorTheme';
 
 export interface CodeBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   getTheme: () => AppTheme;
   onEditBlock?: (input: {
     blockId: string;
@@ -36,9 +38,11 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const code = String(node.attrs.code ?? '');
   const language = String(node.attrs.language ?? 'plaintext');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as CodeBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const theme = useEditorTheme(editor, opts.getTheme);
 
   const [copied, setCopied] = useState(false);
@@ -62,6 +66,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
   const editable = useEditorEditable(editor);
 
   const handleCopy = () => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(code).catch(() => {});
     }
@@ -148,10 +153,11 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel="Edit Code"
         align="end"
-        className="w-[420px]"
+        className={isPrivate ? 'w-[420px] vn-private-note-surface' : 'w-[420px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">Edit Code</h3>
@@ -165,6 +171,7 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
           <CustomTextarea
             id={`code-body-${blockId}`}
             label="Code"
+            autoFocus
             monospace
             rows={6}
             spellCheck={false}
@@ -173,10 +180,16 @@ function CodeBlockView({ node, editor, extension, updateAttributes }: NodeViewPr
             onChange={(e) => setDraftCode(e.target.value)}
           />
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
-            <CustomButton variant="primary" size="sm" onClick={handleSave}>
+            <CustomButton variant="primary" size="sm" onClick={() => {
+              handleSave();
+              dismissSlashPopover();
+            }}>
               Done
             </CustomButton>
           </div>

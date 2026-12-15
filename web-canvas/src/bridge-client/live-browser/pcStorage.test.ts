@@ -223,11 +223,15 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     const prodDefaults = createDefaultPcSettings(false);
     expect(prodDefaults.baseUrl).toBe('');
     expect(prodDefaults.apiKey).toBe('');
+    expect(prodDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
     expect(prodDefaults.cfAccessClientSecret).toBe('');
 
     const devDefaults = createDefaultPcSettings(true);
     expect(devDefaults.baseUrl).toBe('http://127.0.0.1:8045/v1');
     expect(devDefaults.apiKey).toBe('sk-test');
+    expect(devDefaults.liveModel).toBe('gemini-flash-lite-latest');
+    expect(devDefaults.consolidatorModel).toBe('gemini-flash-lite-latest');
 
     const prodStore = new PcNotebookStore({
       storage: makeMemoryStorage(),
@@ -236,6 +240,8 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     });
     expect(prodStore.getSettings().baseUrl).toBe('');
     expect(prodStore.getSettings().apiKey).toBe('');
+    expect(prodStore.getSettings().liveModel).toBe('gemini-flash-lite-latest');
+    expect(prodStore.getSettings().consolidatorModel).toBe('gemini-flash-lite-latest');
   });
 
   it('performs one-time migration from legacy notebook, session secret, and studio preference keys', () => {
@@ -310,5 +316,67 @@ describe('pcStorage — base-62 FractionalIndex sortKey migration & BYOK secret 
     });
     expect(local.getItem(STUDIO_PREFS_STORAGE_KEY)).toContain('concise');
     expect(local.getItem(LEGACY_STUDIO_PREFS_STORAGE_KEY)).toBeNull();
+  });
+
+  it('does not inject dev sk-test secret into a saved non-default server when sessionStorage is empty', () => {
+    const local = makeMemoryStorage();
+    const firstSession = makeMemoryStorage();
+
+    // User configures Google Gemini in dev mode and saves
+    const devStore = new PcNotebookStore({
+      storage: local,
+      secretStorage: firstSession,
+      isDevOrTest: true,
+    });
+    devStore.saveSettings({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      apiKey: 'real-session-key',
+      liveModel: 'gemini-flash-lite-latest',
+      consolidatorModel: 'gemini-flash-lite-latest',
+      cfAccessClientId: '',
+      cfAccessClientSecret: '',
+      theme: 'light',
+    });
+
+    // User reopens the app in a fresh tab (empty sessionStorage) in dev mode:
+    // Must NOT fall back to dev default 'sk-test' for an external saved server!
+    const reopenedDevStore = new PcNotebookStore({
+      storage: local,
+      secretStorage: makeMemoryStorage(),
+      isDevOrTest: true,
+    });
+    expect(reopenedDevStore.getSettings()).toMatchObject({
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      apiKey: '',
+      hasApiKey: false,
+      liveModel: 'gemini-flash-lite-latest',
+    });
+
+    // Loopback default server still retains dev sk-test when sessionStorage is empty
+    const localLoopback = makeMemoryStorage();
+    const loopbackStore = new PcNotebookStore({
+      storage: localLoopback,
+      secretStorage: makeMemoryStorage(),
+      isDevOrTest: true,
+    });
+    loopbackStore.saveSettings({
+      baseUrl: 'http://127.0.0.1:8045/v1',
+      apiKey: 'sk-test',
+      liveModel: 'gemini-flash-lite-latest',
+      consolidatorModel: 'gemini-flash-lite-latest',
+      cfAccessClientId: '',
+      cfAccessClientSecret: '',
+      theme: 'light',
+    });
+    const reopenedLoopback = new PcNotebookStore({
+      storage: localLoopback,
+      secretStorage: makeMemoryStorage(),
+      isDevOrTest: true,
+    });
+    expect(reopenedLoopback.getSettings()).toMatchObject({
+      baseUrl: 'http://127.0.0.1:8045/v1',
+      apiKey: 'sk-test',
+      hasApiKey: true,
+    });
   });
 });

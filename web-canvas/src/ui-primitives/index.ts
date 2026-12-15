@@ -21,6 +21,8 @@ export {
   type SegmentedOption,
 } from './SegmentedControl';
 export { Popover, type PopoverProps } from './Popover';
+export { Tooltip, type TooltipPlacement, type TooltipProps } from './Tooltip';
+export { ColorPicker, type ColorPickerProps } from './ColorPicker';
 export { CustomDialog, type CustomDialogProps } from './CustomDialog';
 export { CustomAlertDialog, type CustomAlertDialogProps } from './CustomAlertDialog';
 export {

@@ -3,5 +3,19 @@
 
 GEMINI_API_KEY=REPLACE_WITH_LOCAL_GEMINI_KEY
 OPENAI_API_KEY=REPLACE_WITH_LOCAL_OPENAI_KEY
+
+# Optional Worker-native ES256 P-256 private JWK JSON for self-hosted D1 auth (NEVER commit real keys).
+AUTH_JWT_PRIVATE_JWK=
+
+# Optional initial admin bootstrap credentials for local/live D1 setup (provision via wrangler secret put in prod).
+ADMIN_BOOTSTRAP_EMAIL=
+ADMIN_BOOTSTRAP_PASSWORD=
+ADMIN_BOOTSTRAP_SECRET=
+
+# Optional Supabase PostgREST credentials (when using Supabase instead of D1).
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+
 # Optional local-dev inline JWKS JSON override (public verification keys only; never private keys).
 SUPABASE_JWKS_JSON=

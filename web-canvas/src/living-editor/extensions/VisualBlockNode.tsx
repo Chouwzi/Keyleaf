@@ -1,6 +1,7 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { PrivateBlockIds } from '../privateBlockIds';
 import type { AppTheme, BlockType } from '../../bridge-client/types';
 import {
   CustomButton,
@@ -9,6 +10,7 @@ import {
   Icon,
   Popover,
   SegmentedControl,
+  Tooltip,
 } from '../../ui-primitives';
 import { highlightCodeSync } from '../code/shikiHighlighter';
 import { formatTimestampMs } from '../types';
@@ -23,6 +25,7 @@ export type VisualBlockKind = 'svg' | 'chart';
 
 export interface VisualBlockNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
   getTheme: () => AppTheme;
   onEditBlock?: (input: {
     blockId: string;
@@ -159,9 +162,11 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   const kind: VisualBlockKind = node.attrs.kind === 'chart' ? 'chart' : 'svg';
   const source = String(node.attrs.source ?? '');
   const blockId = String(node.attrs.blockId ?? '');
+  const isPrivate = useContext(PrivateBlockIds).has(blockId);
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
   const opts = extension.options as VisualBlockNodeOptions;
+  const dismissSlashPopover = () => opts.onSlashPopoverDismiss?.(blockId);
   const theme = useEditorTheme(editor, opts.getTheme);
   const editable = useEditorEditable(editor);
   const reactId = useId();
@@ -232,6 +237,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   const formattedTs = formatTimestampMs(audioStartMs);
 
   const handleCopy = () => {
+    if (isPrivate) return;
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(source).catch(() => {});
     }
@@ -246,6 +252,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   };
 
   const handleDownloadSvg = () => {
+    if (isPrivate) return;
     if (!rendered.ok) return;
     const standalone = buildStandaloneSvgExport(rendered.svgHtml, theme);
     const blob = new Blob([standalone], { type: 'image/svg+xml;charset=utf-8' });
@@ -253,6 +260,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
   };
 
   const handleDownloadPng = () => {
+    if (isPrivate) return;
     if (!rendered.ok) return;
     const standalone = buildStandaloneSvgExport(rendered.svgHtml, theme);
     downloadStandalonePng(standalone, buildVisualFilename(kind, displayTitle, 'png'));
@@ -309,26 +317,28 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
                 options={VIEW_MODE_OPTIONS}
                 onChange={setViewMode}
               />
-              {rendered.ok ? (
+              {rendered.ok && !isPrivate ? (
                 <>
-                  <CustomButton
-                    variant="icon"
-                    size="sm"
-                    aria-label="Expand visual"
-                    title="Expand"
-                    onClick={openLightbox}
-                  >
-                    <Icon name="maximize" size={16} />
-                  </CustomButton>
-                  <CustomButton
-                    variant="icon"
-                    size="sm"
-                    aria-label="Download SVG"
-                    title="Download SVG"
-                    onClick={handleDownloadSvg}
-                  >
-                    <Icon name="download" size={16} />
-                  </CustomButton>
+                  <Tooltip content="Expand">
+                    <CustomButton
+                      variant="icon"
+                      size="sm"
+                      aria-label="Expand visual"
+                      onClick={openLightbox}
+                    >
+                      <Icon name="maximize" size={16} />
+                    </CustomButton>
+                  </Tooltip>
+                  <Tooltip content="Download SVG">
+                    <CustomButton
+                      variant="icon"
+                      size="sm"
+                      aria-label="Download SVG"
+                      onClick={handleDownloadSvg}
+                    >
+                      <Icon name="download" size={16} />
+                    </CustomButton>
+                  </Tooltip>
                 </>
               ) : null}
               <CustomButton
@@ -410,7 +420,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
       </button>
 
       <CustomDialog
-        open={lightboxOpen && Boolean(lightboxRendered?.ok)}
+        open={!isPrivate && lightboxOpen && Boolean(lightboxRendered?.ok)}
         onClose={() => setLightboxOpen(false)}
         title={displayTitle ?? badgeLabel}
         maxWidthClass="max-w-[920px]"
@@ -456,10 +466,11 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
       <Popover
         open={popoverOpen}
         onClose={() => setPopoverOpen(false)}
+        onEscapeDismiss={dismissSlashPopover}
         anchorRef={editTriggerRef}
         ariaLabel={kind === 'chart' ? 'Edit Chart' : 'Edit Diagram'}
         align="end"
-        className="w-[520px]"
+        className={isPrivate ? 'w-[520px] vn-private-note-surface' : 'w-[520px]'}
       >
         <div className="flex flex-col gap-3">
           <h3 className="m-0 text-[15px] font-semibold">
@@ -468,6 +479,7 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
           <CustomTextarea
             id={`visual-source-${blockId}`}
             label={kind === 'chart' ? 'Chart data' : 'Diagram markup (SVG)'}
+            autoFocus
             monospace
             rows={7}
             spellCheck={false}
@@ -491,14 +503,20 @@ function VisualBlockView({ node, editor, extension, updateAttributes }: NodeView
             )}
           </div>
           <div className="flex items-center justify-end gap-2">
-            <CustomButton variant="secondary" size="sm" onClick={() => setPopoverOpen(false)}>
+            <CustomButton variant="secondary" size="sm" onClick={() => {
+              setPopoverOpen(false);
+              dismissSlashPopover();
+            }}>
               Cancel
             </CustomButton>
             <CustomButton
               variant="primary"
               size="sm"
               disabled={!previewRendered?.ok}
-              onClick={handleSave}
+              onClick={() => {
+                handleSave();
+                dismissSlashPopover();
+              }}
             >
               Done
             </CustomButton>

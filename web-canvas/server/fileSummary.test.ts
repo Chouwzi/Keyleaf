@@ -13,6 +13,7 @@ import {
   MAX_SUMMARY_FILE_BYTES,
   MAX_SUMMARY_VIDEO_BYTES,
   MAX_SUMMARY_WORD_BYTES,
+  MAX_VISUAL_IMAGE_BYTES,
 } from '../src/shared/fileSummary.ts';
 import { createFileSummaryMiddleware } from './fileSummary.ts';
 import type { VideoAudioTools } from './videoAudio.ts';
@@ -51,6 +52,89 @@ afterEach(async () => {
 });
 
 describe('file summary middleware', () => {
+  it('reuses the upload route for PDF vocabulary, page-specific formulas and image code', async () => {
+    const code = { overview: 'if ready:\n    print("ready")\n', points: ['python'] };
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary(code));
+    const url = await listen(upstream);
+    const send = (headers: Record<string, string>) => fetch(url, { method: 'POST', headers, body: 'source' });
+
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'formula' })).status).toBe(400);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'unknown' })).status).toBe(400);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'code', 'X-Keyleaf-Slide-Page': '1001' })).status).toBe(400);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png' })).status).toBe(415);
+    expect((await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png', 'X-Keyleaf-Visual-Task': 'vocabulary' })).status).toBe(415);
+    expect(upstream).not.toHaveBeenCalled();
+
+    const image = await send({ ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png', 'X-Keyleaf-Visual-Task': 'code' });
+    expect(image.status).toBe(200);
+    expect(await image.json()).toEqual({ ...code, overview: code.overview.trimEnd() });
+    const imageInput = JSON.parse(String(upstream.mock.calls[0]?.[1]?.body)).input;
+    expect(imageInput[0].text).toContain('preserving line breaks and indentation');
+    expect(imageInput[1]).toMatchObject({ type: 'image', mime_type: 'image/png' });
+
+    const slide = await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'formula', 'X-Keyleaf-Slide-Page': '2' });
+    expect(slide.status).toBe(200);
+    const slideInput = JSON.parse(String(upstream.mock.calls[1]?.[1]?.body)).input;
+    expect(slideInput[0].text).toContain('Use only PDF page 2');
+    expect(slideInput[1]).toMatchObject({ type: 'document', mime_type: 'application/pdf' });
+
+    const vocabulary = await send({ ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'vocabulary' });
+    expect(vocabulary.status).toBe(200);
+    const vocabularyInput = JSON.parse(String(upstream.mock.calls[2]?.[1]?.body)).input;
+    expect(vocabularyInput[0].text).toContain('Preserve Vietnamese accents and English spellings');
+  });
+
+  it('rejects an image beyond its own limit before contacting Gemini', async () => {
+    const upstream = vi.fn<typeof fetch>();
+    const url = await listen(upstream);
+    const response = await new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+      const upload = request(url, {
+        method: 'POST',
+        headers: { ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'png', 'X-Keyleaf-Visual-Task': 'code',
+          'Content-Length': MAX_VISUAL_IMAGE_BYTES + 1 },
+      }, (reply) => {
+        let body = '';
+        reply.setEncoding('utf8');
+        reply.on('data', (chunk: string) => { body += chunk; });
+        reply.on('end', () => resolve({ status: reply.statusCode, body }));
+      });
+      upload.once('error', reject);
+      upload.flushHeaders();
+    });
+    expect(response.status).toBe(413);
+    expect(JSON.parse(response.body)).toEqual({ error: 'Choose an image that is 8 MB or smaller.' });
+    expect(upstream).not.toHaveBeenCalled();
+  });
+
+  it('sends large slide decks as uploaded PDFs and names PDFs in upload errors', { timeout: 15_000 }, async () => {
+    const uri = 'https://generativelanguage.googleapis.com/v1beta/files/slide-deck';
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, {
+        headers: { 'X-Goog-Upload-URL': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=slides&upload_protocol=resumable' },
+      }))
+      .mockResolvedValueOnce(Response.json({ file: { name: 'files/slide-deck', state: 'ACTIVE' } }))
+      .mockResolvedValueOnce(completedSummary())
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 400 }));
+    const url = await listen(upstream);
+    const body = Buffer.alloc(14 * 1024 * 1024 + 1);
+    const send = () => fetch(url, {
+      method: 'POST',
+      headers: { ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'vocabulary' },
+      body,
+    });
+    const result = await send();
+    expect(result.status).toBe(200);
+    expect(await result.json()).toEqual(summary);
+    const [start, , generate, remove] = upstream.mock.calls;
+    expect(JSON.parse(String(start?.[1]?.body))).toEqual({ file: { display_name: 'Keyleaf slide PDF' } });
+    expect(JSON.parse(String(generate?.[1]?.body)).input[1]).toEqual({ type: 'document', mime_type: 'application/pdf', uri });
+    expect(remove?.[1]?.method).toBe('DELETE');
+    const failed = await send();
+    expect(failed.status).toBe(422);
+    expect(await failed.json()).toEqual({ error: 'Gemini could not read this PDF. Try another copy.' });
+  });
+
   it('rejects a third active summary and accepts files again when work finishes', async () => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
@@ -229,7 +313,7 @@ describe('file summary middleware', () => {
     expect(new Headers(request?.headers).get('x-goog-api-key')).toBe('test-key');
     expect(request?.redirect).toBe('error');
     expect(JSON.parse(String(request?.body))).toMatchObject({
-      model: 'gemini-3.5-flash-lite',
+      model: 'gemini-flash-lite-latest',
       store: false,
       input: [expect.objectContaining({ type: 'text' }), { type, mime_type: mime, data: 'AQID' }],
     });
@@ -264,7 +348,7 @@ describe('file summary middleware', () => {
       ]);
     }
     const requests = upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requests.map(({ model }) => model)).toEqual(['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.8-flash']);
+    expect(requests.map(({ model }) => model)).toEqual(['gemini-flash-lite-latest', 'gemini-flash-latest', 'gemini-flash-latest']);
     expect(requests[0].input).toEqual(requests[1].input);
   });
 
@@ -284,6 +368,23 @@ describe('file summary middleware', () => {
         error: expect.stringMatching(/^Gemini has reached its usage limit for file summaries\. Try again in about 30 min\.$/),
       });
     }
+    expect(upstream).toHaveBeenCalledTimes(2);
+  });
+
+  it('preserves 429 quota guidance when primary hits rate limit and fallback model returns 404', async () => {
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '1800' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const url = await listen(upstream);
+    const result = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' },
+      body: 'sample',
+    });
+    expect(result.status).toBe(429);
+    expect(await result.json()).toEqual({
+      error: expect.stringMatching(/^Gemini has reached its usage limit for file summaries\. Try again in about 30 min\.$/),
+    });
     expect(upstream).toHaveBeenCalledTimes(2);
   });
 

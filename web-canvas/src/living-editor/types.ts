@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react';
-import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
+import type { ReactNode, RefObject } from 'react';
+import type { IntentPayloadForOp, IntentReply, PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
 
@@ -17,11 +17,14 @@ export interface LivingEditorProps {
   ) => () => void;
   getLatestPlaybackTelemetry?: () => PlaybackTelemetryPayload | null;
   mode: EditorMode;
+  showJumpToLive?: boolean;
   theme: AppTheme;
   activePlaybackMs: number | null;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
   headerSlot?: ReactNode;
+  bottomOverlayRef?: RefObject<HTMLElement | null>;
+  onFinishEditing?: () => void;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
   onEditBlock?: (input: {
@@ -31,6 +34,10 @@ export interface LivingEditorProps {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onCreateBlock?: (
+    input: IntentPayloadForOp<'notebook.createBlock'>,
+    replaceBlockId?: string,
+  ) => Promise<IntentReply> | void;
   onLockBlock?: (lectureId: string, blockId: string) => void;
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;

@@ -14,14 +14,52 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Access denied\. Check your access key\.$/,
   /^Access denied\. Check your access key or private access settings\.$/,
   /^Selected note mode was not found on the server\.$/,
+  /^Usage limit reached for this note mode\. Switch modes or try again later\.$/,
   /^Server is busy right now\. Please try again shortly\.$/,
   /^Server had a temporary problem\. Please try again\.$/,
   /^Server returned an unexpected response\.$/,
   /^Secure connection failed\. Check your server address\.$/,
   /^Server took too long to respond\.$/,
   /^Could not reach server\. Check the (?:server )?address or Wi-Fi\.$/,
+  /^Could not polish notes right now\.$/,
+  /^Could not rebuild notes right now\.$/,
+  /^Cannot rebuild while capture or review is running\.$/,
+  /^No saved audio found for this lecture\.$/,
+  /^Recorded audio is too short to rebuild notes\.$/,
+  /^No clear speech detected in the saved recording\.$/,
   /^Audio saved locally\.$/,
   /^Audio file unavailable\.$/,
+  /^Allow microphone access(?: in your browser)? to start recording\.$/,
+  /^Microphone access is not available in this browser\.$/,
+  /^Screen and tab audio sharing is not available in this browser\.$/,
+  /^Share a browser tab with audio enabled to capture your meeting\.$/,
+  /^Recording is already in progress\.$/,
+  /^Cannot (?:start|continue) recording while rebuilding notes\.$/,
+  /^Recording session was cancelled before capture started\.$/,
+  /^Selected audio source is not available\.$/,
+  /^No active recording matches this session\.$/,
+  /^Could not (?:start|stop) recording on this device\.$/,
+  /^Could not start recording right now\.$/,
+  /^Could not (?:continue|finish) this lecture right now\.$/,
+  /^Session could not be found\.$/,
+  /^That session could not be found\.$/,
+  /^That course could not be found\.$/,
+  /^Allow microphone and audio access in Windows Privacy settings, then try again\.$/,
+  /^The selected audio device was disconnected\. Choose another audio source and try again\.$/,
+  /^Audio capture is currently unavailable on this device\. Choose another source or try again\.$/,
+  /^Per-process application capture requires a newer version of Windows\.$/,
+  /^Allow System Audio Recording for Keyleaf in System Settings, then try again\.$/,
+  /^Could not capture audio from the selected source\. Please try again\.$/,
+  /^Please sign in again to continue\.$/,
+  /^You do not have access to this lecture\.$/,
+  /^This server address is not allowed\. Use a secure web address\.$/,
+  /^The note service is temporarily unavailable\. Please try again shortly\.$/,
+  /^The note service is busy right now\. Please try again shortly\.$/,
+  /^This account is currently paused\. Contact support for help\.$/,
+  /^Could not reach the cloud service\. Check your connection and try again\.$/,
+  /^Something went wrong\. Please try again shortly\.$/,
+  /^Could not load server modes\. Please try again\.$/,
+  /^Could not load mode list\. Enter a mode name directly\.$/,
 ];
 
 export function sanitizePlainError(
@@ -44,7 +82,7 @@ export function sanitizePlainError(
     /\b(401|403)\b/.test(lower) ||
     lower.includes('unauthorized') ||
     lower.includes('forbidden') ||
-    /invalid.*key/.test(lower) ||
+    (lower.includes('invalid') && lower.includes('key')) ||
     lower.includes('authentication')
   ) {
     return 'Invalid access key.';

@@ -1,47 +1,216 @@
 import type {
   AbnormalTerminationInfo,
+  CaptureSourceKind,
   PermissionKind,
   PermissionStatus,
 } from '../bridge-client';
 import { CustomButton, Icon } from '../ui-primitives';
 
-export interface SetupAndAlertBannersProps {
+export type SetupAndAlertBannersProps = Readonly<{
   permissions: PermissionStatus;
   lectureId: string | null;
   isSilenced: boolean;
+  isMeetingSource?: boolean;
+  pendingCaptureSourceKind?: CaptureSourceKind | null;
+  meetingCaptureNotice?: string | null;
   lastAbnormalTermination?: AbnormalTerminationInfo | null;
   batteryDismissed: boolean;
+  interruptedLecture?: Readonly<{ id: string; title: string }> | null;
+  captureBusy?: boolean;
+  onDismissInterrupted?: (lectureId: string) => void;
+  onFinishInterrupted?: (lectureId: string) => void;
   onDismissBattery: () => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onResumeLecture: (lectureId: string) => void;
+  onRetryMeetingCapture?: () => void;
+  onDismissMeetingCaptureNotice?: () => void;
+}>;
+
+function renderInterruptedBanner(params: Readonly<{
+  interruptedLecture: Readonly<{ id: string; title: string }>;
+  captureBusy: boolean;
+  onDismissInterrupted?: (lectureId: string) => void;
+  onFinishInterrupted?: (lectureId: string) => void;
+  onResumeLecture: (lectureId: string) => void;
+}>) {
+  const {
+    interruptedLecture,
+    captureBusy,
+    onDismissInterrupted,
+    onFinishInterrupted,
+    onResumeLecture,
+  } = params;
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+      style={{
+        backgroundColor: 'var(--warning-bg)',
+        color: 'var(--warning-text)',
+        borderLeft: '3px solid var(--warning-border)',
+      }}
+    >
+      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+        <span className="mt-0.5 shrink-0">
+          <Icon name="alert-triangle" size={18} />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[14px] font-medium">Recording paused unexpectedly</div>
+          <p className="m-0 line-clamp-2 break-words text-[12px] opacity-90">
+            Your notes and saved audio for &quot;
+            <span data-lecture-content="true" className="font-medium">
+              {interruptedLecture.title}
+            </span>
+            &quot; are ready. Continue where you left off.
+          </p>
+        </div>
+      </div>
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {onDismissInterrupted ? (
+          <CustomButton
+            variant="ghost"
+            size="sm"
+            onClick={() => onDismissInterrupted(interruptedLecture.id)}
+          >
+            Dismiss
+          </CustomButton>
+        ) : null}
+        {onFinishInterrupted ? (
+          <CustomButton
+            variant="secondary"
+            size="sm"
+            disabled={captureBusy}
+            onClick={() => onFinishInterrupted(interruptedLecture.id)}
+          >
+            Finish
+          </CustomButton>
+        ) : null}
+        <CustomButton
+          variant="primary"
+          size="sm"
+          loading={captureBusy}
+          disabled={captureBusy}
+          onClick={() => onResumeLecture(interruptedLecture.id)}
+        >
+          Continue Recording
+        </CustomButton>
+      </div>
+    </div>
+  );
 }
 
 export function SetupAndAlertBanners({
   permissions,
   lectureId,
   isSilenced,
+  isMeetingSource = false,
+  pendingCaptureSourceKind = null,
+  meetingCaptureNotice = null,
   lastAbnormalTermination = null,
   batteryDismissed,
+  interruptedLecture = null,
+  captureBusy = false,
+  onDismissInterrupted,
+  onFinishInterrupted,
   onDismissBattery,
   onRequestPermission,
   onResumeLecture,
+  onRetryMeetingCapture,
+  onDismissMeetingCaptureNotice,
 }: SetupAndAlertBannersProps) {
   const showSilenced = isSilenced && lectureId !== null;
-  const showMicPrompt = !permissions.microphoneGranted;
+  const showInterrupted = !showSilenced && interruptedLecture !== null;
+  const showPendingCapture = pendingCaptureSourceKind !== null;
+  const showMeetingCaptureNotice = !showPendingCapture && Boolean(meetingCaptureNotice);
+  const showMicPrompt = !permissions.microphoneGranted && !showPendingCapture && !isMeetingSource;
   const showBatteryPrompt =
     permissions.microphoneGranted &&
     !permissions.batteryUnrestricted &&
     !batteryDismissed &&
-    lastAbnormalTermination != null &&
+    lastAbnormalTermination !== null &&
     lastAbnormalTermination.oemGuidanceAvailable;
 
-  if (!showSilenced && !showMicPrompt && !showBatteryPrompt) {
+  if (
+    !showSilenced &&
+    !showInterrupted &&
+    !showPendingCapture &&
+    !showMeetingCaptureNotice &&
+    !showMicPrompt &&
+    !showBatteryPrompt
+  ) {
     return null;
   }
 
   return (
     <div className="flex shrink-0 flex-col gap-2 px-4 pt-3">
-      {showSilenced && lectureId ? (
+      {showPendingCapture ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="pending-capture-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          style={{
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning-text)',
+            borderLeft: '3px solid var(--warning-border)',
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon
+              name={pendingCaptureSourceKind === 'meeting' ? 'monitor' : 'mic'}
+              size={18}
+              className="mt-0.5 shrink-0"
+            />
+            <div className="min-w-0 flex-1">
+              <div className="text-[14px] font-medium">
+                {pendingCaptureSourceKind === 'meeting'
+                  ? 'Not recording yet - choose a screen or tab to start'
+                  : 'Not recording yet - allow microphone access to start'}
+              </div>
+              <div className="text-[12.5px] opacity-90">
+                {pendingCaptureSourceKind === 'meeting'
+                  ? 'Select your meeting window or browser tab with audio enabled in the browser prompt.'
+                  : 'Confirm the browser permission prompt to begin capturing audio.'}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {showMeetingCaptureNotice && meetingCaptureNotice ? (
+        <div
+          role="alert"
+          data-testid="meeting-capture-notice"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          style={{
+            backgroundColor: 'var(--warning-bg)',
+            color: 'var(--warning-text)',
+            borderLeft: '3px solid var(--warning-border)',
+          }}
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <Icon name="monitor" size={18} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[14px] font-medium">Meeting recording did not start</div>
+              <div className="text-[12.5px] opacity-90">{meetingCaptureNotice}</div>
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {onDismissMeetingCaptureNotice ? (
+              <CustomButton variant="ghost" size="sm" onClick={onDismissMeetingCaptureNotice}>
+                Dismiss
+              </CustomButton>
+            ) : null}
+            {onRetryMeetingCapture ? (
+              <CustomButton variant="primary" size="sm" onClick={onRetryMeetingCapture}>
+                Choose Screen
+              </CustomButton>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {showSilenced && lectureId !== null ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
@@ -58,12 +227,24 @@ export function SetupAndAlertBanners({
           <CustomButton
             variant="secondary"
             size="sm"
+            loading={captureBusy}
+            disabled={captureBusy}
             onClick={() => onResumeLecture(lectureId)}
           >
             Resume
           </CustomButton>
         </div>
       ) : null}
+
+      {showInterrupted && interruptedLecture !== null
+        ? renderInterruptedBanner({
+            interruptedLecture,
+            captureBusy,
+            onDismissInterrupted,
+            onFinishInterrupted,
+            onResumeLecture,
+          })
+        : null}
 
       {showMicPrompt ? (
         <div

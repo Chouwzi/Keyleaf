@@ -26,6 +26,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   isCapturing: boolean;
+  canEditNotes?: boolean;
   editorMode: EditorMode;
   isStarred?: boolean;
   captureSources?: readonly CaptureSourceOption[];
@@ -46,6 +47,7 @@ export function MobileStudioControlsSheet({
   activeCourse,
   activeLecture,
   isCapturing,
+  canEditNotes,
   editorMode,
   isStarred = false,
   captureSources = [],
@@ -61,7 +63,17 @@ export function MobileStudioControlsSheet({
 }: MobileStudioControlsSheetProps) {
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const showEditNotes =
+    canEditNotes ??
+    Boolean(
+      activeLecture &&
+        (isCapturing || activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED'),
+    );
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
+  const noteModeValue: 'read' | 'edit' = editorMode === 'edit' ? 'edit' : 'read';
+  const handleNoteModeChange = (val: 'read' | 'edit') => {
+    onChangeEditorMode(val === 'edit' ? 'edit' : 'live');
+  };
 
   return (
     <CustomDialog
@@ -107,15 +119,15 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {!isCapturing && activeLecture?.status === 'COMPLETED' ? (
+        {activeLecture && showEditNotes ? (
           <div className="flex flex-col gap-1.5">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
               Note Mode
             </span>
             <SegmentedControl<'read' | 'edit'>
               ariaLabel="Note mode"
-              value={editorMode === 'edit' ? 'edit' : 'read'}
-              onChange={(val) => onChangeEditorMode(val === 'edit' ? 'edit' : 'live')}
+              value={noteModeValue}
+              onChange={handleNoteModeChange}
               className="w-full"
               options={[
                 { value: 'read', label: 'Read' },

@@ -83,6 +83,10 @@
   min-width: 0;
 }
 
+.vn-block[data-block-status='user_locked']:not([data-active-playback="true"]):not([data-search-highlight="true"]) {
+  border-left-color: var(--accent);
+}
+
 /* Always-visible margin timestamp (>= 44x44px hit target, zero hover-only dependency) */
 .vn-ts-chip {
   flex: 0 0 auto;
@@ -112,6 +116,25 @@
   background-color: var(--bg-subtle);
 }
 
+.vn-ts-chip:focus:not(:focus-visible) {
+  outline: none;
+}
+
+/* Keep right-margin timestamps aligned vertically with section headings */
+.vn-block:has(> .vn-block-content > h2) > .vn-ts-chip {
+  margin-top: 16px;
+}
+
+.vn-block:has(> .vn-block-content > h3) > .vn-ts-chip {
+  margin-top: 10px;
+}
+
+@media (min-width: 960px) {
+  .vn-block:has(> .vn-block-content > h2) > .vn-ts-chip {
+    margin-top: 20px;
+  }
+}
+
 /* Typography Hierarchy */
 .vn-block-content h1 {
   margin: 4px 0 12px;
@@ -124,13 +147,18 @@
 }
 
 .vn-block-content h2 {
-  margin: 24px 0 8px;
+  margin: 24px 0 0;
   font-size: 1.1875rem;
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 1.3;
   text-wrap: balance;
   color: var(--text-primary);
+}
+
+.vn-block:has(> .vn-block-content > h2:first-child) {
+  margin-top: 28px;
+  margin-bottom: 8px;
 }
 
 @media (min-width: 960px) {
@@ -140,19 +168,44 @@
   }
 
   .vn-block-content h2 {
-    margin: 28px 0 8px;
     font-size: 1.3125rem;
+  }
+
+  .vn-block:has(> .vn-block-content > h2:first-child) {
+    margin-top: 32px;
   }
 }
 
 .vn-block-content h3 {
-  margin: 18px 0 6px;
+  margin: 18px 0 0;
   font-size: 1.125rem;
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.35;
   text-wrap: balance;
   color: var(--text-primary);
+}
+
+.vn-block-content > :is(h2, h3) {
+  margin-top: 0;
+}
+
+.vn-block:has(> .vn-block-content > h3:first-child) {
+  margin-top: 22px;
+  margin-bottom: 6px;
+}
+
+.vn-block:has(> .vn-block-content > :is(h2, h3):first-child) > .vn-ts-chip {
+  align-items: center;
+  line-height: 1;
+}
+
+.vn-block:has(> .vn-block-content > h2:first-child) > .vn-ts-chip {
+  margin-block: -8px;
+}
+
+.vn-block:has(> .vn-block-content > h3:first-child) > .vn-ts-chip {
+  margin-block: -9px;
 }
 
 .vn-block-content p {
@@ -173,6 +226,32 @@
   margin: 4px 0;
   padding-left: 22px;
   list-style-type: decimal;
+}
+
+.vn-block-content ul ul,
+.vn-block-content ol ul {
+  margin: 2px 0;
+  padding-left: 20px;
+  list-style-type: circle;
+}
+
+.vn-block-content ul ul ul,
+.vn-block-content ol ul ul,
+.vn-block-content ul ol ul {
+  list-style-type: square;
+}
+
+.vn-block-content ol ol,
+.vn-block-content ul ol {
+  margin: 2px 0;
+  padding-left: 20px;
+  list-style-type: lower-alpha;
+}
+
+.vn-block-content ol ol ol,
+.vn-block-content ul ol ol,
+.vn-block-content ol ul ol {
+  list-style-type: lower-roman;
 }
 
 .vn-block-content li {
@@ -292,8 +371,64 @@
 
 .vn-inline-math {
   display: inline-block;
-  padding: 2px 3px;
-  vertical-align: middle;
+  padding: 0 2px;
+  vertical-align: baseline;
+}
+
+.vn-inline-math--editable {
+  position: relative;
+  padding: 0;
+}
+
+.vn-inline-math-sizer {
+  display: inline-block;
+  visibility: hidden;
+  pointer-events: none;
+  padding: 1px 4px;
+}
+
+.vn-inline-math-hit {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 100%;
+  height: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.vn-inline-math-hit:focus-visible {
+  outline: none;
+}
+
+.vn-inline-math-visual {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 4px;
+  border-radius: 5px;
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.vn-inline-math-hit:hover .vn-inline-math-visual {
+  background-color: var(--bg-subtle);
+}
+
+.vn-inline-math-hit:focus-visible .vn-inline-math-visual {
+  background-color: var(--bg-subtle);
+  box-shadow:
+    0 0 0 2px var(--accent-soft),
+    inset 0 0 0 1px var(--accent-text);
 }
 
 /* 120Hz DiffEngine Overlays (GPU transform & opacity ONLY) */
@@ -329,34 +464,28 @@
   border-radius: 4px;
   color: inherit;
   background-color: var(--hl-amber-bg);
-  border-bottom: 1.5px solid var(--hl-amber-border);
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
 }
 
 .vn-hl[data-hl-color="amber"] {
   background-color: var(--hl-amber-bg);
-  border-bottom-color: var(--hl-amber-border);
 }
 
 .vn-hl[data-hl-color="blue"] {
   background-color: var(--hl-blue-bg);
-  border-bottom-color: var(--hl-blue-border);
 }
 
 .vn-hl[data-hl-color="green"] {
   background-color: var(--hl-green-bg);
-  border-bottom-color: var(--hl-green-border);
 }
 
 .vn-hl[data-hl-color="rose"] {
   background-color: var(--hl-rose-bg);
-  border-bottom-color: var(--hl-rose-border);
 }
 
 .vn-hl[data-hl-color="purple"] {
   background-color: var(--hl-purple-bg);
-  border-bottom-color: var(--hl-purple-border);
 }
 
 .vn-editor-prose del,
@@ -388,7 +517,10 @@
 
 .vn-edit-toolbar-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
+  max-width: 100%;
   gap: 2px;
   padding: 2px 4px;
   border-radius: 10px;
@@ -409,11 +541,30 @@
 }
 
 .vn-hl-swatch {
-  display: inline-block;
-  width: 18px;
-  height: 18px;
-  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
   border: 2px solid transparent;
+}
+
+.vn-hl-swatch.kl-swatch-rainbow {
+  border: 0;
+}
+
+.ProseMirror.vn-brush-mode {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%230f172a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 11-6 6v3h9l3-3' fill='%23ffffff'/%3E%3Cpath d='m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4' fill='%23f8fafc'/%3E%3C/svg%3E") 3 20, text;
+}
+
+[data-theme="dark"] .ProseMirror.vn-brush-mode {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23f8fafc' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 11-6 6v3h9l3-3' fill='%231e293b'/%3E%3Cpath d='m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4' fill='%23334155'/%3E%3C/svg%3E") 3 20, text;
+}
+
+.ProseMirror.vn-brush-mode ::selection {
+  background-color: var(--vn-brush-bg, var(--hl-amber-bg));
+  color: inherit;
 }
 
 /* Table Block Node */

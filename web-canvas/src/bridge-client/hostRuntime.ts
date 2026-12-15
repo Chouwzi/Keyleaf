@@ -9,6 +9,8 @@ import {
   type ReactNode,
 } from 'react';
 import type { LectureFileImporter } from '../shared/fileSummary';
+import type { VisualNoteWriter } from '../shared/lectureVisuals';
+import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -41,6 +43,7 @@ import {
   type WriteOnlySecrets,
 } from './hostLink';
 import { InMemoryHostLink } from './inMemoryHostLink';
+import type { TaskSearchResults } from './types';
 import {
   ProjectionCore,
   type EditorAttachmentHandle,
@@ -65,6 +68,16 @@ export interface HostRuntime {
    * the question, so a note-editing prompt there returns prose and no blocks.
    */
   readonly assistantEditsNotes: boolean;
+  readonly addLectureVisualNote?: VisualNoteWriter;
+  readonly probePersonalModels?: (
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    signal?: AbortSignal,
+  ) => Promise<ProbePersonalModelsResult>;
+  readonly testEndpointForMode?: (
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    serviceMode?: AiServiceMode,
+  ) => Promise<EndpointHealthResult>;
+  readonly hasCloudAuth?: () => boolean;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -98,6 +111,16 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
   readonly assistantEditsNotes: boolean;
+  readonly addLectureVisualNote?: VisualNoteWriter;
+  readonly probePersonalModels?: (
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    signal?: AbortSignal,
+  ) => Promise<ProbePersonalModelsResult>;
+  readonly testEndpointForMode?: (
+    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
+    serviceMode?: AiServiceMode,
+  ) => Promise<EndpointHealthResult>;
+  readonly hasCloudAuth?: () => boolean;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -115,6 +138,16 @@ export class DefaultHostRuntime implements HostRuntime {
       link instanceof BrowserLiveHostLink || link instanceof InMemoryHostLink;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
+      this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
+    }
+    if (link.probePersonalModels) {
+      this.probePersonalModels = link.probePersonalModels.bind(link);
+    }
+    if (link.testEndpointForMode) {
+      this.testEndpointForMode = link.testEndpointForMode.bind(link);
+    }
+    if (link.hasCloudAuth) {
+      this.hasCloudAuth = link.hasCloudAuth.bind(link);
     }
     this.core = new ProjectionCore(options);
     let seq = 0;
@@ -321,6 +354,7 @@ export interface DocumentFacet {
   }): Promise<IntentReply>;
   deleteBlock(lectureId: string, blockId: string): Promise<IntentReply>;
   search(query: string): Promise<IntentReply>;
+  searchTasks(): Promise<IntentReply<TaskSearchResults>>;
   exportMarkdown(lectureId: string, mode: ExportMode): Promise<IntentReply>;
   saveAnchor(lectureId: string, blockId: string | null): Promise<IntentReply>;
   runAssistant(payload: RunAssistantPayload): Promise<IntentReply>;
@@ -506,11 +540,20 @@ export function useDocumentFacet(): DocumentFacet {
       deleteBlock: (lectureId: string, blockId: string) =>
         runtime.submit('notebook.deleteBlock', { lectureId, blockId }),
       search: (query: string) => runtime.submit('notebook.search', { query }),
+      searchTasks: () => runtime.submit<'notebook.searchTasks', TaskSearchResults>('notebook.searchTasks', {}),
       exportMarkdown: (lectureId: string, mode: ExportMode) =>
         runtime.submit('notebook.exportMarkdown', { lectureId, mode }),
       saveAnchor: (lectureId: string, blockId: string | null) =>
         runtime.submit('notebook.saveAnchor', { lectureId, blockId }),
-      runAssistant: (payload: RunAssistantPayload) => runtime.submit('notebook.runAssistant', payload),
+      runAssistant: (payload: RunAssistantPayload) => {
+        if (payload.action === 'polish' || payload.action === 'rebuild') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 180_000 });
+        }
+        if (payload.action === 'ask') {
+          return runtime.submit('notebook.runAssistant', payload, { timeoutMs: 95_000 });
+        }
+        return runtime.submit('notebook.runAssistant', payload);
+      },
       markBlockLocallyLocked: (lectureId: string, blockId: string) =>
         runtime.markBlockLocallyLocked(lectureId, blockId),
       createBlankLecture: (courseId: string, title?: string) =>
@@ -548,8 +591,16 @@ export function useCaptureFacet(): CaptureFacet {
 
   const methods = useMemo(
     () => ({
-      start: (input: { courseId: string; title?: string | null; sourceId?: string | null }) =>
-        runtime.submit('capture.start', input),
+      start: (input: { courseId: string; title?: string | null; sourceId?: string | null }) => {
+        const captureSnap = runtime.read().capture;
+        const resolvedSourceId = input.sourceId ?? captureSnap.activeSourceId;
+        const sourceKind = captureSnap.captureSources.find((s) => s.id === resolvedSourceId)?.kind;
+        return runtime.submit(
+          'capture.start',
+          input,
+          sourceKind === 'meeting' ? { timeoutMs: 0 } : undefined,
+        );
+      },
       pause: (lectureId: string) => runtime.submit('capture.pause', { lectureId }),
       resume: (lectureId: string) => runtime.submit('capture.resume', { lectureId }),
       stop: (lectureId: string) => runtime.submit('capture.stop', { lectureId }),

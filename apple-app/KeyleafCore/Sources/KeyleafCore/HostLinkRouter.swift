@@ -484,6 +484,13 @@ public actor HostLinkRouter {
             return handleNotebookDeleteBlock(intentId, payload: p)
         case .notebookSearch(let p):
             return handleNotebookSearch(intentId, query: p.query)
+        case .notebookSearchTasks:
+            do {
+                let hits = try storage.searchTaskBlocks(limit: 200)
+                return (IntentReply.ok(intentId, data: .object(["hits": encodeToJSONValue(hits) ?? .array([])])), [])
+            } catch {
+                return (IntentReply.error(intentId, code: .internalError, userMessage: "Could not search for tasks"), [])
+            }
         case .notebookExportMarkdown(let p):
             return handleNotebookExportMarkdown(intentId, lectureId: p.lectureId, mode: p.mode)
         case .notebookSaveAnchor(let p):
@@ -628,7 +635,7 @@ public actor HostLinkRouter {
         let revision: UInt64
         if let lid = resolvedLectureId {
             revision = (try? storage.getLecture(lid))?.1 ?? 0
-            blocks = (try? storage.listBlocks(lectureId: lid)) ?? []
+            blocks = (try? storage.listBlocks(lectureId: lid, includeReplacementHistory: true)) ?? []
         } else {
             revision = 0
             blocks = []
@@ -677,7 +684,7 @@ public actor HostLinkRouter {
 
     public func buildVaultProjection(health: VaultHealth? = nil) -> VaultProjection {
         let effectiveHealth = health ?? vault.health()
-        let (theme, endpoint) = (try? storage.getThemeAndEndpoint()) ?? (.light, .empty)
+        let (theme, endpoint) = (try? storage.getThemeAndEndpoint()) ?? (.light, .defaultValue)
         let prefs = (try? storage.getPreferences()) ?? .defaultValue
         return vault.project(
             health: effectiveHealth,
@@ -1462,7 +1469,7 @@ public actor HostLinkRouter {
         _ intentId: String,
         payload: VaultTestEndpointPayload
     ) -> (IntentReply, [StatePatch]) {
-        let (_, storedConfig) = (try? storage.getThemeAndEndpoint()) ?? (.light, .empty)
+        let (_, storedConfig) = (try? storage.getThemeAndEndpoint()) ?? (.light, .defaultValue)
         let effectiveConfig = payload.config.map { storedConfig.applying($0) } ?? storedConfig
 
         let resolvedSecrets: ResolvedSecrets

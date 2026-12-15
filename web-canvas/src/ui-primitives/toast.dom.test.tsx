@@ -13,10 +13,16 @@ import {
 } from '../bridge-client';
 import {
   DEFAULT_EXPORT_OPTIONS,
+  MAX_LIST_NESTING_DEPTH,
   formatExportTimestampMs,
   formatLectureExport,
+  formatLectureMarkdown,
   formatLecturePlainText,
   formatLecturePrintableHtml,
+  parseFormattedAnswerSegments,
+  parseMarkdownListTree,
+  resolveOrderedListStart,
+  stripHeadingMarkdown,
   toSafeExportFilename,
 } from '../shared/noteFormatting';
 import {
@@ -418,6 +424,279 @@ describe('noteFormatting export helpers and useWorkspaceStorage hooks', () => {
     expect(htmlOut).not.toMatch(/gradient\(/i);
   });
 
+  it('parses nested & mixed lists, dedent-to-intermediate reuse, depth-6 cap, and marker edge cases in parseMarkdownListTree', () => {
+    expect(MAX_LIST_NESTING_DEPTH).toBe(6);
+
+    // Mixed nesting: ordered -> bullet + sibling ordered under same parent
+    const mixed = parseMarkdownListTree(
+      [
+        '1. Initialize queue',
+        '  - Push start node',
+        '  • Mark visited',
+        '  2. Track distance',
+        '  3. Track parent',
+        '2. Relax edges',
+        '\t- Update shortest path',
+      ].join('\n'),
+      'numbered',
+    );
+    expect(mixed.kind).toBe('numbered');
+    expect(mixed.explicitStart).toBe(1);
+    expect(mixed.items).toHaveLength(2);
+    expect(mixed.items[0]!.text).toBe('Initialize queue');
+    expect(mixed.items[0]!.children).toHaveLength(2);
+    expect(mixed.items[0]!.children[0]).toEqual({
+      kind: 'bullet',
+      explicitStart: null,
+      items: [
+        { text: 'Push start node', children: [] },
+        { text: 'Mark visited', children: [] },
+      ],
+    });
+    expect(mixed.items[0]!.children[1]).toEqual({
+      kind: 'numbered',
+      explicitStart: 2,
+      items: [
+        { text: 'Track distance', children: [] },
+        { text: 'Track parent', children: [] },
+      ],
+    });
+    expect(mixed.items[1]!.children[0]!.items[0]!.text).toBe('Update shortest path');
+
+    // Dedent-to-intermediate reuses matching last child list instead of creating duplicate sibling <ul>
+    const dedent = parseMarkdownListTree(
+      ['- A', '    - Deep', '  - Mid', '    - UnderMid'].join('\n'),
+      'bullet',
+    );
+    expect(dedent.items).toHaveLength(1);
+    expect(dedent.items[0]!.children).toHaveLength(1);
+    expect(dedent.items[0]!.children[0]!.items.map((x) => x.text)).toEqual(['Deep', 'Mid']);
+    expect(dedent.items[0]!.children[0]!.items[1]!.children[0]!.items[0]!.text).toBe('UnderMid');
+
+    // Depth cap strictly enforces MAX_LIST_NESTING_DEPTH = 6
+    const deepInput = Array.from({ length: 8 }, (_, idx) => `${'  '.repeat(idx)}- L${idx + 1}`).join(
+      '\n',
+    );
+    const deepTree = parseMarkdownListTree(deepInput, 'bullet');
+    const measureMaxDepth = (tree: ReturnType<typeof parseMarkdownListTree>, d = 1): number => {
+      let best = d;
+      for (const item of tree.items) {
+        for (const child of item.children) {
+          best = Math.max(best, measureMaxDepth(child, d + 1));
+        }
+      }
+      return best;
+    };
+    expect(measureMaxDepth(deepTree)).toBe(MAX_LIST_NESTING_DEPTH);
+    // Levels 6, 7, 8 are siblings at depth 6
+    let cursor = deepTree;
+    for (let level = 1; level < MAX_LIST_NESTING_DEPTH; level += 1) {
+      cursor = cursor.items[0]!.children[0]!;
+    }
+    expect(cursor.items.map((x) => x.text)).toEqual(['L6', 'L7', 'L8']);
+
+    // Plain decimals, bold/italic markers, unmarked lines, baseIndent, and ordered bounds
+    const edgeTree = parseMarkdownListTree(
+      ['    3.14 is pi', '    **Bold item**', '    *Italic item*', '    0. Zero', '    1000001. Huge'].join(
+        '\n',
+      ),
+      'bullet',
+    );
+    expect(edgeTree.items.map((x) => x.text)).toEqual([
+      '3.14 is pi',
+      '**Bold item**',
+      '*Italic item*',
+      '0. Zero',
+      '1000001. Huge',
+    ]);
+
+    const legacyNumbered = parseMarkdownListTree('Step A\nStep B', 'numbered');
+    expect(legacyNumbered.explicitStart).toBeNull();
+    expect(legacyNumbered.items.map((x) => x.text)).toEqual(['Step A', 'Step B']);
+
+    const explicitStartTree = parseMarkdownListTree('5) Fifth\n6) Sixth', 'numbered');
+    expect(explicitStartTree.explicitStart).toBe(5);
+    expect(explicitStartTree.items.map((x) => x.text)).toEqual(['Fifth', 'Sixth']);
+
+    // resolveOrderedListStart contract
+    expect(resolveOrderedListStart(true, 4, 1)).toBe(4);
+    expect(resolveOrderedListStart(true, 4, 9)).toBe(4);
+    expect(resolveOrderedListStart(false, 4, 5)).toBe(5);
+    expect(resolveOrderedListStart(false, 4, 1)).toBe(1);
+    expect(resolveOrderedListStart(false, 4, null)).toBe(1);
+  });
+
+  it('exports nested lists cleanly (no "-   - child"), strips heading #, tracks continuous numbering, prefixes multi-line callouts, and escapes nested HTML XSS', () => {
+    const mk = (overrides: Partial<NoteBlock> & Pick<NoteBlock, 'id' | 'type' | 'contentMd'>): NoteBlock => ({
+      lectureId: 'lec_1',
+      sortKey: 'a0',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 12_000,
+      audioEndMs: 20_000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+      ...overrides,
+    });
+
+    const blocks: NoteBlock[] = [
+      mk({ id: 'h1', sortKey: 'a0', type: 'h2', contentMd: '## **A* Search** & \\(O(n \\log n)\\)' }),
+      mk({
+        id: 'b_nested',
+        sortKey: 'a1',
+        type: 'bullet',
+        contentMd: '- Parent **A* Search**\n  - Child detail\n    - Deep `<img src=x onerror=alert(1)>`',
+      }),
+      mk({
+        id: 'n1',
+        sortKey: 'a2',
+        type: 'numbered',
+        contentMd: '1. First step\n  - Sub-bullet does not inflate count',
+      }),
+      mk({
+        id: 'bm_skip',
+        sortKey: 'a3',
+        type: 'audio_bookmark',
+        contentMd: 'Bookmark between steps',
+        audioStartMs: 30_000,
+      }),
+      mk({
+        id: 'co_omit',
+        sortKey: 'a4',
+        type: 'callout',
+        calloutKind: 'note',
+        contentMd: 'Line one of callout\nLine two of callout',
+        audioStartMs: 35_000,
+      }),
+      mk({
+        id: 'n2',
+        sortKey: 'a5',
+        type: 'numbered',
+        contentMd: '1. Second step\n  1. Nested sub-step',
+      }),
+      mk({ id: 'sep', sortKey: 'a6', type: 'h3', contentMd: '### Next Phase' }),
+      mk({
+        id: 'n3',
+        sortKey: 'a7',
+        type: 'numbered',
+        contentMd: '5. Fifth step after heading\n6. Sixth step',
+      }),
+      mk({
+        id: 'n4',
+        sortKey: 'a8',
+        type: 'numbered',
+        contentMd: '1. Seventh step continues from 6',
+      }),
+    ];
+
+    // Markdown export
+    const md = formatLectureMarkdown(sampleLecture, blocks);
+    expect(md).toContain('## **A* Search** & \\(O(n \\log n)\\)');
+    expect(md).not.toContain('## ##');
+    expect(md).not.toContain('-   - Child detail');
+    expect(md).toContain('- Parent **A* Search**\n  - Child detail\n    - Deep');
+    expect(md).toContain('> **note:** Line one of callout\n> Line two of callout');
+    expect(md).toContain('5. Fifth step after heading\n6. Sixth step\n\n7. Seventh step continues from 6');
+
+    // Lecture export with callouts omitted -> n1 and n2 stay continuously numbered (1., 2.) across skipped audio_bookmark + omitted callout!
+    const expOmit = formatLectureExport(sampleLecture, blocks, {
+      includeTimestamps: true,
+      includeCallouts: false,
+      includeAudioMoments: false,
+    });
+    expect(expOmit).toContain('## **A* Search** & \\(O(n \\log n)\\) [00:12]');
+    expect(expOmit).not.toContain('## ##');
+    expect(expOmit).toContain('- [00:12] Parent **A* Search**\n  - Child detail\n');
+    expect(expOmit).not.toContain('-   - Child detail');
+    expect(expOmit).toContain('1. [00:12] First step\n  - Sub-bullet does not inflate count');
+    expect(expOmit).toContain('2. [00:12] Second step\n  1. Nested sub-step');
+    expect(expOmit).toContain('5. [00:12] Fifth step after heading\n6. Sixth step');
+    expect(expOmit).toContain('7. [00:12] Seventh step continues from 6');
+
+    // Lecture export with callouts included -> multi-line callout has `> ` on continuation line
+    const expWithCallout = formatLectureExport(sampleLecture, blocks, {
+      includeTimestamps: true,
+      includeCallouts: true,
+    });
+    expect(expWithCallout).toContain('> **Note** [00:35]: Line one of callout\n> Line two of callout');
+
+    // Plain text export: strips heading #, bold with single *, and \(...\), preserves nested indentation & continuous numbering
+    const plain = formatLecturePlainText(sampleLecture, blocks, {
+      includeTimestamps: true,
+      includeCallouts: false,
+    });
+    expect(plain).toContain('[00:12] A* Search & O(n \\log n)');
+    expect(plain).not.toContain('## ');
+    expect(plain).toContain('- [00:12] Parent A* Search\n  - Child detail');
+    expect(plain).not.toContain('-   - Child detail');
+    expect(plain).toContain('1. [00:12] First step\n  - Sub-bullet does not inflate count');
+    expect(plain).toContain('2. [00:12] Second step\n  1. Nested sub-step');
+    expect(plain).toContain('5. [00:12] Fifth step after heading\n6. Sixth step');
+    expect(plain).toContain('7. [00:12] Seventh step continues from 6');
+
+    // Printable HTML: nested <ul>/<ol>, start="N", nested marker CSS, zero gradient(, XSS escaped at every depth
+    const html = formatLecturePrintableHtml(sampleLecture, blocks, {
+      includeTimestamps: false,
+      includeCallouts: false,
+    });
+    expect(html).not.toMatch(/gradient\(/i);
+    expect(html).toContain('ul ul');
+    expect(html).toContain('ul ul ul');
+    expect(html).toContain('ol ol');
+    expect(html).toContain('ol ol ol');
+    expect(html).toContain('<h2 class="heading">A* Search &amp; O(n \\log n) </h2>');
+    expect(html).toContain(
+      '<ul><li>Parent A* Search<ul><li>Child detail<ul><li>Deep &lt;img src=x onerror=alert(1)&gt;</li></ul></li></ul></li></ul>',
+    );
+    expect(html).not.toContain('<img src=x');
+    expect(html).toContain('<ol><li>First step<ul><li>Sub-bullet does not inflate count</li></ul></li></ol>');
+    expect(html).toContain('<ol start="2"><li>Second step<ol><li>Nested sub-step</li></ol></li></ol>');
+    expect(html).toContain('<ol start="5"><li>Fifth step after heading</li><li>Sixth step</li></ol>');
+    expect(html).toContain('<ol start="7"><li>Seventh step continues from 6</li></ol>');
+  });
+
+  it('keeps stripHeadingMarkdown, parseMarkdownListTree, and plain-text export strictly linear (<20ms) on adversarial ReDoS inputs', () => {
+    const adversarialHeading = `## ${'[a]('.repeat(4_000)}${'==a'.repeat(2_000)}${'\\(x'.repeat(2_000)}${'$5 '.repeat(2_000)}`;
+    const t0 = performance.now();
+    const cleaned = stripHeadingMarkdown(adversarialHeading);
+    const dtHeading = performance.now() - t0;
+    expect(cleaned.length).toBeGreaterThan(0);
+    expect(dtHeading).toBeLessThan(20);
+
+    const adversarialList = Array.from({ length: 1_000 }, (_, i) => `${'  '.repeat(i % 10)}- Item ${i}`).join(
+      '\n',
+    );
+    const t1 = performance.now();
+    const tree = parseMarkdownListTree(adversarialList, 'bullet');
+    const dtList = performance.now() - t1;
+    expect(tree.items.length).toBeGreaterThan(0);
+    expect(dtList).toBeLessThan(20);
+
+    const t2 = performance.now();
+    const plain = formatLecturePlainText(undefined, [
+      {
+        id: 'adv',
+        lectureId: 'lec_1',
+        sortKey: 'a0',
+        type: 'paragraph',
+        contentMd: `${'**a '.repeat(3_000)}${'*b '.repeat(3_000)}${'\\(x'.repeat(3_000)}${'[a]('.repeat(3_000)}`,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 0,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+    ]);
+    const dtPlain = performance.now() - t2;
+    expect(plain.length).toBeGreaterThan(0);
+    expect(dtPlain).toBeLessThan(20);
+  });
+
   it('persists user profile, starred lectures, and UI preferences cleanly in localStorage', () => {
     expect(deriveProfileInitials('Minh Tran')).toBe('MT');
     expect(deriveProfileInitials('', 'alex@university.edu')).toBe('AL');
@@ -544,5 +823,111 @@ describe('Additive HostLink/HostRuntime methods (createBlankLecture, importAudio
     expect(savedBlob?.size).toBe(4);
 
     runtime.dispose();
+  });
+
+  it('DR-04 & DR-09: stripHeadingMarkdown runs in O(n) on unclosed \\vec{ and export collapses multiline/degenerate headings', () => {
+    const start = performance.now();
+    const cleaned = stripHeadingMarkdown('\\vec{'.repeat(6000));
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(20);
+    expect(cleaned.length).toBeGreaterThan(0);
+
+    const exported = formatLectureMarkdown(
+      {
+        id: 'lec_h',
+        courseId: 'c1',
+        title: 'Title',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      [
+        {
+          id: 'h_ml',
+          lectureId: 'lec_h',
+          sortKey: 'a0',
+          type: 'h2',
+          contentMd: '## Line one\nLine two',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 0,
+          audioEndMs: 1000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'h_deg',
+          lectureId: 'lec_h',
+          sortKey: 'a1',
+          type: 'h2',
+          contentMd: '##   ',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+      ],
+    );
+    expect(exported).toContain('## Line one Line two');
+    expect(exported).not.toContain('## Line one\nLine two');
+    expect(exported).not.toContain('## ##');
+  });
+
+  it('SQ-02/03/04: list marker and QA heading parsing stay strictly O(n) on huge whitespace lines', () => {
+    const spaces = ' '.repeat(25000);
+    const start = performance.now();
+    const ordTree = parseMarkdownListTree(`1. ${spaces}Item A\n2. ${spaces}Item B`, 'numbered');
+    const bulTree = parseMarkdownListTree(`- ${spaces}Bullet A\n  - ${spaces}Child`, 'bullet');
+    const qaSegs = parseFormattedAnswerSegments(`## ${spaces}Heading\n\n### ${spaces}\n\nBody`);
+    const elapsed = performance.now() - start;
+    expect(elapsed).toBeLessThan(30);
+    expect(ordTree.items.map((item) => item.text)).toEqual(['Item A', 'Item B']);
+    expect(bulTree.items[0]?.text).toBe('Bullet A');
+    expect(bulTree.items[0]?.children[0]?.items[0]?.text).toBe('Child');
+    expect(qaSegs.some((s) => s.kind === 'heading' && s.rawText === 'Heading')).toBe(true);
+  });
+
+  it('DR3-01/02: parses empty parent list markers without literalizing them, keeps QA prose strict, and runs COLORED_HIGHLIGHT_EXPORT_RE in O(n)', () => {
+    // 1. Empty parent list items with nested child lists preserve empty text & explicitStart
+    const emptyBullet = parseMarkdownListTree('- \n  - Child bullet', 'bullet');
+    expect(emptyBullet.items).toEqual([
+      {
+        text: '',
+        children: [{ kind: 'bullet', explicitStart: null, items: [{ text: 'Child bullet', children: [] }] }],
+      },
+    ]);
+
+    const emptyOrdered = parseMarkdownListTree('5. \n  - Child under 5\n6. Next item', 'numbered');
+    expect(emptyOrdered.explicitStart).toBe(5);
+    expect(emptyOrdered.items[0]?.text).toBe('');
+    expect(emptyOrdered.items[0]?.children[0]?.items[0]?.text).toBe('Child under 5');
+    expect(emptyOrdered.items[1]?.text).toBe('Next item');
+
+    // Non-marker lines like dividers or decimals stay literal text
+    expect(parseMarkdownListTree('---', 'bullet').items[0]?.text).toBe('---');
+    expect(parseMarkdownListTree('-1', 'bullet').items[0]?.text).toBe('-1');
+    expect(parseMarkdownListTree('3.14', 'numbered').items[0]?.text).toBe('3.14');
+
+    // Q&A boundary detection stays strict: bare "-" or "5." prose lines do NOT start lists
+    const qaProse = parseFormattedAnswerSegments('Intro\n\n-\n\n5.');
+    expect(qaProse.every((s) => s.kind === 'paragraph')).toBe(true);
+
+    // 2. COLORED_HIGHLIGHT_EXPORT_RE stays O(n) on unclosed ==[blue](# repeats and preserves "=" in URLs
+    const start = performance.now();
+    const unclosed = stripHeadingMarkdown('==[blue](#'.repeat(20_000));
+    const elapsed = performance.now() - start;
+    expect(elapsed, `COLORED_HIGHLIGHT_EXPORT_RE took ${elapsed.toFixed(2)}ms`).toBeLessThan(30);
+    expect(unclosed.length).toBeGreaterThan(0);
+
+    expect(stripHeadingMarkdown('==[blue](https://example.com/q?a=1&b=2)==')).toBe('blue');
+    expect(stripHeadingMarkdown('==[blue](n log n)==')).toBe('(n log n)');
   });
 });

@@ -86,8 +86,11 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(courseStrip.textContent).toContain('Keyleaf');
     expect(courseStrip.querySelector('[data-brand-logo="keyleaf"] svg path')).not.toBeNull();
 
-    const courseTabs = courseStrip.querySelectorAll('[data-course-tab="true"]');
-    expect(courseTabs.length).toBeGreaterThanOrEqual(2);
+    const courseSwitcher = courseStrip.querySelector('[data-testid="top-course-switcher"]');
+    expect(courseSwitcher).not.toBeNull();
+    expect(courseSwitcher?.textContent).toContain('Data Structures & Algorithms');
+    const lectureSwitcher = courseStrip.querySelector('[data-testid="top-lecture-switcher"]');
+    expect(lectureSwitcher).not.toBeNull();
     expect(courseStrip.querySelector('#sidebar-search')).not.toBeNull();
     expect(courseStrip.querySelector('button[aria-label="Settings"]')).not.toBeNull();
 
@@ -127,13 +130,16 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       inspector.querySelector('input[placeholder="Ask a question about this session..."]'),
     ).not.toBeNull();
 
-    // Clicking course tab switches active course
-    const osTab = Array.from(courseTabs).find((btn) =>
-      btn.textContent?.includes('Operating Systems'),
-    ) as HTMLButtonElement | undefined;
-    expect(osTab).toBeDefined();
+    // Clicking course switcher opens Course Switcher popover and switches active course
     act(() => {
-      osTab!.click();
+      (courseSwitcher as HTMLButtonElement).click();
+    });
+    const osOption = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[data-course-option]'),
+    ).find((btn) => btn.textContent?.includes('Operating Systems'));
+    expect(osOption).toBeDefined();
+    act(() => {
+      osOption!.click();
     });
     expect(runtime.read().document.activeCourseId).not.toBeNull();
   });

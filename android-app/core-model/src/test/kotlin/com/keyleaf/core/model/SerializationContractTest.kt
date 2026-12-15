@@ -58,9 +58,13 @@ class SerializationContractTest {
         val releaseDefaults = AppSettings.default(isDebugBuild = false)
         assertEquals("", releaseDefaults.baseUrl)
         assertEquals("", releaseDefaults.apiKey)
+        assertEquals("gemini-flash-lite-latest", releaseDefaults.liveModel)
+        assertEquals("gemini-flash-lite-latest", releaseDefaults.consolidatorModel)
         val debugDefaults = AppSettings.default(isDebugBuild = true)
         assertEquals(AppSettings.DEFAULT_BASE_URL, debugDefaults.baseUrl)
         assertEquals(AppSettings.DEFAULT_API_KEY, debugDefaults.apiKey)
+        assertEquals("gemini-flash-lite-latest", debugDefaults.liveModel)
+        assertEquals("gemini-flash-lite-latest", debugDefaults.consolidatorModel)
 
         // Redaction strips raw secrets while emitting accurate boolean + vaultStatus flags
         val vaulted = AppSettings(

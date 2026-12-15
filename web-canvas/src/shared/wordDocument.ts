@@ -5,10 +5,18 @@ const REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationsh
 const PACKAGE_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const xmlHeader = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
 
+export interface WordListItem {
+  text: string;
+  level: number;
+  ordered?: boolean;
+  start?: number;
+  listKey?: string;
+}
+
 export type WordSection =
   | { kind: 'heading'; level: 1 | 2 | 3; text: string }
   | { kind: 'paragraph'; text: string }
-  | { kind: 'list'; ordered: boolean; items: readonly { text: string; level: number }[] }
+  | { kind: 'list'; ordered: boolean; start?: number; items: readonly WordListItem[] }
   | { kind: 'table'; rows: readonly (readonly string[])[] };
 
 function escapeXml(text: string): string {
@@ -77,20 +85,73 @@ function storePackage(files: Readonly<Record<string, string>>): Uint8Array<Array
   return archive;
 }
 
+function clampWordInt(value: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function allocateWordNum(
+  numberInstances: string[],
+  ordered: boolean,
+  ilvl: number,
+  start?: number,
+): number {
+  const num = numberInstances.length + 1;
+  const safeIlvl = clampWordInt(ilvl, 0, 8, 0);
+  const safeStart = ordered ? clampWordInt(start, 1, 1_000_000, 1) : 1;
+  const override =
+    safeStart > 1
+      ? `<w:lvlOverride w:ilvl="${safeIlvl}"><w:startOverride w:val="${safeStart}"/></w:lvlOverride>`
+      : '';
+  numberInstances.push(
+    `<w:num w:numId="${num}"><w:abstractNumId w:val="${ordered ? 1 : 0}"/>${override}</w:num>`,
+  );
+  return num;
+}
+
+function renderWordListSection(
+  section: Extract<WordSection, { kind: 'list' }>,
+  numberInstances: string[],
+): string {
+  const numIdsByKey = new Map<string, number>();
+  const hasDefaultItem = section.items.some(
+    (item) => item.listKey === undefined && (item.ordered ?? section.ordered) === section.ordered,
+  );
+  const defaultNum =
+    section.items.length === 0 || hasDefaultItem
+      ? allocateWordNum(numberInstances, section.ordered, 0, section.start)
+      : null;
+
+  const resolveNumId = (item: WordListItem, depth: number): number => {
+    const itemOrdered = item.ordered ?? section.ordered;
+    if (item.listKey === undefined && itemOrdered === section.ordered && defaultNum !== null) {
+      return defaultNum;
+    }
+    const key = item.listKey ?? `auto:${itemOrdered ? 'ol' : 'ul'}`;
+    const existing = numIdsByKey.get(key);
+    if (existing !== undefined) return existing;
+    const itemStart = item.start ?? (depth === 0 ? section.start : undefined);
+    const allocated = allocateWordNum(numberInstances, itemOrdered, depth, itemStart);
+    numIdsByKey.set(key, allocated);
+    return allocated;
+  };
+
+  return section.items
+    .map((item) => {
+      const depth = clampWordInt(item.level, 0, 8, 0);
+      const num = resolveNumId(item, depth);
+      return paragraph(item.text, `<w:numPr><w:ilvl w:val="${depth}"/><w:numId w:val="${num}"/></w:numPr>`);
+    })
+    .join('');
+}
+
 export function buildWordDocument(sections: readonly WordSection[]): Uint8Array<ArrayBuffer> {
   const numberInstances: string[] = [];
   const body = sections.map((section) => {
     switch (section.kind) {
       case 'heading': return paragraph(section.text, `<w:pStyle w:val="Heading${section.level}"/>`);
       case 'paragraph': return paragraph(section.text);
-      case 'list': {
-        const num = numberInstances.length + 1;
-        numberInstances.push(`<w:num w:numId="${num}"><w:abstractNumId w:val="${section.ordered ? 1 : 0}"/></w:num>`);
-        return section.items.map(({ text, level }) => {
-          const depth = Number.isFinite(level) ? Math.max(0, Math.min(8, Math.trunc(level))) : 0;
-          return paragraph(text, `<w:numPr><w:ilvl w:val="${depth}"/><w:numId w:val="${num}"/></w:numPr>`);
-        }).join('');
-      }
+      case 'list': return renderWordListSection(section, numberInstances);
       case 'table': {
         const columns = section.rows[0]?.length ?? 0;
         if (columns === 0) return '';

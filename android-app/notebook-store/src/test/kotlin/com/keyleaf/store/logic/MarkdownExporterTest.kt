@@ -152,4 +152,167 @@ class MarkdownExporterTest {
         assertFalse(md.contains("```kotlin\n```\nx = 1"))
         assertFalse(md.contains("ignored"))
     }
+
+    @Test
+    fun stripsLeadingHashesFromHeadingsWithoutDuplication() {
+        val blocks = listOf(
+            block("h1", "a1", BlockType.H1, "# Intro"),
+            block("h2", "a2", BlockType.H2, "## Details"),
+            block("h3", "a3", BlockType.H3, "### Edge Cases"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("# Intro"))
+        assertTrue(md.contains("## Details"))
+        assertTrue(md.contains("### Edge Cases"))
+        assertFalse(md.contains("# #"))
+        assertFalse(md.contains("## ##"))
+        assertFalse(md.contains("### ###"))
+    }
+
+    @Test
+    fun exportsNestedMixedListsMultiLineBareBulletsAndDepthCapCleanly() {
+        val deepBullet = listOf(
+            "- L1",
+            "  - L2",
+            "    - L3",
+            "      - L4",
+            "        - L5",
+            "          - L6",
+            "            - L7",
+        ).joinToString("\n")
+        val blocks = listOf(
+            block(
+                "b1",
+                "a1",
+                BlockType.BULLET,
+                "- Parent\n  - Child A\n    - Grandchild\n  - Child B\n- Sibling",
+            ),
+            block(
+                "b2",
+                "a2",
+                BlockType.BULLET,
+                "Alpha\nBeta",
+            ),
+            block(
+                "b3",
+                "a3",
+                BlockType.BULLET,
+                "• Unicode parent\n    • Deep child\n  • Mid child",
+            ),
+            block(
+                "b4",
+                "a4",
+                BlockType.NUMBERED,
+                "1) Step one\n  - Sub-bullet note\n  - Second note\n2) Step two",
+            ),
+            block("b5", "a5", BlockType.BULLET, deepBullet),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(
+            md.contains("- Parent\n  - Child A\n    - Grandchild\n  - Child B\n- Sibling"),
+            "Nested bullet hierarchy corrupted:\n$md",
+        )
+        assertTrue(
+            md.contains("- Alpha\n- Beta"),
+            "Multi-line bare bullets must export as sibling bullets:\n$md",
+        )
+        assertTrue(
+            md.contains("- Unicode parent\n  - Deep child\n  - Mid child"),
+            "Unicode bullets and dedent-to-intermediate failed:\n$md",
+        )
+        assertTrue(
+            md.contains("1. Step one\n  - Sub-bullet note\n  - Second note\n2. Step two"),
+            "Mixed ordered + nested bullet failed:\n$md",
+        )
+        // Depth 7 clamped at MAX_LIST_NESTING_DEPTH = 6 (max indent = 5 * 2 = 10 spaces)
+        assertTrue(
+            md.contains("          - L6\n          - L7"),
+            "Depth cap at 6 not enforced:\n$md",
+        )
+    }
+
+    @Test
+    fun continuesNumberedListsAcrossConsecutiveBlocksAndResetsAfterHeading() {
+        val blocks = listOf(
+            block("n1", "a1", BlockType.NUMBERED, "1. Init\n2. Parse"),
+            block("n2", "a2", BlockType.NUMBERED, "1. Verify\n  - Check bounds"),
+            block("n3", "a3", BlockType.NUMBERED, "1. Emit"),
+            block("h2", "a4", BlockType.H2, "## Next Section"),
+            block("n4", "a5", BlockType.NUMBERED, "4. Resume from four"),
+            block("n5", "a6", BlockType.NUMBERED, "1. Continue to five"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("1. Init\n2. Parse"), "First numbered block failed:\n$md")
+        assertTrue(md.contains("3. Verify\n  - Check bounds"), "Continuous numbering after multi-item block failed:\n$md")
+        assertTrue(md.contains("4. Emit"), "Nested sub-bullet must not inflate top-level numbering:\n$md")
+        assertTrue(md.contains("## Next Section"), "Heading failed:\n$md")
+        assertTrue(md.contains("4. Resume from four"), "Explicit non-1 start after heading failed:\n$md")
+        assertTrue(md.contains("5. Continue to five"), "Continuation after explicit start failed:\n$md")
+    }
+
+    @Test
+    fun dr09CollapsesMultilineHeadingsAndSkipsDegenerateHashOnlyHeadings() {
+        val blocks = listOf(
+            block("h_ml", "a1", BlockType.H2, "## Line 1\nLine 2"),
+            block("h_empty", "a2", BlockType.H2, "##   "),
+            block("p1", "a3", BlockType.PARAGRAPH, "Body text"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## Line 1 Line 2"), "Multiline heading must collapse newlines:\n$md")
+        assertFalse(md.contains("## Line 1\nLine 2"), "Heading newline breakout detected:\n$md")
+        assertFalse(md.contains("## ##"), "Degenerate ## heading must not duplicate hashes:\n$md")
+        assertFalse(md.lines().any { it.trim() == "##" }, "Blank degenerate heading must be omitted:\n$md")
+        assertTrue(md.contains("Body text"))
+    }
+
+    @Test
+    fun handlesBareCrAndUnicodeLineTerminatorsInHeadingsAndLists() {
+        val blocks = listOf(
+            block("h_u", "a1", BlockType.H2, "## First\rSecond\u0085Third\u2028Fourth"),
+            block("l_u", "a2", BlockType.NUMBERED, "1. Step A\r  - Sub A\u20282. Step B\u20293. Step C"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## First Second Third Fourth"), md)
+        assertTrue(md.contains("1. Step A\n  - Sub A\n2. Step B\n3. Step C"), md)
+        assertFalse(md.contains('\r'))
+    }
+
+    @Test
+    fun dr4ExportsEmptyParentListMarkersAndUnicodeSeparatedHeadingsWithoutDuplication() {
+        val blocks = listOf(
+            block("h_u1", "a1", BlockType.H2, "##\u2028Title"),
+            block("h_u2", "a2", BlockType.H2, "\u2028## Leading"),
+            block("h_u3", "a3", BlockType.H3, "\u0085###\u2029Sub"),
+            block("h_blank", "a4", BlockType.H2, "##\u2028"),
+            block("b_empty_parent", "a5", BlockType.BULLET, "- \n  - Child"),
+            block("n_empty_parent", "a6", BlockType.NUMBERED, "5. \n  - Sub"),
+            block("p_sep", "a7", BlockType.PARAGRAPH, "Break"),
+            block("n_one_empty", "a8", BlockType.NUMBERED, "1. \n  - Nested"),
+        )
+
+        val md = MarkdownExporter.export(lectureTitle = "", blocks = blocks)
+
+        assertTrue(md.contains("## Title"), md)
+        assertTrue(md.contains("## Leading"), md)
+        assertTrue(md.contains("### Sub"), md)
+        assertFalse(md.contains("## ##"), md)
+        assertFalse(md.contains("### ###"), md)
+        assertFalse(md.lines().any { it.trim() == "##" }, md)
+        assertTrue(md.contains("- \n  - Child"), md)
+        assertFalse(md.contains("- -"), md)
+        assertTrue(md.contains("5. \n  - Sub"), md)
+        assertFalse(md.contains("1. 5."), md)
+        assertTrue(md.contains("1. \n  - Nested"), md)
+        assertFalse(md.contains("1. 1."), md)
+    }
 }

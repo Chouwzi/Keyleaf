@@ -321,11 +321,12 @@ export function WelcomeSignInView({
       ) : null}
 
       {/* Quick Sign-In Provider Row */}
-      <div className={`mb-5 grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`}>
-        {(
-          [
-            { id: 'google', label: 'Google', mark: <GoogleMark /> },
-            { id: 'facebook', label: 'Facebook', mark: <FacebookMark /> },
+      <div className="mb-1.5">
+        <div className={`grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`}>
+          {(
+            [
+              { id: 'google', label: 'Google', mark: <GoogleMark /> },
+              { id: 'facebook', label: 'Facebook', mark: <FacebookMark /> },
             { id: 'github', label: 'GitHub', mark: <GitHubMark /> },
           ] as const
         ).map((item) => (
@@ -352,6 +353,13 @@ export function WelcomeSignInView({
             </span>
           </button>
         ))}
+        </div>
+        <p
+          className="m-0 mt-2 mb-3 text-center text-[11.5px]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Quick sign-in saves a local profile on this device.
+        </p>
       </div>
 
       {/* Divider */}
@@ -562,7 +570,18 @@ export function WelcomeSignInView({
         }}
       >
         <header className="flex h-[54px] items-center justify-between gap-2">
-          <KeyleafLogo size={20} />
+          <div className="flex items-center gap-1.5">
+            <CustomButton
+              variant="ghost"
+              size="sm"
+              aria-label="Back to workspace"
+              onClick={onContinueGuest}
+            >
+              <Icon name="arrow-left" size={16} />
+              <span>Back</span>
+            </CustomButton>
+          </div>
+          <KeyleafLogo size={18} />
           <CustomButton
             variant="icon"
             visualSize="md"
@@ -618,8 +637,17 @@ export function WelcomeSignInView({
           borderRight: '1px solid var(--border-hairline)',
         }}
       >
-        <div>
+        <div className="flex items-center justify-between gap-3">
           <KeyleafLogo size={22} />
+          <CustomButton
+            variant="ghost"
+            visualSize="sm"
+            aria-label="Back to workspace"
+            onClick={onContinueGuest}
+          >
+            <Icon name="arrow-left" size={14} />
+            <span>Back</span>
+          </CustomButton>
         </div>
 
         <div className="my-auto max-w-[440px] py-8">

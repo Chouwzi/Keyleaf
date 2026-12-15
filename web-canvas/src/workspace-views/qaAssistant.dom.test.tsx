@@ -157,7 +157,8 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
 
     expect(messages[0]!.role).toBe('system');
     expect(messages[0]!.content).toContain('Data Structures & Algorithms');
-    expect(messages[0]!.content).toContain('AVL tree, rotation, balance factor');
+    expect(messages[0]!.content).toContain('Use entries only to preserve spelling and accents.');
+    expect(messages[0]!.content).toContain(JSON.stringify(['AVL tree', 'rotation', 'balance factor']));
     expect(messages[0]!.content).toContain('[01:08]');
     expect(messages[0]!.content).not.toContain('Right rotation restores height balance');
     expect(messages.at(-1)!.role).toBe('user');
@@ -350,7 +351,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(rail).not.toBeNull();
     expect(rail.textContent).toContain('Outline');
-
+    expect(rail.textContent).toContain('Outline');
     // Audio source selector is visible in DesktopStudioRail Card 1 with Microphone | Meeting (aria-label="Online meeting")
     const audioSourceGroup = el.querySelector('[role="radiogroup"][aria-label="Audio source"]') as HTMLElement;
     expect(audioSourceGroup).not.toBeNull();

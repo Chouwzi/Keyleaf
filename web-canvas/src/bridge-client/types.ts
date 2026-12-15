@@ -63,6 +63,10 @@ export interface StudioPreferences {
   saveLocalAudioBackup: boolean;
 }
 
+export const DEFAULT_AI_MODEL = 'gemini-flash-lite-latest';
+export const DEFAULT_LIVE_MODEL = DEFAULT_AI_MODEL;
+export const DEFAULT_CONSOLIDATOR_MODEL = DEFAULT_AI_MODEL;
+
 export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
   summaryStyle: 'auto',
   customSummaryPrompt: '',
@@ -133,6 +137,13 @@ export interface NoteBlock {
   supersededBy: string | null;
   revision: number;
   updatedAt: number;
+}
+
+export const TASK_BLOCK_TYPES: ReadonlySet<BlockType> = new Set(['paragraph', 'bullet', 'callout']);
+
+/** Task search returns full Markdown in each hit's snippet so line offsets stay intact. */
+export interface TaskSearchResults {
+  hits: SearchHit[];
 }
 
 export interface SearchHit {

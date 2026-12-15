@@ -801,6 +801,12 @@ data class NotebookSearchPayload(
 )
 
 @Serializable
+data object NotebookSearchTasksPayload
+
+@Serializable
+data class TaskSearchResults(val hits: List<SearchHit>)
+
+@Serializable
 data class NotebookExportMarkdownPayload(
     val lectureId: String,
     val mode: ExportMode,
@@ -1076,6 +1082,7 @@ object HostIntentOp {
     const val NOTEBOOK_CREATE_BLOCK = "notebook.createBlock"
     const val NOTEBOOK_DELETE_BLOCK = "notebook.deleteBlock"
     const val NOTEBOOK_SEARCH = "notebook.search"
+    const val NOTEBOOK_SEARCH_TASKS = "notebook.searchTasks"
     const val NOTEBOOK_EXPORT_MARKDOWN = "notebook.exportMarkdown"
     const val NOTEBOOK_SAVE_ANCHOR = "notebook.saveAnchor"
     const val NOTEBOOK_RUN_ASSISTANT = "notebook.runAssistant"
@@ -1145,6 +1152,7 @@ object HostLinkCodec {
                 HostIntentOp.NOTEBOOK_CREATE_BLOCK -> strictJson.decodeFromJsonElement<NotebookCreateBlockPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_DELETE_BLOCK -> strictJson.decodeFromJsonElement<NotebookDeleteBlockPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_SEARCH -> strictJson.decodeFromJsonElement<NotebookSearchPayload>(req.payload)
+                HostIntentOp.NOTEBOOK_SEARCH_TASKS -> strictJson.decodeFromJsonElement<NotebookSearchTasksPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_EXPORT_MARKDOWN -> strictJson.decodeFromJsonElement<NotebookExportMarkdownPayload>(req.payload)
                 HostIntentOp.NOTEBOOK_SAVE_ANCHOR -> {
                     requireKeys(req.payload, "NotebookSaveAnchorPayload", "lectureId", "blockId")

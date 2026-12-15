@@ -1,15 +1,26 @@
-import { useEffect, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type {
-  AppSettings,
-  AppTheme,
-  PermissionKind,
-  PermissionStatus,
-  TestConnectionResultPayload,
-} from '../bridge-client/types';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import {
+  resolveEffectiveServiceMode,
+  saveStoredServiceMode,
+  type AiServiceMode,
+  type AppSettings,
+  type AppTheme,
+  type CloudModelCatalog,
+  type HostCapabilities,
+  type PermissionKind,
+  type PermissionStatus,
+  type ProbePersonalModelsResult,
+  type TestConnectionResultPayload,
+} from '../bridge-client';
 import {
   CustomButton,
   CustomDialog,
-  CustomInput,
   CustomSelect,
   CustomSlider,
   CustomSwitch,
@@ -19,12 +30,12 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
-import { useI18n, type Language } from '../i18n';
-import { sanitizePlainError } from './plainErrors';
+import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
   type FinalReviewDepth,
+  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -33,6 +44,7 @@ import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
+  capabilities?: HostCapabilities;
   theme: AppTheme;
   permissions: PermissionStatus;
   studioPreferences?: StudioPreferences;
@@ -42,15 +54,25 @@ export type SettingsDialogProps = Readonly<{
   onSave: (settings: AppSettings) => void;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onTestConnection: (settings: AppSettings) => void;
+  onTestConnectionForMode?: (settings: AppSettings, serviceMode: AiServiceMode) => void;
   onSetTheme: (theme: AppTheme) => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onOpenAccount?: () => void;
   onSignOut?: () => void;
+  cloudBaseUrl?: string | null;
+  hasCloudAuth?: boolean;
+  serviceModeStorage?: Storage | null;
+  fetchHostedCatalog?: (signal?: AbortSignal) => Promise<CloudModelCatalog>;
+  probePersonalModels?: (
+    settings: AppSettings,
+    signal?: AbortSignal,
+  ) => Promise<ProbePersonalModelsResult>;
 }>;
 
 export function SettingsDialog({
   open,
   settings,
+  capabilities,
   theme,
   permissions,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
@@ -60,35 +82,110 @@ export function SettingsDialog({
   onSave,
   onSaveStudioPreferences,
   onTestConnection,
+  onTestConnectionForMode,
   onSetTheme,
   onRequestPermission,
   onOpenAccount,
   onSignOut,
+  cloudBaseUrl,
+  hasCloudAuth,
+  serviceModeStorage,
+  fetchHostedCatalog,
+  probePersonalModels,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
-  const { t, language, setLanguage } = useI18n();
+  const cloudSyncAvailable = capabilities?.cloudSync === true;
+  const savedHasPersonalCredentials =
+    settings.baseUrl.trim().length > 0 &&
+    (settings.hasApiKey === true || settings.apiKey.trim().length > 0);
   const [settingsForm, setSettingsForm] = useState<AppSettings>(settings);
+  const [draftServiceMode, setDraftServiceMode] = useState<AiServiceMode>(() =>
+    resolveEffectiveServiceMode({
+      cloudSyncAvailable,
+      hasPersonalCredentials: savedHasPersonalCredentials,
+      hasCloudAuth,
+      storage: serviceModeStorage,
+    }),
+  );
   const [prefsForm, setPrefsForm] = useState<StudioPreferences>(studioPreferences);
-  const [privateOpen, setPrivateOpen] = useState(false);
   const [testing, setTesting] = useState(false);
   const [clearApiKey, setClearApiKey] = useState(false);
   const [clearCfAccessSecret, setClearCfAccessSecret] = useState(false);
   const [vaultResetPending, setVaultResetPending] = useState(false);
+  const initialThemeRef = useRef<AppTheme>(theme);
+  const wasOpenRef = useRef(false);
+
+  const settingsFormRef = useRef<AppSettings>(settingsForm);
+  settingsFormRef.current = settingsForm;
+  const effectiveServiceMode: AiServiceMode = cloudSyncAvailable ? draftServiceMode : 'personal';
+  const effectiveServiceModeRef = useRef<AiServiceMode>(effectiveServiceMode);
+  effectiveServiceModeRef.current = effectiveServiceMode;
+
+  const personalModelsRef = useRef<{ liveModel: string; consolidatorModel: string }>({
+    liveModel: settings.liveModel,
+    consolidatorModel: settings.consolidatorModel,
+  });
+  const hostedModelsRef = useRef<{ liveModel: string; consolidatorModel: string }>({
+    liveModel: settings.liveModel,
+    consolidatorModel: settings.consolidatorModel,
+  });
+  const personalModelsPinnedRef = useRef<boolean>(
+    effectiveServiceMode === 'personal' || savedHasPersonalCredentials,
+  );
 
   useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      initialThemeRef.current = theme;
+    }
+    wasOpenRef.current = open;
     if (!open) return;
-    setSettingsForm({
+    const nextSettings: AppSettings = {
       ...settings,
       theme,
       clearApiKey: undefined,
       clearCfAccessSecret: undefined,
+    };
+    const resolvedMode = resolveEffectiveServiceMode({
+      cloudSyncAvailable,
+      hasPersonalCredentials: savedHasPersonalCredentials,
+      hasCloudAuth,
+      storage: serviceModeStorage,
     });
+    settingsFormRef.current = nextSettings;
+    setSettingsForm(nextSettings);
+    setDraftServiceMode(resolvedMode);
+    personalModelsRef.current = {
+      liveModel: settings.liveModel,
+      consolidatorModel: settings.consolidatorModel,
+    };
+    hostedModelsRef.current = {
+      liveModel: settings.liveModel,
+      consolidatorModel: settings.consolidatorModel,
+    };
+    personalModelsPinnedRef.current =
+      resolvedMode === 'personal' || savedHasPersonalCredentials;
     setPrefsForm(studioPreferences);
     setTesting(false);
     setClearApiKey(false);
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
-  }, [open, settings, studioPreferences, theme]);
+  }, [
+    open,
+    settings,
+    studioPreferences,
+    theme,
+    cloudSyncAvailable,
+    savedHasPersonalCredentials,
+    hasCloudAuth,
+    serviceModeStorage,
+  ]);
+
+  const handleCancel = () => {
+    if (theme !== initialThemeRef.current) {
+      onSetTheme(initialThemeRef.current);
+    }
+    onClose();
+  };
 
   useEffect(() => {
     if (testConnectionResult !== null) {
@@ -149,18 +246,94 @@ export function SettingsDialog({
     onSave(resetData);
   };
 
+  const handleChangeSettings = useCallback(
+    (updater: (prev: AppSettings) => AppSettings) => {
+      const prev = settingsFormRef.current;
+      const next = updater(prev);
+      settingsFormRef.current = next;
+      setSettingsForm(next);
+
+      if (next.liveModel !== prev.liveModel || next.consolidatorModel !== prev.consolidatorModel) {
+        const pair = { liveModel: next.liveModel, consolidatorModel: next.consolidatorModel };
+        if (effectiveServiceModeRef.current === 'hosted') {
+          hostedModelsRef.current = pair;
+          if (!personalModelsPinnedRef.current) {
+            personalModelsRef.current = pair;
+          }
+        } else {
+          personalModelsPinnedRef.current = true;
+          personalModelsRef.current = pair;
+        }
+      }
+    },
+    [],
+  );
+
+  const handleHostedSelfHeal = useCallback((nextFast: string, nextDeep: string) => {
+    const pair = { liveModel: nextFast, consolidatorModel: nextDeep };
+    hostedModelsRef.current = pair;
+    if (!personalModelsPinnedRef.current) {
+      personalModelsRef.current = pair;
+    }
+    if (effectiveServiceModeRef.current === 'hosted') {
+      const next: AppSettings = {
+        ...settingsFormRef.current,
+        liveModel: nextFast,
+        consolidatorModel: nextDeep,
+      };
+      settingsFormRef.current = next;
+      setSettingsForm(next);
+    }
+  }, []);
+
+  const handleChangeServiceMode = useCallback((nextMode: AiServiceMode) => {
+    const prevMode = effectiveServiceModeRef.current;
+    if (nextMode === prevMode) return;
+    const currentPair = {
+      liveModel: settingsFormRef.current.liveModel,
+      consolidatorModel: settingsFormRef.current.consolidatorModel,
+    };
+    if (prevMode === 'hosted') {
+      hostedModelsRef.current = currentPair;
+      if (!personalModelsPinnedRef.current) {
+        personalModelsRef.current = currentPair;
+      }
+    } else {
+      personalModelsRef.current = currentPair;
+    }
+    effectiveServiceModeRef.current = nextMode;
+    setDraftServiceMode(nextMode);
+    const targetPair =
+      nextMode === 'personal' ? personalModelsRef.current : hostedModelsRef.current;
+    const nextSettings: AppSettings = {
+      ...settingsFormRef.current,
+      liveModel: targetPair.liveModel,
+      consolidatorModel: targetPair.consolidatorModel,
+    };
+    settingsFormRef.current = nextSettings;
+    setSettingsForm(nextSettings);
+  }, []);
+
   const handleTest = () => {
     setTesting(true);
-    onTestConnection(buildOutboundSettings());
+    const outbound = buildOutboundSettings();
+    if (onTestConnectionForMode) {
+      onTestConnectionForMode(outbound, effectiveServiceMode);
+    } else {
+      onTestConnection(outbound);
+    }
   };
 
   const handleSave = () => {
+    if (cloudSyncAvailable) {
+      saveStoredServiceMode(draftServiceMode, serviceModeStorage);
+    }
     onSaveStudioPreferences?.(prefsForm);
     onSave(buildOutboundSettings());
     pushToast({
       kind: 'success',
       icon: 'check',
-      title: t('settings.saved'),
+      title: 'Settings saved',
     });
     onClose();
   };
@@ -188,8 +361,8 @@ export function SettingsDialog({
     } else {
       pushToast({
         kind: 'info',
-        title: t('settings.localWorkspaceTitle'),
-        description: t('settings.localWorkspaceDesc'),
+        title: 'Local workspace active',
+        description: 'Your notes and audio stay saved on this device.',
       });
     }
   };
@@ -198,43 +371,25 @@ export function SettingsDialog({
     onSignOut?.();
     pushToast({
       kind: 'info',
-      title: t('settings.signedOutTitle'),
-      description: t('settings.signedOutDesc'),
+      title: 'Signed out',
+      description: 'Switched back to local workspace mode.',
     });
   };
-
-  const noteStyleOptions = [
-    { value: 'auto', label: t('settings.noteStyleAuto') },
-    { value: 'study', label: t('settings.noteStyleStudy') },
-    { value: 'meeting', label: t('settings.noteStyleMeeting') },
-    { value: 'concise', label: t('settings.noteStyleConcise') },
-    { value: 'custom', label: t('settings.noteStyleCustom') },
-  ];
-
-  const connectionStatusText = testing
-    ? t('settings.checking')
-    : testConnectionResult
-      ? testConnectionResult.ok
-        ? t('settings.connected', {
-            seconds: (testConnectionResult.latencyMs / 1000).toFixed(1),
-          })
-        : sanitizePlainError(testConnectionResult.error)
-      : null;
 
   return (
     <CustomDialog
       open={open}
-      onClose={onClose}
-      title={t('settings.title')}
+      onClose={handleCancel}
+      title="Settings"
       maxWidthClass="max-w-[440px]"
       maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
       footer={
         <>
-          <CustomButton variant="ghost" visualSize="sm" onClick={onClose}>
-            {t('common.cancel')}
+          <CustomButton variant="ghost" visualSize="sm" onClick={handleCancel}>
+            Cancel
           </CustomButton>
           <CustomButton variant="primary" visualSize="sm" onClick={handleSave}>
-            {t('common.save')}
+            Save
           </CustomButton>
         </>
       }
@@ -246,13 +401,13 @@ export function SettingsDialog({
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {t('settings.audio')}
+            Audio
           </h3>
 
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.micSensitivity')}
+                Microphone sensitivity
               </span>
               <span
                 className="font-mono text-[12px] font-medium tabular-nums"
@@ -267,8 +422,8 @@ export function SettingsDialog({
               max={100}
               stepMs={5}
               largeStepMs={15}
-              ariaLabel={t('settings.micSensitivity')}
-              ariaValueText={t('settings.micSensitivityValue', { value: prefsForm.micSensitivity })}
+              ariaLabel="Microphone sensitivity"
+              ariaValueText={`${prefsForm.micSensitivity} percent`}
               className="-my-2.5"
               onChange={(val) =>
                 setPrefsForm((prev) => ({ ...prev, micSensitivity: val }))
@@ -278,17 +433,17 @@ export function SettingsDialog({
               className="flex items-center justify-between text-[11px]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <span>{t('settings.low')}</span>
-              <span>{t('settings.auto')}</span>
-              <span>{t('settings.high')}</span>
+              <span>Low</span>
+              <span>Auto</span>
+              <span>High</span>
             </div>
           </div>
 
           <CustomSwitch
             id="settings-noise-suppression"
             size="sm"
-            label={t('settings.noiseSuppression')}
-            description={t('settings.noiseSuppressionDesc')}
+            label="Noise suppression"
+            description="Filter classroom ambient noise"
             checked={prefsForm.noiseSuppression}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, noiseSuppression: checked }))
@@ -304,14 +459,14 @@ export function SettingsDialog({
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {t('settings.meetingRecording')}
+            Meeting Recording
           </h3>
 
           <CustomSwitch
             id="settings-auto-record-meetings"
             size="sm"
-            label={t('settings.offerRecord')}
-            description={t('settings.offerRecordDesc')}
+            label="Offer to record online meetings"
+            description="Show a Record button when you join a call"
             checked={prefsForm.autoRecordMeetings}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, autoRecordMeetings: checked }))
@@ -321,8 +476,8 @@ export function SettingsDialog({
           <CustomSwitch
             id="settings-save-local-backup"
             size="sm"
-            label={t('settings.localBackup')}
-            description={t('settings.localBackupDesc')}
+            label="Save local audio backup"
+            description="Keep new recordings on this device after processing"
             checked={prefsForm.saveLocalAudioBackup}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, saveLocalAudioBackup: checked }))
@@ -338,21 +493,21 @@ export function SettingsDialog({
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {t('settings.appearance')}
+            Appearance
           </h3>
 
           <div className="flex items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.displayTheme')}
+                Display theme
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                {t('settings.displayThemeDesc')}
+                Switch studio surface mode
               </span>
             </div>
             <div
               role="radiogroup"
-              aria-label={t('settings.displayTheme')}
+              aria-label="Display theme"
               className="grid w-[160px] shrink-0 grid-cols-2 gap-1 rounded-[9px] p-[3px]"
               style={{ backgroundColor: 'var(--bg-subtle)' }}
             >
@@ -374,7 +529,7 @@ export function SettingsDialog({
                   }}
                 >
                   <Icon name="sun" size={14} />
-                  <span>{t('settings.light')}</span>
+                  <span>Light</span>
                 </span>
               </button>
               <button
@@ -395,43 +550,10 @@ export function SettingsDialog({
                   }}
                 >
                   <Icon name="moon" size={14} />
-                  <span>{t('settings.dark')}</span>
+                  <span>Dark</span>
                 </span>
               </button>
             </div>
-          </div>
-        </section>
-
-        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
-
-        {/* Language */}
-        <section className="flex flex-col gap-2.5" data-testid="settings-language-section">
-          <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {t('settings.language')}
-          </h3>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-col">
-              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.language')}
-              </span>
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                {t('settings.languageDesc')}
-              </span>
-            </div>
-            <SegmentedControl<Language>
-              ariaLabel={t('settings.language')}
-              size="sm"
-              value={language}
-              onChange={setLanguage}
-              options={[
-                { value: 'vi', label: t('settings.languageVi') },
-                { value: 'en', label: t('settings.languageEn') },
-              ]}
-            />
           </div>
         </section>
 
@@ -443,7 +565,7 @@ export function SettingsDialog({
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {t('settings.account')}
+            Account
           </h3>
 
           <div
@@ -480,7 +602,7 @@ export function SettingsDialog({
                       color: 'var(--accent-text)',
                     }}
                   >
-                    {isGuestProfile ? t('common.guest') : userProfile.plan}
+                    {isGuestProfile ? 'Guest' : userProfile.plan}
                   </span>
                 </div>
                 <div
@@ -495,16 +617,16 @@ export function SettingsDialog({
             <div className="flex shrink-0 items-center gap-1">
               {isGuestProfile ? (
                 <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                  {t('common.signIn')}
+                  Sign in
                 </CustomButton>
               ) : (
                 <>
                   <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                    {t('settings.manage')}
+                    Manage
                   </CustomButton>
                   {onSignOut ? (
                     <CustomButton variant="ghost" visualSize="xs" onClick={handleSignOutAction}>
-                      {t('common.signOut')}
+                      Sign out
                     </CustomButton>
                   ) : null}
                 </>
@@ -516,234 +638,36 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Note Server (Mounted in DOM for E2E & direct scroll access) */}
-        <section className="flex flex-col gap-3.5">
-          <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {t('settings.noteServer')}
-          </h3>
-
-          {isVaultCorrupted ? (
-            <div
-              role="alert"
-              className="flex flex-col gap-2.5 rounded-lg p-3.5"
-              style={{
-                backgroundColor: 'var(--bg-rail)',
-                border: '1px solid var(--danger-text)',
-              }}
-            >
-              <div className="flex flex-col gap-1">
-                <span className="text-[14px] font-semibold" style={{ color: 'var(--danger-text)' }}>
-                  {t('settings.vaultCorruptedTitle')}
-                </span>
-                <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  {t('settings.vaultCorruptedDesc')}
-                </span>
-              </div>
-              <div>
-                <CustomButton variant="secondary" visualSize="sm" onClick={handleResetSavedKeys}>
-                  {t('settings.resetKeys')}
-                </CustomButton>
-              </div>
-            </div>
-          ) : null}
-
-          <CustomInput
-            id="settings-server-address"
-            label={t('settings.serverAddress')}
-            placeholder="http://127.0.0.1:8045/v1"
-            monospace
-            value={settingsForm.baseUrl}
-            onChange={(e) => setSettingsForm((prev) => ({ ...prev, baseUrl: e.target.value }))}
-          />
-
-          <div className="flex flex-col gap-1.5">
-            <CustomInput
-              id="settings-access-key"
-              label={t('settings.accessKey')}
-              type="password"
-              revealToggle
-              monospace
-              placeholder={
-                hasSavedApiKey && !clearApiKey ? t('settings.savedSecurely') : undefined
-              }
-              helperText={
-                hasSavedApiKey
-                  ? clearApiKey
-                    ? t('settings.willBeRemoved')
-                    : t('settings.leaveBlankKey')
-                  : undefined
-              }
-              value={settingsForm.apiKey}
-              onChange={(e) => {
-                const nextVal = e.target.value;
-                if (nextVal.length > 0 && clearApiKey) {
-                  setClearApiKey(false);
-                }
-                setSettingsForm((prev) => ({ ...prev, apiKey: nextVal }));
-              }}
-            />
-            {hasSavedApiKey && settingsForm.apiKey.length === 0 ? (
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className="text-[12px] font-medium"
-                  style={{
-                    color: clearApiKey ? 'var(--danger-text)' : 'var(--success-text)',
-                  }}
-                >
-                  {clearApiKey ? t('settings.markedForRemoval') : t('settings.savedSecurely')}
-                </span>
-                <CustomButton
-                  variant="ghost"
-                  visualSize="xs"
-                  aria-label={
-                    clearApiKey ? t('settings.keepAccessKey') : t('settings.clearAccessKey')
-                  }
-                  onClick={() => setClearApiKey((prev) => !prev)}
-                >
-                  {clearApiKey ? t('common.keep') : t('common.clear')}
-                </CustomButton>
-              </div>
-            ) : null}
-          </div>
-
-          <CustomInput
-            id="settings-fast-mode"
-            label={t('settings.fastNoteMode')}
-            helperText={t('settings.fastNoteModeDesc')}
-            monospace
-            value={settingsForm.liveModel}
-            onChange={(e) => setSettingsForm((prev) => ({ ...prev, liveModel: e.target.value }))}
-          />
-
-          <CustomInput
-            id="settings-deep-mode"
-            label={t('settings.deepSummaryMode')}
-            helperText={t('settings.deepSummaryModeDesc')}
-            monospace
-            value={settingsForm.consolidatorModel}
-            onChange={(e) =>
-              setSettingsForm((prev) => ({ ...prev, consolidatorModel: e.target.value }))
-            }
-          />
-
-          <div
-            className="rounded-lg"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <button
-              type="button"
-              aria-expanded={privateOpen}
-              aria-controls="settings-private-access-panel"
-              onClick={() => setPrivateOpen((prev) => !prev)}
-              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 text-left text-[13.5px] font-medium"
-              style={{ color: 'var(--text-primary)' }}
-            >
-              <span>{t('settings.privateAccess')}</span>
-              <Icon name={privateOpen ? 'chevron-down' : 'chevron-right'} size={16} />
-            </button>
-
-            {privateOpen ? (
-              <div
-                id="settings-private-access-panel"
-                className="flex flex-col gap-3 px-3.5 pb-3.5 pt-1"
-              >
-                <CustomInput
-                  id="settings-service-id"
-                  label={t('settings.serviceId')}
-                  monospace
-                  value={settingsForm.cfAccessClientId}
-                  onChange={(e) =>
-                    setSettingsForm((prev) => ({ ...prev, cfAccessClientId: e.target.value }))
-                  }
-                />
-                <div className="flex flex-col gap-1.5">
-                  <CustomInput
-                    id="settings-service-secret"
-                    label={t('settings.serviceSecret')}
-                    type="password"
-                    revealToggle
-                    monospace
-                    placeholder={
-                      hasSavedCfSecret && !clearCfAccessSecret
-                        ? t('settings.savedSecurely')
-                        : undefined
-                    }
-                    helperText={
-                      hasSavedCfSecret
-                        ? clearCfAccessSecret
-                          ? t('settings.willBeRemoved')
-                          : t('settings.leaveBlankSecret')
-                        : undefined
-                    }
-                    value={settingsForm.cfAccessClientSecret}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (nextVal.length > 0 && clearCfAccessSecret) {
-                        setClearCfAccessSecret(false);
-                      }
-                      setSettingsForm((prev) => ({ ...prev, cfAccessClientSecret: nextVal }));
-                    }}
-                  />
-                  {hasSavedCfSecret && settingsForm.cfAccessClientSecret.length === 0 ? (
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="text-[12px] font-medium"
-                        style={{
-                          color: clearCfAccessSecret
-                            ? 'var(--danger-text)'
-                            : 'var(--success-text)',
-                        }}
-                      >
-                        {clearCfAccessSecret
-                          ? t('settings.markedForRemoval')
-                          : t('settings.savedSecurely')}
-                      </span>
-                      <CustomButton
-                        variant="ghost"
-                        visualSize="xs"
-                        aria-label={
-                          clearCfAccessSecret
-                            ? t('settings.keepServiceSecret')
-                            : t('settings.clearServiceSecret')
-                        }
-                        onClick={() => setClearCfAccessSecret((prev) => !prev)}
-                      >
-                        {clearCfAccessSecret ? t('common.keep') : t('common.clear')}
-                      </CustomButton>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
-            ) : null}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <CustomButton variant="secondary" visualSize="sm" loading={testing} onClick={handleTest}>
-              {t('settings.testConnection')}
-            </CustomButton>
-            {connectionStatusText ? (
-              <span
-                role="status"
-                aria-live="polite"
-                className="text-[13px] font-medium"
-                style={{
-                  color: testing
-                    ? 'var(--text-secondary)'
-                    : testConnectionResult?.ok
-                      ? 'var(--success-text)'
-                      : 'var(--danger-text)',
-                }}
-              >
-                {connectionStatusText}
-              </span>
-            ) : null}
-          </div>
-        </section>
+        <NoteServerSettingsSection
+          open={open}
+          settingsForm={settingsForm}
+          capabilities={capabilities}
+          userProfile={userProfile}
+          isVaultCorrupted={isVaultCorrupted}
+          hasSavedApiKey={hasSavedApiKey}
+          hasSavedCfSecret={hasSavedCfSecret}
+          clearApiKey={clearApiKey}
+          clearCfAccessSecret={clearCfAccessSecret}
+          testing={testing}
+          testConnectionResult={testConnectionResult}
+          onChangeSettings={handleChangeSettings}
+          onToggleClearApiKey={() => setClearApiKey((prev) => !prev)}
+          onClearApiKeyFlag={() => setClearApiKey(false)}
+          onToggleClearCfSecret={() => setClearCfAccessSecret((prev) => !prev)}
+          onClearCfSecretFlag={() => setClearCfAccessSecret(false)}
+          onResetSavedKeys={handleResetSavedKeys}
+          onTestConnection={handleTest}
+          onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
+          cloudBaseUrl={cloudBaseUrl}
+          hasCloudAuth={hasCloudAuth}
+          serviceMode={draftServiceMode}
+          onChangeServiceMode={handleChangeServiceMode}
+          onHostedSelfHeal={handleHostedSelfHeal}
+          buildProbeSettings={buildOutboundSettings}
+          serviceModeStorage={serviceModeStorage}
+          fetchHostedCatalog={fetchHostedCatalog}
+          probePersonalModels={probePersonalModels}
+        />
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
@@ -753,14 +677,14 @@ export function SettingsDialog({
             className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {t('settings.noteSummary')}
+            Note Summary
           </h3>
 
           <CustomSelect
             id="settings-note-style"
-            label={t('settings.noteStyle')}
+            label="Note style"
             value={prefsForm.summaryStyle}
-            options={noteStyleOptions}
+            options={NOTE_STYLE_OPTIONS}
             onChange={(val) =>
               setPrefsForm((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
             }
@@ -769,10 +693,10 @@ export function SettingsDialog({
           {prefsForm.summaryStyle === 'custom' ? (
             <CustomTextarea
               id="settings-custom-instructions"
-              label={t('settings.yourInstructions')}
+              label="Your instructions"
               rows={3}
-              helperText={t('settings.instructionsHelper')}
-              placeholder={t('settings.instructionsPlaceholder')}
+              helperText="Optional instructions in Vietnamese or English applied to live notes and final review"
+              placeholder="Example: Keep questions, verified answers, and short explanations only..."
               value={prefsForm.customSummaryPrompt}
               onChange={(e) =>
                 setPrefsForm((prev) => ({ ...prev, customSummaryPrompt: e.target.value }))
@@ -783,23 +707,23 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.finalReview')}
+                Final note review
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                {t('settings.finalReviewDesc')}
+                Review full session when recording ends
               </span>
             </div>
             <SegmentedControl<FinalReviewDepth>
-              ariaLabel={t('settings.finalReview')}
+              ariaLabel="Final note review"
               size="sm"
               value={prefsForm.finalReviewDepth}
               onChange={(depth) =>
                 setPrefsForm((prev) => ({ ...prev, finalReviewDepth: depth }))
               }
               options={[
-                { value: 'thorough', label: t('settings.thorough') },
-                { value: 'standard', label: t('settings.standard') },
-                { value: 'off', label: t('settings.off') },
+                { value: 'thorough', label: 'Thorough' },
+                { value: 'standard', label: 'Standard' },
+                { value: 'off', label: 'Off' },
               ]}
             />
           </div>
@@ -807,22 +731,22 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.capturePace')}
+                Capture pace
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                {t('settings.capturePaceDesc')}
+                Balanced reduces redundant updates during long talks
               </span>
             </div>
             <SegmentedControl<CapturePace>
-              ariaLabel={t('settings.capturePace')}
+              ariaLabel="Capture pace"
               size="sm"
               value={prefsForm.capturePace ?? 'balanced'}
               onChange={(pace) =>
                 setPrefsForm((prev) => ({ ...prev, capturePace: pace }))
               }
               options={[
-                { value: 'balanced', label: t('settings.balanced') },
-                { value: 'fast', label: t('settings.fast') },
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'fast', label: 'Fast' },
               ]}
             />
           </div>
@@ -830,7 +754,7 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {t('settings.backgroundRecording')}
+                Background Recording
               </span>
               <span
                 className="text-[12px]"
@@ -840,9 +764,7 @@ export function SettingsDialog({
                     : 'var(--text-secondary)',
                 }}
               >
-                {permissions.batteryUnrestricted
-                  ? t('settings.allowed')
-                  : t('settings.needsPermission')}
+                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
               </span>
             </div>
             {!permissions.batteryUnrestricted ? (
@@ -851,7 +773,7 @@ export function SettingsDialog({
                 visualSize="sm"
                 onClick={() => onRequestPermission('battery')}
               >
-                {t('settings.openBatterySettings')}
+                Open Battery Settings
               </CustomButton>
             ) : null}
           </div>
@@ -862,7 +784,7 @@ export function SettingsDialog({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <KeyleafLogo size={18} />
           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            {t('settings.tagline')}
+            Spoken flow, living clarity.
           </span>
         </div>
       </div>

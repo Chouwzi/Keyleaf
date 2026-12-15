@@ -17,9 +17,11 @@ import {
   useOptionalHostRuntime,
   usePlaybackFacet,
   useVaultFacet,
+  type AiServiceMode,
   type AppSettings,
   type AppTheme,
   type AudioStatusPayload,
+  type CaptureSourceKind,
   type Course,
   type EndpointConfigPatch,
   type ExportMode,
@@ -35,14 +37,22 @@ import {
   type VaultProjection,
   type WriteOnlySecrets,
 } from '../bridge-client';
-import { LivingEditor, type EditorMode } from '../living-editor';
+import {
+  LectureVisuals,
+  LivingEditor,
+  formatTimestampMs,
+  type EditorMode,
+} from '../living-editor';
 import { toSafeExportFilename } from '../shared/noteFormatting';
+import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
+import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   CustomDialog,
   Icon,
   ToastProvider,
   ToastViewport,
+  Tooltip,
   useHasToastProvider,
   useToast,
 } from '../ui-primitives';
@@ -59,6 +69,7 @@ import {
 } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
+import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -66,9 +77,10 @@ import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { STUDY_RECAP_PROMPT } from './studyRecapPrompt';
 import { LectureHeader } from './LectureHeader';
 import { RecorderPill } from './RecorderPill';
-import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
+import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
+import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
@@ -76,10 +88,14 @@ import { SetupAndAlertBanners } from './SetupAndAlertBanners';
 import { formatLectureShortMeta } from './lectureDisplay';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
+import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
+import { toggleTaskLine } from '../shared/taskMarkdown';
+import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
+  readWorkspaceUiPreferences,
   useStarredLectures,
   useUserProfile,
   useWorkspaceUiPreferences,
@@ -142,7 +158,11 @@ function readInitialViewFromLocation(): WorkspaceView {
   if (view === 'home' || view === 'course' || view === 'welcome' || view === 'lecture') {
     return view;
   }
-  return 'lecture';
+  const lectureParam = params.get('lecture')?.trim() ?? '';
+  if (lectureParam.length > 0) {
+    return 'lecture';
+  }
+  return readWorkspaceUiPreferences().lastActiveView;
 }
 
 function readInitialCourseIdFromLocation(): string | null {
@@ -282,6 +302,7 @@ function WorkspaceShellInner() {
   const isCompact = !isWide;
 
   const [activeView, setActiveView] = useState<WorkspaceView>(readInitialViewFromLocation);
+  const [homeLibraryTab, setHomeLibraryTab] = useState<'all' | 'starred'>('all');
   const [viewingCourseId, setViewingCourseId] = useState<string | null>(
     readInitialCourseIdFromLocation,
   );
@@ -289,6 +310,7 @@ function WorkspaceShellInner() {
   const [sessionSidebarOpen, setSessionSidebarOpen] = useState<boolean>(readSessionSidebarOpen);
   const [studioControlsOpen, setStudioControlsOpen] = useState<boolean>(false);
   const [editorMode, setEditorMode] = useState<EditorMode>('live');
+  const previousCaptureStateRef = useRef(capture.state.captureState);
   const [courseDialogOpen, setCourseDialogOpen] = useState(false);
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -302,14 +324,23 @@ function WorkspaceShellInner() {
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
+  const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
+  const [dismissedInterruptedIds, setDismissedInterruptedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [pendingCaptureOp, setPendingCaptureOp] = useState<'start' | 'resume' | null>(null);
+  const [pendingCaptureSourceKind, setPendingCaptureSourceKind] =
+    useState<CaptureSourceKind | null>(null);
+  const [meetingCaptureNotice, setMeetingCaptureNotice] = useState<string | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
   );
   const [highlightedBlockId, setHighlightedBlockId] = useState<string | null>(null);
+  const [allNoteSearch, setAllNoteSearch] = useState<AllNoteTaskSearch>({ status: 'idle' });
   const [exportResult, setExportResult] = useState<ExportResultPayload | null>(null);
   const [testConnectionResult, setTestConnectionResult] =
     useState<TestConnectionResultPayload | null>(null);
@@ -319,13 +350,73 @@ function WorkspaceShellInner() {
   }>({ lectureId: null, hasBlocks: false });
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const mobileDockRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deepLinkAppliedRef = useRef<boolean>(false);
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
+  const allNoteTaskSearchSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
-  const startingCaptureRef = useRef(false);
+  const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
+
+  const refreshAllNoteTaskHits = useCallback(async (
+    lectureId: string | null,
+    showLoading = true,
+  ) => {
+    const requestId = ++allNoteTaskSearchSeqRef.current;
+    if (showLoading) setAllNoteSearch({ status: 'loading', lectureId });
+    let hits: SearchHit[] | null = null;
+    try {
+      const reply = await doc.searchTasks();
+      if (reply.ok) hits = Array.isArray(reply.data?.hits) ? reply.data.hits : [];
+    } catch {
+      // Rejected requests use the same error state as unsuccessful replies.
+    }
+    if (requestId !== allNoteTaskSearchSeqRef.current) return null;
+    if (!hits) {
+      setAllNoteSearch({ status: 'error', lectureId });
+      pushToast({ kind: 'error', title: 'Could not search for tasks' });
+      return null;
+    }
+    setAllNoteSearch({ status: 'ready', lectureId, hits });
+    return hits;
+  }, [doc.searchTasks, pushToast]);
+
+  const cancelAllNoteTasks = useCallback(() => {
+    allNoteTaskSearchSeqRef.current++;
+    setAllNoteSearch({ status: 'idle' });
+  }, []);
+
+  const handleRemoteTaskToggle = useCallback(async (hit: SearchHit, lineIndex: number) => {
+    const lectureId = doc.state.activeLectureId;
+    const hits = await refreshAllNoteTaskHits(lectureId, false);
+    if (!hits) return;
+    // Inactive search results lack the full replacement history.
+    if (readPrivateSearchMarkers(hit.lectureId)?.length !== 0) return;
+    const latest = hits.find(({ lectureId, blockId }) => lectureId === hit.lectureId && blockId === hit.blockId);
+    if (!latest || latest.snippet !== hit.snippet || latest.blockType !== hit.blockType) {
+      pushToast({ kind: 'info', title: 'This task changed. Check the updated list.' });
+      return;
+    }
+    const contentMd = toggleTaskLine(latest.snippet, latest.blockType, lineIndex);
+    if (contentMd === null) return;
+    const searchId = allNoteTaskSearchSeqRef.current;
+    const reply = await doc.editBlock({
+      lectureId: hit.lectureId,
+      blockId: hit.blockId,
+      contentMd,
+    });
+    if (!reply.ok) pushToast({ kind: 'error', title: 'Could not update task' });
+    if (searchId === allNoteTaskSearchSeqRef.current) await refreshAllNoteTaskHits(lectureId, false);
+  }, [doc.editBlock, doc.state.activeLectureId, pushToast, refreshAllNoteTaskHits]);
+  const seekFromWorkspace = useCallback(
+    (lectureId: string, positionMs: number) => {
+      setReviewInterruptKey((key) => key + 1);
+      return playback.seek(lectureId, positionMs);
+    },
+    [playback.seek],
+  );
 
   const {
     restoreAnchorBlockId,
@@ -463,10 +554,15 @@ function WorkspaceShellInner() {
   }, []);
 
   useEffect(() => {
-    if (capture.state.captureState !== 'IDLE' && editorMode !== 'live') {
+    const previousCaptureState = previousCaptureStateRef.current;
+    previousCaptureStateRef.current = capture.state.captureState;
+    if (previousCaptureState === 'IDLE' && capture.state.captureState !== 'IDLE') {
       setEditorMode('live');
     }
-  }, [capture.state.captureState, editorMode]);
+    if (capture.state.captureState !== 'IDLE') {
+      setMeetingCaptureNotice(null);
+    }
+  }, [capture.state.captureState]);
 
   // Surface a helpful warning toast if microphone is paused by another app
   useEffect(() => {
@@ -486,6 +582,13 @@ function WorkspaceShellInner() {
     prevSilencedRef.current = silenced;
   }, [capture.state.isSilenced, pushToast]);
 
+  useHostNoticeToasts({
+    notices: doc.notices,
+    dismissNotice: doc.dismissNotice,
+    pushToast,
+    onOpenSettings: () => setSettingsOpen(true),
+  });
+
   const activeCourse = useMemo(
     () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
     [doc.state.courses, doc.state.activeCourseId],
@@ -495,6 +598,13 @@ function WorkspaceShellInner() {
     () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
     [doc.state.lectures, doc.state.activeLectureId],
   );
+
+  const interruptedLecture = useMemo(() => {
+    if (capture.state.captureState !== 'IDLE') return null;
+    if (!activeLecture || activeLecture.status !== 'PAUSED') return null;
+    if (dismissedInterruptedIds.has(activeLecture.id)) return null;
+    return { id: activeLecture.id, title: activeLecture.title };
+  }, [capture.state.captureState, activeLecture, dismissedInterruptedIds]);
 
   const exportCourse = useMemo(() => {
     if (activeLecture) {
@@ -518,6 +628,42 @@ function WorkspaceShellInner() {
       setActiveView(doc.state.courses.length > 0 ? 'home' : 'lecture');
     }
   }, [activeView, doc.hydrated, viewedCourse, doc.state.courses.length]);
+
+  // Keep URL view params aligned with active workspace view so browser F5 stays on Home / Course / Lecture
+  useEffect(() => {
+    if (!doc.hydrated || !deepLinkAppliedRef.current || typeof window === 'undefined') return;
+    try {
+      const url = new URL(window.location.href);
+      if (activeView === 'home') {
+        url.searchParams.set('view', 'home');
+        url.searchParams.delete('course');
+        url.searchParams.delete('lecture');
+      } else if (activeView === 'course') {
+        url.searchParams.set('view', 'course');
+        if (viewedCourse?.id) {
+          url.searchParams.set('course', viewedCourse.id);
+        } else {
+          url.searchParams.delete('course');
+        }
+        url.searchParams.delete('lecture');
+      } else if (activeView === 'welcome') {
+        url.searchParams.set('view', 'welcome');
+        url.searchParams.delete('course');
+        url.searchParams.delete('lecture');
+      } else {
+        url.searchParams.delete('view');
+        url.searchParams.delete('course');
+        url.searchParams.delete('lecture');
+      }
+      const nextRelative = `${url.pathname}${url.search}${url.hash}`;
+      const currentRelative = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextRelative !== currentRelative) {
+        window.history.replaceState(window.history.state, '', nextRelative);
+      }
+    } catch {
+      // Ignore restricted or opaque origins where history.replaceState is unavailable
+    }
+  }, [activeView, doc.hydrated, viewedCourse?.id]);
 
   // Check whether recorded/imported audio is available when Export modal opens
   useEffect(() => {
@@ -661,6 +807,14 @@ function WorkspaceShellInner() {
   const openHomeView = useCallback(() => {
     setSidebarOpen(false);
     setStudioControlsOpen(false);
+    setHomeLibraryTab('all');
+    setActiveView('home');
+  }, []);
+
+  const openStarredHomeView = useCallback(() => {
+    setSidebarOpen(false);
+    setStudioControlsOpen(false);
+    setHomeLibraryTab('starred');
     setActiveView('home');
   }, []);
 
@@ -852,65 +1006,272 @@ function WorkspaceShellInner() {
     [doc],
   );
 
-  const handlePolishLecture = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'polish', lectureId });
-      if (!reply.ok) return false;
+  const runBooleanAssistantAction = useCallback(
+    async (
+      action: 'polish' | 'rebuild',
+      lectureId: string,
+      errorTitle: string,
+      errorFallback: string,
+    ): Promise<boolean> => {
+      const reply = await doc.runAssistant({ action, lectureId });
+      if (!reply.ok) {
+        pushToast({
+          kind: 'error',
+          title: errorTitle,
+          description: sanitizePlainError(reply.error?.userMessage, errorFallback),
+        });
+        return false;
+      }
       const data = reply.data as { updated?: boolean } | undefined;
       return data?.updated ?? true;
     },
-    [doc],
+    [doc, pushToast],
+  );
+
+  const handlePolishLecture = useCallback(
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'polish',
+        lectureId,
+        'Could not polish notes',
+        'Could not polish notes right now.',
+      ),
+    [runBooleanAssistantAction],
   );
 
   const handleRebuildFromAudio = useCallback(
-    async (lectureId: string): Promise<boolean> => {
-      const reply = await doc.runAssistant({ action: 'rebuild', lectureId });
-      if (!reply.ok) return false;
-      const data = reply.data as { updated?: boolean } | undefined;
-      return data?.updated ?? true;
+    (lectureId: string): Promise<boolean> =>
+      runBooleanAssistantAction(
+        'rebuild',
+        lectureId,
+        'Could not rebuild notes',
+        'Could not rebuild notes right now.',
+      ),
+    [runBooleanAssistantAction],
+  );
+
+  const handleSelectCaptureSource = useCallback(
+    (sourceId: string) => {
+      const nextKind = runtime
+        .read()
+        .capture.captureSources.find((source) => source.id === sourceId)?.kind;
+      if (nextKind !== 'meeting') {
+        setMeetingCaptureNotice(null);
+      }
+      void capture.selectSource(sourceId);
     },
-    [doc],
+    [capture, runtime],
   );
 
   const handleStartLecture = useCallback(
     (courseId: string, sourceId = capture.state.activeSourceId) => {
-      if (startingCaptureRef.current || runtime.read().capture.captureState !== 'IDLE') return;
-      startingCaptureRef.current = true;
+      const captureSnap = runtime.read().capture;
+      if (pendingCaptureOpRef.current !== null || captureSnap.captureState !== 'IDLE') {
+        return;
+      }
+      const resolvedSourceId = sourceId ?? captureSnap.activeSourceId;
+      const resolvedSourceKind: CaptureSourceKind =
+        captureSnap.captureSources.find((source) => source.id === resolvedSourceId)?.kind ?? 'mic';
+      setMeetingCaptureNotice(null);
+      setPendingCaptureSourceKind(resolvedSourceKind);
       if (isCompact) {
         setSidebarOpen(false);
       }
       setEditorMode('live');
       setActiveView('lecture');
+      pendingCaptureOpRef.current = 'start';
+      setPendingCaptureOp('start');
       const id = 'recording-status';
-      void capture.start({ courseId, sourceId }).then((reply) => {
-        if (!reply.ok) {
+      if (resolvedSourceKind === 'meeting') {
+        pushToast({
+          id,
+          kind: 'info',
+          title: 'Select a screen to record',
+          description: 'Not recording yet. Choose your meeting tab or screen with audio enabled.',
+          durationMs: 0,
+        });
+      }
+      const targetCourse = runtime.read().document.courses.find((c) => c.id === courseId);
+      void capture
+        .start({ courseId, sourceId })
+        .then((reply) => {
+          if (!reply.ok) {
+            const plainErr = sanitizePlainError(
+              reply.error?.userMessage,
+              resolvedSourceKind === 'meeting'
+                ? 'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.'
+                : 'Could not start recording right now.',
+            );
+            if (resolvedSourceKind === 'meeting') {
+              setMeetingCaptureNotice(plainErr);
+            }
+            pushToast({
+              id,
+              kind: 'error',
+              title: 'Recording could not start',
+              description: plainErr,
+            });
+            return;
+          }
+          setMeetingCaptureNotice(null);
+          if (runtime.read().capture.captureState !== 'RECORDING') {
+            return;
+          }
+          pushToast({
+            id,
+            kind: 'info',
+            icon: 'recording',
+            title: 'Recording started',
+            description: targetCourse?.title,
+            livePulse: true,
+          });
+        })
+        .catch((err) => {
+          const plainErr = sanitizePlainError(
+            err instanceof Error ? err.message : undefined,
+            'Could not start recording right now.',
+          );
+          if (resolvedSourceKind === 'meeting') {
+            setMeetingCaptureNotice(plainErr);
+          }
           pushToast({
             id,
             kind: 'error',
             title: 'Recording could not start',
-            description: reply.error.userMessage,
+            description: plainErr,
           });
-          return;
-        }
-        const targetCourse = runtime.read().document.courses.find((course) => course.id === courseId);
-        pushToast({
-          id,
-          kind: 'info',
-          icon: 'recording',
-          title: 'Recording started',
-          description: targetCourse?.title,
-          livePulse: true,
+        })
+        .finally(() => {
+          if (pendingCaptureOpRef.current === 'start') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          setPendingCaptureSourceKind(null);
         });
-      }).finally(() => {
-        startingCaptureRef.current = false;
-      });
     },
-    [capture, isCompact, pushToast, runtime],
+    [capture, isCompact, pushToast, runtime, setEditorMode],
+  );
+
+  const handleDismissInterrupted = useCallback((lectureId: string) => {
+    setDismissedInterruptedIds((prev) => {
+      const next = new Set(prev);
+      next.add(lectureId);
+      return next;
+    });
+  }, []);
+
+  const handleResumeLecture = useCallback(
+    (lectureId: string) => {
+      const captureSnap = runtime.read().capture;
+      if (
+        pendingCaptureOpRef.current !== null ||
+        captureSnap.captureState === 'FINALIZING'
+      ) {
+        return;
+      }
+      if (isCompact) {
+        setSidebarOpen(false);
+      }
+      setEditorMode('live');
+      setActiveView('lecture');
+      pendingCaptureOpRef.current = 'resume';
+      setPendingCaptureOp('resume');
+      const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
+      const wasIdle = captureSnap.captureState === 'IDLE';
+      const resolvedSourceKind: CaptureSourceKind =
+        captureSnap.captureSources.find((source) => source.id === captureSnap.activeSourceId)
+          ?.kind ?? 'mic';
+      if (wasIdle && resolvedSourceKind === 'meeting') {
+        setMeetingCaptureNotice(null);
+        setPendingCaptureSourceKind('meeting');
+        pushToast({
+          id: 'recording-status',
+          kind: 'info',
+          title: 'Select a screen to record',
+          description: 'Not recording yet. Choose your meeting tab or screen with audio enabled.',
+          durationMs: 0,
+        });
+      }
+      void capture
+        .resume(lectureId)
+        .then((reply) => {
+          if (!reply.ok) {
+            const plainErr = sanitizePlainError(
+              reply.error?.userMessage,
+              wasIdle && resolvedSourceKind === 'meeting'
+                ? 'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.'
+                : 'Could not continue this lecture right now.',
+            );
+            if (wasIdle && resolvedSourceKind === 'meeting') {
+              setMeetingCaptureNotice(plainErr);
+            }
+            pushToast({
+              id: wasIdle && resolvedSourceKind === 'meeting' ? 'recording-status' : undefined,
+              kind: 'error',
+              title: 'Could not continue recording',
+              description: plainErr,
+            });
+            return;
+          }
+          setMeetingCaptureNotice(null);
+          setDismissedInterruptedIds((prev) => {
+            if (!prev.has(lectureId)) return prev;
+            const next = new Set(prev);
+            next.delete(lectureId);
+            return next;
+          });
+          if (!wasIdle) return;
+          const nextCaptureState = runtime.read().capture.captureState;
+          if (nextCaptureState === 'RECORDING') {
+            pushToast({
+              id: 'recording-status',
+              kind: 'info',
+              icon: 'recording',
+              title: 'Recording resumed',
+              description: target?.title,
+              livePulse: true,
+            });
+            return;
+          }
+          if (nextCaptureState === 'PAUSED') {
+            return;
+          }
+          pushToast({
+            kind: 'info',
+            title: 'Could not continue recording',
+            description: 'Continuing this session is not available on this device yet.',
+          });
+        })
+        .catch((err) => {
+          const plainErr = sanitizePlainError(
+            err instanceof Error ? err.message : undefined,
+            'Could not continue this lecture right now.',
+          );
+          if (wasIdle && resolvedSourceKind === 'meeting') {
+            setMeetingCaptureNotice(plainErr);
+          }
+          pushToast({
+            kind: 'error',
+            title: 'Could not continue recording',
+            description: plainErr,
+          });
+        })
+        .finally(() => {
+          if (pendingCaptureOpRef.current === 'resume') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          if (wasIdle && resolvedSourceKind === 'meeting') {
+            setPendingCaptureSourceKind(null);
+          }
+        });
+    },
+    [capture, isCompact, pushToast, runtime, setEditorMode],
   );
 
   useMeetingRecordingPrompt({
     enabled: preferences.autoRecordMeetings,
-    ready: capture.state.captureState === 'IDLE',
+    ready: capture.state.captureState === 'IDLE' && pendingCaptureSourceKind === null,
     courseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
     sourceId: capture.state.captureSources.find((source) => source.kind === 'meeting')?.id,
     onRecord: handleStartLecture,
@@ -919,15 +1280,49 @@ function WorkspaceShellInner() {
   const handleStopLectureWithFeedback = useCallback(
     (lectureId: string) => {
       const target = runtime.read().document.lectures.find((l) => l.id === lectureId);
-      clearAnchorForLecture(lectureId);
-      void capture.stop(lectureId);
-      pushToast({
-        id: 'recording-status',
-        kind: 'success',
-        icon: 'check',
-        title: 'Recording ended',
-        description: target?.title,
-      });
+      const wasIdle = runtime.read().capture.captureState === 'IDLE';
+      void capture
+        .stop(lectureId)
+        .then((reply) => {
+          if (!reply.ok) {
+            pushToast({
+              kind: 'error',
+              title: 'Could not end recording',
+              description: sanitizePlainError(
+                reply.error?.userMessage,
+                'Could not finish this lecture right now.',
+              ),
+            });
+            return;
+          }
+          const updated = runtime.read().document.lectures.find((l) => l.id === lectureId);
+          if (wasIdle && updated && updated.status !== 'COMPLETED') {
+            pushToast({
+              kind: 'info',
+              title: 'Could not end recording',
+              description: 'Finishing paused sessions is not available on this device yet.',
+            });
+            return;
+          }
+          clearAnchorForLecture(lectureId);
+          pushToast({
+            id: 'recording-status',
+            kind: 'success',
+            icon: 'check',
+            title: 'Recording ended',
+            description: target?.title,
+          });
+        })
+        .catch((err) => {
+          pushToast({
+            kind: 'error',
+            title: 'Could not end recording',
+            description: sanitizePlainError(
+              err instanceof Error ? err.message : undefined,
+              'Could not finish this lecture right now.',
+            ),
+          });
+        });
     },
     [capture, clearAnchorForLecture, pushToast, runtime],
   );
@@ -935,7 +1330,9 @@ function WorkspaceShellInner() {
   const handleDeleteLecture = useCallback(
     (lectureId: string) => {
       clearAnchorForLecture(lectureId);
-      void doc.deleteLecture(lectureId);
+      void doc.deleteLecture(lectureId).then((reply) => {
+        if (reply.ok) clearPrivateNotes(lectureId);
+      });
     },
     [clearAnchorForLecture, doc],
   );
@@ -977,7 +1374,10 @@ function WorkspaceShellInner() {
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
       clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
-      void doc.deleteCourse(courseId);
+      const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
+      void doc.deleteCourse(courseId).then((reply) => {
+        if (reply.ok) lectureIds.forEach(clearPrivateNotes);
+      });
     },
     [clearAnchorsForCourse, doc],
   );
@@ -1248,7 +1648,7 @@ function WorkspaceShellInner() {
         typeof citation.audioStartMs === 'number' &&
         capture.state.captureState === 'IDLE'
       ) {
-        void playback.seek(doc.state.activeLectureId, citation.audioStartMs);
+        void seekFromWorkspace(doc.state.activeLectureId, citation.audioStartMs);
       }
       if (askDialogOpen) {
         setAskDialogOpen(false);
@@ -1259,7 +1659,7 @@ function WorkspaceShellInner() {
       capture.state.captureState,
       doc.state.activeLectureId,
       handleSelectHeading,
-      playback,
+      seekFromWorkspace,
     ],
   );
 
@@ -1275,6 +1675,20 @@ function WorkspaceShellInner() {
 
   const handleExportMarkdown = useCallback(
     (lectureId: string, mode: ExportMode) => {
+      try {
+        const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+        const { activeLectureId, blocks } = runtime.read().document;
+        const privateIds = privateBlockIds(blocks, marked, publicIds);
+        const needsPrivacyCheck = marked.size > 0 && (activeLectureId !== lectureId
+          || blocks.some(({ id, status }) => status !== 'retracted' && privateIds.has(id)));
+        if (needsPrivacyCheck) {
+          setExportModalOpen(true);
+          return;
+        }
+      } catch {
+        setExportModalOpen(true);
+        return;
+      }
       void doc.exportMarkdown(lectureId, mode).then((reply) => {
         if (reply.ok && isExportResultData(reply.data)) {
           setExportResult(reply.data);
@@ -1291,7 +1705,7 @@ function WorkspaceShellInner() {
         }
       });
     },
-    [doc],
+    [doc, runtime],
   );
 
   const handleSaveSettings = useCallback(
@@ -1328,6 +1742,45 @@ function WorkspaceShellInner() {
     [vault],
   );
 
+  const handleTestConnectionForMode = useCallback(
+    (candidate: AppSettings, serviceMode: AiServiceMode) => {
+      if (!runtime.testEndpointForMode) {
+        handleTestConnection(candidate);
+        return;
+      }
+      setTestConnectionResult(null);
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      void runtime
+        .testEndpointForMode(
+          writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+          serviceMode,
+        )
+        .then((health) => {
+          setTestConnectionResult(health);
+        })
+        .catch(() => {
+          setTestConnectionResult({
+            ok: false,
+            latencyMs: 0,
+            model: candidate.liveModel,
+            error: 'Could not reach server. Check the server address or Wi-Fi.',
+          });
+        });
+    },
+    [handleTestConnection, runtime],
+  );
+
+  const handleProbePersonalModels = useCallback(
+    (candidate: AppSettings, signal?: AbortSignal) => {
+      const { config, writeOnlySecrets } = mapAppSettingsToVaultUpdate(candidate);
+      return runtime.probePersonalModels!(
+        writeOnlySecrets !== undefined ? { config, writeOnlySecrets } : { config },
+        signal,
+      );
+    },
+    [runtime],
+  );
+
   const handleVisualBlocksChange = useCallback((lectureId: string | null, hasBlocks: boolean) => {
     setEditorBlocksState((prev) => {
       if (prev.lectureId === lectureId && prev.hasBlocks === hasBlocks) {
@@ -1351,13 +1804,55 @@ function WorkspaceShellInner() {
   }, []);
 
   const isCapturing = capture.state.captureState !== 'IDLE';
+  const showRecordingNotice = isCapturing || capture.state.captureSources.some(
+    (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
+  );
+  const captureBusy =
+    pendingCaptureOp !== null || capture.state.captureState === 'FINALIZING';
   const editorHasVisualBlocks =
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
+  const isActiveLectureCapturing =
+    capture.state.captureState !== 'IDLE' &&
+    capture.state.captureState !== 'FINALIZING' &&
+    capture.state.lectureId === doc.state.activeLectureId;
   const showListeningEmpty =
-    isCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+    isActiveLectureCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+  const canEditActiveLectureNotes = Boolean(
+    activeLecture &&
+      !showListeningEmpty &&
+      capture.state.captureState !== 'FINALIZING' &&
+      pendingCaptureOp === null &&
+      (activeLecture.status === 'COMPLETED' ||
+        activeLecture.status === 'PAUSED' ||
+        isActiveLectureCapturing),
+  );
+  useEffect(() => {
+    if (
+      editorMode !== 'live' &&
+      (capture.state.captureState === 'FINALIZING' ||
+        (activeLecture !== null && !canEditActiveLectureNotes))
+    ) {
+      setEditorMode('live');
+    }
+  }, [activeLecture, canEditActiveLectureNotes, capture.state.captureState, editorMode]);
+  const reviewSegments = useMemo(() => {
+    return selectReviewSegments(
+      doc.state.blocks,
+      doc.state.activeLectureId,
+      playback.state.lectureId,
+      playback.state.durationMs,
+      activeLecture?.durationMs,
+    );
+  }, [
+    activeLecture?.durationMs,
+    doc.state.activeLectureId,
+    doc.state.blocks,
+    playback.state.durationMs,
+    playback.state.lectureId,
+  ]);
   const showPlayer = playback.state.lectureId !== null;
 
-  // Cold-only AudioStatus projection for RecorderPill (does not subscribe to hot RMS/elapsed ticks).
+  // Cold-only AudioStatus projection for the mobile dock (does not subscribe to hot RMS/elapsed ticks).
   const dockAudioStatus: AudioStatusPayload = useMemo(
     () => ({
       lectureId: capture.state.lectureId,
@@ -1378,10 +1873,54 @@ function WorkspaceShellInner() {
 
   const showDesktopInspector =
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
-  const [studioRailOpen, setStudioRailOpen] = useStudioRailOpen();
-  // Pill expanded (form closed) -> its own pen is shown, so hide the header pen.
-  const recorderPillExpanded = showDesktopInspector && !studioRailOpen;
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
+  const handleQuickMark = useCallback(async (kind: QuickMarkKind) => {
+    const current = runtime.read();
+    const lectureId = current.capture.lectureId;
+    if (!lectureId || !['RECORDING', 'PAUSED'].includes(current.capture.captureState)) return;
+    const labels = {
+      'key-point': 'Key Point',
+      'need-review': 'Need Review',
+      'exam-hint': 'Exam Hint',
+      'follow-up': 'Follow-Up',
+    };
+    const wasViewingOtherLecture = current.document.activeLectureId !== lectureId;
+    const captureTelemetry = runtime.getLatestTelemetry('capture');
+    const elapsedMs = captureTelemetry?.lectureId === lectureId ? captureTelemetry.elapsedMs : 0;
+    const reply = await runtime.submit('notebook.createBlock', {
+      lectureId,
+      afterBlockId: null,
+      type: 'callout',
+      calloutKind: kind === 'exam-hint' ? 'exam_tip' : 'note',
+      contentMd: `${labels[kind]} · ${formatTimestampMs(elapsedMs)}`,
+    });
+    if (!reply.ok) {
+      pushToast({ kind: 'error', title: 'Could not add marker to the recording' });
+    } else if (wasViewingOtherLecture) {
+      pushToast({ kind: 'info', title: 'Marker added to the recording. Current notes stay open.' });
+    }
+  }, [pushToast, runtime]);
+
+  useEffect(() => {
+    if (activeView !== 'lecture') return;
+    const handleQuickMarkKeyDown = (event: KeyboardEvent) => {
+      const kind = quickMarkForShortcut(event);
+      if (
+        !kind ||
+        !['RECORDING', 'PAUSED'].includes(capture.state.captureState) ||
+        document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+      ) return;
+      event.preventDefault();
+      void handleQuickMark(kind);
+    };
+    window.addEventListener('keydown', handleQuickMarkKeyDown);
+    return () => window.removeEventListener('keydown', handleQuickMarkKeyDown);
+  }, [activeView, capture.state.captureState, handleQuickMark]);
+
+  const hasDocumentH1 = useMemo(
+    () => doc.state.blocks.some((block) => block.status !== 'retracted' && block.type === 'h1'),
+    [doc.state.blocks],
+  );
 
   const renderStudioRail = (extra: Partial<DesktopStudioRailProps> = {}) => (
     <DesktopStudioRail
@@ -1394,6 +1933,7 @@ function WorkspaceShellInner() {
       playback={playback.state}
       highlightedBlockId={highlightedBlockId}
       emptyMode={activeLecture === null}
+      captureBusy={captureBusy}
       queuedQuestion={queuedQuestion}
       onQueuedQuestionConsumed={handleConsumeQueuedQuestion}
       externalTab={studioExternalTab}
@@ -1402,9 +1942,10 @@ function WorkspaceShellInner() {
       activeSourceId={capture.state.activeSourceId}
       onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
       isMeetingSource={activeCaptureSource?.kind === 'meeting'}
+      pendingCaptureSourceKind={pendingCaptureSourceKind}
       onStartLecture={handleStartLecture}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-      onResumeLecture={(lectureId) => void capture.resume(lectureId)}
+      onResumeLecture={handleResumeLecture}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
         if (requiresConfirm) {
           setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1413,6 +1954,7 @@ function WorkspaceShellInner() {
         }
       }}
       onSelectHeading={handleSelectHeading}
+      onSelectLecture={handleSelectLecture}
       onDeleteLecture={(lecture) =>
         setConfirmDialog({
           type: 'delete-lecture',
@@ -1430,8 +1972,6 @@ function WorkspaceShellInner() {
       onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
       onClearQa={supportsLectureQa ? handleClearQa : undefined}
       onSelectCitation={handleSelectCitation}
-      onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
-      studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
       {...extra}
     />
   );
@@ -1443,6 +1983,7 @@ function WorkspaceShellInner() {
       theme={vault.state.theme}
       activeCourse={activeCourse}
       activeLecture={activeLecture}
+      canEditNotes={canEditActiveLectureNotes}
       audioStatus={capture.state}
       isOnline={isOnline}
       editorMode={editorMode}
@@ -1450,9 +1991,11 @@ function WorkspaceShellInner() {
       scrollProgress={scrollProgress}
       captureSources={capture.state.captureSources}
       activeSourceId={capture.state.activeSourceId}
+      pendingCaptureSourceKind={pendingCaptureSourceKind}
       supportsLectureQa={supportsLectureQa}
       refinementStatus={displayRefinement}
       isStarred={activeLecture ? isStarred(activeLecture.id) : false}
+      showSheetTitle={!hasDocumentH1 && !isCapturing && activeLecture?.status !== 'RECORDING'}
       onOpenSidebar={() => setSidebarOpen(true)}
       onOpenStudioControls={() => setStudioControlsOpen(true)}
       onOpenCourseDetail={openCourseDetail}
@@ -1463,7 +2006,7 @@ function WorkspaceShellInner() {
       }
       onStartLecture={handleStartLecture}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-      onResumeLecture={(lectureId) => void capture.resume(lectureId)}
+      onResumeLecture={handleResumeLecture}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
         if (requiresConfirm) {
           setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1472,11 +2015,11 @@ function WorkspaceShellInner() {
         }
       }}
       onChangeEditorMode={setEditorMode}
-      hideEditToggle={recorderPillExpanded}
-      onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+      onSelectSource={handleSelectCaptureSource}
       onOpenAsk={() => setAskDialogOpen(true)}
       onExport={handleExportMarkdown}
       onClearExportResult={() => setExportResult(null)}
+      onQuickMark={handleQuickMark}
     />
   );
 
@@ -1497,30 +2040,31 @@ function WorkspaceShellInner() {
       >
         <div className="flex min-w-0 items-center gap-2">
           {activeCourse ? (
-            <button
-              type="button"
-              aria-label={`Open course ${activeCourse.title}`}
-              title={activeCourse.title}
-              onClick={() => openCourseDetail(activeCourse.id)}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center bg-transparent py-1.5 text-left"
-            >
-              <span
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
+            <Tooltip content={activeCourse.title} placement="bottom">
+              <button
+                type="button"
+                aria-label={`Open course ${activeCourse.title}`}
+                onClick={() => openCourseDetail(activeCourse.id)}
+                className="inline-flex min-h-[44px] min-w-[44px] items-center bg-transparent py-1.5 text-left"
               >
                 <span
-                  aria-hidden="true"
-                  className="size-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: activeCourse.colorHex }}
-                />
-                <span>
-                  {deriveShortCourseCode(activeCourse.title)} · {shortDate}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-secondary)',
+                  }}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: activeCourse.colorHex }}
+                  />
+                  <span>
+                    {deriveShortCourseCode(activeCourse.title)} · {shortDate}
+                  </span>
                 </span>
-              </span>
-            </button>
+              </button>
+            </Tooltip>
           ) : null}
           <span
             className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
@@ -1531,34 +2075,34 @@ function WorkspaceShellInner() {
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+          {canEditActiveLectureNotes && !isEditing ? (
             <button
               type="button"
               data-testid="mobile-edit-toggle"
-              aria-label={isEditing ? 'Done editing' : 'Edit notes'}
-              aria-pressed={isEditing}
-              onClick={() => setEditorMode(isEditing ? 'live' : 'edit')}
+              aria-label="Edit notes"
+              aria-pressed={false}
+              onClick={() => setEditorMode('edit')}
               className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center bg-transparent py-1.5"
             >
               <span
                 className="inline-flex h-[30px] items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors duration-150"
                 style={{
-                  backgroundColor: isEditing ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                  color: isEditing ? 'var(--accent-text)' : 'var(--text-primary)',
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-primary)',
                 }}
               >
-                <Icon name={isEditing ? 'check' : 'pencil'} size={12} />
-                <span>{isEditing ? 'Done' : 'Edit'}</span>
+                <Icon name="pencil" size={12} />
+                <span>Edit</span>
               </span>
             </button>
-          ) : (
+          ) : !isEditing ? (
             <span
               className="shrink-0 font-mono text-[12px] tabular-nums"
               style={{ color: 'var(--text-secondary)' }}
             >
               {formatLectureShortMeta(activeLecture)}
             </span>
-          )}
+          ) : null}
 
           {!isCapturing && activeLecture.status === 'COMPLETED' ? (
             <button
@@ -1609,6 +2153,7 @@ function WorkspaceShellInner() {
           courses={doc.state.courses}
           lectures={doc.state.lectures}
           activeCourseId={doc.state.activeCourseId}
+          initialLibraryTab={homeLibraryTab}
           starredLectureIds={starredIds}
           userProfile={userProfile}
           onSelectLecture={handleSelectLecture}
@@ -1636,10 +2181,17 @@ function WorkspaceShellInner() {
           isCompact={isCompact}
           theme={vault.state.theme}
           course={viewedCourse}
+          courses={doc.state.courses}
           lectures={doc.state.lectures}
           starredLectureIds={starredIds}
           supportsLectureQa={supportsLectureQa}
           onBackHome={openHomeView}
+          onOpenStarred={openStarredHomeView}
+          onSelectCourse={openCourseDetail}
+          onNewCourse={() => {
+            setEditingCourse(null);
+            setCourseDialogOpen(true);
+          }}
           onSelectLecture={handleSelectLecture}
           onStartNewLecture={handleStartLecture}
           onAskAiForCourse={handleAskAiForCourse}
@@ -1665,19 +2217,6 @@ function WorkspaceShellInner() {
         />
       ) : (
         <>
-          {/* Subtle Left-Edge Swipe Gesture Hint on Mobile */}
-          {isCompact && !sidebarOpen ? (
-            <div
-              aria-hidden="true"
-              className="pointer-events-none fixed left-0 top-1/2 h-11 w-1 -translate-y-1/2 rounded-r"
-              style={{
-                zIndex: 'var(--z-sticky)',
-                backgroundColor: 'var(--border-hairline)',
-                opacity: 0.75,
-              }}
-            />
-          ) : null}
-
           {!isCompact ? (
             <TopCourseStrip
               courses={doc.state.courses}
@@ -1687,6 +2226,7 @@ function WorkspaceShellInner() {
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
               searchHits={doc.state.searchHits ?? []}
+              blocks={doc.state.blocks}
               searchInputRef={searchInputRef}
               userProfile={userProfile}
               exportDisabled={!activeLecture || isCapturing}
@@ -1813,6 +2353,7 @@ function WorkspaceShellInner() {
                   theme={vault.state.theme}
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
+                  canEditNotes={canEditActiveLectureNotes}
                   audioStatus={capture.state}
                   isOnline={isOnline}
                   editorMode={editorMode}
@@ -1820,6 +2361,7 @@ function WorkspaceShellInner() {
                   scrollProgress={scrollProgress}
                   captureSources={capture.state.captureSources}
                   activeSourceId={capture.state.activeSourceId}
+                  pendingCaptureSourceKind={pendingCaptureSourceKind}
                   supportsLectureQa={supportsLectureQa}
                   refinementStatus={displayRefinement}
                   isStarred={activeLecture ? isStarred(activeLecture.id) : false}
@@ -1838,7 +2380,7 @@ function WorkspaceShellInner() {
                   }
                   onStartLecture={handleStartLecture}
                   onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-                  onResumeLecture={(lectureId) => void capture.resume(lectureId)}
+                  onResumeLecture={handleResumeLecture}
                   onRequestStopLecture={(lectureId, requiresConfirm) => {
                     if (requiresConfirm) {
                       setConfirmDialog({ type: 'end-lecture', lectureId });
@@ -1847,7 +2389,7 @@ function WorkspaceShellInner() {
                     }
                   }}
                   onChangeEditorMode={setEditorMode}
-                  onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+                  onSelectSource={handleSelectCaptureSource}
                   onOpenAsk={() => setAskDialogOpen(true)}
                   onExport={handleExportMarkdown}
                   onClearExportResult={() => setExportResult(null)}
@@ -1864,11 +2406,29 @@ function WorkspaceShellInner() {
                 permissions={capture.state.permissions}
                 lectureId={capture.state.lectureId}
                 isSilenced={capture.state.isSilenced}
+                isMeetingSource={activeCaptureSource?.kind === 'meeting'}
+                pendingCaptureSourceKind={pendingCaptureSourceKind}
+                meetingCaptureNotice={meetingCaptureNotice}
                 lastAbnormalTermination={capture.state.lastAbnormalTermination ?? null}
                 batteryDismissed={batteryDismissed}
+                interruptedLecture={interruptedLecture}
+                captureBusy={captureBusy}
+                onDismissInterrupted={handleDismissInterrupted}
+                onFinishInterrupted={handleStopLectureWithFeedback}
                 onDismissBattery={() => setBatteryDismissed(true)}
                 onRequestPermission={(kind) => void capture.requestPermissions(kind)}
-                onResumeLecture={(lectureId) => void capture.resume(lectureId)}
+                onResumeLecture={handleResumeLecture}
+                onRetryMeetingCapture={
+                  activeCourse
+                    ? () =>
+                        handleStartLecture(
+                          activeCourse.id,
+                          capture.state.captureSources.find((source) => source.kind === 'meeting')
+                            ?.id ?? capture.state.activeSourceId,
+                        )
+                    : undefined
+                }
+                onDismissMeetingCaptureNotice={() => setMeetingCaptureNotice(null)}
               />
 
               <RefinementStatusBanner
@@ -1876,7 +2436,36 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {activeCourse && runtime.addLectureVisualNote && (
+                <LectureVisuals key={activeCourse.id} courseId={activeCourse.id} lectureId={activeLecture?.id ?? null}
+                  recordingId={visualRecordingId(capture.state, activeLecture, activeCourse.id)}
+                  isCollectionAvailable={(id) => {
+                    const current = runtime.read().document;
+                    return id === 'next:' + activeCourse.id
+                      ? current.courses.some((course) => course.id === activeCourse.id)
+                      : current.lectures.some((lecture) => lecture.id === id && lecture.courseId === activeCourse.id);
+                  }}
+                  readRecordingMs={(id) => {
+                    const latest = capture.getLatestTelemetry();
+                    return latest?.lectureId === id ? latest.elapsedMs : 0;
+                  }}
+                  onSeek={(id, ms) => void seekFromWorkspace(id, ms)}
+                  onVocabulary={async (terms) => {
+                    const course = runtime.read().document.courses.find(({ id }) => id === activeCourse.id);
+                    if (!course) throw new Error('This course is no longer available.');
+                    const glossaryHint = mergeSlideVocabulary(course.glossaryHint, terms);
+                    if (glossaryHint === course.glossaryHint) return false;
+                    const reply = await doc.saveCourse({ ...course, glossaryHint });
+                    if (!reply.ok) throw new Error(reply.error?.userMessage ?? 'Could not save course vocabulary.');
+                    return true;
+                  }}
+                  onInsertNote={runtime.addLectureVisualNote}
+                />
+              )}
               <main className="flex min-h-0 flex-1 flex-col">
+                {isCompact && showRecordingNotice && (
+                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
+                )}
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -1894,6 +2483,7 @@ function WorkspaceShellInner() {
                     theme={vault.state.theme}
                     activeCourse={activeCourse}
                     isCompact={isCompact}
+                    pendingCaptureSourceKind={pendingCaptureSourceKind}
                     onStartLecture={
                       activeCourse ? () => handleStartLecture(activeCourse.id) : undefined
                     }
@@ -1932,6 +2522,24 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      <TaskOverview
+                        blocks={doc.state.blocks}
+                        allNoteSearch={allNoteSearch}
+                        activeLectureId={doc.state.activeLectureId}
+                        hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
+                        onLoadAllNotes={refreshAllNoteTaskHits}
+                        onCancelAllNotes={cancelAllNoteTasks}
+                        onToggle={(block, lineIndex) => {
+                          const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                          if (contentMd !== null) void doc.editBlock({
+                            lectureId: block.lectureId,
+                            blockId: block.id,
+                            contentMd,
+                          });
+                        }}
+                        onToggleRemote={handleRemoteTaskToggle}
+                      />
+                      <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
                         revision={doc.state.revision}
@@ -1940,26 +2548,46 @@ function WorkspaceShellInner() {
                         attachEditor={doc.attachEditor}
                         observePlaybackTelemetry={playback.observeTelemetry}
                         getLatestPlaybackTelemetry={playback.getLatestTelemetry}
-                        mode={editorMode}
+                        mode={canEditActiveLectureNotes ? editorMode : 'live'}
+                        showJumpToLive={isCapturing}
                         theme={vault.state.theme}
                         activePlaybackMs={null}
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
                         headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
+                        bottomOverlayRef={mobileDockRef}
+                        onFinishEditing={isCompact ? () => setEditorMode('live') : undefined}
                         onAnchorRestored={handleAnchorRestored}
-                        onSeekAudio={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                        onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                         onEditBlock={(input) => void doc.editBlock(input)}
+                        onCreateBlock={async (input, replaceBlockId) => {
+                          const reply = replaceBlockId
+                            ? await doc.editBlock({
+                              lectureId: input.lectureId,
+                              blockId: replaceBlockId,
+                              type: input.type,
+                              contentMd: input.contentMd,
+                              codeLang: input.codeLang,
+                            })
+                            : await doc.createBlock(input);
+                          if (!reply.ok) pushToast({ kind: 'error', title: 'Could not insert into this note' });
+                          return reply;
+                        }}
                         onLockBlock={(lectureId, blockId) =>
                           doc.markBlockLocallyLocked(lectureId, blockId)
                         }
                         onSaveAnchor={handleSaveAnchor}
                         onVisualBlocksChange={handleVisualBlocksChange}
                       />
+                      </NotePrivacyControls>
                     </div>
                   </>
                 )}
               </main>
 
+              {!isCompact && showRecordingNotice && (
+                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
+              )}
               <TranscriptStrip
                 visible={isCapturing && !showPlayer}
                 lectureId={doc.state.activeLectureId}
@@ -1972,6 +2600,8 @@ function WorkspaceShellInner() {
                   playback={playback.state}
                   theme={vault.state.theme}
                   isCompact={isCompact}
+                  reviewSegments={reviewSegments}
+                  reviewInterruptKey={reviewInterruptKey}
                   onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
                   onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
                   onChangeSpeed={(speed) => void playback.setSpeed(speed)}
@@ -1998,24 +2628,7 @@ function WorkspaceShellInner() {
             </div>
 
             {showDesktopInspector ? (
-              <StudioRailDock
-                open={studioRailOpen}
-                onOpenChange={setStudioRailOpen}
-                pill={{
-                  theme: vault.state.theme,
-                  audioStatus: dockAudioStatus,
-                  courseId: activeCourse?.id ?? null,
-                  canEdit: activeLecture !== null,
-                  isEditing: editorMode === 'edit',
-                  onStart: handleStartLecture,
-                  onPause: (lectureId) => void capture.pause(lectureId),
-                  onResume: (lectureId) => void capture.resume(lectureId),
-                  onRequestStop: (lectureId) => setConfirmDialog({ type: 'end-lecture', lectureId }),
-                  onToggleEdit: () => setEditorMode(editorMode === 'edit' ? 'live' : 'edit'),
-                }}
-              >
-              {renderStudioRail({ onCollapse: () => setStudioRailOpen(false) })}
-              </StudioRailDock>
+              renderStudioRail()
             ) : null}
           </div>
         </>
@@ -2048,6 +2661,7 @@ function WorkspaceShellInner() {
         activeCourse={activeCourse}
         activeLecture={activeLecture}
         isCapturing={isCapturing}
+        canEditNotes={canEditActiveLectureNotes}
         editorMode={editorMode}
         isStarred={activeLecture ? isStarred(activeLecture.id) : false}
         captureSources={capture.state.captureSources}
@@ -2057,7 +2671,7 @@ function WorkspaceShellInner() {
         onToggleStarred={handleToggleStarred}
         onClose={() => setStudioControlsOpen(false)}
         onChangeEditorMode={setEditorMode}
-        onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+        onSelectSource={handleSelectCaptureSource}
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
@@ -2159,6 +2773,8 @@ function WorkspaceShellInner() {
       <SettingsDialog
         open={settingsOpen}
         settings={redactedSettings}
+        capabilities={capabilities}
+        hasCloudAuth={runtime.hasCloudAuth?.()}
         theme={vault.state.theme}
         permissions={capture.state.permissions}
         studioPreferences={preferences}
@@ -2168,6 +2784,12 @@ function WorkspaceShellInner() {
         onSave={handleSaveSettings}
         onSaveStudioPreferences={savePreferences}
         onTestConnection={handleTestConnection}
+        onTestConnectionForMode={
+          runtime.testEndpointForMode ? handleTestConnectionForMode : undefined
+        }
+        probePersonalModels={
+          runtime.probePersonalModels ? handleProbePersonalModels : undefined
+        }
         onSetTheme={(theme) => void vault.setTheme(theme)}
         onRequestPermission={(kind) => void capture.requestPermissions(kind)}
         onOpenAccount={() => {

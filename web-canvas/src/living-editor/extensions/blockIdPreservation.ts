@@ -7,6 +7,7 @@ interface TrackedBlockMeta {
   pos: number;
   end: number;
   blockId: string;
+  sortKey: string;
   audioStartMs: number;
   audioEndMs: number;
   revision: number;
@@ -32,6 +33,7 @@ function collectTopLevelTrackedBlocks(
         pos: offset,
         end,
         blockId: String(child.attrs.blockId),
+        sortKey: String(child.attrs.sortKey ?? ''),
         audioStartMs: Number(child.attrs.audioStartMs ?? 0),
         audioEndMs: Number(child.attrs.audioEndMs ?? 0),
         revision: Number(child.attrs.revision ?? 1),
@@ -124,6 +126,7 @@ export function createBlockIdPreservationPlugin(blockTypes: readonly string[]): 
         tr.setNodeMarkup(orphan.pos, undefined, {
           ...orphan.node.attrs,
           blockId: candidate.block.blockId,
+          sortKey: candidate.block.sortKey,
           audioStartMs: candidate.block.audioStartMs,
           audioEndMs: candidate.block.audioEndMs,
           revision: candidate.block.revision,

@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { clearPrivateNotes, filterPrivateNotesForExport, setPrivateNote } from '../shared/notePrivacy';
 import {
   ANDROID_HOST_LINK_GLOBAL,
   AndroidHostLink,
@@ -92,6 +93,46 @@ describe('ProjectionCore', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  it.each(['background', 'deferred edit', 'native reopen'])(
+    'protects replacement notes after a notebook reset following %s',
+    async (scenario) => {
+      const core = new ProjectionCore();
+      const lectureId = 'privacy-' + scenario;
+      const original = makeBlock({ lectureId, id: 'original' });
+      const successor = makeBlock({ lectureId, id: 'successor', revision: 3 });
+      const reset = (activeLectureId: string, blocks: NoteBlock[], revision: number) => core.handleFrame({
+        frame: 'state_patch', kind: 'reset', domain: 'notebook', generation: revision, revision,
+        patch: { ...INITIAL_DOCUMENT_PROJECTION, activeLectureId, blocks, revision },
+      });
+      try {
+        await setPrivateNote(lectureId, original.id, true);
+        if (scenario === 'native reopen') {
+          const history = { ...original, contentMd: '', status: 'retracted' as const, supersededBy: successor.id };
+          reset(lectureId, [history, successor], 3);
+        } else {
+          const background = scenario === 'background';
+          const activeLectureId = background ? 'another-lecture' : lectureId;
+          reset(activeLectureId, background ? [] : [original], 1);
+          const applyBlockDeltas = vi.fn();
+          core.attachEditor({ isComposingBlock: (id) => id === original.id, applyBlockDeltas });
+          const result = core.handleFrame({
+            frame: 'state_patch', kind: 'delta', domain: 'notebook', generation: 1, revision: 2,
+            patch: { lectureId, mutations: [{ type: 'replace', retractedBlockId: original.id, replacement: successor }] },
+          });
+          expect(result.accepted).toBe(!background);
+          expect(core.read().document.activeLectureId).toBe(activeLectureId);
+          expect(applyBlockDeltas).not.toHaveBeenCalled();
+          reset(lectureId, [successor], 3);
+        }
+        expect(core.read().document.blocks).toEqual([successor]);
+        expect(filterPrivateNotesForExport(lectureId, core.read().document.blocks)).toEqual([]);
+      } finally {
+        core.dispose();
+        clearPrivateNotes(lectureId);
+      }
+    },
+  );
 
   it('enforces monotonic generation/revision gating and protects optimistic user_locked blocks', () => {
     const core = new ProjectionCore();

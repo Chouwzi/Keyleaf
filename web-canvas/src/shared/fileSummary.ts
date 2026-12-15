@@ -2,6 +2,7 @@ export const FILE_SUMMARY_PATH = '/__file_summary';
 export const FILE_SUMMARY_STREAM = 'application/x-ndjson';
 export const MAX_SUMMARY_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_SUMMARY_WORD_BYTES = 200 * 1024 * 1024;
+export const MAX_VISUAL_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_SUMMARY_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_SUMMARY_FILES = 10;
 export const SUMMARY_FILE_SIZE_MESSAGE = 'Choose a file that is 50 MB or smaller.';
@@ -42,7 +43,7 @@ export function readFileSummaryProgress(value: unknown): FileSummaryProgress | n
   }
 }
 
-export type FileFormat = { type: 'document' | 'audio' | 'video'; mimeType: string; word?: true };
+export type FileFormat = { type: 'document' | 'audio' | 'video' | 'image'; mimeType: string; word?: true };
 
 const fileFormats = new Map<string, FileFormat>([
   ['pdf', { type: 'document', mimeType: 'application/pdf' }],
@@ -81,6 +82,7 @@ export function summaryFileFormat(extension: string, isWebmAudio: boolean): File
 }
 
 export function summaryFileLimit(format: FileFormat): { bytes: number; message: string } {
+  if (format.type === 'image') return { bytes: MAX_VISUAL_IMAGE_BYTES, message: 'Choose an image that is 8 MB or smaller.' };
   if (format.type === 'video') return { bytes: MAX_SUMMARY_VIDEO_BYTES, message: SUMMARY_VIDEO_SIZE_MESSAGE };
   if (format.word) return { bytes: MAX_SUMMARY_WORD_BYTES, message: SUMMARY_WORD_SIZE_MESSAGE };
   return { bytes: MAX_SUMMARY_FILE_BYTES, message: SUMMARY_FILE_SIZE_MESSAGE };

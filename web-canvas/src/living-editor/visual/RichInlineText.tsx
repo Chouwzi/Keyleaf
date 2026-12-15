@@ -1,7 +1,11 @@
 import type { JSONContent } from '@tiptap/core';
 import { Fragment, useMemo, type ReactNode } from 'react';
 import { toSafeHttpHref } from '../../shared/markdownText';
-import { normalizeHighlightColor } from '../extensions/HighlightMark';
+import {
+  isCustomHighlightHex,
+  normalizeHighlightColor,
+  resolveHighlightCssColors,
+} from '../extensions/HighlightMark';
 import { renderKatexSafe } from '../math/katexGate';
 import { parseInlineMarkdown } from '../sync/blockMapper';
 
@@ -11,6 +15,10 @@ export interface RichInlineTextProps {
 }
 
 function renderInlineNode(node: JSONContent, key: number): ReactNode {
+  if (node.type === 'hardBreak') {
+    return <br key={key} />;
+  }
+
   if (node.type === 'inlineMath') {
     const latex = typeof node.attrs?.latex === 'string' ? node.attrs.latex : '';
     const rendered = renderKatexSafe(latex, false);
@@ -55,8 +63,13 @@ function renderInlineNode(node: JSONContent, key: number): ReactNode {
   }
   if (highlightMark) {
     const color = normalizeHighlightColor(highlightMark.attrs?.color);
+    const customCss = isCustomHighlightHex(color) ? resolveHighlightCssColors(color) : null;
     content = (
-      <mark className="vn-hl" data-hl-color={color}>
+      <mark
+        className="vn-hl"
+        data-hl-color={color}
+        style={customCss ? { backgroundColor: customCss.bg } : undefined}
+      >
         {content}
       </mark>
     );

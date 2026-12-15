@@ -319,6 +319,21 @@ class WebBridgeTest {
         assertTrue(searchReply.ok)
         assertEquals("Intro", searchReply.data!!.jsonObject["query"]!!.jsonPrimitive.content)
 
+        val taskMarkdown = "Intro\n- [ ] Prepare exam notes"
+        send("op_task_edit", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_EDIT_BLOCK, buildJsonObject {
+            put("lectureId", lectureId)
+            put("blockId", firstBlockId)
+            put("contentMd", taskMarkdown)
+        })
+        advanceUntilIdle()
+        send("op_search_tasks", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_SEARCH_TASKS, buildJsonObject {})
+        advanceUntilIdle()
+        val taskReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_search_tasks" }
+        assertTrue(taskReply.ok)
+        val taskHit = taskReply.data!!.jsonObject["hits"]!!.jsonArray.single().jsonObject
+        assertEquals(firstBlockId, taskHit["blockId"]!!.jsonPrimitive.content)
+        assertEquals(taskMarkdown, taskHit["snippet"]!!.jsonPrimitive.content)
+
         // 12. vault.setTheme + vault.testEndpoint sanitizes technical errors
         send("op_theme", HostDomain.VAULT, HostIntentOp.VAULT_SET_THEME, buildJsonObject { put("theme", "dark") })
         advanceUntilIdle()
@@ -942,8 +957,8 @@ class WebBridgeTest {
         val allowFirstSnapshot = CompletableDeferred<Unit>()
         var snapshotCount = 0
         val slowRepo = object : NotebookRepository by baseRepo {
-            override suspend fun getLectureSnapshot(lectureId: String) =
-                baseRepo.getLectureSnapshot(lectureId).also {
+            override suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean) =
+                baseRepo.getLectureSnapshot(lectureId, includeReplacementHistory).also {
                     snapshotCount++
                     if (snapshotCount == 1) {
                         firstSnapshotStarted.complete(Unit)

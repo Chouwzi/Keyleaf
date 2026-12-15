@@ -16,6 +16,8 @@ import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
+import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { quickMarkForShortcut } from './QuickMarkBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -201,19 +203,40 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(elNoCourses.querySelector('[data-testid="fluid-droplet-orb"] canvas[data-testid="fluid-sound-visualizer"]')).not.toBeNull();
   });
 
-  it('TopCourseStrip wires Home logo, active course detail navigation, Ctrl+K global search, Export, and Account pill', () => {
+  it('TopCourseStrip renders interactive Home / Course / Lecture breadcrumb switchers with searchable 20-course popover, Export, and Ctrl+K search', () => {
     const onOpenHome = vi.fn();
     const onOpenCourseDetail = vi.fn();
     const onSelectCourse = vi.fn();
+    const onSelectLecture = vi.fn();
     const onOpenGlobalSearch = vi.fn();
     const onOpenExport = vi.fn();
     const onOpenWelcome = vi.fn();
+    const onNewCourse = vi.fn();
+
+    const secondLecture: Lecture = {
+      ...SAMPLE_LECTURE,
+      id: 'lec_2',
+      title: 'Shortest Path Algorithms',
+      startedAt: SAMPLE_LECTURE.startedAt - 60_000,
+    };
+
+    const manyCourses: Course[] = [
+      ...SAMPLE_COURSES,
+      ...Array.from({ length: 18 }, (_, i) => ({
+        id: `c_extra_${i + 1}`,
+        title: `Elective Course ${i + 1}`,
+        colorHex: '#475569',
+        glossaryHint: '',
+        createdAt: 1_700_000_000_000 + i,
+        updatedAt: 1_700_000_000_000 + i,
+      })),
+    ];
 
     const el = mount(
       <TopCourseStrip
-        courses={SAMPLE_COURSES}
+        courses={manyCourses}
         activeCourseId="c_dsa"
-        lectures={[SAMPLE_LECTURE]}
+        lectures={[SAMPLE_LECTURE, secondLecture]}
         activeLectureId="lec_1"
         theme="light"
         searchQuery=""
@@ -227,27 +250,64 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
         onOpenWelcome={onOpenWelcome}
         onOpenSettings={vi.fn()}
         onToggleTheme={vi.fn()}
-        onNewCourse={vi.fn()}
+        onNewCourse={onNewCourse}
         onEditCourse={vi.fn()}
         onDeleteCourse={vi.fn()}
         onSelectCourse={onSelectCourse}
-        onSelectLecture={vi.fn()}
+        onSelectLecture={onSelectLecture}
         onDeleteLecture={vi.fn()}
         onSearchChange={vi.fn()}
         onSelectSearchHit={vi.fn()}
       />,
     );
 
+    // Clear Back to Home pill button
     const homeBtn = el.querySelector('button[aria-label="Keyleaf home"]') as HTMLButtonElement;
+    expect(homeBtn.textContent).toContain('Home');
     act(() => homeBtn.click());
     expect(onOpenHome).toHaveBeenCalledTimes(1);
 
-    const tabs = Array.from(el.querySelectorAll<HTMLButtonElement>('[data-course-tab="true"]'));
-    act(() => tabs[0]!.click());
+    // Does NOT flood top bar with 20 horizontal tabs
+    expect(el.querySelectorAll('[data-course-tab="true"]')).toHaveLength(0);
+
+    // Course breadcrumb switcher opens searchable popover with explicit Course details action
+    const courseSwitcher = el.querySelector('[data-testid="top-course-switcher"]') as HTMLButtonElement;
+    expect(courseSwitcher.textContent).toContain('Data Structures & Algorithms');
+    act(() => courseSwitcher.click());
+
+    const courseDetailBtn = document.body.querySelector(
+      '[data-testid="open-active-course-detail"]',
+    ) as HTMLButtonElement;
+    expect(courseDetailBtn).not.toBeNull();
+    act(() => courseDetailBtn.click());
     expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
 
-    act(() => tabs[1]!.click());
+    // Re-open Course switcher -> filter 20 courses -> select Operating Systems
+    act(() => courseSwitcher.click());
+    const courseFilter = document.body.querySelector(
+      '[data-testid="top-course-filter"]',
+    ) as HTMLInputElement;
+    expect(courseFilter).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(courseFilter, 'Operating');
+      courseFilter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.body.querySelectorAll('[data-course-option]')).toHaveLength(1);
+    act(() => {
+      (document.body.querySelector('[data-course-option="c_os"]') as HTMLButtonElement).click();
+    });
     expect(onSelectCourse).toHaveBeenCalledWith('c_os');
+
+    // Lecture breadcrumb switcher lists lectures in active course and switches cleanly
+    const lectureSwitcher = el.querySelector('[data-testid="top-lecture-switcher"]') as HTMLButtonElement;
+    expect(lectureSwitcher.textContent).toContain('Balanced Search Trees');
+    act(() => lectureSwitcher.click());
+    expect(document.body.querySelectorAll('[data-lecture-option]')).toHaveLength(2);
+    act(() => {
+      (document.body.querySelector('[data-lecture-option="lec_2"]') as HTMLButtonElement).click();
+    });
+    expect(onSelectLecture).toHaveBeenCalledWith('lec_2');
 
     const globalSearchBtn = el.querySelector('button[aria-label="Open global search"]') as HTMLButtonElement;
     act(() => globalSearchBtn.click());
@@ -333,7 +393,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
         theme="light"
         activeCourse={SAMPLE_COURSES[0]!}
         activeLecture={SAMPLE_LECTURE}
-        audioStatus={IDLE_AUDIO}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: 'lec_1', captureState: 'RECORDING' }}
         isOnline={true}
         editorMode="live"
         exportResult={null}
@@ -363,9 +423,8 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(onToggleStarred).toHaveBeenCalledWith('lec_1');
 
     const editBtn = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
-    // Icon-only control: the label lives on aria-label/title, not in the text content.
     expect(editBtn.getAttribute('aria-label')).toBe('Edit notes');
-    expect(editBtn.getAttribute('title')).toBe('Edit notes');
+    expect(editBtn.textContent).toContain('Edit notes');
     expect(editBtn.getAttribute('aria-pressed')).toBe('false');
     act(() => editBtn.click());
     expect(onChangeEditorMode).toHaveBeenCalledWith('edit');
@@ -401,6 +460,74 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     const progressBar = el.querySelector('.kl-read-progress') as HTMLElement;
     expect(progressBar.style.transform).toBe('scaleX(0.5)');
+  });
+
+  it('hides note editing controls when the active lecture cannot be edited', () => {
+    const header = mount(
+      <LectureHeader
+        isCompact={false}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        canEditNotes={false}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: 'background-lecture', captureState: 'RECORDING' }}
+        isOnline={true}
+        editorMode="live"
+        exportResult={null}
+        onOpenSidebar={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onExport={vi.fn()}
+        onClearExportResult={vi.fn()}
+      />,
+    );
+
+    expect(header.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
+    act(() => root!.unmount());
+    host?.remove();
+    root = null;
+    host = null;
+
+    mount(
+      <MobileStudioControlsSheet
+        open={true}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        isCapturing={true}
+        canEditNotes={false}
+        editorMode="live"
+        onClose={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onSetTheme={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    );
+
+    expect(document.body.querySelector('[role="radiogroup"][aria-label="Note mode"]')).toBeNull();
+
+    act(() => {
+      root!.render(
+        <MobileStudioControlsSheet
+          open={true}
+          theme="light"
+          activeCourse={SAMPLE_COURSES[0]!}
+          activeLecture={SAMPLE_LECTURE}
+          isCapturing={true}
+          canEditNotes={true}
+          editorMode="live"
+          onClose={vi.fn()}
+          onChangeEditorMode={vi.fn()}
+          onSetTheme={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    expect(document.body.querySelector('[role="radiogroup"][aria-label="Note mode"]')).not.toBeNull();
   });
 
   it('DesktopStudioRail wraps FluidSoundVisualizer inside FluidDropletOrb, supports externalTab & emptyMode, and auto-submits queuedQuestion', async () => {
@@ -521,7 +648,9 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
           activeLecture={SAMPLE_LECTURE}
           audioStatus={IDLE_AUDIO}
           exportResult={null}
+          supportsLectureQa={true}
           onOpenOutline={vi.fn()}
+          onOpenAsk={vi.fn()}
           onStartLecture={vi.fn()}
           onPauseLecture={vi.fn()}
           onResumeLecture={vi.fn()}
@@ -535,7 +664,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Zero native range or select controls
     expect(el.querySelectorAll('input[type="range"], select')).toHaveLength(0);
     expect(el.querySelector('[role="region"][aria-label="Audio player"]')?.getAttribute('data-layout')).toBe(
-      'mobile-pill',
+      'mobile-two-row',
     );
     expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
 
@@ -552,7 +681,9 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
           activeLecture={null}
           audioStatus={IDLE_AUDIO}
           exportResult={null}
+          supportsLectureQa={true}
           onOpenOutline={vi.fn()}
+          onOpenAsk={vi.fn()}
           onStartLecture={vi.fn()}
           onPauseLecture={vi.fn()}
           onResumeLecture={vi.fn()}
@@ -564,5 +695,130 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     });
     const disabledExportBtn = el.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
     expect(disabledExportBtn.disabled).toBe(true);
+  });
+
+  it('keeps quick marks in a compact row while capture is paused and maps physical Alt number keys', () => {
+    const onQuickMark = vi.fn();
+    const el = mount(
+      <MobileFloatingDock
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: SAMPLE_LECTURE.id, captureState: 'PAUSED' }}
+        exportResult={null}
+        supportsLectureQa={true}
+        onOpenOutline={vi.fn()}
+        onOpenAsk={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onExport={vi.fn()}
+        onQuickMark={onQuickMark}
+      />,
+    );
+
+    const quickMarkControls = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
+    expect(quickMarkControls).not.toBeNull();
+    expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
+    expect(quickMarkControls?.classList.contains('border')).toBe(false);
+    expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
+    const quickMarkTrigger = quickMarkControls?.querySelector(
+      '[aria-label="Add quick mark"]',
+    ) as HTMLButtonElement | null;
+    expect(quickMarkTrigger).not.toBeNull();
+    expect(quickMarkTrigger?.querySelector('svg')).not.toBeNull();
+    expect(quickMarkTrigger?.className).toContain('bg-[var(--bg-dock)]');
+    expect(quickMarkTrigger?.className).toContain('backdrop-blur-lg');
+    expect(quickMarkTrigger?.style.boxShadow).toBe('var(--shadow-float)');
+    expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
+    act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
+    const keyPointButton = Array.from(document.body.querySelectorAll('button'))
+      .find((button) => button.textContent?.includes('Key Point')) as HTMLButtonElement;
+    expect(document.body.textContent).toContain('Alt+1');
+    expect(document.body.textContent).toContain('Alt+4');
+    expect(keyPointButton.getAttribute('aria-keyshortcuts')).toBe('Alt+1');
+    act(() => keyPointButton.click());
+    expect(onQuickMark).toHaveBeenCalledWith('key-point');
+    expect(document.activeElement).toBe(quickMarkTrigger);
+
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '!', code: 'Digit1' })))
+      .toBe('key-point');
+    expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '1', code: 'Digit1', repeat: true })))
+      .toBeNull();
+
+    const input = document.createElement('input');
+    const inputEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+      bubbles: true,
+    });
+    input.dispatchEvent(inputEvent);
+    expect(quickMarkForShortcut(inputEvent)).toBeNull();
+
+    const composingEvent = new KeyboardEvent('keydown', {
+      altKey: true,
+      key: '!',
+      code: 'Digit1',
+    });
+    Object.defineProperty(composingEvent, 'isComposing', { value: true });
+    expect(quickMarkForShortcut(composingEvent)).toBeNull();
+  });
+
+  it('keeps desktop quick marks flat in the header and opens the menu below it', () => {
+    const onQuickMark = vi.fn();
+    const el = mount(
+      <LectureHeader
+        isCompact={false}
+        isDesktop={true}
+        theme="light"
+        activeCourse={SAMPLE_COURSES[0]!}
+        activeLecture={SAMPLE_LECTURE}
+        audioStatus={{ ...IDLE_AUDIO, lectureId: SAMPLE_LECTURE.id, captureState: 'RECORDING' }}
+        isOnline={true}
+        editorMode="live"
+        exportResult={null}
+        scrollProgress={0}
+        isStarred={false}
+        onOpenSidebar={vi.fn()}
+        onOpenCourseDetail={vi.fn()}
+        onToggleStarred={vi.fn()}
+        onToggleTheme={vi.fn()}
+        onStartLecture={vi.fn()}
+        onPauseLecture={vi.fn()}
+        onResumeLecture={vi.fn()}
+        onRequestStopLecture={vi.fn()}
+        onChangeEditorMode={vi.fn()}
+        onExport={vi.fn()}
+        onClearExportResult={vi.fn()}
+        onQuickMark={onQuickMark}
+      />,
+    );
+
+    const trigger = el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    expect(trigger.className).toContain('bg-transparent');
+    expect(trigger.className).not.toContain('bg-[var(--bg-dock)]');
+    expect(trigger.style.boxShadow).toBe('');
+
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      x: 500,
+      y: 100,
+      top: 100,
+      left: 500,
+      right: 544,
+      bottom: 144,
+      width: 44,
+      height: 44,
+      toJSON: () => ({}),
+    });
+    act(() => trigger.click());
+
+    const menu = document.body.querySelector('[role="dialog"][aria-label="Quick marks"]') as HTMLElement;
+    expect(menu.style.top).toBe('150px');
+    expect(menu.style.left).toBe('304px');
+    expect((menu.querySelector('button') as HTMLButtonElement).style.justifyContent).toBe('space-between');
+    expect(document.activeElement?.textContent).toContain('Key Point');
+    expect(el.querySelectorAll('[data-studio-header="desktop"] > *')).toHaveLength(2);
   });
 });

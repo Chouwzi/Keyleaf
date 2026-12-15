@@ -1,0 +1,997 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useAdmin } from '../api/AdminContext';
+import { AdminApiError, isAbortError } from '../api/adminApiClient';
+import {
+  isValidModelIdentifier,
+  type AdminModelRecord,
+  type CreateModelInput,
+  type ModelProvider,
+  type ModelsListResponse,
+  type ModelTestResult,
+  type ModelTier,
+} from '../api/types';
+import {
+  Badge,
+  CustomAlertDialog,
+  CustomButton,
+  CustomDialog,
+  CustomInput,
+  CustomSelect,
+  CustomSwitch,
+  CustomTextarea,
+  Icon,
+  SegmentedControl,
+  SlideOverDrawer,
+  useToast,
+} from '../ui';
+import { formatCompactNumber, formatUsd } from '../utils/format';
+import { useDebouncedValue } from '../utils/hooks';
+
+const PROVIDER_LABELS: Record<ModelProvider, string> = {
+  gemini: 'Google Gemini',
+  openai_transcriptions: 'OpenAI Speech',
+  openai_chat_input_audio: 'OpenAI Audio',
+};
+
+const TIER_LABELS: Record<ModelTier, string> = {
+  fast: 'Fast',
+  balanced: 'Balanced',
+  deep: 'Deep',
+};
+
+interface ModelFormState {
+  id: string;
+  displayName: string;
+  provider: ModelProvider;
+  tier: ModelTier;
+  enabled: boolean;
+  supportsAudio: boolean;
+  supportsNativeOgg: boolean;
+  supportsStreaming: boolean;
+  priority: string;
+  maxContextTokens: string;
+  inputCostPer1mUsd: string;
+  outputCostPer1mUsd: string;
+  description: string;
+  setAsDefaultFast: boolean;
+  setAsDefaultDeep: boolean;
+}
+
+const EMPTY_FORM: ModelFormState = {
+  id: '',
+  displayName: '',
+  provider: 'gemini',
+  tier: 'fast',
+  enabled: true,
+  supportsAudio: true,
+  supportsNativeOgg: true,
+  supportsStreaming: true,
+  priority: '25',
+  maxContextTokens: '1000000',
+  inputCostPer1mUsd: '0.10',
+  outputCostPer1mUsd: '0.40',
+  description: '',
+  setAsDefaultFast: false,
+  setAsDefaultDeep: false,
+};
+
+function toFormState(model: AdminModelRecord): ModelFormState {
+  return {
+    id: model.id,
+    displayName: model.displayName,
+    provider: model.provider,
+    tier: model.tier,
+    enabled: model.enabled,
+    supportsAudio: model.supportsAudio,
+    supportsNativeOgg: model.supportsNativeOgg,
+    supportsStreaming: model.supportsStreaming,
+    priority: String(model.priority),
+    maxContextTokens: String(model.maxContextTokens ?? 256000),
+    inputCostPer1mUsd: String(model.inputCostPer1mUsd),
+    outputCostPer1mUsd: String(model.outputCostPer1mUsd),
+    description: model.description,
+    setAsDefaultFast: Boolean(model.isDefaultFast),
+    setAsDefaultDeep: Boolean(model.isDefaultDeep),
+  };
+}
+
+export interface ModelsPageProps {
+  onDefaultsChanged?: (fastModelId: string) => void;
+}
+
+export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
+  const { client, refreshNonce } = useAdmin();
+  const { pushToast } = useToast();
+
+  const [data, setData] = useState<ModelsListResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 250);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'true' | 'false'>('all');
+  const [providerFilter, setProviderFilter] = useState('all');
+  const [tierFilter, setTierFilter] = useState('all');
+  const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
+
+  // Create / Edit modal state
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingModel, setEditingModel] = useState<AdminModelRecord | null>(null);
+  const [form, setForm] = useState<ModelFormState>(EMPTY_FORM);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Set default dialog
+  const [defaultTarget, setDefaultTarget] = useState<AdminModelRecord | null>(null);
+  const [defaultSlot, setDefaultSlot] = useState<'fast' | 'deep' | 'both'>('both');
+  const [settingDefault, setSettingDefault] = useState(false);
+
+  // Test model drawer
+  const [testTarget, setTestTarget] = useState<AdminModelRecord | null>(null);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ModelTestResult | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  // Delete confirmation
+  const [deleteTarget, setDeleteTarget] = useState<AdminModelRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const modelsReqIdRef = useRef(0);
+
+  const loadModels = useCallback(
+    async (signal?: AbortSignal) => {
+      const reqId = ++modelsReqIdRef.current;
+      setLoading(true);
+      try {
+        const res = await client.listModels(
+          {
+            search: debouncedSearch.trim() || undefined,
+            enabled: statusFilter === 'all' ? undefined : statusFilter,
+            provider: providerFilter === 'all' ? undefined : providerFilter,
+            tier: tierFilter === 'all' ? undefined : tierFilter,
+          },
+          signal,
+        );
+        if (reqId !== modelsReqIdRef.current || signal?.aborted) return;
+        setData(res);
+        onDefaultsChanged?.(res.defaultFastModelId);
+      } catch (err) {
+        if (reqId !== modelsReqIdRef.current || signal?.aborted || isAbortError(err)) return;
+        pushToast({
+          kind: 'error',
+          title: 'Could not load AI models',
+          description: err instanceof Error ? err.message : 'Unexpected server error.',
+        });
+      } finally {
+        if (reqId === modelsReqIdRef.current && !signal?.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [client, debouncedSearch, onDefaultsChanged, providerFilter, pushToast, statusFilter, tierFilter],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadModels(controller.signal);
+    return () => controller.abort();
+  }, [loadModels, refreshNonce]);
+
+  const openCreate = () => {
+    setEditingModel(null);
+    setForm(EMPTY_FORM);
+    setFormError(null);
+    setFormOpen(true);
+  };
+
+  const openEdit = (model: AdminModelRecord) => {
+    setEditingModel(model);
+    setForm(toFormState(model));
+    setFormError(null);
+    setFormOpen(true);
+  };
+
+  const handleSaveModel = async (event: FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+
+    const trimmedId = form.id.trim();
+    if (!editingModel && !isValidModelIdentifier(trimmedId)) {
+      setFormError(
+        'Model identifier must start with a letter or digit, be at most 80 characters, and use only letters, digits, ., _, or -.',
+      );
+      return;
+    }
+    if (!form.displayName.trim()) {
+      setFormError('Display name is required.');
+      return;
+    }
+
+    const priority = Number(form.priority);
+    const maxContextTokens = Number(form.maxContextTokens);
+    const inputCostPer1mUsd = Number(form.inputCostPer1mUsd);
+    const outputCostPer1mUsd = Number(form.outputCostPer1mUsd);
+
+    if (!Number.isInteger(priority) || priority < 0 || priority > 10000) {
+      setFormError('Priority must be a whole number between 0 and 10,000.');
+      return;
+    }
+    if (!Number.isInteger(maxContextTokens) || maxContextTokens < 1024) {
+      setFormError('Input Capacity must be a whole number of at least 1,024.');
+      return;
+    }
+    if (
+      !Number.isFinite(inputCostPer1mUsd) ||
+      !Number.isFinite(outputCostPer1mUsd) ||
+      inputCostPer1mUsd < 0 ||
+      outputCostPer1mUsd < 0
+    ) {
+      setFormError('Enter valid non-negative numbers for pricing.');
+      return;
+    }
+
+    setSaving(true);
+    try {
+      if (editingModel) {
+        await client.updateModel(editingModel.id, {
+          displayName: form.displayName.trim(),
+          provider: form.provider,
+          tier: form.tier,
+          enabled: form.enabled,
+          supportsAudio: form.supportsAudio,
+          supportsNativeOgg: form.supportsNativeOgg,
+          supportsStreaming: form.supportsStreaming,
+          priority,
+          maxContextTokens: Number.isFinite(maxContextTokens) ? maxContextTokens : undefined,
+          inputCostPer1mUsd,
+          outputCostPer1mUsd,
+          description: form.description.trim(),
+        });
+        pushToast({
+          kind: 'success',
+          title: 'Model updated',
+          description: `Saved changes to ${form.displayName.trim()}.`,
+        });
+      } else {
+        const input: CreateModelInput = {
+          id: trimmedId,
+          displayName: form.displayName.trim(),
+          provider: form.provider,
+          tier: form.tier,
+          enabled: form.enabled,
+          supportsAudio: form.supportsAudio,
+          supportsNativeOgg: form.supportsNativeOgg,
+          supportsStreaming: form.supportsStreaming,
+          priority,
+          maxContextTokens: Number.isFinite(maxContextTokens) ? maxContextTokens : 256000,
+          inputCostPer1mUsd,
+          outputCostPer1mUsd,
+          description: form.description.trim(),
+          setAsDefaultFast: form.setAsDefaultFast,
+          setAsDefaultDeep: form.setAsDefaultDeep,
+        };
+        await client.createModel(input);
+        pushToast({
+          kind: 'success',
+          title: 'Model added to catalog',
+          description: `${input.displayName} is now available.`,
+        });
+      }
+      setFormOpen(false);
+      await loadModels();
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : 'Unable to save model.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (model: AdminModelRecord, nextEnabled: boolean) => {
+    if (togglingModelId === model.id) return;
+    setTogglingModelId(model.id);
+    try {
+      await client.updateModel(model.id, { enabled: nextEnabled });
+      pushToast({
+        kind: 'success',
+        title: nextEnabled ? 'Model enabled' : 'Model disabled',
+        description: `${model.displayName} is now ${nextEnabled ? 'available to clients' : 'hidden from clients'}.`,
+      });
+      await loadModels();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Cannot change model status',
+        description:
+          err instanceof AdminApiError
+            ? err.message
+            : 'Reassign active defaults before disabling this model.',
+      });
+    } finally {
+      setTogglingModelId((prev) => (prev === model.id ? null : prev));
+    }
+  };
+
+  const handleConfirmSetDefault = async () => {
+    if (!defaultTarget) return;
+    setSettingDefault(true);
+    try {
+      const res = await client.setDefaultModel(defaultTarget.id, defaultSlot);
+      onDefaultsChanged?.(res.defaultFastModelId);
+      pushToast({
+        kind: 'success',
+        title: 'Default model updated',
+        description: `${defaultTarget.id} is now default for ${
+          defaultSlot === 'both' ? 'Fast & Deep modes' : `${defaultSlot} mode`
+        }.`,
+      });
+      setDefaultTarget(null);
+      await loadModels();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not assign default',
+        description: err instanceof Error ? err.message : 'Unable to update default model.',
+      });
+    } finally {
+      setSettingDefault(false);
+    }
+  };
+
+  const handleRunTest = async (model: AdminModelRecord) => {
+    setTestTarget(model);
+    setTesting(true);
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const result = await client.testModel(model.id);
+      setTestResult(result);
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : 'Model check failed.');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await client.deleteModel(deleteTarget.id);
+      pushToast({
+        kind: 'success',
+        title: 'Model removed',
+        description: `Deleted ${deleteTarget.id} from catalog.`,
+      });
+      setDeleteTarget(null);
+      await loadModels();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not delete model',
+        description: err instanceof Error ? err.message : 'Reassign defaults first.',
+      });
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const items = data?.items ?? [];
+  const isEditingDefault = Boolean(
+    editingModel &&
+      (editingModel.id === data?.defaultFastModelId ||
+        editingModel.id === data?.defaultDeepModelId ||
+        editingModel.isDefaultFast ||
+        editingModel.isDefaultDeep),
+  );
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Active Defaults Ledger Banner */}
+      <section
+        aria-label="Active default models"
+        className="flex flex-wrap items-center justify-between gap-4 rounded-[10px] p-4"
+        style={{
+          backgroundColor: 'var(--bg-card)',
+          border: '1px solid var(--border-hairline)',
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-6">
+          <div>
+            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Default Fast Note Mode
+            </div>
+            <div className="mt-1 flex items-center gap-2">
+              <span className="font-mono text-[14px] font-semibold tabular-nums">
+                {data?.defaultFastModelId ?? 'gemini-flash-lite-latest'}
+              </span>
+              <Badge tone="accent">Fast Default</Badge>
+            </div>
+          </div>
+
+          <div
+            className="hidden h-9 w-[1px] sm:block"
+            style={{ backgroundColor: 'var(--border-hairline)' }}
+          />
+
+          <div>
+            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Default Deep Summary Mode
+            </div>
+            <div className="mt-1 flex items-center gap-2">
+              <span className="font-mono text-[14px] font-semibold tabular-nums">
+                {data?.defaultDeepModelId ?? 'gemini-flash-lite-latest'}
+              </span>
+              <Badge tone="neutral">Deep Default</Badge>
+            </div>
+          </div>
+        </div>
+
+        <CustomButton variant="primary" visualSize="md" onClick={openCreate}>
+          <Icon name="plus" size={16} />
+          <span>Add Model</span>
+        </CustomButton>
+      </section>
+
+      {/* Filters Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2.5">
+          <div className="w-full min-w-[220px] max-w-[300px]">
+            <CustomInput
+              id="models-search"
+              label="Search models"
+              hideLabelVisually
+              leadingIcon="search"
+              placeholder="Search model name or ID..."
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+
+          <SegmentedControl<'all' | 'true' | 'false'>
+            ariaLabel="Filter by enabled status"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'true', label: 'Enabled' },
+              { value: 'false', label: 'Disabled' },
+            ]}
+          />
+
+          <CustomSelect
+            id="models-provider-filter"
+            ariaLabel="Filter by provider"
+            value={providerFilter}
+            onChange={setProviderFilter}
+            options={[
+              { value: 'all', label: 'All providers' },
+              { value: 'gemini', label: 'Google Gemini' },
+              { value: 'openai_transcriptions', label: 'OpenAI Speech' },
+              { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
+            ]}
+          />
+
+          <CustomSelect
+            id="models-tier-filter"
+            ariaLabel="Filter by tier"
+            value={tierFilter}
+            onChange={setTierFilter}
+            options={[
+              { value: 'all', label: 'All tiers' },
+              { value: 'fast', label: 'Fast' },
+              { value: 'balanced', label: 'Balanced' },
+              { value: 'deep', label: 'Deep' },
+            ]}
+          />
+        </div>
+
+        <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+          {items.length} {items.length === 1 ? 'model' : 'models'}
+        </span>
+      </div>
+
+      {/* Catalog Table */}
+      <div
+        className="overflow-x-auto rounded-[10px]"
+        style={{
+          backgroundColor: 'var(--bg-card)',
+          border: '1px solid var(--border-hairline)',
+        }}
+      >
+        <table className="w-full min-w-[920px] border-collapse text-left text-[13px]">
+          <thead>
+            <tr
+              style={{
+                backgroundColor: 'var(--bg-sidebar)',
+                borderBottom: '1px solid var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <th className="px-4 py-3 font-medium">Model & Defaults</th>
+              <th className="px-3 py-3 font-medium">Provider & Tier</th>
+              <th className="px-3 py-3 font-medium">Capabilities</th>
+              <th className="px-3 py-3 font-medium">Pricing (per 1M)</th>
+              <th className="px-3 py-3 font-medium">30d Usage</th>
+              <th className="px-3 py-3 font-medium">Enabled</th>
+              <th className="px-4 py-3 text-right font-medium">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {loading && items.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                  Loading model catalog...
+                </td>
+              </tr>
+            ) : items.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="px-4 py-10 text-center" style={{ color: 'var(--text-muted)' }}>
+                  No models match the active filters.
+                </td>
+              </tr>
+            ) : (
+              items.map((model) => {
+                const isDefaultFast = model.id === data?.defaultFastModelId || model.isDefaultFast;
+                const isDefaultDeep = model.id === data?.defaultDeepModelId || model.isDefaultDeep;
+                const isAnyDefault = Boolean(isDefaultFast || isDefaultDeep);
+                return (
+                  <tr
+                    key={model.id}
+                    style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                  >
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {model.displayName}
+                        </span>
+                        {isDefaultFast ? <Badge tone="accent">Default Fast</Badge> : null}
+                        {isDefaultDeep ? <Badge tone="success">Default Deep</Badge> : null}
+                      </div>
+                      <div
+                        className="mt-0.5 font-mono text-[12px] tabular-nums"
+                        style={{ color: 'var(--text-secondary)' }}
+                      >
+                        {model.id} · Priority {model.priority}
+                      </div>
+                      {model.description ? (
+                        <div
+                          className="mt-1 max-w-[340px] text-[12px] leading-[1.4]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {model.description}
+                        </div>
+                      ) : null}
+                    </td>
+
+                    <td className="px-3 py-3.5 align-top">
+                      <div className="flex flex-col items-start gap-1.5">
+                        <Badge tone="neutral">{PROVIDER_LABELS[model.provider]}</Badge>
+                        <Badge
+                          tone={
+                            model.tier === 'fast'
+                              ? 'success'
+                              : model.tier === 'balanced'
+                                ? 'accent'
+                                : 'warning'
+                          }
+                        >
+                          {TIER_LABELS[model.tier]}
+                        </Badge>
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3.5 align-top">
+                      <div className="flex flex-wrap gap-1.5">
+                        {model.supportsAudio ? <Badge tone="neutral">Audio</Badge> : null}
+                        {model.supportsNativeOgg ? <Badge tone="neutral">Direct Audio</Badge> : null}
+                        {model.supportsStreaming ? <Badge tone="neutral">Streaming</Badge> : null}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
+                      <div>In: {formatUsd(model.inputCostPer1mUsd)}</div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        Out: {formatUsd(model.outputCostPer1mUsd)}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3.5 align-top font-mono text-[12px] whitespace-nowrap tabular-nums">
+                      <div>{formatCompactNumber(model.requests30d ?? 0)} req</div>
+                      <div style={{ color: 'var(--text-secondary)' }}>
+                        {formatUsd(model.estimatedCost30dUsd ?? 0)}
+                      </div>
+                    </td>
+
+                    <td className="px-3 py-3.5 align-top">
+                      <CustomSwitch
+                        label={`Enable ${model.displayName}`}
+                        hideLabel
+                        checked={model.enabled}
+                        disabled={(isAnyDefault && model.enabled) || togglingModelId === model.id}
+                        onCheckedChange={(checked) => {
+                          void handleToggleEnabled(model, checked);
+                        }}
+                      />
+                    </td>
+
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex flex-nowrap items-center justify-end gap-0.5">
+                        <CustomButton
+                          variant="outline"
+                          visualSize="xs"
+                          disabled={!model.enabled}
+                          onClick={() => {
+                            setDefaultTarget(model);
+                            setDefaultSlot('both');
+                          }}
+                        >
+                          Set Default
+                        </CustomButton>
+                        <CustomButton
+                          variant="ghost"
+                          visualSize="xs"
+                          onClick={() => {
+                            void handleRunTest(model);
+                          }}
+                        >
+                          <Icon name="play" size={13} />
+                          <span>Test</span>
+                        </CustomButton>
+                        <CustomButton
+                          variant="icon"
+                          visualSize="xs"
+                          aria-label={`Edit ${model.displayName}`}
+                          onClick={() => openEdit(model)}
+                        >
+                          <Icon name="edit" size={14} />
+                        </CustomButton>
+                        <CustomButton
+                          variant="icon"
+                          visualSize="xs"
+                          disabled={isAnyDefault}
+                          title={
+                            isAnyDefault
+                              ? 'Reassign default before deleting this model'
+                              : `Delete ${model.displayName}`
+                          }
+                          aria-label={`Delete ${model.displayName}`}
+                          onClick={() => setDeleteTarget(model)}
+                        >
+                          <Icon name="trash" size={14} />
+                        </CustomButton>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {/* Create / Edit Model Dialog */}
+      <CustomDialog
+        open={formOpen}
+        onClose={() => setFormOpen(false)}
+        title={editingModel ? `Edit ${editingModel.displayName}` : 'Add AI Model'}
+        description={
+          editingModel
+            ? 'Adjust model routing tier, pricing estimates, and audio capabilities.'
+            : 'Register a server-hosted note model exposed to Keyleaf clients.'
+        }
+        maxWidthClass="max-w-[580px]"
+        footer={
+          <>
+            <CustomButton variant="outline" onClick={() => setFormOpen(false)} disabled={saving}>
+              Cancel
+            </CustomButton>
+            <CustomButton
+              variant="primary"
+              loading={saving}
+              onClick={() => {
+                const formEl = document.getElementById('model-editor-form') as HTMLFormElement | null;
+                formEl?.requestSubmit();
+              }}
+            >
+              {editingModel ? 'Save Changes' : 'Create Model'}
+            </CustomButton>
+          </>
+        }
+      >
+        <form id="model-editor-form" noValidate onSubmit={handleSaveModel} className="flex flex-col gap-3.5">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <CustomInput
+              id="model-form-id"
+              label="Model Identifier"
+              placeholder="gemini-flash-lite-latest"
+              monospace
+              disabled={Boolean(editingModel)}
+              value={form.id}
+              onChange={(e) => setForm((f) => ({ ...f, id: e.target.value }))}
+            />
+            <CustomInput
+              id="model-form-name"
+              label="Display Name"
+              placeholder="Gemini Flash Lite"
+              value={form.displayName}
+              onChange={(e) => setForm((f) => ({ ...f, displayName: e.target.value }))}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <CustomSelect
+              id="model-form-provider"
+              label="Provider"
+              value={form.provider}
+              onChange={(value) => setForm((f) => ({ ...f, provider: value as ModelProvider }))}
+              options={[
+                { value: 'gemini', label: 'Google Gemini' },
+                { value: 'openai_transcriptions', label: 'OpenAI Speech' },
+                { value: 'openai_chat_input_audio', label: 'OpenAI Audio' },
+              ]}
+            />
+            <CustomSelect
+              id="model-form-tier"
+              label="Tier"
+              value={form.tier}
+              onChange={(value) => setForm((f) => ({ ...f, tier: value as ModelTier }))}
+              options={[
+                { value: 'fast', label: 'Fast (Real-time notes)' },
+                { value: 'balanced', label: 'Balanced' },
+                { value: 'deep', label: 'Deep (Post-lecture polish)' },
+              ]}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <CustomInput
+              id="model-form-priority"
+              label="Priority"
+              type="number"
+              monospace
+              value={form.priority}
+              onChange={(e) => setForm((f) => ({ ...f, priority: e.target.value }))}
+            />
+            <CustomInput
+              id="model-form-context"
+              label="Input Capacity"
+              type="number"
+              monospace
+              value={form.maxContextTokens}
+              onChange={(e) => setForm((f) => ({ ...f, maxContextTokens: e.target.value }))}
+            />
+            <CustomInput
+              id="model-form-in-cost"
+              label="Input USD / 1M"
+              type="number"
+              step="0.001"
+              monospace
+              value={form.inputCostPer1mUsd}
+              onChange={(e) => setForm((f) => ({ ...f, inputCostPer1mUsd: e.target.value }))}
+            />
+            <CustomInput
+              id="model-form-out-cost"
+              label="Output USD / 1M"
+              type="number"
+              step="0.001"
+              monospace
+              value={form.outputCostPer1mUsd}
+              onChange={(e) => setForm((f) => ({ ...f, outputCostPer1mUsd: e.target.value }))}
+            />
+          </div>
+
+          <CustomTextarea
+            id="model-form-desc"
+            label="Description"
+            placeholder="Plain-language description shown to operators and clients."
+            value={form.description}
+            onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
+          />
+
+          <div
+            className="flex flex-col gap-3 rounded-[8px] p-3.5"
+            style={{
+              backgroundColor: 'var(--bg-sidebar)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <CustomSwitch
+              label="Enabled in public catalog"
+              description={
+                isEditingDefault
+                  ? 'Active default models must stay enabled until another default is assigned.'
+                  : 'Visible to authenticated and guest Keyleaf clients.'
+              }
+              checked={form.enabled}
+              disabled={isEditingDefault && form.enabled}
+              onCheckedChange={(checked) => setForm((f) => ({ ...f, enabled: checked }))}
+            />
+            <CustomSwitch
+              label="Supports audio capture"
+              description="Accepts recorded lecture audio directly."
+              checked={form.supportsAudio}
+              onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsAudio: checked }))}
+            />
+            <CustomSwitch
+              label="Direct compressed audio"
+              description="Processes mobile compressed lecture recordings without conversion."
+              checked={form.supportsNativeOgg}
+              onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsNativeOgg: checked }))}
+            />
+            <CustomSwitch
+              label="Supports live streaming"
+              description="Delivers progressive note updates while speaking."
+              checked={form.supportsStreaming}
+              onCheckedChange={(checked) => setForm((f) => ({ ...f, supportsStreaming: checked }))}
+            />
+            {!editingModel ? (
+              <>
+                <CustomSwitch
+                  label="Set as Default Fast Note Mode"
+                  checked={form.setAsDefaultFast}
+                  onCheckedChange={(checked) => setForm((f) => ({ ...f, setAsDefaultFast: checked }))}
+                />
+                <CustomSwitch
+                  label="Set as Default Deep Summary Mode"
+                  checked={form.setAsDefaultDeep}
+                  onCheckedChange={(checked) => setForm((f) => ({ ...f, setAsDefaultDeep: checked }))}
+                />
+              </>
+            ) : null}
+          </div>
+
+          {formError ? (
+            <div
+              role="alert"
+              className="rounded-[8px] px-3 py-2 text-[12.5px]"
+              style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger-text)' }}
+            >
+              {formError}
+            </div>
+          ) : null}
+        </form>
+      </CustomDialog>
+
+      {/* Set Default Dialog */}
+      <CustomDialog
+        open={Boolean(defaultTarget)}
+        onClose={() => setDefaultTarget(null)}
+        title="Assign Default Note Mode"
+        description={
+          defaultTarget
+            ? `Choose which client default slot should use ${defaultTarget.displayName} (${defaultTarget.id}).`
+            : undefined
+        }
+        maxWidthClass="max-w-[440px]"
+        footer={
+          <>
+            <CustomButton variant="outline" onClick={() => setDefaultTarget(null)}>
+              Cancel
+            </CustomButton>
+            <CustomButton
+              variant="primary"
+              loading={settingDefault}
+              onClick={() => {
+                void handleConfirmSetDefault();
+              }}
+            >
+              Apply Default
+            </CustomButton>
+          </>
+        }
+      >
+        <SegmentedControl<'fast' | 'deep' | 'both'>
+          ariaLabel="Default model slot"
+          fullWidth
+          value={defaultSlot}
+          onChange={setDefaultSlot}
+          options={[
+            { value: 'fast', label: 'Fast Mode' },
+            { value: 'deep', label: 'Deep Mode' },
+            { value: 'both', label: 'Both Modes' },
+          ]}
+        />
+      </CustomDialog>
+
+      {/* Test Model Drawer */}
+      <SlideOverDrawer
+        open={Boolean(testTarget)}
+        onClose={() => setTestTarget(null)}
+        title={testTarget ? `Test ${testTarget.displayName}` : 'Model Check'}
+        subtitle={testTarget?.id}
+        footer={
+          testTarget ? (
+            <CustomButton
+              variant="primary"
+              loading={testing}
+              onClick={() => {
+                void handleRunTest(testTarget);
+              }}
+            >
+              <Icon name="play" size={14} />
+              <span>Run Check Again</span>
+            </CustomButton>
+          ) : null
+        }
+      >
+        {testing ? (
+          <div className="py-10 text-center text-[13.5px]" style={{ color: 'var(--text-secondary)' }}>
+            Sending live probe to upstream provider...
+          </div>
+        ) : testError ? (
+          <div
+            role="alert"
+            className="rounded-[8px] p-4 text-[13px]"
+            style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger-text)' }}
+          >
+            {testError}
+          </div>
+        ) : testResult ? (
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <Badge tone={testResult.ok ? 'success' : 'danger'} dot>
+                {testResult.ok ? 'Passed' : 'Failed'}
+              </Badge>
+              <span className="font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                Response time: {testResult.responseMs} ms
+              </span>
+            </div>
+
+            <div
+              className="grid grid-cols-2 gap-3 rounded-[8px] p-3.5 text-[12.5px]"
+              style={{
+                backgroundColor: 'var(--bg-sidebar)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <div>
+                <div style={{ color: 'var(--text-secondary)' }}>Provider Status</div>
+                <div className="mt-0.5 font-mono font-medium">{testResult.providerStatus}</div>
+              </div>
+              <div>
+                <div style={{ color: 'var(--text-secondary)' }}>Sample Usage Units</div>
+                <div className="mt-0.5 font-mono font-medium tabular-nums">
+                  {testResult.sampleTotalUnits}
+                  {testResult.sampleInputUnits !== undefined &&
+                  testResult.sampleOutputUnits !== undefined ? (
+                    <span
+                      className="ml-1.5 text-[11px] font-normal"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      ({testResult.sampleInputUnits} in / {testResult.sampleOutputUnits} out)
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            <div
+              className="rounded-[8px] p-3.5 text-[13px] leading-[1.5]"
+              style={{
+                backgroundColor: 'var(--bg-canvas)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              {testResult.summary}
+            </div>
+          </div>
+        ) : null}
+      </SlideOverDrawer>
+
+      {/* Delete Confirmation */}
+      <CustomAlertDialog
+        open={Boolean(deleteTarget)}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={() => {
+          void handleConfirmDelete();
+        }}
+        loading={deleting}
+        title="Delete AI model?"
+        description={
+          deleteTarget
+            ? `Remove ${deleteTarget.displayName} (${deleteTarget.id}) from the server catalog. Existing lecture notes are not affected.`
+            : ''
+        }
+        confirmLabel="Delete Model"
+      />
+    </div>
+  );
+}

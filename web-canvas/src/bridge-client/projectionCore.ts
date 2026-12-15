@@ -22,6 +22,8 @@ import {
   type VaultDeltaPatch,
   type VaultProjection,
 } from './hostLink';
+import { persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
+import { DEFAULT_CONSOLIDATOR_MODEL, DEFAULT_LIVE_MODEL } from './types';
 
 export interface HostNotice {
   id: string;
@@ -125,8 +127,8 @@ export const INITIAL_VAULT_PROJECTION: VaultProjection = {
   theme: 'light',
   endpoint: {
     baseUrl: '',
-    liveModel: 'gemini-4-hydrogen-low',
-    consolidatorModel: 'gemini-4-hydrogen-medium',
+    liveModel: DEFAULT_LIVE_MODEL,
+    consolidatorModel: DEFAULT_CONSOLIDATOR_MODEL,
     cfAccessClientId: '',
   },
   hasApiKey: false,
@@ -237,8 +239,26 @@ function applyBlockDeltas(current: readonly NoteBlock[], deltas: readonly BlockD
       case 'insert': {
         if (next.some((b) => b.id === delta.block.id)) break;
         const idx = delta.afterBlockId ? next.findIndex((b) => b.id === delta.afterBlockId) : -1;
-        if (idx >= 0) next.splice(idx + 1, 0, delta.block);
-        else next.push(delta.block);
+        if (idx >= 0) {
+          next.splice(idx + 1, 0, delta.block);
+        } else if (
+          delta.afterBlockId == null &&
+          next[0] &&
+          delta.block.sortKey < next[0].sortKey
+        ) {
+          next.unshift(delta.block);
+        } else if (next.length > 0 && delta.block.sortKey.length > 0) {
+          const sortPos = next.findIndex(
+            (b) => b.sortKey.length > 0 && delta.block.sortKey < b.sortKey,
+          );
+          if (sortPos >= 0) {
+            next.splice(sortPos, 0, delta.block);
+          } else {
+            next.push(delta.block);
+          }
+        } else {
+          next.push(delta.block);
+        }
         break;
       }
       case 'update': {
@@ -666,6 +686,7 @@ export class ProjectionCore {
     generations: Record<HostDomain, number>,
     generation: number,
   ): void {
+    persistPrivateNoteLineage(patch.activeLectureId, patch.blocks);
     const activeBlocks = patch.blocks.filter((b) => b.status !== 'retracted');
     this.hydratedRevision = patch.revision;
     this.appliedPatchRevisions.clear();
@@ -701,7 +722,9 @@ export class ProjectionCore {
     const patchRevision = frameRevision ?? patch.revision ?? prevDoc.revision;
 
     if (patch.mutations && patch.mutations.length > 0) {
-      if (targetLectureId !== prevDoc.activeLectureId || targetLectureId === null) {
+      if (targetLectureId === null) return { accepted: false };
+      if (targetLectureId !== prevDoc.activeLectureId) {
+        persistPrivateNoteDeltas(targetLectureId, patch.mutations);
         return { accepted: false };
       }
       if (patchRevision <= this.hydratedRevision || this.appliedPatchRevisions.has(patchRevision)) {
@@ -714,6 +737,7 @@ export class ProjectionCore {
           ? filterStaleOutOfOrderDeltas(patch.mutations, patchRevision, this.blockRevisions)
           : patch.mutations;
       const safe = filterProtectedDeltas(prevDoc.blocks, fresh);
+      persistPrivateNoteDeltas(targetLectureId, safe);
 
       const deferredBlockOrigins = new Map<string, Set<string>>();
       for (const entry of this.deferredDeltas) {
@@ -888,6 +912,7 @@ export class ProjectionCore {
     if (safe.length === 0) return;
 
     const maxRev = readyEntries.reduce((acc, e) => Math.max(acc, e.revision), this.snapshot.document.revision);
+    persistPrivateNoteDeltas(activeLectureId, safe);
     recordDeltaRevisions(safe, maxRev, this.blockRevisions);
     const nextBlocks = applyBlockDeltas(this.snapshot.document.blocks, safe);
     this.commitColdUpdate('notebook', {

@@ -1,4 +1,4 @@
-import { CloudApiError, isValidUuid, validateUpstreamUrl } from './types';
+import { CloudApiError, isValidUuid, stripTrailingSlashes, validateUpstreamUrl } from './types';
 
 export type AllowedJwtAlg = 'ES256' | 'RS256';
 
@@ -20,10 +20,12 @@ export interface JwksDocument {
   keys: readonly PublicJwk[];
 }
 
+export type JwksResolverFn = (options?: { forceRefresh?: boolean }) => Promise<JwksDocument>;
+
 export interface JwtVerificationConfig {
   issuer: string;
   audience: string;
-  jwks: JwksDocument | (() => Promise<JwksDocument>);
+  jwks: JwksDocument | JwksResolverFn;
   allowedAlgorithms?: readonly AllowedJwtAlg[];
   clockSkewSeconds?: number;
 }
@@ -188,7 +190,7 @@ async function importVerificationKey(jwk: PublicJwk, alg: AllowedJwtAlg): Promis
 }
 
 function normalizeIssuer(issuer: string): string {
-  return issuer.trim().replace(/\/+$/, '');
+  return stripTrailingSlashes(issuer.trim());
 }
 
 function matchesAudience(aud: unknown, expectedAudience: string): aud is string | string[] {
@@ -287,8 +289,18 @@ export async function verifySupabaseJwt(
     throw new JwtAuthError('INVALID_SIGNATURE');
   }
 
-  const jwks = typeof config.jwks === 'function' ? await config.jwks() : config.jwks;
-  const selectedJwk = selectVerificationJwk(jwks, alg, kid);
+  let jwks = typeof config.jwks === 'function' ? await config.jwks() : config.jwks;
+  let selectedJwk: PublicJwk;
+  try {
+    selectedJwk = selectVerificationJwk(jwks, alg, kid);
+  } catch (err) {
+    if (err instanceof JwtAuthError && err.reason === 'UNKNOWN_KEY' && typeof config.jwks === 'function') {
+      jwks = await config.jwks({ forceRefresh: true });
+      selectedJwk = selectVerificationJwk(jwks, alg, kid);
+    } else {
+      throw err;
+    }
+  }
   const cryptoKey = await importVerificationKey(selectedJwk, alg);
 
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
@@ -379,6 +391,7 @@ export interface JwksFetcherOptions {
   jwksUrl: string;
   allowedHosts: readonly string[];
   cacheTtlMs?: number;
+  minRefreshIntervalMs?: number;
   fetchFn?: typeof fetch;
   clock?: () => number;
 }
@@ -423,19 +436,24 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
 
 /**
  * SSRF-hardened, bounded-size, TTL-cached JWKS fetcher for Supabase Auth.
+ * Supports rate-limited force refresh when an unknown `kid` is encountered during key rotation.
  */
-export function createJwksFetcher(options: JwksFetcherOptions): () => Promise<JwksDocument> {
+export function createJwksFetcher(options: JwksFetcherOptions): JwksResolverFn {
   const validatedUrl = validateUpstreamUrl(options.jwksUrl, options.allowedHosts);
   const ttlMs = options.cacheTtlMs ?? 5 * 60 * 1000;
+  const minRefreshIntervalMs = options.minRefreshIntervalMs ?? 15_000;
   const fetchFn = options.fetchFn ?? fetch;
   const clock = options.clock ?? (() => Date.now());
 
-  let cached: { doc: JwksDocument; expiresAt: number } | null = null;
+  let cached: { doc: JwksDocument; fetchedAt: number; expiresAt: number } | null = null;
 
-  return async () => {
+  return async (fetchOptions?: { forceRefresh?: boolean }) => {
     const now = clock();
+    const force = fetchOptions?.forceRefresh === true;
     if (cached && now < cached.expiresAt) {
-      return cached.doc;
+      if (!force || now - cached.fetchedAt < minRefreshIntervalMs) {
+        return cached.doc;
+      }
     }
     const response = await fetchFn(validatedUrl.toString(), {
       method: 'GET',
@@ -443,6 +461,7 @@ export function createJwksFetcher(options: JwksFetcherOptions): () => Promise<Jw
       headers: { Accept: 'application/json' },
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new JwtAuthError('UNKNOWN_KEY');
     }
     const text = await readBoundedText(response, MAX_JWKS_BYTES);
@@ -460,7 +479,304 @@ export function createJwksFetcher(options: JwksFetcherOptions): () => Promise<Jw
       throw new JwtAuthError('UNKNOWN_KEY');
     }
     const doc = parsed as JwksDocument;
-    cached = { doc, expiresAt: now + ttlMs };
+    cached = { doc, fetchedAt: now, expiresAt: now + ttlMs };
     return doc;
   };
+}
+
+// ---------------------------------------------------------------------------
+// Worker-Native Asymmetric ES256 Signing & PBKDF2-SHA256 Password Auth
+// (Strictly ES256 P-256 — NEVER symmetric HS* JWTs!)
+// ---------------------------------------------------------------------------
+const DEFAULT_PBKDF2_ITERATIONS = 100_000;
+const MIN_PBKDF2_ITERATIONS = 10_000;
+const MAX_PBKDF2_ITERATIONS = 100_000;
+const PBKDF2_SALT_BYTES = 16;
+const PBKDF2_DERIVED_BYTES = 32;
+
+export interface Es256SigningKeyBundle {
+  readonly kid: string;
+  readonly privateKey: CryptoKey;
+  readonly publicJwk: PublicJwk;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array | null {
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) {
+    return null;
+  }
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.byteLength; i += 1) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    diff |= a[i]! ^ b[i]!;
+  }
+  return diff === 0;
+}
+
+export function constantTimeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const aBytes = enc.encode(a);
+  const bBytes = enc.encode(b);
+  if (aBytes.byteLength !== bBytes.byteLength) {
+    // Still run a loop over max length to reduce timing leaks, then return false.
+    let dummy = 1;
+    const len = Math.max(aBytes.byteLength, bBytes.byteLength);
+    for (let i = 0; i < len; i += 1) {
+      dummy |= (aBytes[i % Math.max(1, aBytes.byteLength)] ?? 0) ^ (bBytes[i % Math.max(1, bBytes.byteLength)] ?? 0);
+    }
+    return dummy === 0 && false;
+  }
+  return constantTimeEqualBytes(aBytes, bBytes);
+}
+
+/**
+ * Hashes a user password with PBKDF2-SHA256 + 16-byte random salt.
+ */
+export async function hashPasswordPbkdf2(
+  password: string,
+  iterations: number = DEFAULT_PBKDF2_ITERATIONS,
+): Promise<string> {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 256) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  const clampedIterations = Math.max(
+    MIN_PBKDF2_ITERATIONS,
+    Math.min(Math.floor(iterations), MAX_PBKDF2_ITERATIONS),
+  );
+  const salt = new Uint8Array(PBKDF2_SALT_BYTES);
+  crypto.getRandomValues(salt);
+
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt,
+      iterations: clampedIterations,
+    },
+    keyMaterial,
+    PBKDF2_DERIVED_BYTES * 8,
+  );
+  return `pbkdf2_sha256$${clampedIterations}$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(derived))}`;
+}
+
+export async function sha256HexString(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+  return bytesToHex(new Uint8Array(digest));
+}
+
+// Constant non-matching PBKDF2-SHA256 hash used to equalize login timing on unknown accounts.
+const DUMMY_PBKDF2_HASH =
+  'pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$0000000000000000000000000000000000000000000000000000000000000000';
+
+/**
+ * Runs a full PBKDF2-SHA256 derivation against a dummy salt/digest to eliminate
+ * account-enumeration timing side channels on missing or passwordless accounts.
+ */
+export async function runDummyPasswordWork(password: string): Promise<void> {
+  await verifyPasswordPbkdf2(password.length > 0 ? password : 'dummy-password-timing', DUMMY_PBKDF2_HASH);
+}
+
+/**
+ * Verifies a plaintext password against a stored PBKDF2-SHA256 hash using constant-time comparison.
+ */
+export async function verifyPasswordPbkdf2(
+  password: string,
+  storedHash: string | null | undefined,
+): Promise<boolean> {
+  if (typeof password !== 'string' || password.length === 0 || !storedHash) {
+    return false;
+  }
+  const parts = storedHash.split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') {
+    return false;
+  }
+  const iterations = Number.parseInt(parts[1] ?? '', 10);
+  if (
+    !Number.isSafeInteger(iterations) ||
+    iterations < MIN_PBKDF2_ITERATIONS ||
+    iterations > MAX_PBKDF2_ITERATIONS
+  ) {
+    return false;
+  }
+  const salt = hexToBytes(parts[2] ?? '');
+  const expected = hexToBytes(parts[3] ?? '');
+  if (!salt || !expected || salt.byteLength < 8 || expected.byteLength !== PBKDF2_DERIVED_BYTES) {
+    return false;
+  }
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits'],
+  );
+  const saltCopy = new Uint8Array(salt.byteLength);
+  saltCopy.set(salt);
+  const derived = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: saltCopy,
+      iterations,
+    },
+    keyMaterial,
+    PBKDF2_DERIVED_BYTES * 8,
+  );
+  return constantTimeEqualBytes(new Uint8Array(derived), expected);
+}
+
+async function computeEcJwkThumbprint(x: string, y: string): Promise<string> {
+  const canonical = JSON.stringify({ crv: 'P-256', kty: 'EC', x, y });
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(canonical));
+  return encodeBytesToBase64Url(new Uint8Array(digest)).slice(0, 16);
+}
+
+/**
+ * Generates a fresh ephemeral P-256 ECDSA keypair for ES256 Worker-native JWT issuance.
+ */
+export async function generateEs256KeyPair(explicitKid?: string): Promise<Es256SigningKeyBundle> {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  );
+  const exportedPub = (await crypto.subtle.exportKey('jwk', pair.publicKey)) as JsonWebKey;
+  if (typeof exportedPub.x !== 'string' || typeof exportedPub.y !== 'string') {
+    throw new CloudApiError(500, 'INTERNAL_ERROR');
+  }
+  const kid = explicitKid ?? `keyleaf-es256-${await computeEcJwkThumbprint(exportedPub.x, exportedPub.y)}`;
+  const publicJwk: PublicJwk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: exportedPub.x,
+    y: exportedPub.y,
+    kid,
+    alg: 'ES256',
+    use: 'sig',
+  };
+  return {
+    kid,
+    privateKey: pair.privateKey,
+    publicJwk,
+  };
+}
+
+/**
+ * Imports a configured P-256 EC private JWK (from `AUTH_JWT_PRIVATE_JWK` secret) for ES256 signing.
+ * Strips all private key material from `publicJwk`.
+ */
+export async function importEs256SigningKey(rawPrivateJwkJson: string): Promise<Es256SigningKeyBundle> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPrivateJwkJson);
+  } catch {
+    throw new CloudApiError(500, 'INTERNAL_ERROR');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CloudApiError(500, 'INTERNAL_ERROR');
+  }
+  const jwk = parsed as JsonWebKey & { kid?: string };
+  if (
+    jwk.kty !== 'EC' ||
+    jwk.crv !== 'P-256' ||
+    typeof jwk.d !== 'string' ||
+    typeof jwk.x !== 'string' ||
+    typeof jwk.y !== 'string'
+  ) {
+    throw new CloudApiError(500, 'INTERNAL_ERROR');
+  }
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    {
+      kty: 'EC',
+      crv: 'P-256',
+      d: jwk.d,
+      x: jwk.x,
+      y: jwk.y,
+      ext: false,
+    },
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  );
+  const kid =
+    typeof jwk.kid === 'string' && jwk.kid.trim().length > 0
+      ? jwk.kid.trim()
+      : `keyleaf-es256-${await computeEcJwkThumbprint(jwk.x, jwk.y)}`;
+  const publicJwk: PublicJwk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: jwk.x,
+    y: jwk.y,
+    kid,
+    alg: 'ES256',
+    use: 'sig',
+  };
+  return { kid, privateKey, publicJwk };
+}
+
+/**
+ * Signs a JWT payload strictly with ES256 (ECDSA P-256 + SHA-256).
+ */
+export async function signEs256Jwt(
+  payload: Record<string, unknown>,
+  bundle: Es256SigningKeyBundle,
+): Promise<string> {
+  const encoder = new TextEncoder();
+  const headerB64 = encodeBytesToBase64Url(
+    encoder.encode(JSON.stringify({ alg: 'ES256', typ: 'JWT', kid: bundle.kid })),
+  );
+  const payloadB64 = encodeBytesToBase64Url(encoder.encode(JSON.stringify(payload)));
+  const signingInput = encoder.encode(`${headerB64}.${payloadB64}`);
+  const sigBuffer = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    bundle.privateKey,
+    signingInput,
+  );
+  const sigBytes = new Uint8Array(sigBuffer);
+  if (sigBytes.byteLength !== 64) {
+    throw new CloudApiError(500, 'INTERNAL_ERROR');
+  }
+  return `${headerB64}.${payloadB64}.${encodeBytesToBase64Url(sigBytes)}`;
+}
+
+/**
+ * Inspects unverified `iss` solely to select the candidate JWKS verifier.
+ * Claims are NEVER trusted until full cryptographic verification succeeds.
+ */
+export function peekUnverifiedJwtIssuer(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    return null;
+  }
+  try {
+    const payload = parseJsonObjectSegment(parts[1]);
+    return typeof payload['iss'] === 'string' ? normalizeIssuer(payload['iss']) : null;
+  } catch {
+    return null;
+  }
 }

@@ -70,8 +70,11 @@ test.describe('Tier 3: Audio Recovery & Playback (T3-04, T3-06)', () => {
     await driver.tapTimestampUi('01:26');
     const seekMsg = await driver.waitForIntent('playback.seek');
     expect(seekMsg.payload.lectureId).toBe(lecture.id);
-    expect(seekMsg.payload.positionMs).toBeGreaterThanOrEqual(85_920);
-    expect(seekMsg.payload.positionMs).toBeLessThanOrEqual(86_000);
+    expect(seekMsg.payload.positionMs).toBe(84_000);
+
+    await page.getByRole('button', { name: /^Audio saved/ }).click();
+    const bookmarkSeek = await driver.waitForIntent('playback.seek');
+    expect(bookmarkSeek.payload.positionMs).toBe(86_000);
 
     await driver.injectFrames([
       makePlaybackReset({

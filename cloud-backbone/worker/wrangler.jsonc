@@ -8,6 +8,10 @@
   "limits": {
     "cpu_ms": 30000
   },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
   "r2_buckets": [
     {
       "binding": "R2_AUDIO",
@@ -15,9 +19,20 @@
       "preview_bucket_name": "keyleaf-audio-preview"
     }
   ],
+  // Optional Cloudflare D1 binding for edge SQLite persistence when not using Supabase PostgREST.
+  // Uncomment and supply your D1 database_id (created via `wrangler d1 create keyleaf-db`):
+  // "d1_databases": [
+  //   {
+  //     "binding": "DB",
+  //     "database_name": "keyleaf-db",
+  //     "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+  //     "migrations_dir": "../d1/migrations"
+  //   }
+  // ],
   // Non-secret public configuration only. Secrets MUST be provisioned via `wrangler secret put`
   // or local gitignored `.dev.vars` (never committed to git).
   "vars": {
+    "ENVIRONMENT": "production",
     "SUPABASE_ISSUER": "https://project-ref.supabase.co/auth/v1",
     "SUPABASE_AUDIENCE": "authenticated",
     "SUPABASE_JWKS_URL": "https://project-ref.supabase.co/auth/v1/.well-known/jwks.json",
@@ -25,6 +40,9 @@
     "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
     "MAX_AUDIO_UPLOAD_BYTES": "52428800",
     "MAX_JSON_BODY_BYTES": "1048576",
-    "MAX_SYNTHESIS_BODY_BYTES": "8388608"
+    "MAX_SYNTHESIS_BODY_BYTES": "8388608",
+    "DEFAULT_FAST_MODEL": "gemini-flash-lite-latest",
+    "DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest",
+    "AVAILABLE_MODELS_JSON": ""
   }
 }

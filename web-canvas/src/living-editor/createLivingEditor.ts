@@ -14,6 +14,8 @@ import { TelexGuardExtension } from './extensions/telexGuard';
 import { VisualBlockNode } from './extensions/VisualBlockNode';
 import { noteBlocksToDoc } from './sync/blockMapper';
 
+const TIMESTAMP_LEAD_IN_MS = 2_000;
+
 export interface CreateLivingEditorOptions {
   element?: HTMLElement;
   blocks: NoteBlock[];
@@ -26,13 +28,18 @@ export interface CreateLivingEditorOptions {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onSlashPopoverDismiss?: (blockId: string) => void;
 }
 
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
+  onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
 }) {
+  const onSeekTimestamp = (timestampMs: number) =>
+    options.onSeekAudio(Math.max(0, timestampMs - TIMESTAMP_LEAD_IN_MS));
+
   return [
     createStarterExtension(),
     HighlightMark,
@@ -40,33 +47,38 @@ export function buildLivingEditorExtensions(options: {
     TextColorMark,
     InlineDrawingNode,
     BlockSchemaExtension.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
     }),
     TelexGuardExtension,
     InlineMathNode,
     MathBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CodeBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     CalloutNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
     }),
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
+      onSeekTimestamp,
     }),
     TableBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
     VisualBlockNode.configure({
-      onSeekAudio: options.onSeekAudio,
+      onSeekAudio: onSeekTimestamp,
       getTheme: options.getTheme,
       onEditBlock: options.onEditBlock,
+      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
   ];
 }

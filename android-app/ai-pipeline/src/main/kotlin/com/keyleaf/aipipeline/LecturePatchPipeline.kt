@@ -343,6 +343,8 @@ class LecturePatchPipeline(
         val sanitized = gatekeeper.sanitize(
             ops = draftScopedMutations,
             existingBlocks = snapshot.blocks,
+            coalesceNumbered = false,
+            strictAnchors = true,
         )
         if (sanitized.isEmpty()) {
             return ConsolidationResult(

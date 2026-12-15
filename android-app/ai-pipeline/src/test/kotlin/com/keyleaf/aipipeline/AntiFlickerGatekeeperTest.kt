@@ -870,6 +870,428 @@ class AntiFlickerGatekeeperTest {
         assertEquals("b1", appendLines.targetBlockId)
     }
 
+    @Test
+    fun stripsLeadingHeadingHashesAndPromotesSingleLineHashParagraphs() {
+        val ops = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.H2,
+                contentMd = "## Dynamic Programming",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "### Recurrence Relation",
+                audioStartMs = 1000L,
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "# Not a heading\nSecond line stays paragraph",
+                audioStartMs = 2000L,
+                audioEndMs = 3000L,
+            ),
+        )
+        val sanitized = gatekeeper.sanitize(ops, emptyList())
+        assertEquals(3, sanitized.size)
+
+        val h2 = assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[0])
+        assertEquals(BlockType.H2, h2.type)
+        assertEquals("Dynamic Programming", h2.contentMd)
+
+        val promoted = assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[1])
+        assertEquals(BlockType.H3, promoted.type)
+        assertEquals("Recurrence Relation", promoted.contentMd)
+
+        val multiLine = assertIs<SanitizedBlockMutation.AppendBlock>(sanitized[2])
+        assertEquals(BlockType.PARAGRAPH, multiLine.type)
+        assertTrue(multiLine.contentMd.startsWith("# Not a heading"))
+    }
+
+    @Test
+    fun coalescesAdjacentSameBatchAndCrossChunkNumberedBlocksWithGuards() {
+        // 1. Same-batch adjacent numbered appends merge into one multi-line block
+        val batchOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.NUMBERED,
+                contentMd = "1. Load input",
+                audioStartMs = 0L,
+                audioEndMs = 2000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.NUMBERED,
+                contentMd = "1. Sort array",
+                audioStartMs = 2000L,
+                audioEndMs = 4000L,
+            ),
+        )
+        val mergedBatch = gatekeeper.sanitize(batchOps, emptyList())
+        assertEquals(1, mergedBatch.size)
+        val merged = assertIs<SanitizedBlockMutation.AppendBlock>(mergedBatch.single())
+        assertEquals("1. Load input\n1. Sort array", merged.contentMd)
+        assertEquals(4000L, merged.audioEndMs)
+
+        // 2. Cross-chunk numbered append onto DRAFT tail within < 20s converts to AppendLines
+        val draftTail = block(
+            id = "n1",
+            type = BlockType.NUMBERED,
+            contentMd = "1. Step one",
+            status = BlockStatus.DRAFT,
+            startMs = 0L,
+            endMs = 5_000L,
+        )
+        val crossChunk = gatekeeper.sanitize(
+            ops = listOf(
+                SanitizedBlockMutation.AppendBlock(
+                    type = BlockType.NUMBERED,
+                    contentMd = "1. Step two",
+                    audioStartMs = 10_000L,
+                    audioEndMs = 15_000L,
+                ),
+            ),
+            existingBlocks = listOf(draftTail),
+        )
+        val appended = assertIs<SanitizedBlockMutation.AppendLines>(crossChunk.single())
+        assertEquals("n1", appended.targetBlockId)
+        assertEquals("1. Step two", appended.appendedMd)
+
+        // 3. Explicit 1. restart after >= 2-item tail is NOT merged
+        val twoItemTail = block(
+            id = "n2",
+            type = BlockType.NUMBERED,
+            contentMd = "1. Alpha\n2. Beta",
+            status = BlockStatus.DRAFT,
+            startMs = 0L,
+            endMs = 5_000L,
+        )
+        val restarted = gatekeeper.sanitize(
+            ops = listOf(
+                SanitizedBlockMutation.AppendBlock(
+                    type = BlockType.NUMBERED,
+                    contentMd = "1. New list start",
+                    audioStartMs = 8_000L,
+                    audioEndMs = 10_000L,
+                ),
+            ),
+            existingBlocks = listOf(twoItemTail),
+        )
+        assertIs<SanitizedBlockMutation.AppendBlock>(restarted.single())
+
+        // 4. STABLE or USER_LOCKED tail is NEVER coalesced
+        val stableTail = draftTail.copy(status = BlockStatus.STABLE)
+        val stableRes = gatekeeper.sanitize(
+            ops = listOf(
+                SanitizedBlockMutation.AppendBlock(
+                    type = BlockType.NUMBERED,
+                    contentMd = "2. After stable",
+                    audioStartMs = 8_000L,
+                    audioEndMs = 10_000L,
+                ),
+            ),
+            existingBlocks = listOf(stableTail),
+        )
+        assertIs<SanitizedBlockMutation.AppendBlock>(stableRes.single())
+    }
+
+    @Test
+    fun dr07AndDr09EnforcesStrictAnchorsNormalizesNullTypeHeadingUpdatesUpdatesOpenNumberedTailAndDropsBlankHeadings() {
+        // 1. DR-07a: strictAnchors = true drops InsertAfter targeting a same-batch retracted anchor (never falls back to AppendBlock)
+        val draftBlock = block("d1", BlockType.PARAGRAPH, "Old draft text")
+        val strictOps = listOf(
+            SanitizedBlockMutation.RetractBlock(targetBlockId = "d1", reason = "superseded"),
+            SanitizedBlockMutation.InsertAfter(
+                afterBlockId = "d1",
+                type = BlockType.H2,
+                contentMd = "Misplaced heading if appended",
+                audioStartMs = 0L,
+                audioEndMs = 1000L,
+            ),
+        )
+        val strictSanitized = gatekeeper.sanitize(
+            ops = strictOps,
+            existingBlocks = listOf(draftBlock),
+            coalesceNumbered = false,
+            strictAnchors = true,
+        )
+        assertEquals(1, strictSanitized.size)
+        assertIs<SanitizedBlockMutation.RetractBlock>(strictSanitized.single())
+
+        // 2. DR-07b: UpdateBlock(type = null) targeting an existing H2 strips leading "## " hashes and collapses newlines
+        val existingH2 = block("h2_1", BlockType.H2, "Original Title")
+        val updateHeading = gatekeeper.sanitize(
+            ops = listOf(
+                SanitizedBlockMutation.UpdateBlock(
+                    targetBlockId = "h2_1",
+                    type = null,
+                    contentMd = "## Revised Title\nSubtitle",
+                ),
+            ),
+            existingBlocks = listOf(existingH2),
+        )
+        val emittedUpdate = assertIs<SanitizedBlockMutation.UpdateBlock>(updateHeading.single())
+        assertEquals("Revised Title Subtitle", emittedUpdate.contentMd)
+
+        // 3. DR-07c: openConstructTargetId coalescing onto tailExistingNumbered updates topLevelItemCount
+        //    so a subsequent "1. New list" restart is respected instead of wrongly coalesced!
+        val openNumberedTail = block(
+            id = "n_open",
+            type = BlockType.NUMBERED,
+            contentMd = "1. First step",
+            status = BlockStatus.DRAFT,
+            startMs = 0L,
+            endMs = 2_000L,
+        )
+        val openTailOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                tempId = "t_open_1",
+                type = BlockType.NUMBERED,
+                contentMd = "2. Second step",
+                audioStartMs = 2_500L,
+                audioEndMs = 4_000L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.NUMBERED,
+                contentMd = "1. Brand new list",
+                audioStartMs = 6_000L,
+                audioEndMs = 8_000L,
+            ),
+        )
+        val openTailRes = gatekeeper.sanitize(
+            ops = openTailOps,
+            existingBlocks = listOf(openNumberedTail),
+            openConstructTargetId = "n_open",
+        )
+        assertEquals(2, openTailRes.size)
+        assertIs<SanitizedBlockMutation.AppendLines>(openTailRes[0])
+        val restartBlock = assertIs<SanitizedBlockMutation.AppendBlock>(openTailRes[1])
+        assertEquals("1. Brand new list", restartBlock.contentMd)
+
+        // 4. DR-09: Degenerate "##   " headings are dropped cleanly
+        val blankHeadingOps = listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.H2,
+                contentMd = "##   ",
+                audioStartMs = 0L,
+                audioEndMs = 500L,
+            ),
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.H3,
+                contentMd = "### Valid Heading",
+                audioStartMs = 500L,
+                audioEndMs = 1000L,
+            ),
+        )
+        val blankRes = gatekeeper.sanitize(blankHeadingOps, emptyList())
+        assertEquals(1, blankRes.size)
+        val validHeading = assertIs<SanitizedBlockMutation.AppendBlock>(blankRes.single())
+        assertEquals("Valid Heading", validHeading.contentMd)
+    }
+
+    @Test
+    fun sameBatchNumberedCoalescingRespectsExplicitRestartStatusesFlagBatchCapAndUnicodeLineBreaks() {
+        fun numAppend(
+            md: String,
+            startMs: Long = 0L,
+            endMs: Long = startMs + 1000L,
+            status: BlockStatus = BlockStatus.DRAFT,
+        ) = SanitizedBlockMutation.AppendBlock(
+            type = BlockType.NUMBERED,
+            contentMd = md,
+            audioStartMs = startMs,
+            audioEndMs = endMs,
+            targetStatus = status,
+        )
+
+        // 1. Multi-item block followed by explicit "1." restart stays 2 separate blocks
+        val multiThenRestart = gatekeeper.sanitize(
+            listOf(numAppend("1. A\n2. B", 0L), numAppend("1. New list", 1000L)),
+            emptyList(),
+        )
+        assertEquals(2, multiThenRestart.size)
+        assertEquals("1. A\n2. B", assertIs<SanitizedBlockMutation.AppendBlock>(multiThenRestart[0]).contentMd)
+        assertEquals("1. New list", assertIs<SanitizedBlockMutation.AppendBlock>(multiThenRestart[1]).contentMd)
+
+        // 2. Three single-item "1." appends still coalesce into one block
+        val threeOnes = gatekeeper.sanitize(
+            listOf(numAppend("1. A", 0L), numAppend("1. B", 1000L), numAppend("1. C", 2000L)),
+            emptyList(),
+        )
+        assertEquals("1. A\n1. B\n1. C", assertIs<SanitizedBlockMutation.AppendBlock>(threeOnes.single()).contentMd)
+
+        // 3. Sequential ["1. A", "2. B", "1. New"] splits before the restart
+        val seqThenRestart = gatekeeper.sanitize(
+            listOf(numAppend("1. A", 0L), numAppend("2. B", 1000L), numAppend("1. New", 2000L)),
+            emptyList(),
+        )
+        assertEquals(2, seqThenRestart.size)
+        assertEquals("1. A\n2. B", assertIs<SanitizedBlockMutation.AppendBlock>(seqThenRestart[0]).contentMd)
+        assertEquals("1. New", assertIs<SanitizedBlockMutation.AppendBlock>(seqThenRestart[1]).contentMd)
+
+        // 4. Cross-chunk ["3. Continue", "1. New"] onto >=2-item DRAFT tail appends "3. Continue" and starts a new block for "1. New"
+        val existingTail = block(
+            id = "n_tail",
+            type = BlockType.NUMBERED,
+            contentMd = "1. A\n2. B",
+            status = BlockStatus.DRAFT,
+            startMs = 0L,
+            endMs = 4000L,
+        )
+        val crossContinueThenRestart = gatekeeper.sanitize(
+            listOf(numAppend("3. Continue", 6000L, 8000L), numAppend("1. New", 8000L, 10_000L)),
+            listOf(existingTail),
+        )
+        assertEquals(2, crossContinueThenRestart.size)
+        val contLines = assertIs<SanitizedBlockMutation.AppendLines>(crossContinueThenRestart[0])
+        assertEquals("n_tail", contLines.targetBlockId)
+        assertEquals("3. Continue", contLines.appendedMd)
+        assertEquals("1. New", assertIs<SanitizedBlockMutation.AppendBlock>(crossContinueThenRestart[1]).contentMd)
+
+        // 5. RETRACTED / USER_LOCKED appends, USER_LOCKED tail, and coalesceNumbered = false are never coalesced
+        val retractedBatch = gatekeeper.sanitize(
+            listOf(
+                numAppend("1. R1", status = BlockStatus.RETRACTED),
+                numAppend("1. R2", status = BlockStatus.RETRACTED),
+            ),
+            emptyList(),
+        )
+        assertEquals(2, retractedBatch.size)
+
+        val lockedTail = existingTail.copy(id = "n_locked", contentMd = "1. Locked", status = BlockStatus.USER_LOCKED)
+        val afterLocked = gatekeeper.sanitize(listOf(numAppend("2. Next", 5000L, 6000L)), listOf(lockedTail))
+        assertIs<SanitizedBlockMutation.AppendBlock>(afterLocked.single())
+
+        val disabled = gatekeeper.sanitize(
+            listOf(numAppend("1. One", 0L), numAppend("1. Two", 1000L)),
+            emptyList(),
+            coalesceNumbered = false,
+        )
+        assertEquals(2, disabled.size)
+
+        // 6. Batch cap protects lectureMutexes against oversized ops lists
+        val oversized = (1..600).map { i ->
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.PARAGRAPH,
+                contentMd = "Line $i",
+                audioStartMs = i * 10L,
+                audioEndMs = i * 10L + 5L,
+            )
+        }
+        assertEquals(AntiFlickerGatekeeper.MAX_OPS_PER_BATCH, gatekeeper.sanitize(oversized, emptyList()).size)
+
+        // 7. Bare CR / NEL / LS / PS prevent false single-line heading promotion and collapse inside headings
+        val unicodeBreaks = gatekeeper.sanitize(
+            listOf(
+                SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "# Line1\rLine2", audioStartMs = 0L, audioEndMs = 100L),
+                SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = "## Line1\u2028Line2", audioStartMs = 100L, audioEndMs = 200L),
+                SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "## Part1\rPart2\u0085Part3\u2029Part4", audioStartMs = 200L, audioEndMs = 300L),
+            ),
+            emptyList(),
+        )
+        assertEquals(BlockType.PARAGRAPH, assertIs<SanitizedBlockMutation.AppendBlock>(unicodeBreaks[0]).type)
+        assertEquals(BlockType.PARAGRAPH, assertIs<SanitizedBlockMutation.AppendBlock>(unicodeBreaks[1]).type)
+        assertEquals("Part1 Part2 Part3 Part4", assertIs<SanitizedBlockMutation.AppendBlock>(unicodeBreaks[2]).contentMd)
+    }
+
+    @Test
+    fun dr4GuardsEmptyParentRestartCrossChunkStatusesStartNumberLinearAppendLinesAndUnicodeHeadings() {
+        // DR4-01: Empty parent list marker "1. \n  - Sub" triggers isExplicitRestart in same-batch & cross-chunk
+        val sameBatchEmptyParent = gatekeeper.sanitize(
+            listOf(
+                SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "1. A\n2. B", audioStartMs = 0L, audioEndMs = 1000L),
+                SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "1. \n  - Sub", audioStartMs = 1000L, audioEndMs = 2000L),
+            ),
+            emptyList(),
+        )
+        assertEquals(2, sameBatchEmptyParent.size)
+
+        val twoItemTail = block("n_two", BlockType.NUMBERED, "1. A\n2. B", status = BlockStatus.DRAFT, startMs = 0L, endMs = 4000L)
+        val crossEmptyParent = gatekeeper.sanitize(
+            listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "1. \n  - Sub", audioStartMs = 6000L, audioEndMs = 7000L)),
+            listOf(twoItemTail),
+        )
+        assertIs<SanitizedBlockMutation.AppendBlock>(crossEmptyParent.single())
+
+        // DR4-02a: Cross-chunk RETRACTED / USER_LOCKED / blank incoming NUMBERED ops must NEVER become AppendLines
+        val singleDraftTail = block("n_one", BlockType.NUMBERED, "1. Step one", status = BlockStatus.DRAFT, startMs = 0L, endMs = 4000L)
+        val guardedIncoming = listOf(
+            SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "1. Mistaken", audioStartMs = 6000L, audioEndMs = 7000L, targetStatus = BlockStatus.RETRACTED),
+            SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "2. Locked", audioStartMs = 6000L, audioEndMs = 7000L, targetStatus = BlockStatus.USER_LOCKED),
+            SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "   ", audioStartMs = 6000L, audioEndMs = 7000L),
+        )
+        for (incoming in guardedIncoming) {
+            val res = gatekeeper.sanitize(listOf(incoming), listOf(singleDraftTail))
+            assertIs<SanitizedBlockMutation.AppendBlock>(res.single(), "Expected AppendBlock for $incoming")
+        }
+
+        // DR4-02b: 1-item tail starting >= 2 ("3. Final step" or "5. \n  - Sub") followed by "1. ..." is an explicit restart
+        for (tailContent in listOf("3. Final step", "5. \n  - Sub")) {
+            val highStartTail = block("n_high", BlockType.NUMBERED, tailContent, status = BlockStatus.DRAFT, startMs = 0L, endMs = 4000L)
+            val restartRes = gatekeeper.sanitize(
+                listOf(SanitizedBlockMutation.AppendBlock(type = BlockType.NUMBERED, contentMd = "1. New list", audioStartMs = 6000L, audioEndMs = 7000L)),
+                listOf(highStartTail),
+            )
+            assertIs<SanitizedBlockMutation.AppendBlock>(restartRes.single(), "Expected restart after '$tailContent'")
+        }
+
+        // DR4-03: Repeated AppendLines onto tailExistingNumbered stay linear (no eager O(M^2) re-scan)
+        //         while still accurately detecting multi-item tail on step 3 and RetractBlock downgrade
+        val perfTail = block("n_perf", BlockType.NUMBERED, "1. Seed", status = BlockStatus.DRAFT, startMs = 0L, endMs = 1000L)
+        val chunkLine = "2. " + "x".repeat(2048)
+        val manyAppends = (1..499).map { idx ->
+            SanitizedBlockMutation.AppendLines(
+                targetBlockId = "n_perf",
+                appendedMd = chunkLine,
+                audioEndMs = 1000L + idx * 10L,
+            )
+        } + SanitizedBlockMutation.AppendBlock(
+            type = BlockType.NUMBERED,
+            contentMd = "1. Restart after many appends",
+            audioStartMs = 7000L,
+            audioEndMs = 8000L,
+        )
+        val startNs = System.nanoTime()
+        val perfOut = gatekeeper.sanitize(manyAppends, listOf(perfTail))
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        assertEquals(500, perfOut.size)
+        assertIs<SanitizedBlockMutation.AppendBlock>(perfOut.last())
+        assertTrue(elapsedMs < 1_500L, "Expected linear sanitize time (<1500ms), took ${elapsedMs}ms")
+
+        val appendThenRetractTail = block("p_mat", BlockType.PARAGRAPH, "Binary search requires a sorted array", status = BlockStatus.DRAFT)
+        val retractAfterAppend = gatekeeper.sanitize(
+            listOf(
+                SanitizedBlockMutation.AppendLines(targetBlockId = "p_mat", appendedMd = "and runs in O(log n) time overall", audioEndMs = 2000L),
+                SanitizedBlockMutation.RetractBlock(
+                    targetBlockId = "p_mat",
+                    reason = "polish",
+                    replacement = ReplacementSpec(
+                        type = BlockType.PARAGRAPH,
+                        contentMd = "Binary search requires a sorted array and runs in O(log n) time always",
+                        audioStartMs = 0L,
+                        audioEndMs = 2000L,
+                    ),
+                ),
+            ),
+            listOf(appendThenRetractTail),
+        )
+        assertIs<SanitizedBlockMutation.UpdateBlock>(retractAfterAppend[1])
+
+        // DR4-05: Unicode line terminators before/after leading '#' are collapsed before hash stripping
+        val existingH2 = block("h_u_upd", BlockType.H2, "Old")
+        val unicodeHeadings = gatekeeper.sanitize(
+            listOf(
+                SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "##\u2028Title", audioStartMs = 0L, audioEndMs = 100L),
+                SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "\u2028## Leading", audioStartMs = 100L, audioEndMs = 200L),
+                SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "##\u2028", audioStartMs = 200L, audioEndMs = 300L),
+                SanitizedBlockMutation.UpdateBlock(targetBlockId = "h_u_upd", type = null, contentMd = "\u0085##\u2029Updated"),
+            ),
+            listOf(existingH2),
+        )
+        assertEquals(3, unicodeHeadings.size)
+        assertEquals("Title", assertIs<SanitizedBlockMutation.AppendBlock>(unicodeHeadings[0]).contentMd)
+        assertEquals("Leading", assertIs<SanitizedBlockMutation.AppendBlock>(unicodeHeadings[1]).contentMd)
+        assertEquals("Updated", assertIs<SanitizedBlockMutation.UpdateBlock>(unicodeHeadings[2]).contentMd)
+    }
+
     private fun block(
         id: String,
         type: BlockType,

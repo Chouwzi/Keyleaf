@@ -85,6 +85,31 @@ describe('NotebookStore', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    { firstKey: 'V', expectedPosition: 0 },
+    { firstKey: '', expectedPosition: 1 },
+    { firstKey: '0'.repeat(127) + '1', expectedPosition: 1 },
+  ])('keeps local and projected insertion compatible for head key $firstKey', ({ firstKey, expectedPosition }) => {
+    const store = new NotebookStore();
+    const course = store.saveCourse({ title: 'Course', colorHex: '#2563eb' });
+    const lectureId = store.createLecture(course.id).id;
+    store.applyBlockDeltas(lectureId, [
+      { type: 'insert', block: makeBlock({ id: 'first', lectureId, sortKey: 'V' }) },
+      { type: 'insert', afterBlockId: 'first', block: makeBlock({ id: 'last', lectureId, sortKey: 'W' }) },
+    ]);
+    const beforeInsert = store.getBlocks(lectureId);
+    // Model a legacy key as it is read from persisted notes.
+    beforeInsert[0]!.sortKey = firstKey;
+    const [delta] = store.applyUserCreateBlock({ lectureId, type: 'math', contentMd: 'x^2' }, { prepend: true });
+    expect(delta).toMatchObject({ type: 'insert', afterBlockId: null });
+    if (delta?.type !== 'insert') throw new Error('Expected an inserted note');
+    expect(FractionalIndex.isValidKey(delta.block.sortKey)).toBe(true);
+    expect(delta.block.sortKey.length).toBeLessThanOrEqual(FractionalIndex.SOFT_MAX_KEY_LENGTH);
+    expect(store.getBlocks(lectureId)[expectedPosition]?.id).toBe(delta.block.id);
+    const sortedPosition = beforeInsert.findIndex(({ sortKey }) => sortKey.length > 0 && delta.block.sortKey < sortKey);
+    expect(expectedPosition).toBe(sortedPosition);
+  });
+
   it('manages courses, lectures, and base-62 FractionalIndex block ordering', () => {
     let now = 1_700_000_000_000;
     const store = new NotebookStore({
@@ -203,7 +228,7 @@ describe('NotebookStore', () => {
     const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
     const course = store.saveCourse({ title: 'Vật lý đại cương', colorHex: '#4338CA' });
     const lecture = store.createLecture(course.id, 'Định luật Faraday');
-    const [k1, k2] = FractionalIndex.generateEvenKeys(2);
+    const [k1, k2, k3, k4] = FractionalIndex.generateEvenKeys(4);
     store.applyBlockDeltas(lecture.id, [
       {
         type: 'insert',
@@ -228,6 +253,28 @@ describe('NotebookStore', () => {
           audioStartMs: 24_000,
         }),
       },
+      {
+        type: 'insert',
+        afterBlockId: 'v2',
+        block: makeBlock({
+          id: 'v3',
+          lectureId: lecture.id,
+          sortKey: k3,
+          type: 'paragraph',
+          contentMd: 'Review: $x+y$\n- [ ] Finish practice problems',
+        }),
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'v3',
+        block: makeBlock({
+          id: 'v4',
+          lectureId: lecture.id,
+          sortKey: k4,
+          type: 'paragraph',
+          contentMd: 'The expression arr[x] reads an array element.',
+        }),
+      },
     ]);
 
     const hits = store.search('dien tu');
@@ -238,6 +285,14 @@ describe('NotebookStore', () => {
     const hits2 = store.search('ĐỊNH LUẬT');
     expect(hits2.length).toBe(1);
     expect(hits2[0]?.blockId).toBe('v1');
+
+    const queryBeforeTaskSearch = store.getDocumentProjection();
+    const taskHits = store.searchTasks();
+    const queryAfterTaskSearch = store.getDocumentProjection();
+    expect(taskHits.map((hit) => hit.blockId)).toEqual(['v3']);
+    expect(taskHits[0]?.snippet).toBe('Review: $x+y$\n- [ ] Finish practice problems');
+    expect(queryAfterTaskSearch.searchQuery).toBe(queryBeforeTaskSearch.searchQuery);
+    expect(queryAfterTaskSearch.searchHits).toEqual(queryBeforeTaskSearch.searchHits);
 
     const markdown = store.exportMarkdown(lecture.id);
     expect(markdown).toContain('## Định luật cảm ứng điện từ');

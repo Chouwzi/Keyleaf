@@ -7,13 +7,17 @@
 //! - Safe lecture `.wav` filename construction
 //! - Feature-gated system tray action mapping
 
+use std::path::Path;
 use std::time::Duration;
 
 use desktop_core::router::MSG_INVALID_REQUEST;
 use desktop_core::{
-    CaptureState, HostErrorCode, HostToWebFrame, IntentReply, encode_host_to_web_frame,
+    CaptureState, HostErrorCode, HostLinkRouter, HostToWebFrame, IntentOp, IntentReply,
+    LectureStatus, PcmInputPort, SecretStore, encode_host_to_web_frame, parse_and_validate_intent,
 };
-use desktop_shell::{MAX_INBOUND_FRAME_BYTES, TrayAction, validate_safe_audio_filename};
+use desktop_shell::{
+    MAX_INBOUND_FRAME_BYTES, TrayAction, WavFileRecorder, validate_safe_audio_filename,
+};
 use serde_json::Value;
 
 /// Global callback registered by `web-canvas/src/bridge-client/tauriHostLink.ts`
@@ -117,9 +121,23 @@ pub fn is_allowed_webview_url(raw_url: &str, allow_dev_server: bool) -> bool {
     }
 }
 
+/// Extracts the target `lectureId` when `raw_frame_json` is a valid `capture.stop` intent,
+/// returning `None` for any other intent or invalid/oversized frame.
+pub fn extract_capture_stop_lecture_id(raw_frame_json: &str) -> Option<String> {
+    if raw_frame_json.len() > MAX_INBOUND_FRAME_BYTES {
+        return None;
+    }
+    match parse_and_validate_intent(raw_frame_json) {
+        Ok(req) => match req.op {
+            IntentOp::CaptureStop(payload) => Some(payload.lecture_id),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
 /// Derives a strictly validated `<lecture_id>.wav` filename, returning `None` fail-closed
 /// if `lecture_id` contains path traversal, separators, reserved DOS names, or unsafe characters.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn safe_wav_filename_for_lecture(lecture_id: &str) -> Option<String> {
     if lecture_id.is_empty() {
         return None;
@@ -128,6 +146,42 @@ pub fn safe_wav_filename_for_lecture(lecture_id: &str) -> Option<String> {
     validate_safe_audio_filename(&candidate, &["wav"])
         .ok()
         .map(|()| candidate)
+}
+
+/// Recovers and synchronizes a crash-interrupted lecture's WAV duration floor before an idle
+/// `capture.stop` finalizes it.
+///
+/// Validates in SQLite that `lecture_id` exists and has an eligible interrupted status
+/// (`Paused | Recording`) before opening `<lecture_id>.wav` in write mode so already-completed
+/// or nonexistent lecture IDs never trigger unnecessary filesystem mutation.
+pub fn sync_idle_wav_duration_before_stop<S: SecretStore, P: PcmInputPort>(
+    router: &mut HostLinkRouter<S, P>,
+    audio_dir: &Path,
+    lecture_id: &str,
+) -> bool {
+    if router.build_capture_projection().capture_state != CaptureState::Idle {
+        return false;
+    }
+    let Some(filename) = safe_wav_filename_for_lecture(lecture_id) else {
+        return false;
+    };
+    let is_eligible = matches!(
+        router.storage().get_lecture(lecture_id),
+        Ok(Some((lecture, _)))
+            if matches!(
+                lecture.status,
+                LectureStatus::Paused | LectureStatus::Recording
+            )
+    );
+    if !is_eligible {
+        return false;
+    }
+    if let Ok(Some(recovered_ms)) =
+        WavFileRecorder::recover_existing_duration_ms(audio_dir, &filename)
+    {
+        return router.sync_idle_lecture_duration_floor(lecture_id, recovered_ms);
+    }
+    false
 }
 
 /// Edge-triggered local WAV recorder action computed by [`WavLifecycleTracker`].
@@ -863,5 +917,205 @@ mod tests {
             }
             other => panic!("expected IntentRes, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wav_lifecycle_tracker_reopens_same_lecture_after_stop_and_finalize() {
+        let mut tracker = WavLifecycleTracker::default();
+
+        // Session 1: start recording lecture l_1
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::CreateForLecture("l_1")
+        );
+        tracker.mark_recorder_attached(true);
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+
+        // End lecture l_1 -> Finalize and reset tracker
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Finalize
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Noop
+        );
+
+        // Session 2: resume SAME lecture l_1 -> emits CreateForLecture("l_1") again so
+        // main.rs reopens l_1.wav via WavFileRecorder::open_or_create for crash-safe append
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::CreateForLecture("l_1")
+        );
+        tracker.mark_recorder_attached(true);
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+
+        // Pause -> flush once, resume -> noop, stop -> finalize again
+        assert_eq!(
+            tracker.plan(CaptureState::Paused, Some("l_1")),
+            WavLifecycleAction::FlushForPause
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Recording, Some("l_1")),
+            WavLifecycleAction::Noop
+        );
+        assert_eq!(
+            tracker.plan(CaptureState::Idle, None),
+            WavLifecycleAction::Finalize
+        );
+    }
+
+    #[test]
+    fn extract_capture_stop_lecture_id_parses_only_valid_capture_stop_intents() {
+        let valid = r#"{"frame":"intent_req","intentId":"op_1","domain":"capture","op":"capture.stop","payload":{"lectureId":"l_42"}}"#;
+        assert_eq!(
+            extract_capture_stop_lecture_id(valid).as_deref(),
+            Some("l_42")
+        );
+
+        let other_op = r#"{"frame":"intent_req","intentId":"op_2","domain":"capture","op":"capture.pause","payload":{"lectureId":"l_42"}}"#;
+        assert_eq!(extract_capture_stop_lecture_id(other_op), None);
+        assert_eq!(extract_capture_stop_lecture_id("{invalid"), None);
+        let huge = "x".repeat(MAX_INBOUND_FRAME_BYTES + 1);
+        assert_eq!(extract_capture_stop_lecture_id(&huge), None);
+    }
+
+    #[test]
+    fn sync_idle_wav_duration_before_stop_checks_sqlite_eligibility_before_opening_wav() {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use desktop_core::{
+            Course, CredentialVault, InMemorySecretStore, Lecture, NullPcmInputPort,
+            StorageSyncEngine,
+        };
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "keyleaf_idle_wav_eligibility_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        fs::create_dir_all(&temp_dir).expect("create temp audio dir");
+
+        let create_unfinalized_2s_wav = |lecture_id: &str| -> (PathBuf, Vec<u8>) {
+            let filename = safe_wav_filename_for_lecture(lecture_id).expect("safe filename");
+            let recorder = WavFileRecorder::create(&temp_dir, &filename).expect("create wav");
+            let summary = recorder.finalize().expect("finalize empty header");
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&summary.path)
+                .expect("open for raw append");
+            // 2 seconds at 16 kHz PCM16 (64,000 bytes) + 1 trailing odd byte left by a crash
+            let mut raw_pcm = vec![0x22u8; 64_001];
+            raw_pcm[64_000] = 0x7F;
+            file.write_all(&raw_pcm).expect("append unfinalized pcm");
+            file.sync_all().expect("sync fixture");
+            let before_bytes = fs::read(&summary.path).expect("read fixture bytes");
+            (summary.path, before_bytes)
+        };
+
+        let mut storage = StorageSyncEngine::open_in_memory().expect("in-memory sqlite");
+        storage
+            .upsert_course(&Course {
+                id: "c_1".into(),
+                title: "Systems".into(),
+                color_hex: "#2563EB".into(),
+                glossary_hint: String::new(),
+                created_at: 1_700_000_000_000,
+                updated_at: 1_700_000_000_000,
+            })
+            .expect("insert course");
+
+        let insert_lecture = |storage: &mut StorageSyncEngine, id: &str, status: LectureStatus| {
+            storage
+                .upsert_lecture(&Lecture {
+                    id: id.into(),
+                    course_id: "c_1".into(),
+                    title: format!("Lecture {id}"),
+                    started_at: 1_700_000_000_000,
+                    ended_at: (status == LectureStatus::Completed).then_some(1_700_000_010_000),
+                    status,
+                    duration_ms: 0,
+                    audio_path: format!("{id}.wav"),
+                })
+                .expect("insert lecture");
+        };
+        insert_lecture(&mut storage, "l_completed", LectureStatus::Completed);
+        insert_lecture(&mut storage, "l_paused", LectureStatus::Paused);
+        insert_lecture(&mut storage, "l_recording", LectureStatus::Recording);
+
+        let vault = CredentialVault::new(InMemorySecretStore::new());
+        let mut router = HostLinkRouter::new(storage, vault, NullPcmInputPort::default());
+
+        // 1. Nonexistent lecture ID -> MUST NOT open/repair the orphan .wav file
+        let (orphan_path, orphan_before) = create_unfinalized_2s_wav("l_nonexistent");
+        assert!(!sync_idle_wav_duration_before_stop(
+            &mut router,
+            &temp_dir,
+            "l_nonexistent"
+        ));
+        assert_eq!(fs::read(&orphan_path).expect("read orphan"), orphan_before);
+
+        // 2. COMPLETED lecture -> MUST NOT open/repair its .wav file or alter SQLite duration
+        let (completed_path, completed_before) = create_unfinalized_2s_wav("l_completed");
+        assert!(!sync_idle_wav_duration_before_stop(
+            &mut router,
+            &temp_dir,
+            "l_completed"
+        ));
+        assert_eq!(
+            fs::read(&completed_path).expect("read completed"),
+            completed_before
+        );
+        let (completed_lec, _) = router
+            .storage()
+            .get_lecture("l_completed")
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed_lec.duration_ms, 0);
+
+        // 3. PAUSED interrupted lecture -> repairs WAV header & updates SQLite duration to 2,000 ms
+        let (paused_path, _) = create_unfinalized_2s_wav("l_paused");
+        assert!(sync_idle_wav_duration_before_stop(
+            &mut router,
+            &temp_dir,
+            "l_paused"
+        ));
+        let paused_after = fs::read(&paused_path).expect("read paused");
+        assert_eq!(paused_after.len(), 44 + 64_000);
+        assert_eq!(
+            u32::from_le_bytes(paused_after[40..44].try_into().unwrap()),
+            64_000
+        );
+        let (paused_lec, _) = router.storage().get_lecture("l_paused").unwrap().unwrap();
+        assert_eq!(paused_lec.duration_ms, 2_000);
+
+        // 4. Stale RECORDING lecture -> repairs WAV header & updates SQLite duration to 2,000 ms
+        let (rec_path, _) = create_unfinalized_2s_wav("l_recording");
+        assert!(sync_idle_wav_duration_before_stop(
+            &mut router,
+            &temp_dir,
+            "l_recording"
+        ));
+        let rec_after = fs::read(&rec_path).expect("read recording");
+        assert_eq!(rec_after.len(), 44 + 64_000);
+        let (rec_lec, _) = router
+            .storage()
+            .get_lecture("l_recording")
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_lec.duration_ms, 2_000);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

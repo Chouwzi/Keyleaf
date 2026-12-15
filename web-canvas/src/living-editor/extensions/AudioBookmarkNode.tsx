@@ -7,13 +7,14 @@ import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
 
 export interface AudioBookmarkNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
+  onSeekTimestamp: (audioStartMs: number) => void;
 }
 
 function AudioBookmarkView({ node, extension }: NodeViewProps) {
   const blockId = String(node.attrs.blockId ?? '');
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
-  const note = String(node.attrs.note ?? '');
+  const note = String(node.attrs.note ?? '').trim().replace(/\s*—\s*/g, ' - ');
   const opts = extension.options as AudioBookmarkNodeOptions;
   const formattedTs = formatTimestampMs(audioStartMs);
 
@@ -37,18 +38,14 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
           }}
         >
           <span className="flex min-w-0 items-center gap-2.5">
-            <span style={{ color: 'var(--accent-text)' }}>
+            <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
               <Icon name="bookmark" size={16} />
             </span>
-            <span className="truncate text-[14px] font-medium">
-              {note.trim() ? `Audio saved — tap to listen · ${note}` : 'Audio saved — tap to listen'}
+            <span className="min-w-0 flex-1 truncate text-[14px] font-medium">
+              {note && note !== 'Audio saved - tap to listen'
+                ? note
+                : 'Audio saved - tap to listen'}
             </span>
-          </span>
-          <span
-            className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {formattedTs}
           </span>
         </button>
       </div>
@@ -58,7 +55,7 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
         contentEditable={false}
         className="vn-ts-chip"
         aria-label={`Play audio from ${formattedTs}`}
-        onClick={() => opts.onSeekAudio(audioStartMs)}
+        onClick={() => opts.onSeekTimestamp(audioStartMs)}
       >
         {formattedTs}
       </button>
@@ -74,6 +71,7 @@ export const AudioBookmarkNode = Node.create<AudioBookmarkNodeOptions>({
   addOptions() {
     return {
       onSeekAudio: () => {},
+      onSeekTimestamp: () => {},
     };
   },
 

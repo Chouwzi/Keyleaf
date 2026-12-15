@@ -46,6 +46,7 @@ export type IconName =
   | 'strikethrough'
   | 'menu'
   | 'chevron-left'
+  | 'arrow-left'
   | 'arrow-right'
   | 'arrow-up'
   | 'home'
@@ -53,7 +54,12 @@ export type IconName =
   | 'star'
   | 'upload'
   | 'share'
-  | 'x-circle';
+  | 'x-circle'
+  | 'pipette'
+  | 'scissors'
+  | 'clipboard'
+  | 'list-ordered'
+  | 'eraser';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -436,6 +442,57 @@ function renderPaths(name: IconName) {
           <circle cx="12" cy="12" r="9" />
           <path d="m15 9-6 6" />
           <path d="m9 9 6 6" />
+        </>
+      );
+    case 'pipette':
+      return (
+        <>
+          <path d="m2 22 1-1h3l9-9" />
+          <path d="M3 21v-3l9-9" />
+          <path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z" />
+        </>
+      );
+    case 'arrow-left':
+      return (
+        <>
+          <path d="M19 12H5" />
+          <path d="m12 19-7-7 7-7" />
+        </>
+      );
+    case 'scissors':
+      return (
+        <>
+          <circle cx="6" cy="6" r="3" />
+          <circle cx="6" cy="18" r="3" />
+          <path d="M20 4 8.12 15.88" />
+          <path d="M14.47 14.48 20 20" />
+          <path d="M8.12 8.12 12 12" />
+        </>
+      );
+    case 'clipboard':
+      return (
+        <>
+          <rect x="8" y="2" width="8" height="4" rx="1" />
+          <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+        </>
+      );
+    case 'list-ordered':
+      return (
+        <>
+          <line x1="10" y1="6" x2="21" y2="6" />
+          <line x1="10" y1="12" x2="21" y2="12" />
+          <line x1="10" y1="18" x2="21" y2="18" />
+          <path d="M4 6h1v4" />
+          <path d="M4 10h2" />
+          <path d="M6 18H4c0-1 2-2 2-3s-1-1.5-2-1" />
+        </>
+      );
+    case 'eraser':
+      return (
+        <>
+          <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
+          <path d="M22 21H7" />
+          <path d="m5 11 9 9" />
         </>
       );
   }
