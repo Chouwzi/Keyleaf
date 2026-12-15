@@ -58,7 +58,7 @@ export function QuickMarkBar({
           ref={triggerRef}
           type="button"
           aria-label="Add quick mark"
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           aria-expanded={open}
           aria-controls={open ? popoverId : undefined}
           onClick={() => setOpen((wasOpen) => !wasOpen)}

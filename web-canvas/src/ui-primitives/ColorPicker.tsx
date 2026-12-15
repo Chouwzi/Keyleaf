@@ -313,55 +313,59 @@ export function ColorPicker({
       {/* Circular Hue Ring + Centered Circular Saturation/Brightness Disc */}
       <div className="flex items-center justify-center py-0.5">
         <div
-          ref={wheelRef}
-          role="slider"
-          tabIndex={0}
-          aria-label="Hue"
-          aria-valuemin={0}
-          aria-valuemax={360}
-          aria-valuenow={Math.round(hsva.h)}
-          onPointerDown={handleWheelPointerDown}
-          onPointerMove={handleWheelPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          onKeyDown={(event) => {
-            if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
-              event.preventDefault();
-              commitHsva({ ...hsva, h: hsva.h + (event.shiftKey ? 15 : 5) });
-            } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
-              event.preventDefault();
-              commitHsva({ ...hsva, h: hsva.h - (event.shiftKey ? 15 : 5) });
-            }
-          }}
-          className="relative flex cursor-pointer items-center justify-center rounded-full touch-none"
+          className="relative flex items-center justify-center"
           style={{ width: `${WHEEL_SIZE}px`, height: `${WHEEL_SIZE}px` }}
         >
-          {/* Rainbow Hue Ring */}
           <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 rounded-full"
-            style={{
-              background:
-                'conic-gradient(from 0deg, #ff0000 0deg, #ffff00 60deg, #00ff00 120deg, #00ffff 180deg, #0000ff 240deg, #ff00ff 300deg, #ff0000 360deg)',
-              WebkitMask: `radial-gradient(farthest-side, transparent calc(100% - ${RING_THICKNESS}px), #000 calc(100% - ${RING_THICKNESS - 0.75}px))`,
-              mask: `radial-gradient(farthest-side, transparent calc(100% - ${RING_THICKNESS}px), #000 calc(100% - ${RING_THICKNESS - 0.75}px))`,
+            ref={wheelRef}
+            role="slider"
+            tabIndex={0}
+            aria-label="Hue"
+            aria-valuemin={0}
+            aria-valuemax={360}
+            aria-valuenow={Math.round(hsva.h)}
+            onPointerDown={handleWheelPointerDown}
+            onPointerMove={handleWheelPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+                event.preventDefault();
+                commitHsva({ ...hsva, h: hsva.h + (event.shiftKey ? 15 : 5) });
+              } else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+                event.preventDefault();
+                commitHsva({ ...hsva, h: hsva.h - (event.shiftKey ? 15 : 5) });
+              }
             }}
-          />
+            className="absolute inset-0 cursor-pointer rounded-full touch-none"
+          >
+            {/* Rainbow Hue Ring */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 rounded-full"
+              style={{
+                background:
+                  'conic-gradient(from 0deg, #ff0000 0deg, #ffff00 60deg, #00ff00 120deg, #00ffff 180deg, #0000ff 240deg, #ff00ff 300deg, #ff0000 360deg)',
+                WebkitMask: `radial-gradient(farthest-side, transparent calc(100% - ${RING_THICKNESS}px), #000 calc(100% - ${RING_THICKNESS - 0.75}px))`,
+                mask: `radial-gradient(farthest-side, transparent calc(100% - ${RING_THICKNESS}px), #000 calc(100% - ${RING_THICKNESS - 0.75}px))`,
+              }}
+            />
 
-          {/* Hue Thumb Handle */}
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute left-0 top-0 size-[26px] rounded-full transition-transform duration-150 ease-out"
-            style={{
-              backgroundColor: pureHueCss,
-              border: '2.5px solid #ffffff',
-              boxShadow: '0 2px 8px rgba(15, 23, 42, 0.3), 0 0 0 1px rgba(15, 23, 42, 0.08)',
-              transform: `translate3d(${hueHandleX - 13}px, ${hueHandleY - 13}px, 0) scale(${draggingPart === 'hue' ? 1.12 : 1})`,
-              zIndex: 2,
-            }}
-          />
+            {/* Hue Thumb Handle */}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute left-0 top-0 size-[26px] rounded-full transition-transform duration-150 ease-out"
+              style={{
+                backgroundColor: pureHueCss,
+                border: '2.5px solid #ffffff',
+                boxShadow: '0 2px 8px rgba(15, 23, 42, 0.3), 0 0 0 1px rgba(15, 23, 42, 0.08)',
+                transform: `translate3d(${hueHandleX - 13}px, ${hueHandleY - 13}px, 0) scale(${draggingPart === 'hue' ? 1.12 : 1})`,
+                zIndex: 2,
+              }}
+            />
+          </div>
 
-          {/* Centered Inner Saturation / Brightness Disc */}
+          {/* Centered Inner Saturation / Brightness Disc (sibling slider to avoid nested-interactive) */}
           <div
             ref={discRef}
             data-testid="color-picker-sv-disc"
@@ -396,7 +400,7 @@ export function ColorPicker({
                 commitHsva({ ...hsva, v: clampNumber(hsva.v - step, 0, 100) });
               }
             }}
-            className="relative cursor-crosshair overflow-hidden rounded-full touch-none"
+            className="relative z-[1] cursor-crosshair overflow-hidden rounded-full touch-none"
             style={{
               width: `${DISC_SIZE}px`,
               height: `${DISC_SIZE}px`,

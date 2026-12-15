@@ -51,7 +51,8 @@ export function TaskOverview({
   const [showCompleted, setShowCompleted] = useState(false);
   const [allNotesSelected, setAllNotesSelected] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
+  const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const panelId = useId();
   const showAllNotes = hasOtherLectures && allNotesSelected;
   const [savingRemoteTask, setSavingRemoteTask] = useState(false);
@@ -71,16 +72,32 @@ export function TaskOverview({
         setExpanded(false);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (target && !containerRef.current?.contains(target)) {
         setExpanded(false);
       }
     };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-vn-floating="true"]')) {
+        return;
+      }
+      const focusInside = Boolean(
+        document.activeElement && containerRef.current?.contains(document.activeElement),
+      );
+      event.preventDefault();
+      setExpanded(false);
+      if (focusInside) {
+        toggleBtnRef.current?.focus();
+      }
+    };
     window.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [expanded, variant]);
@@ -213,41 +230,45 @@ export function TaskOverview({
 
   if (variant === 'collapsible') {
     return (
-      <section aria-label="Open tasks" className="w-full shrink-0 pt-2 pb-0.5">
-        <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
-          <div
-            ref={containerRef}
-            className="relative rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]"
-          >
-            <button
-              type="button"
-              aria-expanded={expanded}
-              aria-controls={expanded ? panelId : undefined}
-              onClick={() => setExpanded((open) => !open)}
-              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-sm font-medium"
-            >
-              <span>Open tasks · {openTasks.length}</span>
-              <Icon
-                name="chevron-down"
-                aria-hidden="true"
-                size={16}
-                className={`shrink-0 text-[var(--text-secondary)] motion-safe:transition-transform motion-safe:duration-150${expanded ? ' rotate-180' : ''}`}
-              />
-            </button>
-            {expanded ? (
+      <section ref={containerRef} aria-label="Open tasks" className="relative w-full shrink-0">
+        <div className="w-full overflow-hidden pt-2 pb-0.5 [scrollbar-gutter:stable_both-edges]">
+          <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
+            <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
+              <button
+                ref={toggleBtnRef}
+                type="button"
+                aria-expanded={expanded}
+                aria-controls={expanded ? panelId : undefined}
+                onClick={() => setExpanded((open) => !open)}
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-sm font-medium"
+              >
+                <span>Open tasks · {openTasks.length}</span>
+                <Icon
+                  name="chevron-down"
+                  aria-hidden="true"
+                  size={16}
+                  className={`shrink-0 text-[var(--text-secondary)] motion-safe:transition-transform motion-safe:duration-150${expanded ? ' rotate-180' : ''}`}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
+        {expanded ? (
+          <div className="pointer-events-none absolute left-0 right-0 top-full z-[var(--z-popover)] overflow-hidden pt-1 pb-4 [scrollbar-gutter:stable_both-edges]">
+            <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
               <div
                 id={panelId}
                 data-placement="bottom"
-                className="kl-popover-enter kl-scroll-subtle absolute left-0 right-0 top-full z-[var(--z-popover)] mt-1.5 flex max-h-[min(45dvh,280px)] flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-float)]"
+                className="kl-popover-enter kl-scroll-subtle pointer-events-auto flex max-h-[min(45dvh,280px)] flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-float)]"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   {taskControls}
                 </div>
                 {taskBody}
               </div>
-            ) : null}
+            </div>
           </div>
-        </div>
+        ) : null}
       </section>
     );
   }
