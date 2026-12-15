@@ -1,5 +1,5 @@
 ---
-description: Scoped Agent Rules for Keyleaf android-app (Kotlin 2.2, Gradle 8.14, AGP 8.13.2, JDK 21+ HotSpot, NDK 27 + Opus)
+description: Scoped Agent Rules for Keyleaf android-app (Kotlin 2.2, Gradle 9.7.1, AGP 9.5.3, JDK 21+ HotSpot, NDK 27 + Opus)
 ---
 
 # Keyleaf `android-app/` — Agent Guide
@@ -10,7 +10,7 @@ Read root `AGENTS.md` first. These rules apply to every change inside `android-a
 
 ## Toolchain & Native Build Requirements
 - **JDK:** **JDK 21+ HotSpot (Temurin 21 or 23; avoid GraalVM/LibericaNIK)** (`sourceCompatibility` / `targetCompatibility` = Java 21; GraalVM/LibericaNIK breaks AGP `JdkImageTransform`).
-- **Gradle:** Wrapper `8.14`, **AGP 8.13.2**, Kotlin `2.2.21`, `compileSdk = 36`, `buildToolsVersion = "36.0.0"`, `minSdk = 29`, `targetSdk = 36`, ABI `arm64-v8a`.
+- **Gradle:** Wrapper `9.7.1`, **AGP 9.5.3** (built-in Kotlin), Kotlin `2.2.21`, KSP `2.3.15`, `compileSdk = 36`, `buildToolsVersion = "36.0.0"`, `minSdk = 29`, `targetSdk = 36`, ABI `arm64-v8a`.
 - **Native Audio (`:audio-capture`):** Requires Android NDK `27.0.12077973`, CMake `3.22.1`, `ffmpeg`/`ffprobe` on `PATH` (used by `OggOpusMuxerAndCoalescerTest`), and `xiph/opus` tag `v1.5.2` pointed to by `OPUS_SOURCE_DIR` (or placed at `android-app/audio-capture/src/main/cpp/third_party/opus`). On Windows, optional helper `scripts/env-setup.ps1` auto-detects Temurin 21/23, `ANDROID_HOME`, and `OPUS_SOURCE_DIR`.
 - **WebView Bundle Coupling:** `web-canvas/` builds static assets into `android-app/app/src/main/assets/web/` (gitignored). Run `bun run build` inside `web-canvas/` before building a full APK.
 
