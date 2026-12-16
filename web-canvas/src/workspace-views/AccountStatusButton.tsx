@@ -53,7 +53,7 @@ function getSyncBadgeMeta(
       };
     case 'error':
       return {
-        label: 'Needs attention',
+        label: 'Sync issue - Retry',
         icon: 'alert-triangle',
         color: 'var(--danger-text)',
       };
@@ -279,7 +279,11 @@ export function AccountStatusButton({
                 }}
               >
                 <Icon name="refresh-cw" size={14} />
-                <span>Sync now</span>
+                <span>
+                  {syncStatus?.status === 'error' || syncStatus?.status === 'offline'
+                    ? 'Retry sync'
+                    : 'Sync now'}
+                </span>
               </CustomButton>
             ) : null}
 

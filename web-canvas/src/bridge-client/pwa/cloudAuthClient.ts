@@ -781,6 +781,38 @@ export class CloudSessionManager {
   }
 
   /**
+   * Returns `true` when a persisted same-origin refresh token is queued for boot hydration.
+   */
+  hasStoredRefreshSession(): boolean {
+    return Boolean(this.refreshToken && this.user);
+  }
+
+  /**
+   * Called when an authenticated API request receives `401 AUTH_REQUIRED`.
+   * Attempts one forced refresh; if refresh fails or no refresh token exists, clears the
+   * session immediately and notifies `onSessionExpired` so the UI re-locks to sign-in.
+   */
+  async handleUnauthorized(): Promise<boolean> {
+    if (!this.client) return false;
+    this.accessToken = null;
+    if (this.refreshToken) {
+      const token = await this.refreshAccessToken();
+      if (token) return true;
+      // refreshAccessToken clears state & invokes onSessionExpired on 401/AUTH_REQUIRED.
+      if (this.user || this.refreshToken) {
+        this.clearLocalState(true);
+        this.emitChange();
+        this.onSessionExpired?.(CLOUD_AUTH_USER_MESSAGES.AUTH_REQUIRED);
+      }
+      return false;
+    }
+    this.clearLocalState(true);
+    this.emitChange();
+    this.onSessionExpired?.(CLOUD_AUTH_USER_MESSAGES.AUTH_REQUIRED);
+    return false;
+  }
+
+  /**
    * Restores an active RAM `accessToken` from a stored `sessionStorage` `refreshToken` on boot.
    * Returns `true` if a live session is active after hydration.
    */

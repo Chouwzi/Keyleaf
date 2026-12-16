@@ -31,13 +31,14 @@ export interface CloudSyncCoordinatorOptions {
   storage?: Storage | null;
   debounceMs?: number;
   clock?: () => number;
+  onAuthUnauthorized?: () => void;
 }
 
 const SYNC_STATE_PREFIX = 'keyleaf:cloud_sync_state:v1:';
 const MAX_PENDING_OPS = 2_000;
 const PUSH_BATCH_SIZE = 100;
-const PULL_PAGE_LIMIT = 200;
-const MAX_PULL_PAGES_PER_SYNC = 25;
+const PULL_PAGE_LIMIT = 500;
+const MAX_PULL_PAGES_PER_SYNC = 100;
 
 interface PersistedCloudSyncState {
   lastServerSeq: number;
@@ -73,6 +74,7 @@ export class CloudSyncCoordinator {
   private readonly storage: Storage | null;
   private readonly debounceMs: number;
   private readonly clock: () => number;
+  private readonly onAuthUnauthorized?: () => void;
 
   private activeScopeKey: string | null = null;
   private lastServerSeq = 0;
@@ -95,8 +97,9 @@ export class CloudSyncCoordinator {
     this.storeBridge = options.storeBridge;
     this.getUserScopeKey = options.getUserScopeKey ?? (() => 'default');
     this.storage = options.storage === undefined ? getDefaultStorage() : options.storage;
-    this.debounceMs = options.debounceMs ?? 1_200;
+    this.debounceMs = options.debounceMs ?? 400;
     this.clock = options.clock ?? (() => Date.now());
+    this.onAuthUnauthorized = options.onAuthUnauthorized;
   }
 
   getStatusSnapshot(): CloudSyncStatusSnapshot {
@@ -120,8 +123,8 @@ export class CloudSyncCoordinator {
     return typeof rev === 'number' && Number.isSafeInteger(rev) && rev >= 0 ? rev : null;
   }
 
-  onAuthChanged(authenticated: boolean): void {
-    if (this.disposed) return;
+  onAuthChanged(authenticated: boolean): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     if (!authenticated) {
       this.clearFlushTimer();
       this.activeScopeKey = null;
@@ -129,12 +132,41 @@ export class CloudSyncCoordinator {
       this.pendingOps = [];
       this.blockRevisions = {};
       this.bootstrapped = false;
+      this.lastSyncedAt = null;
       this.lastError = null;
       this.setStatus('local');
-      return;
+      return Promise.resolve();
     }
     this.ensureScopeLoaded();
-    void this.syncNow();
+    return this.syncNow();
+  }
+
+  /**
+   * Best-effort keepalive flush invoked on `pagehide` or `visibilitychange: hidden`
+   * so queued edits survive tab close/refresh without waiting for the debounce timer.
+   */
+  flushKeepalive(): void {
+    if (this.disposed) return;
+    this.ensureScopeLoaded();
+    if (this.pendingOps.length === 0 || !this.client.hasAuthConfigured()) return;
+    this.clearFlushTimer();
+    const batch = this.pendingOps.slice(0, PUSH_BATCH_SIZE);
+    void this.client
+      .pushOps(batch, { keepalive: true })
+      .then((pushRes) => {
+        if (this.disposed) return;
+        const acked = new Set(
+          pushRes.results
+            .filter((r) => r.outcome === 'APPLIED' || r.outcome === 'DUPLICATE')
+            .map((r) => r.clientOpId),
+        );
+        if (acked.size > 0) {
+          this.pendingOps = this.pendingOps.filter((op) => !acked.has(op.clientOpId));
+          this.persistState();
+          this.emitChange();
+        }
+      })
+      .catch(() => undefined);
   }
 
   enqueueOp(op: CloudSyncOpInput, immediate = false): void {
@@ -148,14 +180,61 @@ export class CloudSyncCoordinator {
 
     const existingIds = new Set(this.pendingOps.map((item) => item.clientOpId));
     let added = false;
-    for (const op of ops) {
-      if (existingIds.has(op.clientOpId)) continue;
-      existingIds.add(op.clientOpId);
-      this.pendingOps.push({
-        ...op,
-        lectureId: op.lectureId ?? '',
-      });
-      added = true;
+    for (const rawOp of ops) {
+      if (existingIds.has(rawOp.clientOpId)) continue;
+      existingIds.add(rawOp.clientOpId);
+      const op: CloudSyncOpInput = {
+        ...rawOp,
+        lectureId: rawOp.lectureId ?? '',
+      };
+
+      // Coalesce consecutive pending writes targeting the same entity so rapid edits
+      // collapse cleanly and never hit same-batch REVISION_MISMATCH conflicts.
+      let coalesced = false;
+      for (let i = this.pendingOps.length - 1; i >= 0; i -= 1) {
+        const prev = this.pendingOps[i]!;
+        if (prev.entityId !== op.entityId || prev.lectureId !== op.lectureId) continue;
+
+        if (
+          op.opKind === 'user_edit_block' &&
+          (prev.opKind === 'user_edit_block' || prev.opKind === 'insert_block')
+        ) {
+          this.pendingOps[i] = {
+            ...prev,
+            clientOpId: op.clientOpId,
+            actor: 'user',
+            payload: {
+              ...prev.payload,
+              ...op.payload,
+              status: 'user_locked',
+            },
+          };
+          coalesced = true;
+          added = true;
+        } else if (
+          (op.opKind === 'upsert_course' && prev.opKind === 'upsert_course') ||
+          (op.opKind === 'upsert_lecture' && prev.opKind === 'upsert_lecture') ||
+          (op.opKind === 'update_preferences' && prev.opKind === 'update_preferences')
+        ) {
+          this.pendingOps[i] = {
+            ...prev,
+            clientOpId: op.clientOpId,
+            payload: { ...prev.payload, ...op.payload },
+          };
+          coalesced = true;
+          added = true;
+        } else if (op.baseRevision !== undefined && op.baseRevision !== null) {
+          // A prior pending op for this same entity will bump its server revision first;
+          // omit stale baseRevision so this follow-up op applies sequentially in the same batch.
+          op.baseRevision = null;
+        }
+        break;
+      }
+
+      if (!coalesced) {
+        this.pendingOps.push(op);
+        added = true;
+      }
     }
     if (!added) return;
 
@@ -224,6 +303,7 @@ export class CloudSyncCoordinator {
 
           const resultByClientOpId = new Map(pushRes.results.map((r) => [r.clientOpId, r]));
           const remaining: CloudSyncOpInput[] = [];
+          let promotedAny = false;
 
           for (const op of batch) {
             const res = resultByClientOpId.get(op.clientOpId);
@@ -249,6 +329,33 @@ export class CloudSyncCoordinator {
               // Drop terminal validation/already-exists conflict so outbox never wedges.
               continue;
             }
+            if (
+              res.outcome === 'NOT_FOUND' &&
+              res.conflictReason === 'BLOCK_NOT_FOUND' &&
+              op.opKind === 'user_edit_block' &&
+              op.lectureId &&
+              !op.clientOpId.startsWith('promote_ins:') &&
+              typeof op.payload.sortKey === 'string' &&
+              op.payload.sortKey.length > 0 &&
+              typeof op.payload.contentMd === 'string'
+            ) {
+              // Defense-in-depth: if a local user edit targets a block never inserted on the server,
+              // promote it once to insert_block so typed notes are never silently dropped.
+              remaining.push({
+                ...op,
+                clientOpId: `promote_ins:${op.clientOpId}`.slice(0, 128),
+                opKind: 'insert_block',
+                actor: 'user',
+                baseRevision: 0,
+                payload: {
+                  ...op.payload,
+                  type: op.payload.type ?? 'paragraph',
+                  status: 'user_locked',
+                },
+              });
+              promotedAny = true;
+              continue;
+            }
             // NOT_FOUND or INVALID: drop unrecoverable op to avoid infinite retry loop.
           }
 
@@ -258,7 +365,7 @@ export class CloudSyncCoordinator {
           }
           this.persistState();
 
-          if (remaining.length === batch.length) {
+          if (!promotedAny && remaining.length === batch.length) {
             break;
           }
         }
@@ -290,6 +397,7 @@ export class CloudSyncCoordinator {
           if (err.reason === 'AUTH_REQUIRED') {
             this.lastError = err.userMessage;
             this.setStatus('local');
+            this.onAuthUnauthorized?.();
           } else if (err.reason === 'NETWORK_UNAVAILABLE' || err.reason === 'SERVICE_UNAVAILABLE') {
             this.lastError = err.userMessage;
             this.setStatus('offline');

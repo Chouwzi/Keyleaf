@@ -28,6 +28,7 @@ export type WelcomeSignInViewProps = Readonly<{
   theme: AppTheme;
   currentProfile: UserProfile;
   cloudAuth?: CloudSessionController | null;
+  mandatoryAuth?: boolean;
   onCompleteAuth: (profile: UserProfile) => void;
   onContinueGuest: () => void;
   onToggleTheme: () => void;
@@ -110,6 +111,7 @@ export function WelcomeSignInView({
   theme,
   currentProfile,
   cloudAuth,
+  mandatoryAuth,
   onCompleteAuth,
   onContinueGuest,
   onToggleTheme,
@@ -118,6 +120,7 @@ export function WelcomeSignInView({
   const ctxCloud = useOptionalCloudSession();
   const effectiveCloud = cloudAuth !== undefined ? cloudAuth : ctxCloud;
   const isCloudMode = Boolean(effectiveCloud?.isCloudConfigured);
+  const isMandatoryAuth = mandatoryAuth ?? Boolean(isCloudMode && !effectiveCloud?.isAuthenticated);
   const registrationAllowed = !isCloudMode || effectiveCloud?.providers?.registrationEnabled !== false;
 
   const [mode, setMode] = useState<AuthMode>('signin');
@@ -457,7 +460,7 @@ export function WelcomeSignInView({
             style={{ color: 'var(--text-secondary)' }}
           >
             {isCloudMode
-              ? 'Sign in to sync courses and lecture notes across devices and unlock Keyleaf Server AI.'
+              ? 'Sign in or create a free Keyleaf account to save and sync your courses and lecture notes across devices.'
               : isSignUp
                 ? 'Start recording lectures and organizing your notes in seconds.'
                 : 'Sign in to access your lecture notes, transcripts, and courses.'}
@@ -732,18 +735,20 @@ export function WelcomeSignInView({
       ) : null}
       </div>
 
-      {/* Subtle Zero-Friction Offline / Guest Entry */}
-      <div className="mt-2 flex flex-col items-center gap-1">
-        <CustomButton
-          variant="ghost"
-          visualSize="md"
-          pillClassName="text-[12.5px] font-medium"
-          className="w-full"
-          onClick={handleGuestContinue}
-        >
-          <span>Continue without an account</span>
-        </CustomButton>
-      </div>
+      {/* Offline / Guest Entry (hidden when mandatory cloud account gate is active) */}
+      {!isMandatoryAuth ? (
+        <div className="mt-2 flex flex-col items-center gap-1">
+          <CustomButton
+            variant="ghost"
+            visualSize="md"
+            pillClassName="text-[12.5px] font-medium"
+            className="w-full"
+            onClick={handleGuestContinue}
+          >
+            <span>Continue without an account</span>
+          </CustomButton>
+        </div>
+      ) : null}
 
       <p
         className={`m-0 mt-4 text-center leading-[1.5] ${isCompact ? 'text-[11px]' : 'text-[12px]'}`}
@@ -766,16 +771,18 @@ export function WelcomeSignInView({
         }}
       >
         <header className="flex h-[54px] items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <CustomButton
-              variant="ghost"
-              size="sm"
-              aria-label="Back to workspace"
-              onClick={onContinueGuest}
-            >
-              <Icon name="arrow-left" size={16} />
-              <span>Back</span>
-            </CustomButton>
+          <div className="flex min-w-[44px] items-center gap-1.5">
+            {!isMandatoryAuth ? (
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                aria-label="Back to workspace"
+                onClick={onContinueGuest}
+              >
+                <Icon name="arrow-left" size={16} />
+                <span>Back</span>
+              </CustomButton>
+            ) : null}
           </div>
           <KeyleafLogo size={18} />
           <CustomButton
@@ -835,15 +842,17 @@ export function WelcomeSignInView({
       >
         <div className="flex items-center justify-between gap-3">
           <KeyleafLogo size={22} />
-          <CustomButton
-            variant="ghost"
-            visualSize="sm"
-            aria-label="Back to workspace"
-            onClick={onContinueGuest}
-          >
-            <Icon name="arrow-left" size={14} />
-            <span>Back</span>
-          </CustomButton>
+          {!isMandatoryAuth ? (
+            <CustomButton
+              variant="ghost"
+              visualSize="sm"
+              aria-label="Back to workspace"
+              onClick={onContinueGuest}
+            >
+              <Icon name="arrow-left" size={14} />
+              <span>Back</span>
+            </CustomButton>
+          ) : null}
         </div>
 
         <div className="my-auto max-w-[440px] py-8">

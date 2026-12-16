@@ -10,6 +10,18 @@ import {
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
+import {
+  PRIVATE_NOTES_CHANGED,
+  readPrivateNoteArrays,
+  setPrivateNotesUserScope,
+  type PrivateNotesChangeDetail,
+} from '../shared/notePrivacy';
+import {
+  STARRED_LECTURES_CHANGED,
+  readStarredLectureIds,
+  setStarredLecturesUserScope,
+  type StarredLecturesChangeDetail,
+} from '../shared/starredLectures';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
 import {
@@ -232,6 +244,7 @@ export class BrowserLiveHostLink implements HostLink {
   private syncCoordinator: CloudSyncCoordinator | null = null;
   private syncStatusUnsub: (() => void) | null = null;
   private readonly syncStatusListeners = new Set<() => void>();
+  private readonly authUnauthorizedListeners = new Set<() => void>();
   private cloudSyncActive = false;
   private activeCloudUserId: string | null = null;
   private syncOpSeq = 0;
@@ -385,6 +398,14 @@ export class BrowserLiveHostLink implements HostLink {
         this.attachedMessageWindow.removeEventListener('message', this.handleWindowMessage);
         this.attachedMessageWindow.removeEventListener('pagehide', this.handleWindowPageHide);
         this.attachedMessageWindow.removeEventListener('online', this.handleWindowOnline);
+        this.attachedMessageWindow.removeEventListener(
+          STARRED_LECTURES_CHANGED,
+          this.handleStarredLecturesChanged,
+        );
+        this.attachedMessageWindow.removeEventListener(
+          PRIVATE_NOTES_CHANGED,
+          this.handlePrivateNotesChanged,
+        );
         this.attachedMessageWindow.document?.removeEventListener(
           'visibilitychange',
           this.handleVisibilityChange,
@@ -394,6 +415,8 @@ export class BrowserLiveHostLink implements HostLink {
       this.win.addEventListener('message', this.handleWindowMessage);
       this.win.addEventListener('pagehide', this.handleWindowPageHide);
       this.win.addEventListener('online', this.handleWindowOnline);
+      this.win.addEventListener(STARRED_LECTURES_CHANGED, this.handleStarredLecturesChanged);
+      this.win.addEventListener(PRIVATE_NOTES_CHANGED, this.handlePrivateNotesChanged);
       this.win.document?.addEventListener('visibilitychange', this.handleVisibilityChange);
       this.unsubscribeMeetingWorkspace = subscribeToMeetingWorkspace(
         this.win,
@@ -412,6 +435,14 @@ export class BrowserLiveHostLink implements HostLink {
       this.attachedMessageWindow.removeEventListener('message', this.handleWindowMessage);
       this.attachedMessageWindow.removeEventListener('pagehide', this.handleWindowPageHide);
       this.attachedMessageWindow.removeEventListener('online', this.handleWindowOnline);
+      this.attachedMessageWindow.removeEventListener(
+        STARRED_LECTURES_CHANGED,
+        this.handleStarredLecturesChanged,
+      );
+      this.attachedMessageWindow.removeEventListener(
+        PRIVATE_NOTES_CHANGED,
+        this.handlePrivateNotesChanged,
+      );
       this.attachedMessageWindow.document?.removeEventListener(
         'visibilitychange',
         this.handleVisibilityChange,
@@ -423,6 +454,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator?.dispose();
     this.syncCoordinator = null;
     this.syncStatusListeners.clear();
+    this.authUnauthorizedListeners.clear();
     this.sessionController.dispose();
     this.player.cleanup();
     this.listeners.clear();
@@ -443,7 +475,18 @@ export class BrowserLiveHostLink implements HostLink {
     const id = this.sessionController.createBlankLecture(courseId, title);
     if (id) {
       const created = this.store.getLectures().find((l) => l.id === id);
-      if (created) this.enqueueLectureUpsert(created);
+      const initialBlocks = this.store.getBlocks(id);
+      if (created) {
+        this.enqueueLectureUpsert(created, initialBlocks.length === 0);
+      }
+      if (initialBlocks.length > 0) {
+        this.enqueueBlockDeltasForSync(
+          id,
+          initialBlocks.map((block) => ({ type: 'insert' as const, block, afterBlockId: null })),
+          'user',
+          true,
+        );
+      }
     }
     return id;
   }
@@ -452,7 +495,18 @@ export class BrowserLiveHostLink implements HostLink {
     const id = await this.sessionController.importAudioFile(courseId, file);
     if (id) {
       const created = this.store.getLectures().find((l) => l.id === id);
-      if (created) this.enqueueLectureUpsert(created);
+      const initialBlocks = this.store.getBlocks(id);
+      if (created) {
+        this.enqueueLectureUpsert(created, initialBlocks.length === 0);
+      }
+      if (initialBlocks.length > 0) {
+        this.enqueueBlockDeltasForSync(
+          id,
+          initialBlocks.map((block) => ({ type: 'insert' as const, block, afterBlockId: null })),
+          'user',
+          true,
+        );
+      }
     }
     return id;
   }
@@ -488,15 +542,44 @@ export class BrowserLiveHostLink implements HostLink {
     }
   }
 
-  notifyCloudAuthChanged(authenticated: boolean, userId?: string | null): void {
-    if (this.disposed) return;
-    this.cloudSyncActive = authenticated;
-    this.activeCloudUserId = authenticated ? (userId?.trim() || 'default') : null;
-    this.emitVaultReset();
-    if (this.syncCoordinator) {
-      this.syncCoordinator.onAuthChanged(authenticated);
+  notifyCloudAuthChanged(authenticated: boolean, userId?: string | null): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    if (!authenticated) {
+      const hadCloudUser = this.activeCloudUserId !== null;
+      this.cloudSyncActive = false;
+      this.activeCloudUserId = null;
+      const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
+      if (hadCloudUser) {
+        setStarredLecturesUserScope(null);
+        setPrivateNotesUserScope(null);
+        this.store.clearDocumentDataInMemory();
+        this.qaUndoSnapshots.clear();
+        this.emitNotebookReset();
+        this.emitPlaybackReset();
+      }
+      this.emitVaultReset();
+      this.notifySyncStatusListeners();
+      return done;
     }
+
+    const nextUserId = userId?.trim() || 'default';
+    const userChanged = this.activeCloudUserId !== nextUserId;
+    this.cloudSyncActive = true;
+    this.activeCloudUserId = nextUserId;
+
+    if (userChanged) {
+      setStarredLecturesUserScope(nextUserId);
+      setPrivateNotesUserScope(nextUserId);
+      this.store.setPersistenceUserScope(nextUserId);
+      this.qaUndoSnapshots.clear();
+      this.emitNotebookReset();
+      this.emitPlaybackReset();
+    }
+
+    this.emitVaultReset();
+    const syncPromise = this.syncCoordinator?.onAuthChanged(true) ?? Promise.resolve();
     this.notifySyncStatusListeners();
+    return syncPromise;
   }
 
   async triggerCloudSync(): Promise<void> {
@@ -521,6 +604,13 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncStatusListeners.add(listener);
     return () => {
       this.syncStatusListeners.delete(listener);
+    };
+  }
+
+  observeCloudAuthUnauthorized(listener: () => void): () => void {
+    this.authUnauthorizedListeners.add(listener);
+    return () => {
+      this.authUnauthorizedListeners.delete(listener);
     };
   }
 
@@ -756,10 +846,13 @@ export class BrowserLiveHostLink implements HostLink {
         void this.handleStartCapture(frame);
         return;
 
-      case 'capture.pause':
+      case 'capture.pause': {
         this.sessionController.pauseCapture(frame.payload.lectureId);
+        const paused = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
+        if (paused) this.enqueueLectureUpsert(paused);
         this.replyOk(frame.intentId);
         return;
+      }
 
       case 'capture.resume':
         void this.handleResumeCapture(frame);
@@ -1069,6 +1162,9 @@ export class BrowserLiveHostLink implements HostLink {
 
   private readonly handleWindowPageHide = (): void => {
     this.sessionController.handlePageHide();
+    if (!this.disposed && this.cloudSyncActive && this.syncCoordinator) {
+      this.syncCoordinator.flushKeepalive();
+    }
   };
 
   private readonly handleWindowOnline = (): void => {
@@ -1078,8 +1174,31 @@ export class BrowserLiveHostLink implements HostLink {
 
   private readonly handleVisibilityChange = (): void => {
     if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
-    if (this.win?.document?.visibilityState === 'visible') {
+    const state = this.win?.document?.visibilityState;
+    if (state === 'visible') {
       void this.syncCoordinator.syncNow();
+    } else if (state === 'hidden') {
+      this.syncCoordinator.flushKeepalive();
+    }
+  };
+
+  private readonly handleStarredLecturesChanged = (event: Event): void => {
+    if (this.disposed || !this.cloudSyncActive) return;
+    const detail = (event as CustomEvent<StarredLecturesChangeDetail>).detail;
+    if (!detail || detail.source !== 'local' || !detail.lectureId) return;
+    const lecture = this.store.getLectures().find((l) => l.id === detail.lectureId);
+    if (lecture) {
+      this.enqueueLectureUpsert(lecture);
+    }
+  };
+
+  private readonly handlePrivateNotesChanged = (event: Event): void => {
+    if (this.disposed || !this.cloudSyncActive) return;
+    const detail = (event as CustomEvent<PrivateNotesChangeDetail>).detail;
+    if (!detail || detail.source !== 'local' || !detail.lectureId) return;
+    const lecture = this.store.getLectures().find((l) => l.id === detail.lectureId);
+    if (lecture) {
+      this.enqueueLectureUpsert(lecture);
     }
   };
 
@@ -1194,6 +1313,7 @@ export class BrowserLiveHostLink implements HostLink {
             return;
           }
 
+          const beforeAskBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
           let mutated = false;
           const turns = await runLiveLectureQaTurn({
             store: this.store as unknown as PcNotebookStore,
@@ -1207,6 +1327,7 @@ export class BrowserLiveHostLink implements HostLink {
             },
           });
           if (mutated) {
+            this.syncBlockSnapshotDiff(p.lectureId, beforeAskBlocks, this.store.getBlocks(p.lectureId), 'ai_synthesis');
             this.emitNotebookReset();
           } else {
             this.emitNotebookDelta({ qaTurns: turns });
@@ -1215,6 +1336,7 @@ export class BrowserLiveHostLink implements HostLink {
           return;
         }
         case 'undoQa': {
+          const beforeUndoBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
           const undone = undoLiveLectureQaEdit({
             store: this.store as unknown as PcNotebookStore,
             undoSnapshots: this.qaUndoSnapshots,
@@ -1222,6 +1344,9 @@ export class BrowserLiveHostLink implements HostLink {
             actionId: p.actionId,
             onBlocksMutated: () => this.emitNotebookReset(),
           });
+          if (undone) {
+            this.syncBlockSnapshotDiff(p.lectureId, beforeUndoBlocks, this.store.getBlocks(p.lectureId), 'user');
+          }
           this.replyOk(frame.intentId, {
             undone,
             qaTurns: this.store.getQaTurns(p.lectureId),
@@ -1314,6 +1439,11 @@ export class BrowserLiveHostLink implements HostLink {
         client: this.cloudClient,
         clock: this.clock,
         getUserScopeKey: () => this.activeCloudUserId ?? 'default',
+        onAuthUnauthorized: () => {
+          for (const listener of this.authUnauthorizedListeners) {
+            listener();
+          }
+        },
         storeBridge: {
           applyRemoteSyncOps: (ops) => this.store.applyRemoteSyncOps(ops),
           applyRebalanceKeyMap: (lectureId, keyMap) =>
@@ -1359,75 +1489,126 @@ export class BrowserLiveHostLink implements HostLink {
 
   private enqueueCourseUpsert(course: Course): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
-    this.syncCoordinator.enqueueOp({
-      clientOpId: this.nextClientOpId('course_upsert'),
-      entityId: course.id,
-      opKind: 'upsert_course',
-      actor: 'user',
-      payload: {
-        title: course.title,
-        colorHex: course.colorHex,
-        glossaryHint: course.glossaryHint,
+    this.syncCoordinator.enqueueOp(
+      {
+        clientOpId: this.nextClientOpId('course_upsert'),
+        entityId: course.id,
+        opKind: 'upsert_course',
+        actor: 'user',
+        payload: {
+          title: course.title,
+          colorHex: course.colorHex,
+          glossaryHint: course.glossaryHint,
+        },
       },
-    });
+      true,
+    );
   }
 
   private enqueueCourseDelete(courseId: string, deletedLectureIds: readonly string[]): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
-    this.syncCoordinator.enqueueOp({
-      clientOpId: this.nextClientOpId('course_delete'),
-      entityId: courseId,
-      opKind: 'delete_course',
-      actor: 'user',
-      payload: {},
-    });
+    this.syncCoordinator.enqueueOp(
+      {
+        clientOpId: this.nextClientOpId('course_delete'),
+        entityId: courseId,
+        opKind: 'delete_course',
+        actor: 'user',
+        payload: {},
+      },
+      true,
+    );
     for (const lecId of deletedLectureIds) {
       void this.syncCoordinator.tryDeleteLectureAudio(lecId);
     }
   }
 
-  private enqueueLectureUpsert(lecture: Lecture): void {
+  private enqueueLectureUpsert(lecture: Lecture, immediate = true): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
-    this.syncCoordinator.enqueueOp({
-      clientOpId: this.nextClientOpId('lecture_upsert'),
-      lectureId: lecture.id,
-      entityId: lecture.id,
-      opKind: 'upsert_lecture',
-      actor: 'user',
-      payload: {
-        courseId: lecture.courseId,
-        title: lecture.title,
-        startedAt: lecture.startedAt,
-        endedAt: lecture.endedAt,
-        durationMs: lecture.durationMs,
-        audioPath: lecture.audioPath,
-        status: lecture.status,
+    const starred = readStarredLectureIds().includes(lecture.id);
+    const privacy = readPrivateNoteArrays(lecture.id);
+    this.syncCoordinator.enqueueOp(
+      {
+        clientOpId: this.nextClientOpId('lecture_upsert'),
+        lectureId: lecture.id,
+        entityId: lecture.id,
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        payload: {
+          courseId: lecture.courseId,
+          title: lecture.title,
+          startedAt: lecture.startedAt,
+          endedAt: lecture.endedAt,
+          durationMs: lecture.durationMs,
+          audioPath: lecture.audioPath,
+          status: lecture.status,
+          starred,
+          privateNoteBlockIds: privacy.marked,
+          publicNoteBlockIds: privacy.publicIds,
+        },
       },
-    });
+      immediate,
+    );
   }
 
   private enqueueLectureDelete(lectureId: string): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
-    this.syncCoordinator.enqueueOp({
-      clientOpId: this.nextClientOpId('lecture_delete'),
-      lectureId,
-      entityId: lectureId,
-      opKind: 'delete_lecture',
-      actor: 'user',
-      payload: {},
-    });
+    this.syncCoordinator.enqueueOp(
+      {
+        clientOpId: this.nextClientOpId('lecture_delete'),
+        lectureId,
+        entityId: lectureId,
+        opKind: 'delete_lecture',
+        actor: 'user',
+        payload: {},
+      },
+      true,
+    );
     void this.syncCoordinator.tryDeleteLectureAudio(lectureId);
   }
 
   private enqueuePreferencesUpdate(prefs: ReturnType<NotebookStore['getPreferences']>): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
-    this.syncCoordinator.enqueueOp({
-      clientOpId: this.nextClientOpId('prefs_update'),
-      entityId: 'studio_preferences',
-      opKind: 'update_preferences',
-      actor: 'user',
-      payload: { ...prefs },
-    });
+    this.syncCoordinator.enqueueOp(
+      {
+        clientOpId: this.nextClientOpId('prefs_update'),
+        entityId: 'studio_preferences',
+        opKind: 'update_preferences',
+        actor: 'user',
+        payload: { ...prefs },
+      },
+      true,
+    );
+  }
+
+  private syncBlockSnapshotDiff(
+    lectureId: string,
+    before: readonly NoteBlock[],
+    after: readonly NoteBlock[],
+    actor: 'user' | 'ai_synthesis',
+  ): void {
+    if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
+    const beforeMap = new Map(before.map((b) => [b.id, b]));
+    const afterMap = new Map(after.map((b) => [b.id, b]));
+    const deltas: BlockDelta[] = [];
+    for (const prev of before) {
+      if (!afterMap.has(prev.id)) {
+        deltas.push({ type: 'retract', blockId: prev.id });
+      }
+    }
+    for (const next of after) {
+      const prev = beforeMap.get(next.id);
+      if (!prev) {
+        deltas.push({ type: 'insert', block: next, afterBlockId: null });
+      } else if (
+        prev.contentMd !== next.contentMd ||
+        prev.type !== next.type ||
+        prev.sortKey !== next.sortKey ||
+        prev.status !== next.status
+      ) {
+        deltas.push({ type: 'update', block: next });
+      }
+    }
+    this.enqueueBlockDeltasForSync(lectureId, deltas, actor);
   }
 
   private enqueueUserBlockEdit(lectureId: string, mutations: readonly BlockDelta[]): void {
@@ -1449,6 +1630,8 @@ export class BrowserLiveHostLink implements HostLink {
           contentMd: b.contentMd,
           codeLang: b.codeLang,
           calloutKind: b.calloutKind,
+          audioStartMs: b.audioStartMs,
+          audioEndMs: b.audioEndMs,
           status: 'user_locked',
           updatedAt: b.updatedAt,
         },
@@ -1474,6 +1657,7 @@ export class BrowserLiveHostLink implements HostLink {
     lectureId: string,
     mutations: readonly BlockDelta[],
     actor: 'user' | 'ai_synthesis',
+    immediate = false,
   ): void {
     if (!this.canEnqueueCloudSync() || !this.syncCoordinator || mutations.length === 0) return;
     const ops: CloudSyncOpInput[] = [];
@@ -1564,7 +1748,7 @@ export class BrowserLiveHostLink implements HostLink {
         }
       }
     }
-    this.syncCoordinator.enqueueOps(ops);
+    this.syncCoordinator.enqueueOps(ops, immediate);
   }
 
   private isHostedModeActive(): boolean {

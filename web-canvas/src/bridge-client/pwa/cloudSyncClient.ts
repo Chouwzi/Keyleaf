@@ -369,6 +369,9 @@ export interface CloudSyncOpPayload {
   endedAt?: number | null;
   durationMs?: number;
   audioPath?: string;
+  starred?: boolean;
+  privateNoteBlockIds?: string[];
+  publicNoteBlockIds?: string[];
   summaryStyle?: StudioPreferences['summaryStyle'];
   customSummaryPrompt?: string;
   finalReviewDepth?: StudioPreferences['finalReviewDepth'];
@@ -1134,7 +1137,10 @@ export class CloudSyncClient {
     return sanitizeModelCatalogResponse(parsed);
   }
 
-  async pushOps(ops: readonly CloudSyncOpInput[], signal?: AbortSignal): Promise<CloudPushOpsResponse> {
+  async pushOps(
+    ops: readonly CloudSyncOpInput[],
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; keepalive?: boolean },
+  ): Promise<CloudPushOpsResponse> {
     if (!Array.isArray(ops) || ops.length === 0 || ops.length > MAX_PUSH_BATCH_SIZE) {
       throw new CloudSyncError({
         status: 400,
@@ -1159,11 +1165,21 @@ export class CloudSyncClient {
       lectureId: op.lectureId ?? '',
     }));
 
+    const isSignal =
+      signalOrOptions !== undefined &&
+      typeof AbortSignal !== 'undefined' &&
+      signalOrOptions instanceof AbortSignal;
+    const signal = isSignal ? signalOrOptions : (signalOrOptions as { signal?: AbortSignal } | undefined)?.signal;
+    const keepalive = !isSignal
+      ? Boolean((signalOrOptions as { keepalive?: boolean } | undefined)?.keepalive)
+      : false;
+
     const res = await this.authorizedFetch('/v1/sync/ops', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ops: normalizedOps }),
       signal,
+      ...(keepalive ? { keepalive: true } : {}),
     });
     const parsed = await this.parseJsonResponse<{
       results?: CloudSyncOpResult[];
@@ -1540,6 +1556,7 @@ export class CloudSyncClient {
       headers?: Record<string, string>;
       body?: BodyInit;
       signal?: AbortSignal;
+      keepalive?: boolean;
     },
     requireAuth: boolean,
   ): Promise<Response> {
@@ -1559,6 +1576,7 @@ export class CloudSyncClient {
         redirect: 'error',
         credentials: auth.credentials,
         signal: init.signal,
+        ...(init.keepalive ? { keepalive: true } : {}),
       });
     } catch {
       throw new CloudSyncError({
@@ -1583,6 +1601,7 @@ export class CloudSyncClient {
       headers?: Record<string, string>;
       body?: BodyInit;
       signal?: AbortSignal;
+      keepalive?: boolean;
     },
   ): Promise<Response> {
     return this.fetchWithAuth(path, init, true);

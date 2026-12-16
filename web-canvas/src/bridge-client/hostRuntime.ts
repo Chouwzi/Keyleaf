@@ -81,10 +81,14 @@ export interface HostRuntime {
   readonly hasCloudAuth?: () => boolean;
   readonly getCloudBaseUrl?: () => string | null;
   readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
-  readonly notifyCloudAuthChanged?: (authenticated: boolean, userId?: string | null) => void;
+  readonly notifyCloudAuthChanged?: (
+    authenticated: boolean,
+    userId?: string | null,
+  ) => void | Promise<void>;
   readonly triggerCloudSync?: () => Promise<void>;
   readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
+  readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -130,10 +134,14 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly hasCloudAuth?: () => boolean;
   readonly getCloudBaseUrl?: () => string | null;
   readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
-  readonly notifyCloudAuthChanged?: (authenticated: boolean, userId?: string | null) => void;
+  readonly notifyCloudAuthChanged?: (
+    authenticated: boolean,
+    userId?: string | null,
+  ) => void | Promise<void>;
   readonly triggerCloudSync?: () => Promise<void>;
   readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
+  readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -179,6 +187,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.observeCloudSyncStatus) {
       this.observeCloudSyncStatus = link.observeCloudSyncStatus.bind(link);
+    }
+    if (link.observeCloudAuthUnauthorized) {
+      this.observeCloudAuthUnauthorized = link.observeCloudAuthUnauthorized.bind(link);
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

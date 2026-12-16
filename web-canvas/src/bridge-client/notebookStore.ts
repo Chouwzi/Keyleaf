@@ -7,7 +7,17 @@ import {
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
 import { hasTaskLine } from '../shared/taskMarkdown';
-import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
+import {
+  applyRemotePrivateNoteSettings,
+  filterPrivateNotesForExport,
+  persistPrivateNoteDeltas,
+  persistPrivateNoteLineage,
+  readPrivateNoteArrays,
+} from '../shared/notePrivacy';
+import {
+  applyRemoteStarredLecture,
+  readStarredLectureIds,
+} from '../shared/starredLectures';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -101,6 +111,8 @@ export interface NotebookPersistenceAdapter {
   load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult;
   saveSnapshot(snapshot: NotebookPersistedSnapshot): void;
   saveSecrets(secrets: NotebookStoredSecrets): void;
+  setUserScope?(userId: string | null): void;
+  clearActiveSecrets?(): void;
 }
 
 export interface NotebookStoreOptions {
@@ -431,12 +443,22 @@ export function createDemoNotebookDataset(now: number = Date.now()): {
 }
 
 export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
-  private snapshot: NotebookPersistedSnapshot | null = null;
-  private secrets: NotebookStoredSecrets | null = null;
+  private readonly snapshotsByScope = new Map<string, NotebookPersistedSnapshot>();
+  private readonly secretsByScope = new Map<string, NotebookStoredSecrets>();
+  private scopeKey = '__default__';
+
+  setUserScope(userId: string | null): void {
+    this.scopeKey =
+      typeof userId === 'string' && userId.trim().length > 0
+        ? `user:${userId.trim()}`
+        : '__default__';
+  }
 
   load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult {
-    if (!this.snapshot) {
-      this.snapshot = {
+    const isUserScoped = this.scopeKey !== '__default__';
+    let snapshot = this.snapshotsByScope.get(this.scopeKey) ?? null;
+    if (!snapshot) {
+      snapshot = {
         schemaVersion: NOTEBOOK_SCHEMA_VERSION,
         courses: [],
         lectures: [],
@@ -450,22 +472,31 @@ export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
         vaultStatus: 'ok',
         revision: 1,
       };
+      this.snapshotsByScope.set(this.scopeKey, snapshot);
     }
-    if (!this.secrets) {
-      this.secrets = { ...defaults.secrets };
+    let secrets = this.secretsByScope.get(this.scopeKey) ?? null;
+    if (!secrets) {
+      secrets = isUserScoped
+        ? { apiKey: '', cfAccessClientSecret: '' }
+        : { ...defaults.secrets };
+      this.secretsByScope.set(this.scopeKey, secrets);
     }
     return {
-      snapshot: this.snapshot,
-      secrets: this.secrets,
+      snapshot,
+      secrets: { ...secrets },
     };
   }
 
   saveSnapshot(snapshot: NotebookPersistedSnapshot): void {
-    this.snapshot = snapshot;
+    this.snapshotsByScope.set(this.scopeKey, snapshot);
   }
 
   saveSecrets(secrets: NotebookStoredSecrets): void {
-    this.secrets = { ...secrets };
+    this.secretsByScope.set(this.scopeKey, { ...secrets });
+  }
+
+  clearActiveSecrets(): void {
+    this.secretsByScope.delete(this.scopeKey);
   }
 }
 
@@ -488,6 +519,7 @@ function defaultEndpointConfig(overrides?: Partial<EndpointConfig>): EndpointCon
 
 export class NotebookStore {
   private readonly persistence: NotebookPersistenceAdapter;
+  private readonly persistenceDefaults: NotebookPersistenceDefaults;
   private readonly clock: () => number;
   private state: NotebookPersistedSnapshot;
   private secrets: NotebookStoredSecrets;
@@ -513,6 +545,7 @@ export class NotebookStore {
         cfAccessClientSecret: options.defaultSecrets?.cfAccessClientSecret ?? '',
       },
     };
+    this.persistenceDefaults = defaults;
 
     const loaded = this.persistence.load(defaults);
     this.state = {
@@ -1310,6 +1343,55 @@ export class NotebookStore {
     this.persistSnapshot();
   }
 
+  /**
+   * Clears in-memory document state and BYOK secrets during sign-out or account switch
+   * WITHOUT overwriting the signed-out user's scoped local notebook persistence.
+   */
+  clearDocumentDataInMemory(): void {
+    this.state.courses = [];
+    this.state.lectures = [];
+    this.state.blocksByLecture = {};
+    this.state.qaByLecture = {};
+    this.state.activeCourseId = null;
+    this.state.activeLectureId = null;
+    this.state.endpoint = { ...this.persistenceDefaults.endpoint };
+    this.state.revision = 0;
+    this.secrets = { apiKey: '', cfAccessClientSecret: '' };
+    this.persistence.clearActiveSecrets?.();
+    this.persistence.setUserScope?.(null);
+    this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
+    this.searchQuery = '';
+    this.searchHits = [];
+  }
+
+  /**
+   * Switches persistence to a strict per-user namespace and reloads only that user's
+   * isolated local cache and secrets (completely empty for a brand-new or fresh-browser account).
+   */
+  setPersistenceUserScope(userId: string | null): void {
+    this.persistence.setUserScope?.(userId);
+    const loaded = this.persistence.load(this.persistenceDefaults);
+    this.state = {
+      ...loaded.snapshot,
+      endpoint: { ...loaded.snapshot.endpoint },
+      preferences: normalizeStudioPreferences(
+        loaded.snapshot.preferences,
+        this.persistenceDefaults.preferences,
+      ),
+      vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
+    };
+    this.secrets = {
+      apiKey: loaded.secrets.apiKey,
+      cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
+    };
+    this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
+    this.searchQuery = '';
+    this.searchHits = [];
+    for (const [lectureId, blocks] of Object.entries(this.state.blocksByLecture)) {
+      persistPrivateNoteLineage(lectureId, blocks);
+    }
+  }
+
   replaceDocumentState(input: {
     courses: Course[];
     activeCourseId: string | null;
@@ -1501,6 +1583,16 @@ export class NotebookStore {
             if (!this.state.activeLectureId && this.state.activeCourseId === nextLecture.courseId) {
               this.state.activeLectureId = nextLecture.id;
             }
+          }
+          if (typeof p.starred === 'boolean') {
+            applyRemoteStarredLecture(lecId, p.starred);
+          }
+          if (Array.isArray(p.privateNoteBlockIds)) {
+            applyRemotePrivateNoteSettings(
+              lecId,
+              p.privateNoteBlockIds,
+              Array.isArray(p.publicNoteBlockIds) ? p.publicNoteBlockIds : [],
+            );
           }
           changed = true;
           break;
@@ -1761,7 +1853,11 @@ export class NotebookStore {
   }
 
   exportBootstrapSyncOps(): CloudSyncOpInput[] {
+    if (this.state.courses.length === 0 && this.state.lectures.length === 0) {
+      return [];
+    }
     const ops: CloudSyncOpInput[] = [];
+    const starredSet = new Set(readStarredLectureIds());
     for (const course of this.state.courses) {
       ops.push({
         clientOpId: `bootstrap:course:${course.id}`.slice(0, 128),
@@ -1776,6 +1872,7 @@ export class NotebookStore {
       });
     }
     for (const lecture of this.state.lectures) {
+      const privacy = readPrivateNoteArrays(lecture.id);
       ops.push({
         clientOpId: `bootstrap:lecture:${lecture.id}`.slice(0, 128),
         lectureId: lecture.id,
@@ -1790,6 +1887,13 @@ export class NotebookStore {
           durationMs: lecture.durationMs,
           audioPath: lecture.audioPath,
           status: lecture.status,
+          ...(starredSet.has(lecture.id) ? { starred: true } : {}),
+          ...(privacy.marked.length > 0 || privacy.publicIds.length > 0
+            ? {
+                privateNoteBlockIds: privacy.marked,
+                publicNoteBlockIds: privacy.publicIds,
+              }
+            : {}),
         },
       });
       const blocks = this.getActiveBlocks(lecture.id);

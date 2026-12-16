@@ -10,6 +10,7 @@ import {
 import {
   CloudSessionManager,
   extractAndScrubOAuthCallback,
+  getSameOriginCloudCandidate,
   mapOAuthErrorToUserMessage,
   probeSameOriginCloudBaseUrl,
   resolveHostedCloudBaseUrl,
@@ -44,6 +45,8 @@ export interface CloudSessionController {
   readonly isCloudConfigured: boolean;
   readonly cloudBaseUrl: string | null;
   readonly isAuthenticated: boolean;
+  readonly authBootstrapping: boolean;
+  readonly requiresAuthGate: boolean;
   readonly authLoading: boolean;
   readonly providers: CloudAuthProvidersResponse | null;
   readonly providersLoading: boolean;
@@ -113,12 +116,23 @@ function mapCloudUserToProfile(
 export function useCloudSession(runtime: HostRuntime): CloudSessionController {
   const { profile, saveProfile, signOutToGuest: localSignOutToGuest } = useUserProfile();
 
+  const initialCloudUrlRef = useRef<string | null | undefined>(undefined);
+  if (initialCloudUrlRef.current === undefined) {
+    initialCloudUrlRef.current = runtime.getCloudBaseUrl?.() ?? resolveHostedCloudBaseUrl();
+  }
+  const willProbeSameOriginRef = useRef<boolean>(
+    !initialCloudUrlRef.current && getSameOriginCloudCandidate() !== null,
+  );
+
   const [cloudBaseUrl, setCloudBaseUrlState] = useState<string | null>(
-    () => runtime.getCloudBaseUrl?.() ?? resolveHostedCloudBaseUrl(),
+    () => initialCloudUrlRef.current ?? null,
   );
   const [providers, setProviders] = useState<CloudAuthProvidersResponse | null>(null);
   const [providersLoading, setProvidersLoading] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authBootstrapping, setAuthBootstrapping] = useState<boolean>(
+    () => Boolean(initialCloudUrlRef.current || willProbeSameOriginRef.current),
+  );
   const [authLoading, setAuthLoading] = useState(false);
   const [oauthError, setOAuthError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<CloudSyncStatusSnapshot>(
@@ -136,12 +150,17 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
     }
   }
 
+  const localSignOutRef = useRef(localSignOutToGuest);
+  localSignOutRef.current = localSignOutToGuest;
+
   const managerRef = useRef<CloudSessionManager | null>(null);
   if (!managerRef.current) {
     managerRef.current = new CloudSessionManager({
       baseUrl: cloudBaseUrl,
       onSessionExpired: (message) => {
         setOAuthError(message);
+        setIsAuthenticated(false);
+        localSignOutRef.current();
       },
     });
   }
@@ -155,9 +174,9 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
       setIsAuthenticated(authed);
       if (authed && snapshot.user) {
         saveProfile(mapCloudUserToProfile(snapshot.user, snapshot.provider ?? 'email'));
-        runtime.notifyCloudAuthChanged?.(true, snapshot.user.id);
+        void runtime.notifyCloudAuthChanged?.(true, snapshot.user.id);
       } else {
-        runtime.notifyCloudAuthChanged?.(false, null);
+        void runtime.notifyCloudAuthChanged?.(false, null);
       }
     });
     return () => {
@@ -175,12 +194,29 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
     });
   }, [runtime]);
 
+  // Lock back to sign-in immediately if sync hits 401 AUTH_REQUIRED (e.g. revoked session)
+  useEffect(() => {
+    if (!runtime.observeCloudAuthUnauthorized) return;
+    return runtime.observeCloudAuthUnauthorized(() => {
+      void managerRef.current?.handleUnauthorized();
+    });
+  }, [runtime]);
+
   // Quietly detect a same-origin Keyleaf Server when no explicit cloud address is configured.
   useEffect(() => {
     if (cloudBaseUrl) return;
+    if (!willProbeSameOriginRef.current) {
+      setAuthBootstrapping(false);
+      return;
+    }
     let cancelled = false;
     void probeSameOriginCloudBaseUrl().then((detected) => {
-      if (cancelled || !detected) return;
+      if (cancelled) return;
+      willProbeSameOriginRef.current = false;
+      if (!detected) {
+        setAuthBootstrapping(false);
+        return;
+      }
       runtime.setCloudBaseUrl?.(detected);
       managerRef.current?.setBaseUrl(detected);
       setCloudBaseUrlState(detected);
@@ -216,21 +252,36 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
     if (!cloudBaseUrl) {
       setProviders(null);
       setIsAuthenticated(false);
+      if (!willProbeSameOriginRef.current) {
+        setAuthBootstrapping(false);
+      }
       return;
     }
 
     let cancelled = false;
+    void refreshProviders();
+
+    const finishBoot = () => {
+      if (!cancelled) {
+        setAuthBootstrapping(false);
+      }
+    };
 
     const pendingOAuth = pendingOAuthCallbackRef.current;
     if (pendingOAuth) {
       pendingOAuthCallbackRef.current = null;
       if (pendingOAuth.error) {
         setOAuthError(mapOAuthErrorToUserMessage(pendingOAuth.error));
+        finishBoot();
       } else if (pendingOAuth.code) {
         const provider = pendingOAuth.provider ?? readPendingOAuthProvider();
         setAuthLoading(true);
         void manager
           .completeOAuthCodeExchange(pendingOAuth.code, provider)
+          .then(async (session) => {
+            if (cancelled) return;
+            await runtime.notifyCloudAuthChanged?.(true, session.user.id);
+          })
           .catch((err: unknown) => {
             if (cancelled) return;
             const msg =
@@ -240,22 +291,36 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
             setOAuthError(msg);
           })
           .finally(() => {
-            if (!cancelled) setAuthLoading(false);
+            if (!cancelled) {
+              setAuthLoading(false);
+              setAuthBootstrapping(false);
+            }
           });
+      } else {
+        finishBoot();
       }
+    } else if (manager.hasStoredRefreshSession()) {
+      void manager
+        .restoreSession()
+        .then(async (restored) => {
+          if (cancelled) return;
+          if (!restored) {
+            setIsAuthenticated(false);
+            return;
+          }
+          const snap = manager.getSnapshot();
+          if (snap.authenticated && snap.user) {
+            setIsAuthenticated(true);
+            saveProfile(mapCloudUserToProfile(snap.user, snap.provider ?? 'email'));
+            await runtime.notifyCloudAuthChanged?.(true, snap.user.id);
+          }
+        })
+        .finally(finishBoot);
     } else {
-      void manager.restoreSession().then((restored) => {
-        if (cancelled || !restored) return;
-        const snap = manager.getSnapshot();
-        if (snap.authenticated && snap.user) {
-          setIsAuthenticated(true);
-          saveProfile(mapCloudUserToProfile(snap.user, snap.provider ?? 'email'));
-          runtime.notifyCloudAuthChanged?.(true, snap.user.id);
-        }
-      });
+      const snap = manager.getSnapshot();
+      setIsAuthenticated(snap.authenticated && Boolean(snap.user));
+      finishBoot();
     }
-
-    void refreshProviders();
 
     return () => {
       cancelled = true;
@@ -274,12 +339,17 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
         const result = await manager.signInWithPassword(email, password);
         const nextProfile = mapCloudUserToProfile(result.user, 'email');
         saveProfile(nextProfile);
+        try {
+          await runtime.notifyCloudAuthChanged?.(true, result.user.id);
+        } catch {
+          // Non-fatal: sync coordinator reports offline/retry state without blocking sign-in.
+        }
         return nextProfile;
       } finally {
         setAuthLoading(false);
       }
     },
-    [cloudBaseUrl, saveProfile],
+    [cloudBaseUrl, runtime, saveProfile],
   );
 
   const registerWithPassword = useCallback(
@@ -298,12 +368,17 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
         const result = await manager.registerWithPassword({ email, password, displayName });
         const nextProfile = mapCloudUserToProfile(result.user, 'email');
         saveProfile(nextProfile);
+        try {
+          await runtime.notifyCloudAuthChanged?.(true, result.user.id);
+        } catch {
+          // Non-fatal: sync coordinator reports offline/retry state without blocking sign-up.
+        }
         return nextProfile;
       } finally {
         setAuthLoading(false);
       }
     },
-    [cloudBaseUrl, saveProfile],
+    [cloudBaseUrl, runtime, saveProfile],
   );
 
   const startOAuthSignIn = useCallback(
@@ -325,7 +400,7 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
     if (manager) {
       await manager.signOut();
     }
-    runtime.notifyCloudAuthChanged?.(false, null);
+    await runtime.notifyCloudAuthChanged?.(false, null);
     localSignOutToGuest();
   }, [localSignOutToGuest, runtime]);
 
@@ -344,7 +419,7 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
       const nextResolved = resolveHostedCloudBaseUrl(trimmed.length > 0 ? trimmed : undefined);
       managerRef.current?.setBaseUrl(nextResolved);
       runtime.setCloudBaseUrl?.(nextResolved);
-      runtime.notifyCloudAuthChanged?.(false, null);
+      void runtime.notifyCloudAuthChanged?.(false, null);
       if (isAuthenticated) {
         localSignOutToGuest();
       }
@@ -363,6 +438,8 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
     setOAuthError(null);
   }, []);
 
+  const requiresAuthGate = Boolean(cloudBaseUrl) && !isAuthenticated;
+
   return useMemo<CloudSessionController>(
     () => ({
       profile,
@@ -371,6 +448,8 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
       isCloudConfigured: Boolean(cloudBaseUrl),
       cloudBaseUrl,
       isAuthenticated,
+      authBootstrapping,
+      requiresAuthGate,
       authLoading,
       providers,
       providersLoading,
@@ -391,6 +470,8 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
       signOutToGuest,
       cloudBaseUrl,
       isAuthenticated,
+      authBootstrapping,
+      requiresAuthGate,
       authLoading,
       providers,
       providersLoading,

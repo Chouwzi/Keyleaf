@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import {
+  PC_SECRETS_SESSION_KEY,
+  PcStorageNotebookPersistence,
+} from '../live-browser/pcStorage';
 import { NotebookStore } from '../notebookStore';
 import { makeMemoryStorage } from '../testCatalogFixtures';
 import { CloudSyncClient, type CloudSyncOpRecord } from './cloudSyncClient';
@@ -233,5 +238,489 @@ describe('CloudSyncCoordinator', () => {
     expect(coordinator.getStatusSnapshot().pendingCount).toBe(0);
 
     coordinator.dispose();
+  });
+
+  it('hydrates a fresh browser across paginated GET /v1/sync/ops without pushing empty defaults, coalesces rapid edits, and triggers onAuthUnauthorized on 401', async () => {
+    const store = new NotebookStore({ seedDemo: false });
+    const pushedBatches: Array<Array<{ opKind: string; entityId: string; payload: Record<string, unknown> }>> = [];
+    let force401 = false;
+
+    const page1Ops: CloudSyncOpRecord[] = [
+      {
+        serverSeq: 1,
+        userId: 'u_fresh',
+        clientOpId: 'devA_c1',
+        lectureId: '',
+        entityType: 'course',
+        entityId: 'course_calc',
+        opKind: 'upsert_course',
+        actor: 'user',
+        baseRevision: null,
+        resultingRevision: null,
+        rebalanceEpoch: null,
+        payload: { title: 'Calculus II', colorHex: '#0F766E', glossaryHint: 'integral' },
+        createdAt: 1000,
+      },
+      {
+        serverSeq: 2,
+        userId: 'u_fresh',
+        clientOpId: 'devA_l1',
+        lectureId: 'lec_calc_1',
+        entityType: 'lecture',
+        entityId: 'lec_calc_1',
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        baseRevision: null,
+        resultingRevision: null,
+        rebalanceEpoch: null,
+        payload: {
+          courseId: 'course_calc',
+          title: 'Integration by Parts',
+          status: 'COMPLETED',
+          durationMs: 180_000,
+          starred: true,
+        },
+        createdAt: 1100,
+      },
+    ];
+    const page2Ops: CloudSyncOpRecord[] = [
+      {
+        serverSeq: 3,
+        userId: 'u_fresh',
+        clientOpId: 'devA_b1',
+        lectureId: 'lec_calc_1',
+        entityType: 'note_block',
+        entityId: 'blk_calc_1',
+        opKind: 'insert_block',
+        actor: 'user',
+        baseRevision: 0,
+        resultingRevision: 1,
+        rebalanceEpoch: null,
+        payload: {
+          sortKey: 'V',
+          type: 'paragraph',
+          contentMd: 'Integral of u dv equals uv minus integral of v du',
+          status: 'user_locked',
+          updatedAt: 1200,
+        },
+        createdAt: 1200,
+      },
+      {
+        serverSeq: 4,
+        userId: 'u_fresh',
+        clientOpId: 'devA_pref1',
+        lectureId: '',
+        entityType: 'studio_preferences',
+        entityId: 'studio_preferences',
+        opKind: 'update_preferences',
+        actor: 'user',
+        baseRevision: null,
+        resultingRevision: null,
+        rebalanceEpoch: null,
+        payload: { summaryStyle: 'concise', micSensitivity: 82 },
+        createdAt: 1300,
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (force401) {
+        return jsonResponse({ error: { code: 'AUTH_REQUIRED' } }, 401);
+      }
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/v1/sync/ops') && method === 'GET') {
+        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
+        if (afterSeq === 0) {
+          return jsonResponse({ ops: page1Ops, latestSeq: 2, hasMore: true });
+        }
+        if (afterSeq === 2) {
+          return jsonResponse({ ops: page2Ops, latestSeq: 4, hasMore: false });
+        }
+        return jsonResponse({ ops: [], latestSeq: 4, hasMore: false });
+      }
+      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          ops: Array<{ clientOpId: string; opKind: string; entityId: string; payload: Record<string, unknown> }>;
+        };
+        pushedBatches.push(body.ops);
+        return jsonResponse({
+          results: body.ops.map((op, i) => ({
+            clientOpId: op.clientOpId,
+            outcome: 'APPLIED',
+            serverSeq: 10 + i,
+            revision: 2,
+            conflictReason: null,
+            needsRebalance: false,
+          })),
+          shouldRebalanceLectureIds: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const onAuthUnauthorized = vi.fn();
+    const client = new CloudSyncClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthToken: () => 'tok_fresh',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    const coordinator = new CloudSyncCoordinator({
+      client,
+      storage: makeMemoryStorage(),
+      debounceMs: 5000,
+      getUserScopeKey: () => 'u_fresh',
+      onAuthUnauthorized,
+      storeBridge: {
+        applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
+        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
+        exportBootstrapSyncOps: () => store.exportBootstrapSyncOps(),
+        onRemoteStateApplied: () => undefined,
+      },
+    });
+
+    // Fresh-browser login pulls both pages & reconstructs full state with ZERO bootstrap pushes
+    await coordinator.onAuthChanged(true);
+    expect(pushedBatches).toHaveLength(0);
+    expect(store.getCourses().map((c) => c.title)).toEqual(['Calculus II']);
+    expect(store.getLectures().map((l) => l.title)).toEqual(['Integration by Parts']);
+    expect(store.getBlocks('lec_calc_1')[0]?.contentMd).toContain('Integral of u dv');
+    expect(store.getPreferences().summaryStyle).toBe('concise');
+    expect(store.getPreferences().micSensitivity).toBe(82);
+
+    // Three rapid edits on the same block coalesce into ONE queued op with latest content
+    coordinator.enqueueOp({
+      clientOpId: 'edit_1',
+      lectureId: 'lec_calc_1',
+      entityId: 'blk_calc_1',
+      opKind: 'user_edit_block',
+      actor: 'user',
+      baseRevision: 1,
+      payload: { contentMd: 'Step 1' },
+    });
+    coordinator.enqueueOp({
+      clientOpId: 'edit_2',
+      lectureId: 'lec_calc_1',
+      entityId: 'blk_calc_1',
+      opKind: 'user_edit_block',
+      actor: 'user',
+      baseRevision: 1,
+      payload: { contentMd: 'Step 2' },
+    });
+    coordinator.enqueueOp({
+      clientOpId: 'edit_3',
+      lectureId: 'lec_calc_1',
+      entityId: 'blk_calc_1',
+      opKind: 'user_edit_block',
+      actor: 'user',
+      baseRevision: 1,
+      payload: { contentMd: 'Step 3 final' },
+    });
+    expect(coordinator.getStatusSnapshot().pendingCount).toBe(1);
+    await coordinator.syncNow();
+    expect(pushedBatches).toHaveLength(1);
+    expect(pushedBatches[0]).toHaveLength(1);
+    expect(pushedBatches[0]![0]!.payload['contentMd']).toBe('Step 3 final');
+
+    // Session revocation (401) triggers onAuthUnauthorized immediately
+    force401 = true;
+    await coordinator.syncNow();
+    expect(onAuthUnauthorized).toHaveBeenCalledTimes(1);
+
+    coordinator.dispose();
+  });
+
+  it('isolates per-user local storage and BYOK secrets across sign-out and account switch so User B never sees or inherits User A data or credentials', async () => {
+    const sharedLocalStorage = makeMemoryStorage();
+    const sharedSessionStorage = makeMemoryStorage();
+    const persistence = new PcStorageNotebookPersistence({
+      storage: sharedLocalStorage,
+      secretStorage: sharedSessionStorage,
+    });
+    const store = new NotebookStore({ persistence, seedDemo: false });
+
+    const opsByUser = new Map<string, CloudSyncOpRecord[]>();
+    let activeTokenUser = 'user_alice';
+    let nextSeq = 1;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const userId = activeTokenUser;
+
+      if (url.includes('/v1/sync/ops') && method === 'GET') {
+        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
+        const list = (opsByUser.get(userId) ?? []).filter((o) => o.serverSeq > afterSeq);
+        const latestSeq = list[list.length - 1]?.serverSeq ?? afterSeq;
+        return jsonResponse({ ops: list, latestSeq, hasMore: false });
+      }
+      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          ops: Array<{
+            clientOpId: string;
+            lectureId: string;
+            entityId: string;
+            opKind: CloudSyncOpRecord['opKind'];
+            actor: CloudSyncOpRecord['actor'];
+            payload: CloudSyncOpRecord['payload'];
+          }>;
+        };
+        const userLog = opsByUser.get(userId) ?? [];
+        const results = body.ops.map((op) => {
+          const seq = nextSeq++;
+          userLog.push({
+            serverSeq: seq,
+            userId,
+            clientOpId: op.clientOpId,
+            lectureId: op.lectureId,
+            entityType: op.opKind.includes('course')
+              ? 'course'
+              : op.opKind.includes('lecture')
+                ? 'lecture'
+                : 'note_block',
+            entityId: op.entityId,
+            opKind: op.opKind,
+            actor: op.actor,
+            baseRevision: null,
+            resultingRevision: 1,
+            rebalanceEpoch: null,
+            payload: op.payload,
+            createdAt: Date.now(),
+          });
+          return {
+            clientOpId: op.clientOpId,
+            outcome: 'APPLIED',
+            serverSeq: seq,
+            revision: 1,
+            conflictReason: null,
+            needsRebalance: false,
+          };
+        });
+        opsByUser.set(userId, userLog);
+        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const cloudClient = new CloudSyncClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthToken: () => `tok_${activeTokenUser}`,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    const hostLink = new BrowserLiveHostLink({
+      store,
+      cloudSyncClient: cloudClient,
+    });
+
+    // 1. Alice logs in, creates a course, and saves personal BYOK secrets in sessionStorage
+    activeTokenUser = 'user_alice';
+    await hostLink.notifyCloudAuthChanged(true, 'user_alice');
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_alice_c1',
+      domain: 'notebook',
+      op: 'notebook.saveCourse',
+      payload: { title: 'Alice Biology 101', colorHex: '#2563EB', glossaryHint: '' },
+    });
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_alice_ep',
+      domain: 'vault',
+      op: 'vault.updateEndpoint',
+      payload: {
+        config: { baseUrl: 'https://alice-ai.example.com/v1', cfAccessClientId: 'alice-cf-id' },
+        writeOnlySecrets: { apiKey: 'sk-alice-secret-key', cfAccessClientSecret: 'cf-alice-secret' },
+      },
+    });
+    await hostLink.triggerCloudSync();
+    expect(store.getCourses().map((c) => c.title)).toEqual(['Alice Biology 101']);
+    expect(store.getInternalSettings().apiKey).toBe('sk-alice-secret-key');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('cf-alice-secret');
+    expect(sharedSessionStorage.getItem(`${PC_SECRETS_SESSION_KEY}:user:user_alice`)).toContain(
+      'sk-alice-secret-key',
+    );
+    expect(sharedSessionStorage.getItem(PC_SECRETS_SESSION_KEY)).toBeNull();
+    expect(opsByUser.get('user_alice')?.some((o) => o.opKind === 'upsert_course')).toBe(true);
+
+    // 2. Alice signs out -> RAM store & Alice's sessionStorage BYOK secrets are wiped cleanly
+    await hostLink.notifyCloudAuthChanged(false, null);
+    expect(store.getCourses()).toEqual([]);
+    expect(store.getLectures()).toEqual([]);
+    expect(store.getInternalSettings().apiKey).toBe('');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('');
+    expect(sharedSessionStorage.getItem(`${PC_SECRETS_SESSION_KEY}:user:user_alice`)).toBeNull();
+
+    // 3. Bob logs in on the SAME browser tab -> sees ZERO Alice courses, ZERO Alice secrets, & uploads ZERO Alice data
+    activeTokenUser = 'user_bob';
+    await hostLink.notifyCloudAuthChanged(true, 'user_bob');
+    expect(store.getCourses()).toEqual([]);
+    expect(store.getInternalSettings().apiKey).toBe('');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('');
+    expect(opsByUser.get('user_bob') ?? []).toHaveLength(0);
+
+    // 4. Alice signs back in -> Alice's isolated notebook cache + server state returns cleanly (without resurrected session secrets)
+    activeTokenUser = 'user_alice';
+    await hostLink.notifyCloudAuthChanged(true, 'user_alice');
+    expect(store.getCourses().map((c) => c.title)).toEqual(['Alice Biology 101']);
+    expect(store.getInternalSettings().apiKey).toBe('');
+    expect(store.getInternalSettings().cfAccessClientSecret).toBe('');
+
+    hostLink.dispose();
+  });
+
+  it('syncs Blank Note initial paragraph + immediate user edit without BLOCK_NOT_FOUND loss, and promotes stray BLOCK_NOT_FOUND edits once to insert_block', async () => {
+    const store = new NotebookStore({ seedDemo: false });
+    const serverBlocks = new Map<string, { contentMd: string; revision: number }>();
+    const appliedOps: Array<{ opKind: string; entityId: string; contentMd?: string }> = [];
+    let nextSeq = 1;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+
+      if (url.includes('/v1/sync/ops') && method === 'GET') {
+        return jsonResponse({ ops: [], latestSeq: nextSeq - 1, hasMore: false });
+      }
+      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as {
+          ops: Array<{
+            clientOpId: string;
+            opKind: string;
+            entityId: string;
+            payload: Record<string, unknown>;
+          }>;
+        };
+        const results = body.ops.map((op) => {
+          if (op.opKind === 'insert_block') {
+            serverBlocks.set(op.entityId, {
+              contentMd: String(op.payload['contentMd'] ?? ''),
+              revision: 1,
+            });
+            appliedOps.push({
+              opKind: op.opKind,
+              entityId: op.entityId,
+              contentMd: String(op.payload['contentMd'] ?? ''),
+            });
+            return {
+              clientOpId: op.clientOpId,
+              outcome: 'APPLIED',
+              serverSeq: nextSeq++,
+              revision: 1,
+              conflictReason: null,
+              needsRebalance: false,
+            };
+          }
+          if (op.opKind === 'user_edit_block') {
+            const existing = serverBlocks.get(op.entityId);
+            if (!existing) {
+              return {
+                clientOpId: op.clientOpId,
+                outcome: 'NOT_FOUND',
+                serverSeq: null,
+                revision: null,
+                conflictReason: 'BLOCK_NOT_FOUND',
+                needsRebalance: false,
+              };
+            }
+            const nextRev = existing.revision + 1;
+            serverBlocks.set(op.entityId, {
+              contentMd: String(op.payload['contentMd'] ?? ''),
+              revision: nextRev,
+            });
+            appliedOps.push({
+              opKind: op.opKind,
+              entityId: op.entityId,
+              contentMd: String(op.payload['contentMd'] ?? ''),
+            });
+            return {
+              clientOpId: op.clientOpId,
+              outcome: 'APPLIED',
+              serverSeq: nextSeq++,
+              revision: nextRev,
+              conflictReason: null,
+              needsRebalance: false,
+            };
+          }
+          appliedOps.push({ opKind: op.opKind, entityId: op.entityId });
+          return {
+            clientOpId: op.clientOpId,
+            outcome: 'APPLIED',
+            serverSeq: nextSeq++,
+            revision: null,
+            conflictReason: null,
+            needsRebalance: false,
+          };
+        });
+        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const cloudClient = new CloudSyncClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthToken: () => 'tok_blank',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    const hostLink = new BrowserLiveHostLink({
+      store,
+      cloudSyncClient: cloudClient,
+    });
+
+    await hostLink.notifyCloudAuthChanged(true, 'user_blank');
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_c1',
+      domain: 'notebook',
+      op: 'notebook.saveCourse',
+      payload: { title: 'CS301 Distributed Systems', colorHex: '#2563EB', glossaryHint: '' },
+    });
+    const courseId = store.getCourses()[0]!.id;
+
+    // 1. Blank Note creates lecture + initial paragraph -> both push to server cleanly
+    const lectureId = hostLink.createBlankLecture(courseId, 'Lecture 1 Raft');
+    expect(lectureId).toBeTruthy();
+    const initialBlock = store.getBlocks(lectureId!)[0]!;
+    expect(initialBlock).toBeDefined();
+    await hostLink.triggerCloudSync();
+    expect(serverBlocks.has(initialBlock.id)).toBe(true);
+
+    // 2. Typing into that initial block syncs cleanly via user_edit_block
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_edit_1',
+      domain: 'notebook',
+      op: 'notebook.editBlock',
+      payload: {
+        lectureId: lectureId!,
+        blockId: initialBlock.id,
+        contentMd: 'Raft consensus separates leader election from log replication.',
+      },
+    });
+    await hostLink.triggerCloudSync();
+    expect(serverBlocks.get(initialBlock.id)?.contentMd).toBe(
+      'Raft consensus separates leader election from log replication.',
+    );
+
+    // 3. Defense-in-depth: if a block row is missing on the server, user_edit_block promotes once to insert_block
+    serverBlocks.delete(initialBlock.id);
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_edit_2',
+      domain: 'notebook',
+      op: 'notebook.editBlock',
+      payload: {
+        lectureId: lectureId!,
+        blockId: initialBlock.id,
+        contentMd: 'Promoted after BLOCK_NOT_FOUND.',
+      },
+    });
+    await hostLink.triggerCloudSync();
+    expect(serverBlocks.get(initialBlock.id)?.contentMd).toBe('Promoted after BLOCK_NOT_FOUND.');
+    expect(
+      appliedOps.some(
+        (op) => op.opKind === 'insert_block' && op.contentMd === 'Promoted after BLOCK_NOT_FOUND.',
+      ),
+    ).toBe(true);
+
+    hostLink.dispose();
   });
 });

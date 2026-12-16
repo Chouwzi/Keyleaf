@@ -12,6 +12,7 @@ import {
 } from '../bridge-client';
 import { ToastProvider } from '../ui-primitives';
 import { AccountStatusButton } from './AccountStatusButton';
+import { CloudAuthGate } from './CloudAuthGate';
 import { SettingsDialog } from './SettingsDialog';
 import { CloudSessionContext, type CloudSessionController } from './useCloudSession';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
@@ -57,13 +58,17 @@ function makeMockCloudSession(
       github: { enabled: false, displayName: 'GitHub' },
     },
   };
+  const isCloudConfigured = overrides.isCloudConfigured ?? true;
+  const isAuthenticated = overrides.isAuthenticated ?? false;
   return {
     profile: GUEST_USER_PROFILE,
     saveProfile: vi.fn(),
     signOutToGuest: vi.fn(),
-    isCloudConfigured: true,
-    cloudBaseUrl: 'https://api.keyleaf.dev',
-    isAuthenticated: false,
+    isCloudConfigured,
+    cloudBaseUrl: isCloudConfigured ? 'https://api.keyleaf.dev' : null,
+    isAuthenticated,
+    authBootstrapping: false,
+    requiresAuthGate: isCloudConfigured && !isAuthenticated,
     authLoading: false,
     providers: defaultProviders,
     providersLoading: false,
@@ -101,7 +106,129 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
     const note = el.querySelector('[data-testid="welcome-oauth-unconfigured-note"]');
     expect(note).not.toBeNull();
     expect(note?.textContent).toContain('Email and password sign-in is active.');
+    // Mandatory cloud auth gate hides guest bypass and Back escape button
+    expect(el.textContent).not.toContain('Continue without an account');
+    expect(el.querySelector('button[aria-label="Back to workspace"]')).toBeNull();
+  });
+
+  it('keeps guest entry available in offline mode (cloudAuth omitted / unconfigured)', () => {
+    const el = mount(
+      <WelcomeSignInView
+        isCompact={false}
+        theme="light"
+        currentProfile={GUEST_USER_PROFILE}
+        onCompleteAuth={vi.fn()}
+        onContinueGuest={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />,
+    );
+
     expect(el.textContent).toContain('Continue without an account');
+    expect(el.querySelector('button[aria-label="Back to workspace"]')).not.toBeNull();
+  });
+
+  it('enforces CloudAuthGate during boot loading, blocks unauthenticated cloud access, displays revocation message, and unlocks after sign-in', () => {
+    const onCompleteAuth = vi.fn();
+    const onToggleTheme = vi.fn();
+
+    // 1. Bootstrapping holds calm loading state and NEVER flashes workspace children
+    const bootCloud = makeMockCloudSession({
+      authBootstrapping: true,
+      requiresAuthGate: true,
+    });
+    const el = mount(
+      <CloudSessionContext.Provider value={bootCloud}>
+        <CloudAuthGate
+          isCompact={false}
+          theme="light"
+          onCompleteAuth={onCompleteAuth}
+          onToggleTheme={onToggleTheme}
+        >
+          <div data-testid="protected-workspace">Workspace Content</div>
+        </CloudAuthGate>
+      </CloudSessionContext.Provider>,
+    );
+    expect(el.querySelector('[data-view="auth-bootstrapping"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="protected-workspace"]')).toBeNull();
+
+    // 2. Unauthenticated / revoked session locks back to mandatory sign-in with plain-language message
+    const revokedCloud = makeMockCloudSession({
+      authBootstrapping: false,
+      requiresAuthGate: true,
+      oauthError: CLOUD_AUTH_USER_MESSAGES.AUTH_REQUIRED,
+    });
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <CloudSessionContext.Provider value={revokedCloud}>
+            <CloudAuthGate
+              isCompact={false}
+              theme="light"
+              onCompleteAuth={onCompleteAuth}
+              onToggleTheme={onToggleTheme}
+            >
+              <div data-testid="protected-workspace">Workspace Content</div>
+            </CloudAuthGate>
+          </CloudSessionContext.Provider>
+        </ToastProvider>,
+      );
+    });
+    expect(el.querySelector('[data-view="auth-gate"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="protected-workspace"]')).toBeNull();
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain(
+      CLOUD_AUTH_USER_MESSAGES.AUTH_REQUIRED,
+    );
+    expect(el.textContent).not.toContain('Continue without an account');
+
+    // 3. Authenticated user unlocks workspace cleanly
+    const authedCloud = makeMockCloudSession({
+      isAuthenticated: true,
+      authBootstrapping: false,
+      requiresAuthGate: false,
+    });
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <CloudSessionContext.Provider value={authedCloud}>
+            <CloudAuthGate
+              isCompact={false}
+              theme="light"
+              onCompleteAuth={onCompleteAuth}
+              onToggleTheme={onToggleTheme}
+            >
+              <div data-testid="protected-workspace">Workspace Content</div>
+            </CloudAuthGate>
+          </CloudSessionContext.Provider>
+        </ToastProvider>,
+      );
+    });
+    expect(el.querySelector('[data-testid="protected-workspace"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+
+    // 4. Offline mode (isCloudConfigured: false) passes straight through to workspace
+    const offlineCloud = makeMockCloudSession({
+      isCloudConfigured: false,
+      isAuthenticated: false,
+      authBootstrapping: false,
+      requiresAuthGate: false,
+    });
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <CloudSessionContext.Provider value={offlineCloud}>
+            <CloudAuthGate
+              isCompact={false}
+              theme="light"
+              onCompleteAuth={onCompleteAuth}
+              onToggleTheme={onToggleTheme}
+            >
+              <div data-testid="protected-workspace">Workspace Content</div>
+            </CloudAuthGate>
+          </CloudSessionContext.Provider>
+        </ToastProvider>,
+      );
+    });
+    expect(el.querySelector('[data-testid="protected-workspace"]')).not.toBeNull();
   });
 
   it('renders only enabled OAuth providers when server enables Google and GitHub', () => {
@@ -240,6 +367,35 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
     });
     expect(document.body.textContent).toContain('Ada Lovelace');
     expect(document.body.textContent).toContain('ada@uni.edu');
+
+    // Error state displays clear Sync issue - Retry indicator and Retry sync action
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <AccountStatusButton
+            userProfile={signedInProfile}
+            isCloudAuthenticated
+            syncStatus={{
+              status: 'error',
+              pendingCount: 2,
+              lastSyncedAt: null,
+              lastError: 'Temporary sync issue',
+            }}
+            onSyncNow={onSyncNow}
+            onSignOut={onSignOut}
+          />
+        </ToastProvider>,
+      );
+    });
+    expect(pill.textContent).toContain('Sync issue - Retry');
+    const retryButton = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Retry sync'),
+    );
+    expect(retryButton).toBeDefined();
+    act(() => {
+      retryButton!.click();
+    });
+    expect(onSyncNow).toHaveBeenCalledTimes(1);
   });
 
   it('surfaces serverModeReason=no_provider_keys truthfully in SettingsDialog Hosted mode', async () => {

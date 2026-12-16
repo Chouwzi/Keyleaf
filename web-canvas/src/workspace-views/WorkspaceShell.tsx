@@ -102,6 +102,7 @@ import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
+import { CloudAuthGate } from './CloudAuthGate';
 import { CloudSessionContext, useCloudSession } from './useCloudSession';
 import {
   readWorkspaceUiPreferences,
@@ -2381,6 +2382,7 @@ function WorkspaceShellInner() {
 
   return (
     <CloudSessionContext.Provider value={cloudSession}>
+    <CloudAuthGate isCompact={isCompact} theme={vault.state.theme} onCompleteAuth={handleCompleteAuth} onToggleTheme={() => void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')}>
     <div
       ref={shellRootRef}
       data-workspace-view={activeView}
@@ -3163,6 +3165,7 @@ function WorkspaceShellInner() {
 
       <ToastViewport isCompact={isCompact} />
     </div>
+    </CloudAuthGate>
     </CloudSessionContext.Provider>
   );
 }

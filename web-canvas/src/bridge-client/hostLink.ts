@@ -481,10 +481,11 @@ export interface HostLink {
   hasCloudAuth?(): boolean;
   getCloudBaseUrl?(): string | null;
   setCloudBaseUrl?(nextUrl: string | null): void;
-  notifyCloudAuthChanged?(authenticated: boolean, userId?: string | null): void;
+  notifyCloudAuthChanged?(authenticated: boolean, userId?: string | null): void | Promise<void>;
   triggerCloudSync?(): Promise<void>;
   getCloudSyncStatus?(): CloudSyncStatusSnapshot;
   observeCloudSyncStatus?(listener: () => void): () => void;
+  observeCloudAuthUnauthorized?(listener: () => void): () => void;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────
