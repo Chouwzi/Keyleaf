@@ -238,15 +238,15 @@ test('shows PDF model fallback and video extraction progress before the summarie
       { name: 'lecture.mp4', mimeType: 'video/mp4', buffer: Buffer.from('video') },
     ]);
     await dialog.getByRole('button', { name: 'Summarize' }).click();
-    const pdfProgress = dialog.getByRole('progressbar', { name: 'Gemini is summarizing: lecture.pdf' });
+    const pdfProgress = dialog.getByRole('progressbar', { name: 'Summarizing notes: lecture.pdf' });
     await expect(pdfProgress).toBeVisible();
-    await expect(pdfProgress).not.toHaveAttribute('value');
+    await expect(pdfProgress).not.toHaveAttribute('aria-valuenow');
     await expect(dialog.getByText('Waiting', { exact: true })).toBeVisible();
     switchPdfModel();
-    await expect(dialog.getByRole('progressbar', { name: 'Trying another Gemini model: lecture.pdf' })).toBeVisible();
+    await expect(dialog.getByRole('progressbar', { name: 'Trying another AI model: lecture.pdf' })).toBeVisible();
     finishPdf();
     const videoProgress = dialog.getByRole('progressbar', { name: 'Extracting audio: lecture.mp4' });
-    await expect(videoProgress).toHaveAttribute('value', '38');
+    await expect(videoProgress).toHaveAttribute('aria-valuenow', '38');
     await expect(dialog.getByText('Extracting audio · 38%')).toBeVisible();
     finishVideo();
     await expect(dialog.getByText('Added to notes', { exact: true })).toHaveCount(2);
