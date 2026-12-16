@@ -269,6 +269,7 @@ export function RecorderPill({
               {isPaused ? <PlayGlyph /> : <PauseGlyph />}
             </PillBtn>
             <PillBtn
+              testId="recorder-pill-orb"
               label={label('recorderPill.record')}
               tone="accent"
               orb

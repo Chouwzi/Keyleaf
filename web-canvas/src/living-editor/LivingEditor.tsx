@@ -2,13 +2,14 @@ import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { EditorEditableContext } from './extensions/useEditorEditable';
+import { EditorPlaybackContext } from './extensions/useEditorPlayback';
 import { EditorThemeContext } from './extensions/useEditorTheme';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
@@ -312,6 +313,7 @@ export function LivingEditor({
   showJumpToLive,
   theme,
   activePlaybackMs,
+  isPlayingAudio = false,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
@@ -323,6 +325,7 @@ export function LivingEditor({
   onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
+  onTogglePlayPause,
   onEditBlock,
   onCreateBlock,
   onLockBlock,
@@ -341,6 +344,14 @@ export function LivingEditor({
     audioStartMs: number;
     topPx: number;
   } | null>(null);
+  const [activePlaybackIdsKey, setActivePlaybackIdsKey] = useState('');
+  const activePlaybackIdsKeyRef = useRef('');
+  const [activatedBookmarkId, setActivatedBookmarkId] = useState<string | null>(null);
+  const activatedBookmarkIdRef = useRef<string | null>(null);
+  const isPlayingAudioRef = useRef(isPlayingAudio);
+  isPlayingAudioRef.current = isPlayingAudio;
+  const onTogglePlayPauseRef = useRef(onTogglePlayPause);
+  onTogglePlayPauseRef.current = onTogglePlayPause;
 
   const [isPinned, setIsPinned] = useState(true);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
@@ -548,6 +559,28 @@ export function LivingEditor({
         if (lectureIdRef.current) {
           onSeekRef.current(lectureIdRef.current, ms);
         }
+      },
+      onToggleBookmarkPlayback: (blockId, audioStartMs, isClipPlaying) => {
+        const activeLecture = lectureIdRef.current;
+        if (!activeLecture) return;
+        if (isClipPlaying && onTogglePlayPauseRef.current) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        const activeIds = activePlaybackIdsKeyRef.current
+          ? activePlaybackIdsKeyRef.current.split(',')
+          : [];
+        if (
+          !isPlayingAudioRef.current &&
+          onTogglePlayPauseRef.current &&
+          (activeIds.includes(blockId) || activatedBookmarkIdRef.current === blockId)
+        ) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        activatedBookmarkIdRef.current = blockId;
+        setActivatedBookmarkId(blockId);
+        onSeekRef.current(activeLecture, audioStartMs);
       },
       getTheme: () => themeRef.current,
       onEditBlock: (input) => {
@@ -1591,12 +1624,18 @@ export function LivingEditor({
   const playbackMsRef = useRef<number | null>(activePlaybackMs);
   playbackMsRef.current = activePlaybackMs;
 
+  useEffect(() => {
+    activatedBookmarkIdRef.current = null;
+    setActivatedBookmarkId(null);
+  }, [lectureId]);
+
   const syncDomHighlights = (playbackMs: number | null) => {
     const host = proseHostRef.current;
     if (!host) return;
     const currentBlocks = blocksRef.current;
     const targetHighlight = highlightedBlockIdRef.current;
     const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
+    const matchedIds: string[] = [];
     for (const el of blockEls) {
       const id = el.getAttribute('data-block-id');
       const block = currentBlocks.find((b) => b.id === id);
@@ -1607,6 +1646,7 @@ export function LivingEditor({
         playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
       if (isPlaybackMatch) {
         el.setAttribute('data-active-playback', 'true');
+        if (id) matchedIds.push(id);
       } else {
         el.removeAttribute('data-active-playback');
       }
@@ -1616,6 +1656,23 @@ export function LivingEditor({
       } else {
         el.removeAttribute('data-search-highlight');
       }
+    }
+    const nextKey = matchedIds.join(',');
+    if (nextKey !== activePlaybackIdsKeyRef.current) {
+      activePlaybackIdsKeyRef.current = nextKey;
+      setActivePlaybackIdsKey(nextKey);
+      if (
+        matchedIds.length > 0 &&
+        activatedBookmarkIdRef.current &&
+        !matchedIds.includes(activatedBookmarkIdRef.current)
+      ) {
+        activatedBookmarkIdRef.current = null;
+        setActivatedBookmarkId(null);
+      }
+    }
+    if (playbackMs === null && activatedBookmarkIdRef.current !== null) {
+      activatedBookmarkIdRef.current = null;
+      setActivatedBookmarkId(null);
     }
   };
 
@@ -1683,6 +1740,15 @@ export function LivingEditor({
       }
     };
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
+
+  const playbackContextValue = useMemo(
+    () => ({
+      isPlaying: isPlayingAudio,
+      activeBlockIds: new Set(activePlaybackIdsKey ? activePlaybackIdsKey.split(',') : []),
+      activatedBookmarkId,
+    }),
+    [activatedBookmarkId, activePlaybackIdsKey, isPlayingAudio],
+  );
 
   const canShowJumpToLive = showJumpToLive ?? mode === 'live';
 
@@ -1822,7 +1888,9 @@ export function LivingEditor({
           <div ref={peekTrackRef} className="vn-ts-peek-track relative">
             <EditorEditableContext.Provider value={mode === 'edit'}>
               <EditorThemeContext.Provider value={theme}>
-                <EditorContent editor={editor} />
+                <EditorPlaybackContext.Provider value={playbackContextValue}>
+                  <EditorContent editor={editor} />
+                </EditorPlaybackContext.Provider>
               </EditorThemeContext.Provider>
             </EditorEditableContext.Provider>
             {mode !== 'edit' && selectedReadBlock ? (

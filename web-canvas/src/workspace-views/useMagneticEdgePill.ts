@@ -9,12 +9,14 @@ export interface RectLike {
 }
 
 export const MAGNETIC_ZONE_DEFAULTS = {
-  /** Strictly < DOCK_GAP (10px) so hovering RecorderPill or canvas springs back to center. */
-  leftPaddingPx: 8,
-  /** Covers the 12px screen-edge gutter cleanly. */
+  /** Active proximity reach to the left of RecorderPill. */
+  pillLeftPaddingPx: 72,
+  /** Covers the 12px screen-edge gutter cleanly on the right of thanh edit. */
   rightPaddingPx: 24,
-  /** Vertical proximity reach above/below thanh edit for smooth entry. */
-  verticalPaddingPx: 36,
+  /** Vertical proximity reach above/below thanh edit. */
+  verticalPaddingPx: 24,
+  /** Stability pad around live RecorderPill bounds so pointer inside pill freezes cleanly. */
+  pillFreezePadPx: 2,
 } as const;
 
 export const MAGNETIC_SPRING_CONFIG = {
@@ -27,39 +29,92 @@ export const MAGNETIC_SPRING_CONFIG = {
   maxDtSec: 0.032,
 } as const;
 
+export interface MagneticOffsetBounds {
+  minOffset: number;
+  maxOffset: number;
+}
+
+export interface MagneticTargetResult {
+  mode: 'track' | 'freeze' | 'return';
+  targetY: number;
+}
+
 export function computeMaxPillOffsetY(editBarHeight: number, pillHeight: number): number {
   if (!Number.isFinite(editBarHeight) || !Number.isFinite(pillHeight)) return 0;
   return Math.max(0, (editBarHeight - pillHeight) / 2);
 }
 
-export function isPointerInEditZone(
+export function computeMagneticOffsetBounds(
+  editRect: RectLike,
+  pillBaseRect: RectLike,
+): MagneticOffsetBounds {
+  const rawMin = editRect.top - pillBaseRect.top;
+  const rawMax = editRect.bottom - pillBaseRect.bottom;
+  if (!Number.isFinite(rawMin) || !Number.isFinite(rawMax) || rawMin > rawMax) {
+    return { minOffset: 0, maxOffset: 0 };
+  }
+  return { minOffset: rawMin, maxOffset: rawMax };
+}
+
+function clampOffset(value: number, bounds: MagneticOffsetBounds): number {
+  return Math.max(bounds.minOffset, Math.min(bounds.maxOffset, value));
+}
+
+export function isPointerInMagneticField(
   clientX: number,
   clientY: number,
   editRect: RectLike,
+  pillBaseRect: RectLike,
   zone: typeof MAGNETIC_ZONE_DEFAULTS = MAGNETIC_ZONE_DEFAULTS,
 ): boolean {
+  const leftBound = Math.min(pillBaseRect.left, editRect.left) - zone.pillLeftPaddingPx;
+  const rightBound = Math.max(pillBaseRect.right, editRect.right) + zone.rightPaddingPx;
   return (
-    clientX >= editRect.left - zone.leftPaddingPx &&
-    clientX <= editRect.right + zone.rightPaddingPx &&
+    clientX >= leftBound &&
+    clientX <= rightBound &&
     clientY >= editRect.top - zone.verticalPaddingPx &&
     clientY <= editRect.bottom + zone.verticalPaddingPx
   );
 }
 
-export function computeMagneticTargetY(
+export function isPointerInsideLivePill(
+  clientX: number,
+  clientY: number,
+  pillBaseRect: RectLike,
+  currentOffsetY: number,
+  padPx: number = MAGNETIC_ZONE_DEFAULTS.pillFreezePadPx,
+): boolean {
+  if (pillBaseRect.height <= 0) return false;
+  const liveTop = pillBaseRect.top + currentOffsetY;
+  const liveBottom = pillBaseRect.bottom + currentOffsetY;
+  return (
+    clientX >= pillBaseRect.left - padPx &&
+    clientX <= pillBaseRect.right + padPx &&
+    clientY >= liveTop - padPx &&
+    clientY <= liveBottom + padPx
+  );
+}
+
+export function computeMagneticPillTargetY(
   clientX: number,
   clientY: number,
   editRect: RectLike,
-  pillHeight: number,
+  pillBaseRect: RectLike,
+  currentOffsetY: number,
   zone: typeof MAGNETIC_ZONE_DEFAULTS = MAGNETIC_ZONE_DEFAULTS,
-): number {
-  if (!isPointerInEditZone(clientX, clientY, editRect, zone)) {
-    return 0;
+): MagneticTargetResult {
+  const bounds = computeMagneticOffsetBounds(editRect, pillBaseRect);
+  if (isPointerInsideLivePill(clientX, clientY, pillBaseRect, currentOffsetY, zone.pillFreezePadPx)) {
+    return { mode: 'freeze', targetY: clampOffset(currentOffsetY, bounds) };
   }
-  const maxOffset = computeMaxPillOffsetY(editRect.height, pillHeight);
-  const editCenterY = editRect.top + editRect.height / 2;
-  const rawDelta = clientY - editCenterY;
-  return Math.max(-maxOffset, Math.min(maxOffset, rawDelta));
+  if (!isPointerInMagneticField(clientX, clientY, editRect, pillBaseRect, zone)) {
+    return { mode: 'return', targetY: 0 };
+  }
+  const restPillCenterY = pillBaseRect.top + pillBaseRect.height / 2;
+  return {
+    mode: 'track',
+    targetY: clampOffset(clientY - restPillCenterY, bounds),
+  };
 }
 
 export interface UseMagneticEdgePillOptions {
@@ -77,9 +132,11 @@ function prefersReducedMotion(): boolean {
 
 /**
  * Spring-driven magnetic Y-axis tracking for the desktop right-edge RecorderPill alongside Thanh Edit.
- * - Zero layout reads in pointermove or rAF (cached rects via ResizeObserver + window resize).
- * - Strictly clamped to Thanh Edit height; springs smoothly to vertical center (0) when pointer leaves
- *   the edit bar zone or any formatting/Ask popover is open.
+ * - Zero layout reads in pointermove or rAF (cached rects via ResizeObserver + transitionend + resize).
+ * - Aligns geometric center of RecorderPill to pointer Y within the expanded magnetic field
+ *   (left proximity ~72px, pill vertical travel lane, gap, and Thanh Edit), strictly clamped to Thanh Edit height.
+ * - Freezes cleanly when pointer enters the live RecorderPill so buttons never drift away or snap back.
+ * - Springs smoothly back to vertical center (0) when pointer leaves the field, window blurs, or a popover opens.
  */
 export function useMagneticEdgePill({
   enabled,
@@ -136,8 +193,8 @@ export function useMagneticEdgePill({
     pillEl.style.willChange = 'transform';
 
     let cachedEditRect: RectLike = { left: 0, right: 0, top: 0, bottom: 0, height: 0 };
-    let cachedPillHeight = 0;
-    let maxOffset = 0;
+    let cachedPillBaseRect: RectLike = { left: 0, right: 0, top: 0, bottom: 0, height: 0 };
+    let bounds: MagneticOffsetBounds = { minOffset: 0, maxOffset: 0 };
 
     let currentY = 0;
     let velocity = 0;
@@ -160,15 +217,20 @@ export function useMagneticEdgePill({
         bottom: eRect.bottom,
         height: eRect.height,
       };
-      cachedPillHeight = pRect.height;
-      maxOffset = computeMaxPillOffsetY(cachedEditRect.height, cachedPillHeight);
-      if (Math.abs(currentY) > maxOffset) {
-        currentY = Math.max(-maxOffset, Math.min(maxOffset, currentY));
+      cachedPillBaseRect = {
+        left: pRect.left,
+        right: pRect.right,
+        top: pRect.top - currentY,
+        bottom: pRect.bottom - currentY,
+        height: pRect.height,
+      };
+      bounds = computeMagneticOffsetBounds(cachedEditRect, cachedPillBaseRect);
+      const clampedCurrent = clampOffset(currentY, bounds);
+      if (clampedCurrent !== currentY) {
+        currentY = clampedCurrent;
         applyTransform(currentY);
       }
-      if (Math.abs(targetY) > maxOffset) {
-        targetY = Math.max(-maxOffset, Math.min(maxOffset, targetY));
-      }
+      targetY = clampOffset(targetY, bounds);
     };
 
     const stopLoop = () => {
@@ -198,11 +260,11 @@ export function useMagneticEdgePill({
       velocity += accel * dt;
       currentY += velocity * dt;
 
-      if (currentY > maxOffset) {
-        currentY = maxOffset;
+      if (currentY > bounds.maxOffset) {
+        currentY = bounds.maxOffset;
         if (velocity > 0) velocity = 0;
-      } else if (currentY < -maxOffset) {
-        currentY = -maxOffset;
+      } else if (currentY < bounds.minOffset) {
+        currentY = bounds.minOffset;
         if (velocity < 0) velocity = 0;
       }
 
@@ -211,7 +273,7 @@ export function useMagneticEdgePill({
         Math.abs(velocity) < MAGNETIC_SPRING_CONFIG.stopVelocityPxPerSec;
 
       if (settled) {
-        currentY = Math.max(-maxOffset, Math.min(maxOffset, targetY));
+        currentY = clampOffset(targetY, bounds);
         velocity = 0;
         lastTs = 0;
         applyTransform(currentY);
@@ -230,7 +292,7 @@ export function useMagneticEdgePill({
         Math.abs(targetY - currentY) < MAGNETIC_SPRING_CONFIG.stopEpsilonPx &&
         Math.abs(velocity) < MAGNETIC_SPRING_CONFIG.stopVelocityPxPerSec
       ) {
-        currentY = Math.max(-maxOffset, Math.min(maxOffset, targetY));
+        currentY = clampOffset(targetY, bounds);
         velocity = 0;
         applyTransform(currentY);
         return;
@@ -239,7 +301,7 @@ export function useMagneticEdgePill({
         lastTs = 0;
         rafId = requestAnimationFrame(step);
       } else {
-        currentY = Math.max(-maxOffset, Math.min(maxOffset, targetY));
+        currentY = clampOffset(targetY, bounds);
         velocity = 0;
         applyTransform(currentY);
       }
@@ -263,10 +325,6 @@ export function useMagneticEdgePill({
 
     const handleEditTransitionEnd = (event: TransitionEvent) => {
       if (event.target === editEl && event.propertyName === 'transform') {
-        if (settleMeasureTimer !== null) {
-          clearTimeout(settleMeasureTimer);
-          settleMeasureTimer = null;
-        }
         measureRects();
       }
     };
@@ -290,17 +348,26 @@ export function useMagneticEdgePill({
         returnToCenter();
         return;
       }
-      if (cachedEditRect.height <= 0) {
+      if (cachedEditRect.height <= 0 || cachedPillBaseRect.height <= 0) {
         measureRects();
       }
-      const inZone = isPointerInEditZone(event.clientX, event.clientY, cachedEditRect);
-      targetY = computeMagneticTargetY(
+      const next = computeMagneticPillTargetY(
         event.clientX,
         event.clientY,
         cachedEditRect,
-        cachedPillHeight,
+        cachedPillBaseRect,
+        currentY,
       );
-      isReturning = !inZone;
+      if (next.mode === 'freeze') {
+        targetY = next.targetY;
+        currentY = next.targetY;
+        velocity = 0;
+        stopLoop();
+        applyTransform(currentY);
+        return;
+      }
+      targetY = next.targetY;
+      isReturning = next.mode === 'return';
       startLoop();
     };
 

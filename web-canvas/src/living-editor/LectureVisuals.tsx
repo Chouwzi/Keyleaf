@@ -4,6 +4,7 @@ import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   analyzeLectureVisual, makeLectureVisual, MAX_SLIDE_PAGE, slideVocabularyTerms, visualPage,
+  VisualServiceUnavailableError,
   type LectureVisual, type LectureVisualFile, type VisualNoteWriter, type VisualTask,
 } from '../shared/lectureVisuals';
 import {
@@ -32,9 +33,12 @@ interface Preview {
   url: string;
 }
 
-function showError(error: unknown): string {
+function showError(error: unknown, unavailableMessage: string): string {
   if (error instanceof DOMException && (error.name === 'AbortError' || error.name === 'NotAllowedError')) {
     return 'The image capture was canceled.';
+  }
+  if (error instanceof VisualServiceUnavailableError) {
+    return unavailableMessage;
   }
   return error instanceof Error ? error.message : 'Could not complete this attachment action.';
 }
@@ -154,7 +158,9 @@ export function LectureVisuals({
     try {
       await operation(controller.signal);
     } catch (error) {
-      if (!controller.signal.aborted) reportFeedback(showError(error), targetUrl);
+      if (!controller.signal.aborted) {
+        reportFeedback(showError(error, t('lectureVisuals.readingUnavailable')), targetUrl);
+      }
     } finally {
       if (work.current === controller) {
         work.current = null;
@@ -190,8 +196,17 @@ export function LectureVisuals({
     void run(async (signal) => {
       const visual = await makeLectureVisual(file, recordingId ?? staged, recordingId ? readRecordingMs(recordingId) : 0, true);
       await saveVisual(visual, signal);
-      setFeedback('Slides saved. Reading course vocabulary…');
-      await suggestVocabulary(visual, signal);
+      setFeedback(t('lectureVisuals.savedReadingVocabulary'));
+      try {
+        await suggestVocabulary(visual, signal);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (error instanceof VisualServiceUnavailableError) {
+          setFeedback(t('lectureVisuals.savedNoAutoVocab'));
+          return;
+        }
+        throw error;
+      }
     });
   }
 
@@ -222,7 +237,7 @@ export function LectureVisuals({
       previewUrl.current = url;
       setPreview({ visual: file, page, atMs, url });
     } catch (error) {
-      if (!request.signal.aborted) setFeedback(showError(error));
+      if (!request.signal.aborted) setFeedback(showError(error, t('lectureVisuals.readingUnavailable')));
     } finally {
       if (previewRequest.current === request) previewRequest.current = null;
     }
@@ -240,7 +255,7 @@ export function LectureVisuals({
         refresh();
         if (previewUrl.current === preview.url) setPreviewFeedback('Slide ' + value + ' marked at ' + formatExportTimestampMs(atMs) + '.');
       }).catch((error: unknown) => {
-        if (previewUrl.current === preview.url) setPreviewFeedback(showError(error));
+        if (previewUrl.current === preview.url) setPreviewFeedback(showError(error, t('lectureVisuals.readingUnavailable')));
       });
     }
   }
@@ -258,7 +273,7 @@ export function LectureVisuals({
       onInsertNote(visual.collection, task === 'formula' ? 'math' : 'code', result.overview, atMs, result.points[0]);
       setPreviewFeedback(task === 'formula' ? 'Formula added to the notes.' : 'Code added to the notes.');
     } catch (error) {
-      if (!request.signal.aborted) setPreviewFeedback(showError(error));
+      if (!request.signal.aborted) setPreviewFeedback(showError(error, t('lectureVisuals.readingUnavailable')));
     } finally {
       if (extraction.current === request) {
         extraction.current = null;
@@ -280,7 +295,7 @@ export function LectureVisuals({
     } catch (error) {
       if (previewUrl.current === url) {
         setRemoving(false);
-        setPreviewFeedback(showError(error));
+        setPreviewFeedback(showError(error, t('lectureVisuals.readingUnavailable')));
       }
     }
   }
@@ -324,8 +339,8 @@ export function LectureVisuals({
   }, [isExpanded, setIsExpanded, variant, visiblePreview]);
 
   const vocabularyReview = suggestions && (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2">
-      <p className="m-0 text-sm">Suggested vocabulary from {suggestions.name} · {suggestions.terms.join(', ')}</p>
+    <div className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2">
+      <p className="m-0 min-w-0 break-words text-sm">Suggested vocabulary from {suggestions.name} · {suggestions.terms.join(', ')}</p>
       <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
         const targetUrl = visiblePreview?.visual.id === suggestions.visualId ? visiblePreview.url : undefined;
         void run(async (signal) => {
@@ -360,18 +375,20 @@ export function LectureVisuals({
       </div>
       {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
       <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
-      {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
+      {!visiblePreview && (feedback || working) && <p role="status" className="m-0 min-w-0 break-words text-sm leading-[1.45]">{feedback || 'Working on the attachment…'}</p>}
       {!visiblePreview && vocabularyReview}
       {entries.length > 0 && (
-        <ul className="m-0 grid list-none gap-2 p-0">
+        <ul className="m-0 flex w-full min-w-0 list-none flex-col gap-2 p-0">
           {entries.map(({ visual, page, atMs, index }) => (
-            <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2">
+            <li key={visual.id + ':' + index} className="flex w-full min-w-0 items-center gap-2 overflow-hidden rounded-lg border border-[var(--border-hairline)] px-2">
               <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
                 onClick={() => void showVisual(visual, page, atMs)}>
                 {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
               </button>
-              {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
-                <button type="button" className="min-h-[44px] min-w-[44px] text-xs tabular-nums"
+              {visual.collection === staged ? (
+                <span className="shrink-0 whitespace-nowrap text-xs" style={{ color: 'var(--text-secondary)' }}>Next recording</span>
+              ) : (
+                <button type="button" className="min-h-[44px] min-w-[44px] shrink-0 whitespace-nowrap text-xs tabular-nums"
                   aria-label={'Seek to ' + formatExportTimestampMs(atMs)}
                   onClick={() => onSeek(visual.collection, atMs)}>{formatExportTimestampMs(atMs)}</button>
               )}
@@ -434,7 +451,7 @@ export function LectureVisuals({
           {isExpanded ? (
             <div
               id={panelId}
-              className="absolute left-0 right-0 top-full mt-1.5 flex max-h-[min(52dvh,360px)] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-popover)]"
+              className="kl-scroll-subtle absolute left-0 right-0 top-full mt-1.5 flex max-h-[min(52dvh,360px)] w-full min-w-0 flex-col gap-2 overflow-x-hidden overflow-y-auto overscroll-contain rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-popover)]"
               style={{ zIndex: 'var(--z-popover)' }}
             >
               {attachmentBody}

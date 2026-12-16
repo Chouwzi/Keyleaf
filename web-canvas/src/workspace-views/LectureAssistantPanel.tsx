@@ -736,7 +736,11 @@ export function LectureAssistantPanel({
         </div>
       ) : null}
 
-      <div ref={scrollRef} className="kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
+      <div
+        ref={scrollRef}
+        data-testid="ask-messages-pane"
+        className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-220px))] flex-1 flex-col gap-3 overflow-y-auto pr-1"
+      >
         {!hasMessages ? (
           dynamicSuggestions.length > 0 ? (
             <div className="flex flex-col gap-1.5 py-1">

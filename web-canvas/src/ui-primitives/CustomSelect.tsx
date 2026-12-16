@@ -91,7 +91,7 @@ export function CustomSelect({
     if (!open || !triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
     const minWidth = Math.max(rect.width, 136);
-    const maxHeight = 260;
+    const maxHeight = 304;
     const margin = 8;
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
@@ -262,7 +262,7 @@ export function CustomSelect({
               aria-label={label ? undefined : ariaLabel}
               aria-activedescendant={`${id}-opt-${activeIndex}`}
               onKeyDown={handleListboxKeyDown}
-              className="kl-scroll-subtle fixed max-h-[260px] overflow-y-auto overscroll-contain rounded-lg p-1 outline-none"
+              className="kl-scroll-subtle fixed max-h-[304px] overflow-y-auto overscroll-contain rounded-lg p-1 outline-none"
               style={{
                 top: `${position.top}px`,
                 left: `${position.left}px`,

@@ -50,10 +50,7 @@ function resolveToastIcon(toast: ToastItem): ToastIcon {
   return 'info';
 }
 
-function ToastIconBadge({
-  toast,
-  hasDescription,
-}: Readonly<{ toast: ToastItem; hasDescription: boolean }>) {
+function ToastIconBadge({ toast }: Readonly<{ toast: ToastItem }>) {
   const iconKind = resolveToastIcon(toast);
   const colors = KIND_STYLES[toast.kind];
   const style: CSSProperties =
@@ -67,10 +64,7 @@ function ToastIconBadge({
     <span
       aria-hidden="true"
       data-toast-icon={iconKind}
-      className={cn(
-        'inline-flex size-7 shrink-0 items-center justify-center rounded-[9px]',
-        hasDescription && 'mt-0.5',
-      )}
+      className="inline-flex size-7 shrink-0 items-center justify-center rounded-[9px]"
       style={style}
     >
       {iconKind === 'recording' ? (
@@ -144,14 +138,13 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
             onFocus={() => pauseToast(toast.id)}
             onBlur={handleBlur}
             className={cn(
-              'kl-toast-enter pointer-events-auto flex min-h-[48px] rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] shadow-[var(--shadow-popover)]',
-              hasDescription ? 'items-start' : 'items-center',
-              isCompact ? 'gap-2.5 py-2 pl-3 pr-1.5' : 'gap-3 py-2.5 pl-3.5 pr-2',
+              'kl-toast-enter pointer-events-auto flex min-h-[48px] items-center rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] shadow-[var(--shadow-popover)]',
+              isCompact ? 'gap-2.5 py-2 pl-3 pr-1.5' : 'gap-3 py-2.5 pl-3 pr-2',
             )}
           >
-            <ToastIconBadge toast={toast} hasDescription={hasDescription} />
+            <ToastIconBadge toast={toast} />
 
-            <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
               <div
                 className={cn(
                   'font-semibold leading-[1.3] tracking-[-0.005em]',
@@ -164,7 +157,7 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
               {hasDescription ? (
                 <div
                   className={cn(
-                    'mt-0.5 leading-[1.4]',
+                    'leading-[1.38]',
                     isCompact ? 'text-[12px]' : 'text-[12.5px]',
                   )}
                   style={{ color: 'var(--text-secondary)' }}

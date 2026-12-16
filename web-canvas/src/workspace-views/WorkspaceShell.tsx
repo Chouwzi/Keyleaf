@@ -3112,6 +3112,10 @@ function WorkspaceShellInner() {
                           showJumpToLive={isCapturing}
                           theme={vault.state.theme}
                           activePlaybackMs={null}
+                          isPlayingAudio={
+                            playback.state.isPlaying &&
+                            playback.state.lectureId === doc.state.activeLectureId
+                          }
                           highlightedBlockId={highlightedBlockId}
                           restoreAnchorBlockId={restoreAnchorBlockId}
                           headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
@@ -3127,6 +3131,7 @@ function WorkspaceShellInner() {
                           onFinishEditing={() => handleChangeEditorMode('live')}
                           onAnchorRestored={handleAnchorRestored}
                           onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
+                          onTogglePlayPause={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
                           onEditBlock={(input) => void doc.editBlock(input)}
                           onCreateBlock={async (input, replaceBlockId) => {
                             const reply = replaceBlockId

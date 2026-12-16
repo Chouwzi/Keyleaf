@@ -204,7 +204,7 @@ export function DesktopEditDock({
           offsetPx={12}
           showArrow={false}
           ariaLabel={t('recorderPill.askAi')}
-          className="kl-glass-surface flex max-h-[min(560px,calc(100dvh-112px))] w-[min(384px,calc(100vw-160px))] flex-col rounded-[18px] p-3.5"
+          className="kl-glass-surface flex min-h-[min(360px,calc(100dvh-112px))] max-h-[min(560px,calc(100dvh-112px))] w-[min(384px,calc(100vw-160px))] flex-col rounded-[18px] p-3.5"
         >
           <div data-testid="desktop-ask-popover" className="flex min-h-0 flex-1 flex-col">
             <div

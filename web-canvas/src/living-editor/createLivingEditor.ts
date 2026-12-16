@@ -33,6 +33,7 @@ export interface CreateLivingEditorOptions {
 
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
+  onToggleBookmarkPlayback?: (blockId: string, audioStartMs: number, isClipPlaying: boolean) => void;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
   onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
@@ -68,6 +69,7 @@ export function buildLivingEditorExtensions(options: {
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
       onSeekTimestamp,
+      onToggleBookmarkPlayback: options.onToggleBookmarkPlayback,
     }),
     TableBlockNode.configure({
       onSeekAudio: onSeekTimestamp,

@@ -22,6 +22,7 @@ export interface LivingEditorProps {
   showJumpToLive?: boolean;
   theme: AppTheme;
   activePlaybackMs: number | null;
+  isPlayingAudio?: boolean;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
   headerSlot?: ReactNode;
@@ -33,6 +34,7 @@ export interface LivingEditorProps {
   onFinishEditing?: () => void;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
+  onTogglePlayPause?: (lectureId: string) => void;
   onEditBlock?: (input: {
     lectureId: string;
     blockId: string;

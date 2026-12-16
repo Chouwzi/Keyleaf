@@ -28,12 +28,25 @@ import {
   sanitizeSuggestedQuestions,
   setAskSuggestions,
 } from '../shared/askSuggestionsStore';
-import { formatLecturePrintableHtml } from '../shared/noteFormatting';
-import { ToastProvider, ToastViewport, useToast, type ToastContextValue } from '../ui-primitives';
 import {
-  computeMagneticTargetY,
+  analyzeLectureVisual,
+  VisualServiceUnavailableError,
+  type LectureVisualFile,
+} from '../shared/lectureVisuals';
+import { formatLecturePrintableHtml } from '../shared/noteFormatting';
+import {
+  CustomSelect,
+  ToastProvider,
+  ToastViewport,
+  useToast,
+  type ToastContextValue,
+} from '../ui-primitives';
+import {
+  computeMagneticOffsetBounds,
+  computeMagneticPillTargetY,
   computeMaxPillOffsetY,
-  isPointerInEditZone,
+  isPointerInMagneticField,
+  isPointerInsideLivePill,
   useMagneticEdgePill,
 } from './useMagneticEdgePill';
 import { TranscriptStrip } from './TranscriptStrip';
@@ -139,29 +152,65 @@ describe('Apple HIG Studio Redesign — Group 1: Magnetic Edge Pill Physics & Cl
     expect(computeMaxPillOffsetY(Number.NaN, 180)).toBe(0);
   });
 
-  it('tracks pointer Y strictly clamped inside edit bar and returns to center (0) on pill, canvas, or outside zone', () => {
+  it('tracks geometric center across left proximity, travel lane, gap, and edit bar; freezes inside live pill; returns to 0 far away', () => {
     const editRect = { top: 100, bottom: 600, left: 1320, right: 1376, height: 500 };
-    const pillHeight = 180;
-    const maxOffset = computeMaxPillOffsetY(editRect.height, pillHeight); // (500 - 180) / 2 = 160
+    const pillBaseRect = { top: 260, bottom: 440, left: 1254, right: 1310, height: 180 };
+    const bounds = computeMagneticOffsetBounds(editRect, pillBaseRect);
+    expect(bounds).toEqual({ minOffset: -160, maxOffset: 160 });
 
-    // Inside edit bar -> active
-    expect(isPointerInEditZone(1348, 200, editRect)).toBe(true);
-    expect(computeMagneticTargetY(1348, 200, editRect, pillHeight)).toBe(-150);
+    // Inside edit bar -> tracks geometric center (rest center = 350; 200 - 350 = -150)
+    expect(isPointerInMagneticField(1348, 200, editRect, pillBaseRect)).toBe(true);
+    expect(computeMagneticPillTargetY(1348, 200, editRect, pillBaseRect, 0)).toEqual({
+      mode: 'track',
+      targetY: -150,
+    });
 
-    // Extreme top/bottom inside edit bar -> strictly clamped to [-maxOffset, +maxOffset]
-    expect(computeMagneticTargetY(1348, 102, editRect, pillHeight)).toBe(-maxOffset);
-    expect(computeMagneticTargetY(1348, 598, editRect, pillHeight)).toBe(maxOffset);
+    // Left proximity of RecorderPill (within 72px left of pillBaseRect.left=1254 -> 1200) -> tracks!
+    expect(isPointerInMagneticField(1200, 500, editRect, pillBaseRect)).toBe(true);
+    expect(computeMagneticPillTargetY(1200, 500, editRect, pillBaseRect, 0)).toEqual({
+      mode: 'track',
+      targetY: 150,
+    });
 
-    // Moving onto RecorderPill (10px left gap; leftPaddingPx = 8 < 10) -> returns to exact center (0)
-    expect(isPointerInEditZone(1280, 320, editRect)).toBe(false);
-    expect(computeMagneticTargetY(1280, 320, editRect, pillHeight)).toBe(0);
+    // Empty vertical travel lane above RecorderPill (same X=1280, Y=170 above live pill [260..440]) -> tracks!
+    expect(computeMagneticPillTargetY(1280, 170, editRect, pillBaseRect, 0)).toEqual({
+      mode: 'track',
+      targetY: -160,
+    });
 
-    // Moving onto notes canvas -> returns to 0
-    expect(computeMagneticTargetY(600, 250, editRect, pillHeight)).toBe(0);
+    // Hovering INSIDE live RecorderPill (shifted to currentOffsetY = -120 -> live top=140, bottom=320) -> FREEZES at -120!
+    expect(isPointerInsideLivePill(1280, 220, pillBaseRect, -120)).toBe(true);
+    expect(computeMagneticPillTargetY(1280, 220, editRect, pillBaseRect, -120)).toEqual({
+      mode: 'freeze',
+      targetY: -120,
+    });
 
-    // Outside vertical hysteresis -> returns to 0
-    expect(computeMagneticTargetY(1348, 20, editRect, pillHeight)).toBe(0);
-    expect(computeMagneticTargetY(1348, 700, editRect, pillHeight)).toBe(0);
+    // Extreme top/bottom inside edit bar -> strictly clamped to [-160, +160]
+    expect(computeMagneticPillTargetY(1348, 102, editRect, pillBaseRect, 0)).toEqual({
+      mode: 'track',
+      targetY: -160,
+    });
+    expect(computeMagneticPillTargetY(1348, 598, editRect, pillBaseRect, 0)).toEqual({
+      mode: 'track',
+      targetY: 160,
+    });
+
+    // Moving far left onto notes canvas (< 1254 - 72 = 1182) -> returns to 0
+    expect(isPointerInMagneticField(600, 250, editRect, pillBaseRect)).toBe(false);
+    expect(computeMagneticPillTargetY(600, 250, editRect, pillBaseRect, -120)).toEqual({
+      mode: 'return',
+      targetY: 0,
+    });
+
+    // Outside vertical field -> returns to 0
+    expect(computeMagneticPillTargetY(1348, 20, editRect, pillBaseRect, -120)).toEqual({
+      mode: 'return',
+      targetY: 0,
+    });
+    expect(computeMagneticPillTargetY(1348, 700, editRect, pillBaseRect, -120)).toEqual({
+      mode: 'return',
+      targetY: 0,
+    });
   });
 
   it('re-measures edit bar rect after transform transitionend and 380ms settle so magnetic left edge is never stale (+16px bug)', () => {
@@ -394,6 +443,10 @@ describe('Apple HIG Studio Redesign — Group 4: 1-Tap Ask AI on RecorderPill & 
     });
     const popover = document.body.querySelector<HTMLElement>('[data-testid="desktop-ask-popover"]');
     expect(popover).not.toBeNull();
+    expect(popover!.parentElement?.className).toContain('min-h-[min(360px,calc(100dvh-112px))]');
+    const messagesPane = popover!.querySelector<HTMLElement>('[data-testid="ask-messages-pane"]');
+    expect(messagesPane).not.toBeNull();
+    expect(messagesPane!.className).toContain('min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-220px))]');
     expect(popover!.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(1);
     expect(popover!.textContent).toContain('Explain left-right rotation');
 
@@ -511,7 +564,7 @@ describe('Apple HIG Studio Redesign — Group 6: Voice-Synced Orb, No Duplicate 
 });
 
 describe('Apple HIG Studio Redesign — Group 7: Centered Toasts & 1-Tap Home/Course/Session Navigation', () => {
-  it('centers single-line toasts optically (items-center) and top-aligns multi-line toasts (items-start)', () => {
+  it('centers both single-line and multi-line toasts vertically (items-center) without icon top-offset drift', () => {
     let api!: ToastContextValue;
     function Harness() {
       api = useToast();
@@ -530,13 +583,16 @@ describe('Apple HIG Studio Redesign — Group 7: Centered Toasts & 1-Tap Home/Co
     });
     act(() => {
       api.pushToast({ kind: 'success', title: 'Recording ended' });
-      api.pushToast({ kind: 'info', title: 'Export ready', description: 'Saved as Markdown' });
+      api.pushToast({ kind: 'info', title: 'Recording started', description: 'Data', livePulse: true });
     });
 
     const single = document.querySelector('[data-toast-layout="singleline"]') as HTMLElement;
     const multi = document.querySelector('[data-toast-layout="multiline"]') as HTMLElement;
     expect(single.className).toContain('items-center');
-    expect(multi.className).toContain('items-start');
+    expect(multi.className).toContain('items-center');
+    expect(multi.className).not.toContain('items-start');
+    const multiIcon = multi.querySelector('[data-toast-icon]') as HTMLElement;
+    expect(multiIcon.className).not.toContain('mt-0.5');
   });
 
   it('supports 1-tap Mobile Session -> Course -> Home navigation and exposes Import Audio inside Course Detail', () => {
@@ -893,5 +949,215 @@ describe('Apple HIG Studio Redesign — Group 9: Round 2 Visual QA & User Refine
     });
     expect(header?.textContent).toContain('Đang sửa ghi chú');
     window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 10: Round 3 Live-Test Fixes', () => {
+  it('toggles Audio clip bookmark button between Play and Pause while active and pauses/resumes playback on click', async () => {
+    const { el, runtime } = mountShell({ widthPx: 1440, reducedMotion: true });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const bookmarkBtn = el.querySelector<HTMLButtonElement>(
+      '[data-block-kind="audio-bookmark"] .vn-block-content button',
+    );
+    expect(bookmarkBtn).not.toBeNull();
+    expect(bookmarkBtn!.getAttribute('data-bookmark-playing')).toBe('false');
+    expect(bookmarkBtn!.getAttribute('aria-pressed')).toBe('false');
+
+    // Click Audio clip -> seeks and starts playing -> icon switches to Pause with localized aria-label
+    await act(async () => {
+      bookmarkBtn!.click();
+      await Promise.resolve();
+    });
+    expect(runtime.read().playback.isPlaying).toBe(true);
+    expect(bookmarkBtn!.getAttribute('data-bookmark-playing')).toBe('true');
+    expect(bookmarkBtn!.getAttribute('aria-pressed')).toBe('true');
+    expect(bookmarkBtn!.getAttribute('aria-label')).toBe('Pause audio clip');
+
+    // Click again while playing -> pauses playback -> switches back to Play
+    await act(async () => {
+      bookmarkBtn!.click();
+      await Promise.resolve();
+    });
+    expect(runtime.read().playback.isPlaying).toBe(false);
+    expect(bookmarkBtn!.getAttribute('data-bookmark-playing')).toBe('false');
+    expect(bookmarkBtn!.getAttribute('aria-pressed')).toBe('false');
+    expect(bookmarkBtn!.hasAttribute('aria-label')).toBe(false);
+
+    // Click again while paused -> resumes playback cleanly
+    await act(async () => {
+      bookmarkBtn!.click();
+      await Promise.resolve();
+    });
+    expect(runtime.read().playback.isPlaying).toBe(true);
+    expect(bookmarkBtn!.getAttribute('data-bookmark-playing')).toBe('true');
+  });
+
+  it('fits all 6 playback speed options cleanly in CustomSelect listbox (max-h-[304px]) with sleek Apple scrollbar class', () => {
+    const speeds = ['0.5', '0.75', '1', '1.25', '1.5', '2'].map((v) => ({
+      value: v,
+      label: `${v}x`,
+    }));
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <CustomSelect
+          id="speed-test"
+          ariaLabel="Playback speed"
+          value="1.25"
+          options={speeds}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+    const trigger = container.querySelector<HTMLButtonElement>('button[role="combobox"]')!;
+    act(() => {
+      trigger.click();
+    });
+    const listbox = document.body.querySelector<HTMLElement>('[role="listbox"]');
+    expect(listbox).not.toBeNull();
+    expect(listbox!.className).toContain('kl-scroll-subtle');
+    expect(listbox!.className).toContain('max-h-[304px]');
+    expect(listbox!.querySelectorAll('[role="option"]')).toHaveLength(6);
+  });
+
+  it('throws VisualServiceUnavailableError cleanly on 404/503 without internal local-file-service jargon', async () => {
+    const fakePdf: LectureVisualFile = {
+      id: 'vis_1',
+      collection: 'next:course_1',
+      kind: 'pdf',
+      name: 'Bài 4_ Học Tập Theo Tư Tưởng, Đạo Đức, Phong Cách Hồ Chí Minh.pdf',
+      extension: 'pdf',
+      mimeType: 'application/pdf',
+      markers: [{ page: 1, atMs: 0 }],
+      bytes: new TextEncoder().encode('%PDF-1.4\n').buffer,
+    };
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response('Not Found', { status: 404 }));
+
+    const controller = new AbortController();
+    await expect(analyzeLectureVisual(fakePdf, 'vocabulary', 1, controller.signal)).rejects.toThrow(
+      VisualServiceUnavailableError,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Non-JSON 500 fallback must also omit "local file service" jargon
+    fetchSpy.mockResolvedValueOnce(new Response('Internal Error', { status: 500 }));
+    await expect(analyzeLectureVisual(fakePdf, 'vocabulary', 1, controller.signal)).rejects.toThrow(
+      /Could not read this file right now/,
+    );
+  });
+
+  it('freezes mounted magnetic RecorderPill at current Y when pointer enters live pill and returns to 0 far away', () => {
+    vi.useFakeTimers();
+    mockViewport(1440, false);
+
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    function MagneticFreezeHarness() {
+      const editBarRef = useRef<HTMLDivElement | null>(null);
+      const pillTrackRef = useRef<HTMLDivElement | null>(null);
+      useMagneticEdgePill({
+        enabled: true,
+        hasOpenPopover: false,
+        editBarRef,
+        pillTrackRef,
+      });
+      return (
+        <div>
+          <div ref={editBarRef} data-testid="freeze-edit" />
+          <div ref={pillTrackRef} data-testid="freeze-pill" />
+        </div>
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<MagneticFreezeHarness />);
+    });
+
+    const editEl = container.querySelector<HTMLElement>('[data-testid="freeze-edit"]')!;
+    const pillEl = container.querySelector<HTMLElement>('[data-testid="freeze-pill"]')!;
+    vi.spyOn(editEl, 'getBoundingClientRect').mockReturnValue({
+      left: 1320,
+      right: 1376,
+      top: 100,
+      bottom: 600,
+      width: 56,
+      height: 500,
+      x: 1320,
+      y: 100,
+      toJSON: () => ({}),
+    } as DOMRect);
+    vi.spyOn(pillEl, 'getBoundingClientRect').mockReturnValue({
+      left: 1254,
+      right: 1310,
+      top: 260,
+      bottom: 440,
+      width: 56,
+      height: 180,
+      x: 1254,
+      y: 260,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    const dispatchMouse = (clientX: number, clientY: number) => {
+      const move = new Event('pointermove', { bubbles: true }) as PointerEvent;
+      Object.defineProperty(move, 'pointerType', { value: 'mouse' });
+      Object.defineProperty(move, 'clientX', { value: clientX });
+      Object.defineProperty(move, 'clientY', { value: clientY });
+      window.dispatchEvent(move);
+    };
+
+    // 1. Trigger remeasure & move to left proximity (x=1210, y=180) -> moves upward toward -160
+    act(() => {
+      vi.advanceTimersByTime(400);
+      dispatchMouse(1210, 180);
+      for (let i = 1; i <= 40; i += 1) {
+        const cb = rafQueue.shift();
+        cb?.(i * 16);
+      }
+    });
+    const trackedMatch = pillEl.style.transform.match(/translate3d\(0,\s*(-?[\d.]+)px,\s*0\)/);
+    const trackedY = Number(trackedMatch?.[1] ?? 0);
+    expect(trackedY).toBeLessThan(-100);
+
+    // 2. Move pointer INSIDE the shifted live pill (x=1280, y=260 + trackedY + 90) -> MUST FREEZE (no snap back to 0!)
+    act(() => {
+      dispatchMouse(1280, 260 + trackedY + 90);
+      for (let i = 41; i <= 60; i += 1) {
+        const cb = rafQueue.shift();
+        cb?.(i * 16);
+      }
+    });
+    const frozenMatch = pillEl.style.transform.match(/translate3d\(0,\s*(-?[\d.]+)px,\s*0\)/);
+    expect(Number(frozenMatch?.[1] ?? 0)).toBeCloseTo(trackedY, 1);
+
+    // 3. Move pointer far left onto canvas (x=600) -> springs back toward 0
+    act(() => {
+      dispatchMouse(600, 300);
+      for (let i = 61; i <= 140; i += 1) {
+        const cb = rafQueue.shift();
+        cb?.(i * 16);
+      }
+    });
+    const returnedMatch = pillEl.style.transform.match(/translate3d\(0,\s*(-?[\d.]+)px,\s*0\)/);
+    expect(Math.abs(Number(returnedMatch?.[1] ?? 99))).toBeLessThan(1);
+
+    vi.useRealTimers();
   });
 });

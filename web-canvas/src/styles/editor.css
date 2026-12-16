@@ -93,10 +93,16 @@
   border-color: var(--border-hairline);
 }
 
-/* Minimalist Saved Audio Clip capsule rhythm */
+/* Minimalist Saved Audio Clip capsule rhythm (single-layer pill highlight, no double outer box) */
 .vn-block[data-block-kind="audio-bookmark"] {
   padding: 2px 4px;
   margin-bottom: 2px;
+}
+
+.vn-block[data-block-kind="audio-bookmark"][data-active-playback="true"],
+.vn-block[data-block-kind="audio-bookmark"][data-read-selected="true"] {
+  background-color: transparent;
+  border-color: transparent;
 }
 
 .vn-block[data-block-kind="audio-bookmark"] > .vn-ts-chip {
