@@ -14,6 +14,7 @@ import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -97,6 +98,7 @@ export interface HostRuntime {
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   readonly aiChat?: AiChatBridge;
+  readonly studioArtifacts?: StudioArtifactsBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -154,6 +156,7 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   readonly aiChat?: AiChatBridge;
+  readonly studioArtifacts?: StudioArtifactsBridge;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -214,6 +217,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.aiChat) {
       this.aiChat = link.aiChat;
+    }
+    if (link.studioArtifacts) {
+      this.studioArtifacts = link.studioArtifacts;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

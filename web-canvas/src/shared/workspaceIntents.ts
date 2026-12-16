@@ -42,3 +42,20 @@ export function areAiChatScopesEqual(a: AiChatScope, b: AiChatScope): boolean {
   }
   return true;
 }
+
+const VALID_POST_SESSION_TOOLS: ReadonlySet<string> = new Set<PostSessionTool>([
+  'mindmap',
+  'tasks',
+  'practice',
+  'report',
+]);
+
+export function isPostSessionTool(value: unknown): value is PostSessionTool {
+  return typeof value === 'string' && VALID_POST_SESSION_TOOLS.has(value);
+}
+
+export function parsePostSessionTool(raw: string | null | undefined): PostSessionTool | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  return isPostSessionTool(trimmed) ? trimmed : null;
+}

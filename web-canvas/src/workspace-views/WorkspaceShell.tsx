@@ -60,11 +60,18 @@ import {
 import { STUDY_RECAP_PROMPT, toSafeExportFilename } from '../shared/noteFormatting';
 import { useNoteLanguage } from '../shared/noteLanguage';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
+import type { ArtifactSourceRef, StudioScopeSummary } from '../shared/studioArtifactTypes';
+import {
+  parsePostSessionTool,
+  type AiChatLaunchIntent,
+  type PostSessionTool,
+} from '../shared/workspaceIntents';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
-import type { AiChatLaunchIntent } from '../shared/workspaceIntents';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
+  CustomButton,
   Icon,
+  SegmentedControl,
   ToastProvider,
   ToastViewport,
   Tooltip,
@@ -127,6 +134,8 @@ import {
   type WorkspaceView,
 } from './useWorkspaceStorage';
 import { WelcomeSignInView } from './WelcomeSignInView';
+import { PostSessionStudioView } from './studio/PostSessionStudioView';
+import { StudioLauncherPopover } from './studio/StudioLauncherPopover';
 
 function deriveShortCourseCode(title: string): string {
   const words = title
@@ -372,6 +381,15 @@ function WorkspaceShellInner() {
   const [viewingCourseId, setViewingCourseId] = useState<string | null>(
     readInitialCourseIdFromLocation,
   );
+  const [lectureMode, setLectureMode] = useState<'notes' | 'studio'>('notes');
+  const [courseMode, setCourseMode] = useState<'lectures' | 'studio'>('lectures');
+  const [studioTool, setStudioTool] = useState<PostSessionTool>('tasks');
+  const [lectureStudioSummary, setLectureStudioSummary] = useState<StudioScopeSummary | null>(null);
+  const [returnToStudioBanner, setReturnToStudioBanner] = useState<{
+    scopeKind: 'lecture' | 'course';
+    courseId: string | null;
+    tool: PostSessionTool;
+  } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [sessionSidebarOpen, setSessionSidebarOpen] = useState<boolean>(readSessionSidebarOpen);
   const [studioControlsOpen, setStudioControlsOpen] = useState<boolean>(false);
@@ -633,6 +651,11 @@ function WorkspaceShellInner() {
     const viewParam = params.get('view');
     const courseParam = params.get('course')?.trim() ?? '';
     const lectureParam = params.get('lecture')?.trim() ?? '';
+    const modeParam = params.get('mode')?.trim().toLowerCase() ?? '';
+    const toolParam = parsePostSessionTool(params.get('tool'));
+    if (toolParam) {
+      setStudioTool(toolParam);
+    }
 
     const matchedCourse = courseParam
       ? doc.state.courses.find((c) => c.id === courseParam) ?? null
@@ -664,6 +687,9 @@ function WorkspaceShellInner() {
         if (targetCourseId !== doc.state.activeCourseId) {
           void doc.selectCourse(targetCourseId);
         }
+        if (modeParam === 'studio') {
+          setCourseMode('studio');
+        }
         setActiveView('course');
       } else {
         setActiveView('lecture');
@@ -675,8 +701,15 @@ function WorkspaceShellInner() {
       if (matchedLecture.id !== doc.state.activeLectureId) {
         void doc.selectLecture(matchedLecture.id);
       }
+      if (modeParam === 'studio') {
+        setLectureMode('studio');
+      }
       setActiveView('lecture');
       return;
+    }
+
+    if (viewParam === 'lecture' && modeParam === 'studio') {
+      setLectureMode('studio');
     }
 
     if (matchedCourse && matchedCourse.id !== doc.state.activeCourseId) {
@@ -731,9 +764,11 @@ function WorkspaceShellInner() {
     previousCaptureStateRef.current = capture.state.captureState;
     if (previousCaptureState === 'IDLE' && capture.state.captureState !== 'IDLE') {
       handleChangeEditorMode('live');
+      setLectureMode('notes');
     }
     if (capture.state.captureState !== 'IDLE') {
       setMeetingCaptureNotice(null);
+      setLectureMode('notes');
     }
   }, [capture.state.captureState, handleChangeEditorMode]);
 
@@ -1090,6 +1125,7 @@ function WorkspaceShellInner() {
     (courseId: string) => {
       setSidebarOpen(false);
       setStudioControlsOpen(false);
+      setCourseMode('lectures');
       setViewingCourseId(courseId);
       if (courseId !== runtime.read().document.activeCourseId) {
         void doc.selectCourse(courseId);
@@ -1131,6 +1167,8 @@ function WorkspaceShellInner() {
     (lectureId: string) => {
       setSidebarOpen(false);
       handleChangeEditorMode('live');
+      setLectureMode('notes');
+      setReturnToStudioBanner(null);
       void doc.selectLecture(lectureId);
       setActiveView('lecture');
     },
@@ -1789,6 +1827,7 @@ function WorkspaceShellInner() {
         clearAnchorForLecture(lectureId);
         clearPrivateNotes(lectureId);
         clearAskSuggestions(lectureId);
+        void runtime.studioArtifacts?.deleteScopeArtifacts('lecture', lectureId);
         return true;
       } catch {
         pushToast({
@@ -1854,9 +1893,11 @@ function WorkspaceShellInner() {
       const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
       void doc.deleteCourse(courseId).then((reply) => {
         if (reply.ok) {
+          void runtime.studioArtifacts?.deleteScopeArtifacts('course', courseId);
           lectureIds.forEach((id) => {
             clearPrivateNotes(id);
             clearAskSuggestions(id);
+            void runtime.studioArtifacts?.deleteScopeArtifacts('lecture', id);
           });
         }
       });
@@ -2650,6 +2691,128 @@ function WorkspaceShellInner() {
       playback.state.lectureId === activeLecture.id,
   );
 
+  const openLectureStudioTool = useCallback((tool: PostSessionTool) => {
+    setStudioTool(tool);
+    setLectureMode('studio');
+    setReturnToStudioBanner(null);
+    setSessionFindOpen(false);
+    setStudioRailSheetOpen(false);
+    handleChangeEditorMode('live');
+  }, [handleChangeEditorMode]);
+
+  const handleChangeLectureMode = useCallback(
+    (nextMode: 'notes' | 'studio') => {
+      setLectureMode(nextMode);
+      setReturnToStudioBanner(null);
+      if (nextMode === 'studio') {
+        setSessionFindOpen(false);
+        handleChangeEditorMode('live');
+      }
+    },
+    [handleChangeEditorMode],
+  );
+
+  const handleExploreInAiFromStudio = useCallback(
+    (intent: AiChatLaunchIntent) => {
+      if (runtime.aiChat) {
+        openAiChatView(intent);
+        return;
+      }
+      if (intent.scope.kind === 'course') {
+        setCourseAskCourseId(intent.scope.courseId);
+        if (!supportsLectureQa || !runtime.courseQa) {
+          pushToast({
+            kind: 'info',
+            title: t('courseAsk.unavailableTitle'),
+            description: t('courseAsk.unavailableDesc'),
+          });
+        }
+        return;
+      }
+      if (intent.prefillPrompt) {
+        handleAskAiPrompt(intent.prefillPrompt);
+        return;
+      }
+      if (isWide) {
+        handleManualToggleStudioRail(true);
+        setStudioExternalTab('ask');
+      } else {
+        openMobileAskSheet();
+      }
+    },
+    [
+      handleAskAiPrompt,
+      handleManualToggleStudioRail,
+      isWide,
+      openAiChatView,
+      openMobileAskSheet,
+      pushToast,
+      runtime.aiChat,
+      runtime.courseQa,
+      supportsLectureQa,
+      t,
+    ],
+  );
+
+  const handleJumpToNoteBlockFromStudio = useCallback(
+    (ref: ArtifactSourceRef, originScope: 'lecture' | 'course', originCourseId: string | null) => {
+      setReturnToStudioBanner({
+        scopeKind: originScope,
+        courseId: originCourseId,
+        tool: studioTool,
+      });
+      setLectureMode('notes');
+      handleChangeEditorMode('live');
+      setActiveView('lecture');
+      if (ref.lectureId && ref.lectureId !== runtime.read().document.activeLectureId) {
+        void doc.selectLecture(ref.lectureId);
+      }
+      if (ref.blockId) {
+        handleSelectHeading(ref.blockId);
+      }
+      if (typeof ref.audioStartMs === 'number' && capture.state.captureState === 'IDLE') {
+        void seekFromWorkspace(ref.lectureId, ref.audioStartMs);
+      }
+    },
+    [
+      capture.state.captureState,
+      doc,
+      handleChangeEditorMode,
+      handleSelectHeading,
+      runtime,
+      seekFromWorkspace,
+      setActiveView,
+      studioTool,
+    ],
+  );
+
+  const activeNonRetractedBlockCount = useMemo(
+    () => doc.state.blocks.filter((b) => b.status !== 'retracted').length,
+    [doc.state.blocks],
+  );
+
+  const canOpenLectureStudio = Boolean(
+    activeLecture && !isCapturing && activeNonRetractedBlockCount > 0,
+  );
+  const isLectureStudioActive = canOpenLectureStudio && lectureMode === 'studio';
+
+  useEffect(() => {
+    if (!canOpenLectureStudio || !activeLecture || !runtime.studioArtifacts) {
+      setLectureStudioSummary(null);
+      return;
+    }
+    let cancelled = false;
+    void runtime.studioArtifacts
+      .getScopeSummary({ scopeKind: 'lecture', scopeId: activeLecture.id })
+      .then((nextSummary) => {
+        if (!cancelled) setLectureStudioSummary(nextSummary);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLecture, canOpenLectureStudio, lectureMode, openTaskCount, runtime.studioArtifacts]);
+
   const desktopRailQuickMarkSlot =
     !isCompact &&
     studioRailOpen &&
@@ -2709,8 +2872,21 @@ function WorkspaceShellInner() {
               }
             }}
             onToggleRemote={handleRemoteTaskToggle}
+            onOpenActionHub={
+              canOpenLectureStudio ? () => openLectureStudioTool('tasks') : undefined
+            }
           />
         ) : null
+      }
+      renderStudioLauncher={
+        canOpenLectureStudio ? (
+          <StudioLauncherPopover
+            summary={lectureStudioSummary}
+            activeTool={studioTool}
+            isStudioOpen={isLectureStudioActive}
+            onSelectTool={openLectureStudioTool}
+          />
+        ) : undefined
       }
       renderSlidesTool={
         activeCourse && runtime.addLectureVisualNote
@@ -2845,6 +3021,9 @@ function WorkspaceShellInner() {
       canPlayAudio={canPlayActiveSession}
       isPlayingAudio={showPlayer}
       isFindOpen={sessionFindOpen}
+      studioMode={isLectureStudioActive ? 'studio' : 'notes'}
+      showStudioSwitch={canOpenLectureStudio}
+      onChangeStudioMode={handleChangeLectureMode}
       onOpenFindInNote={openSessionFind}
       onOpenPrivacyTool={() => {
         handleManualToggleStudioRail(true);
@@ -3210,6 +3389,36 @@ function WorkspaceShellInner() {
           starredLectureIds={starredIds}
           supportsLectureQa={supportsLectureQa}
           askInspectorOpen={courseAskCourseId === viewedCourse.id}
+          courseMode={courseMode}
+          onChangeCourseMode={(nextMode) => {
+            setCourseMode(nextMode);
+            setReturnToStudioBanner(null);
+          }}
+          studioSlot={
+            <PostSessionStudioView
+              scopeKind="course"
+              scopeId={viewedCourse.id}
+              scopeTitle={viewedCourse.title}
+              courseId={viewedCourse.id}
+              isCompact={isCompact}
+              tool={studioTool}
+              onChangeTool={setStudioTool}
+              studioArtifacts={runtime.studioArtifacts}
+              activeLectureId={doc.state.activeLectureId}
+              activeLectureBlocks={doc.state.blocks}
+              lectures={doc.state.lectures}
+              userName={userProfile.name}
+              accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
+              noteLanguage={noteLanguage}
+              onEditBlock={(input) => doc.editBlock(input)}
+              onCreateBlock={(input) => doc.createBlock(input)}
+              onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
+              onJumpToNoteBlock={(ref) =>
+                handleJumpToNoteBlockFromStudio(ref, 'course', viewedCourse.id)
+              }
+              onExploreInAi={handleExploreInAiFromStudio}
+            />
+          }
           askInspectorSlot={
             !isCompact && courseAskCourseId === viewedCourse.id && runtime.courseQa ? (
               <CourseAskSheet
@@ -3497,7 +3706,86 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
-              {activeLecture ? (
+              {isCompact && canOpenLectureStudio ? (
+                <div
+                  data-testid="mobile-lecture-mode-bar"
+                  className="flex shrink-0 items-center px-3 py-1.5"
+                  style={{
+                    backgroundColor: 'var(--bg-canvas)',
+                    borderBottom: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <SegmentedControl<'notes' | 'studio'>
+                    ariaLabel={t('studio.modeAria')}
+                    fullWidth
+                    size="sm"
+                    value={isLectureStudioActive ? 'studio' : 'notes'}
+                    onChange={handleChangeLectureMode}
+                    options={[
+                      {
+                        value: 'notes',
+                        label: t('studio.modeNotes'),
+                        testId: 'mobile-lecture-mode-notes',
+                      },
+                      {
+                        value: 'studio',
+                        label: t('studio.modeStudio'),
+                        testId: 'mobile-lecture-mode-studio',
+                      },
+                    ]}
+                  />
+                </div>
+              ) : null}
+
+              {returnToStudioBanner && !isLectureStudioActive ? (
+                <div
+                  data-testid="return-to-studio-banner"
+                  className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    borderBottom: '1px solid var(--accent-surface-border)',
+                  }}
+                >
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    data-testid="return-to-studio-btn"
+                    onClick={() => {
+                      const target = returnToStudioBanner;
+                      setReturnToStudioBanner(null);
+                      setStudioTool(target.tool);
+                      if (target.scopeKind === 'course' && target.courseId) {
+                        setViewingCourseId(target.courseId);
+                        setCourseMode('studio');
+                        setActiveView('course');
+                      } else {
+                        setLectureMode('studio');
+                      }
+                    }}
+                    style={{ color: 'var(--accent-text)' }}
+                  >
+                    <Icon name="arrow-left" size={14} />
+                    <span>{t('studio.returnToStudio')}</span>
+                  </CustomButton>
+                  <Tooltip content={t('common.close')} placement="bottom">
+                    <button
+                      type="button"
+                      aria-label={t('common.close')}
+                      onClick={() => setReturnToStudioBanner(null)}
+                      className="kl-hit-target-btn group -my-2 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+                    >
+                      <span
+                        className="inline-flex size-[28px] items-center justify-center rounded-full hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+                        style={{ color: 'var(--accent-text)' }}
+                      >
+                        <Icon name="x" size={14} />
+                      </span>
+                    </button>
+                  </Tooltip>
+                </div>
+              ) : null}
+
+              {activeLecture && !isLectureStudioActive ? (
                 <SessionFindBar
                   open={sessionFindOpen}
                   isCompact={isCompact}
@@ -3549,6 +3837,35 @@ function WorkspaceShellInner() {
                         : undefined
                     }
                     onOpenGlobalSearch={() => openGlobalSearch()}
+                  />
+                ) : isLectureStudioActive ? (
+                  <PostSessionStudioView
+                    scopeKind="lecture"
+                    scopeId={activeLecture.id}
+                    scopeTitle={activeLecture.title}
+                    courseId={activeCourse?.id ?? activeLecture.courseId}
+                    isCompact={isCompact}
+                    tool={studioTool}
+                    onChangeTool={setStudioTool}
+                    studioArtifacts={runtime.studioArtifacts}
+                    activeLectureId={doc.state.activeLectureId}
+                    activeLectureBlocks={doc.state.blocks}
+                    lectures={doc.state.lectures}
+                    userName={userProfile.name}
+                    accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
+                    noteLanguage={noteLanguage}
+                    headerSlot={!isCompact ? renderDesktopMetaBar() : undefined}
+                    onEditBlock={(input) => doc.editBlock(input)}
+                    onCreateBlock={(input) => doc.createBlock(input)}
+                    onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
+                    onJumpToNoteBlock={(ref) =>
+                      handleJumpToNoteBlockFromStudio(
+                        ref,
+                        'lecture',
+                        activeCourse?.id ?? activeLecture.courseId,
+                      )
+                    }
+                    onExploreInAi={handleExploreInAiFromStudio}
                   />
                 ) : (
                   <>
@@ -3726,7 +4043,7 @@ function WorkspaceShellInner() {
                 />
               ) : null}
 
-              {isCompact && (activeLecture !== null || activeCourse !== null) ? (
+              {isCompact && !isLectureStudioActive && (activeLecture !== null || activeCourse !== null) ? (
                 editorMode === 'edit' && canEditActiveLectureNotes && activeEditor ? (
                   <MobileEditDock
                     editor={activeEditor}

@@ -2,6 +2,7 @@ import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -499,6 +500,7 @@ export interface HostLink {
   observeCloudSyncStatus?(listener: () => void): () => void;
   observeCloudAuthUnauthorized?(listener: () => void): () => void;
   readonly aiChat?: AiChatBridge;
+  readonly studioArtifacts?: StudioArtifactsBridge;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

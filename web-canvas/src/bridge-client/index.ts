@@ -21,6 +21,12 @@ export {
   type CourseQaStreamState,
   type CourseQaTurn,
 } from './courseQaTypes';
+export type {
+  StudioActionExtractOptions,
+  StudioActionExtractResult,
+  StudioArtifactsBridge,
+  StudioScopeNoteEntry,
+} from './studioArtifactBridge';
 export {
   HOST_ERROR_CODES,
   HOST_LINK_DOMAINS,
