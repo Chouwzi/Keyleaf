@@ -16,7 +16,15 @@ export const PC_AI_CHAT_THREAD_STORE = 'threads';
 export const MAX_AI_CHAT_THREADS = 200;
 
 const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const SCOPE_KEY_UNSAFE_RE = /[^a-zA-Z0-9_-]/g;
 const MAX_TITLE_LENGTH = 120;
+
+export function buildScopedAiChatDbName(userId: string | null | undefined): string {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return PC_AI_CHAT_DB_NAME;
+  const safe = trimmed.replace(SCOPE_KEY_UNSAFE_RE, '_').slice(0, 48);
+  return safe ? `${PC_AI_CHAT_DB_NAME}__u_${safe}` : PC_AI_CHAT_DB_NAME;
+}
 
 export interface AiChatPersistenceAdapter {
   getAll(): Promise<AiChatThread[]>;
@@ -24,6 +32,7 @@ export interface AiChatPersistenceAdapter {
   put(thread: AiChatThread): Promise<void>;
   delete(id: string): Promise<void>;
   clear(): Promise<void>;
+  close?(): void;
 }
 
 export interface PcAiChatStoreOptions {
@@ -172,9 +181,9 @@ function createMemoryAdapter(): AiChatPersistenceAdapter {
   };
 }
 
-function openAiChatDb(idb: IDBFactory): Promise<IDBDatabase> {
+function openAiChatDb(idb: IDBFactory, dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = idb.open(PC_AI_CHAT_DB_NAME, PC_AI_CHAT_DB_VERSION);
+    const req = idb.open(dbName, PC_AI_CHAT_DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(PC_AI_CHAT_THREAD_STORE)) {
@@ -187,11 +196,11 @@ function openAiChatDb(idb: IDBFactory): Promise<IDBDatabase> {
   });
 }
 
-function createIndexedDbAdapter(idb: IDBFactory): AiChatPersistenceAdapter {
+function createIndexedDbAdapter(idb: IDBFactory, dbName: string): AiChatPersistenceAdapter {
   let dbPromise: Promise<IDBDatabase> | null = null;
   const getDb = (): Promise<IDBDatabase> => {
     if (!dbPromise) {
-      dbPromise = openAiChatDb(idb).catch((err) => {
+      dbPromise = openAiChatDb(idb, dbName).catch((err) => {
         dbPromise = null;
         throw err;
       });
@@ -254,6 +263,13 @@ function createIndexedDbAdapter(idb: IDBFactory): AiChatPersistenceAdapter {
         tx.onabort = () => reject(tx.error ?? new Error('Chat history clear aborted.'));
       });
     },
+    close(): void {
+      const pending = dbPromise;
+      dbPromise = null;
+      if (pending) {
+        void pending.then((db) => db.close()).catch(() => undefined);
+      }
+    },
   };
 }
 
@@ -280,11 +296,14 @@ function resolveDefaultIdb(): IDBFactory | null {
  * - Automatic scope healing & stale citation stripping when courses or lectures are deleted.
  */
 export class PcAiChatStore {
-  private readonly primaryAdapter: AiChatPersistenceAdapter | null;
-  private readonly memoryFallback: AiChatPersistenceAdapter = createMemoryAdapter();
+  private primaryAdapter: AiChatPersistenceAdapter | null;
+  private memoryFallback: AiChatPersistenceAdapter = createMemoryAdapter();
+  private readonly customAdapterProvided: boolean;
+  private readonly forceMemory: boolean;
   private readonly clock: () => number;
   private readonly maxThreads: number;
   private useMemoryOnly: boolean;
+  private userScopeKey: string | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private cachedThreads: Map<string, AiChatThread> | null = null;
   private readonly seedKeyToThreadId = new Map<string, string>();
@@ -294,7 +313,9 @@ export class PcAiChatStore {
   constructor(options: PcAiChatStoreOptions = {}) {
     this.clock = options.clock ?? (() => Date.now());
     this.maxThreads = Math.max(1, options.maxThreads ?? MAX_AI_CHAT_THREADS);
-    if (options.forceMemory) {
+    this.forceMemory = Boolean(options.forceMemory);
+    this.customAdapterProvided = options.adapter !== undefined;
+    if (this.forceMemory) {
       this.primaryAdapter = null;
       this.useMemoryOnly = true;
     } else if (options.adapter !== undefined) {
@@ -302,9 +323,42 @@ export class PcAiChatStore {
       this.useMemoryOnly = options.adapter === null;
     } else {
       const idb = resolveDefaultIdb();
-      this.primaryAdapter = idb ? createIndexedDbAdapter(idb) : null;
+      this.primaryAdapter = idb ? createIndexedDbAdapter(idb, PC_AI_CHAT_DB_NAME) : null;
       this.useMemoryOnly = this.primaryAdapter === null;
     }
+  }
+
+  /**
+   * Cross-account isolation (#221 parity): switches the IndexedDB database name and clears
+   * in-memory thread caches when signing out or changing cloud accounts so User A's chats
+   * never bleed into User B's session.
+   */
+  setUserScope(userId: string | null): void {
+    const nextScope = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
+    this.userScopeKey = nextScope;
+    this.cachedThreads = null;
+    this.seedKeyToThreadId.clear();
+    this.memoryFallback = createMemoryAdapter();
+    if (!this.customAdapterProvided) {
+      this.primaryAdapter?.close?.();
+      if (this.forceMemory) {
+        this.primaryAdapter = null;
+        this.useMemoryOnly = true;
+      } else {
+        const idb = resolveDefaultIdb();
+        this.primaryAdapter = idb
+          ? createIndexedDbAdapter(idb, buildScopedAiChatDbName(nextScope))
+          : null;
+        this.useMemoryOnly = this.primaryAdapter === null;
+      }
+    }
+    for (const listener of this.threadListeners) {
+      listener([]);
+    }
+  }
+
+  getUserScope(): string | null {
+    return this.userScopeKey;
   }
 
   isUsingMemoryFallback(): boolean {

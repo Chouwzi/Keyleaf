@@ -480,6 +480,8 @@ export function AiChatView({
   const activeThreadIdRef = useRef<string | null>(null);
   activeThreadIdRef.current = activeThreadId;
   const prevThreadIdRef = useRef<string | null>(null);
+  const accountScopeKey = `${userProfile.provider}:${userProfile.email}`;
+  const prevAccountScopeKeyRef = useRef<string>(accountScopeKey);
   const consumedLaunchNonceRef = useRef<number | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingStreamFrameRef = useRef<AiChatStreamState | null | undefined>(undefined);
@@ -528,6 +530,37 @@ export function AiChatView({
     // Note: intentionally track `aiChat` only for subscription lifecycle; scope checked via ref/state below
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [aiChat]);
+
+  // Cross-account isolation (#221 parity): clear active chat view and reload threads on account switch/sign-out
+  useEffect(() => {
+    if (prevAccountScopeKeyRef.current === accountScopeKey) return;
+    prevAccountScopeKeyRef.current = accountScopeKey;
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    if (activeThreadIdRef.current) {
+      aiChat?.abortThread?.(activeThreadIdRef.current);
+    }
+    requestSeqRef.current += 1;
+    prevThreadIdRef.current = null;
+    activeThreadIdRef.current = null;
+    setActiveThreadId(null);
+    setActiveTurns([]);
+    setPendingQuestion(null);
+    setStreamState(null);
+    setErrorText(null);
+    setSourceRemovedNotice(false);
+    setEditingTurnIndex(null);
+    setEditingDraft('');
+    setDraft('');
+    setScope(resolveDefaultScope(lectures));
+    let alive = true;
+    void aiChat?.listThreads().then((list) => {
+      if (alive) setThreads(list);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [accountScopeKey, aiChat, lectures]);
 
   // Heal active scope immediately if courses/lectures list removes the currently selected course or lecture
   useEffect(() => {

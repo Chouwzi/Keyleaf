@@ -397,7 +397,8 @@ export interface PcAiChatEngineOptions {
   aiClient?: PcAiClientLike;
   hosted?: {
     isActive: () => boolean;
-    bridge: HostedSynthesisBridge;
+    bridge?: HostedSynthesisBridge | null;
+    getBridge?: () => HostedSynthesisBridge | null;
     getPreferences: () => Partial<StudioPreferences> & { noteLanguage?: string };
     getRevision: () => number;
     onFallbackModel?: (slot: 'fast' | 'deep', model: string | null) => void;
@@ -428,6 +429,7 @@ export class PcAiChatEngine implements AiChatBridge {
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly streamListeners = new Set<(state: AiChatStreamState | null) => void>();
   private currentStream: AiChatStreamState | null = null;
+  private scopeGeneration = 0;
 
   constructor(options: PcAiChatEngineOptions) {
     this.store = options.store;
@@ -524,6 +526,13 @@ export class PcAiChatEngine implements AiChatBridge {
     this.publishStream(null);
   }
 
+  /** Cross-account isolation (#221 parity): aborts active streams and switches chat persistence scope. */
+  setUserScope(userId: string | null): void {
+    this.scopeGeneration += 1;
+    this.abortAll();
+    this.chatStore.setUserScope(userId);
+  }
+
   async handleCourseDeleted(
     courseId: string,
     deletedLectureIds: readonly string[] = [],
@@ -581,11 +590,29 @@ export class PcAiChatEngine implements AiChatBridge {
   }
 
   async sendMessage(options: AiChatSendMessageOptions): Promise<AiChatSendMessageResult> {
+    const startGen = this.scopeGeneration;
     // Guardrail C4: always abort any prior active stream on this thread before branching/resending
     this.abortThread(options.threadId);
 
     if (this.ensureSecretsHydrated) {
       await this.ensureSecretsHydrated();
+    }
+
+    if (this.scopeGeneration !== startGen) {
+      const now = this.clock();
+      return {
+        thread: {
+          id: options.threadId,
+          title: 'New chat',
+          scope: options.scope,
+          thinkingPreset: options.thinkingPreset ?? 'auto',
+          pinned: false,
+          createdAt: now,
+          updatedAt: now,
+          turns: [],
+        },
+        aborted: true,
+      };
     }
 
     const existing = await this.chatStore.getThread(options.threadId);
@@ -715,8 +742,9 @@ export class PcAiChatEngine implements AiChatBridge {
         rawAnswerMd = mockRes.rawAnswerMd;
         aborted = mockRes.aborted;
       } else if (this.hosted && this.hosted.isActive()) {
+        const hostedBridge = this.hosted.getBridge ? this.hosted.getBridge() : this.hosted.bridge;
         const settings = this.store.getInternalSettings?.();
-        if (!settings) {
+        if (!settings || !hostedBridge) {
           throw new Error('Ask AI is not configured right now.');
         }
         const effectiveSettings = applyThinkingPresetOverride(settings, thinkingPreset);
@@ -748,7 +776,7 @@ export class PcAiChatEngine implements AiChatBridge {
                 };
               })();
 
-        const askRes = await this.hosted.bridge.askQuestion(askInput);
+        const askRes = await hostedBridge.askQuestion(askInput);
         this.hosted.onFallbackModel?.('deep', askRes.fallbackModelUsed);
         rawAnswerMd = askRes.answerMd;
         aborted = Boolean(askRes.aborted || controller.signal.aborted);
@@ -799,6 +827,12 @@ export class PcAiChatEngine implements AiChatBridge {
       }
 
       const endNow = this.clock();
+      if (this.scopeGeneration !== startGen) {
+        return {
+          thread,
+          aborted: true,
+        };
+      }
       if (aborted) {
         if (displayAnswerMd.trim().length > 0) {
           const partialTurn: AiChatTurn = {

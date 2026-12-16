@@ -651,6 +651,7 @@ export class BrowserLiveHostLink implements HostLink {
       const hadCloudUser = this.activeCloudUserId !== null;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
+      this.aiChatEngine.abortAll();
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
         setStarredLecturesUserScope(null);
@@ -658,6 +659,7 @@ export class BrowserLiveHostLink implements HostLink {
         this.store.clearDocumentDataInMemory();
         this.qaUndoSnapshots.clear();
         this.courseQaTurns.clear();
+        this.aiChatEngine.setUserScope(null);
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
@@ -677,6 +679,7 @@ export class BrowserLiveHostLink implements HostLink {
       this.store.setPersistenceUserScope(nextUserId);
       this.qaUndoSnapshots.clear();
       this.courseQaTurns.clear();
+      this.aiChatEngine.setUserScope(nextUserId);
       this.emitNotebookReset();
       this.emitPlaybackReset();
     }

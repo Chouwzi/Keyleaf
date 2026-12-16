@@ -11,7 +11,11 @@ import {
   parseAiAnswerToNoteBlocks,
   PcAiChatEngine,
 } from './pcAiChatEngine';
-import { PcAiChatStore, type AiChatPersistenceAdapter } from './pcAiChatStore';
+import {
+  buildScopedAiChatDbName,
+  PcAiChatStore,
+  type AiChatPersistenceAdapter,
+} from './pcAiChatStore';
 import { applyThinkingPresetOverride, withThinkingEffort } from './pcThinkingOptions';
 
 const BASE_SETTINGS: AppSettings = {
@@ -549,5 +553,59 @@ describe('PcAiChatEngine, Thinking Overrides, AbortSignal Stop (C1), Hosted Clou
     expect(callout).toHaveLength(1);
     expect(callout[0]?.type).toBe('callout');
     expect(callout[0]?.calloutKind).toBe('note');
+  });
+
+  it('isolates accounts cleanly on setUserScope: aborts active User A stream and prevents zombie writes into User B (#221 parity)', async () => {
+    expect(buildScopedAiChatDbName(null)).toBe('keyleaf_pc_ai_chats_v1');
+    expect(buildScopedAiChatDbName('user@example.com')).toBe(
+      'keyleaf_pc_ai_chats_v1__u_user_example_com',
+    );
+
+    const { store } = makeStore();
+    const chatStore = new PcAiChatStore({ forceMemory: true });
+    let releaseBlockedStream = () => {};
+    const engine = new PcAiChatEngine({
+      store,
+      chatStore,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn(async (_settings, _messages, onStream, signal) => {
+          onStream?.({ phase: 'content', text: 'User A secret partial answer' });
+          await new Promise<void>((resolve) => {
+            releaseBlockedStream = resolve;
+            signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return {
+            answerMd: 'User A secret partial answer',
+            latencyMs: 5,
+            aborted: Boolean(signal?.aborted),
+          };
+        }),
+      },
+    });
+
+    engine.setUserScope('user_a');
+    const threadA = await engine.createThread({
+      scope: { kind: 'general' },
+      title: 'User A Private Chat',
+    });
+    const inFlight = engine.sendMessage({
+      threadId: threadA.id,
+      scope: { kind: 'general' },
+      question: 'Secret question for User A',
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    engine.setUserScope('user_b');
+    releaseBlockedStream();
+
+    const settled = await inFlight;
+    expect(settled.aborted).toBe(true);
+
+    const userBThreads = await engine.listThreads();
+    expect(userBThreads).toHaveLength(0);
+    expect(chatStore.getUserScope()).toBe('user_b');
   });
 });
