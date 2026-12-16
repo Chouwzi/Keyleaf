@@ -13,6 +13,8 @@ export type SetupAndAlertBannersProps = Readonly<{
   isMeetingSource?: boolean;
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   meetingCaptureNotice?: string | null;
+  meetingTabAudioUnsupported?: boolean;
+  meetingTabAudioBrowserLabel?: string | null;
   lastAbnormalTermination?: AbnormalTerminationInfo | null;
   batteryDismissed: boolean;
   interruptedLecture?: Readonly<{ id: string; title: string }> | null;
@@ -23,8 +25,76 @@ export type SetupAndAlertBannersProps = Readonly<{
   onRequestPermission: (kind: PermissionKind) => void;
   onResumeLecture: (lectureId: string) => void;
   onRetryMeetingCapture?: () => void;
+  onFallbackToMicrophone?: () => void;
   onDismissMeetingCaptureNotice?: () => void;
 }>;
+
+function resolveMeetingNoticeTitle(
+  unsupported: boolean,
+  browserLabel: string | null,
+): string {
+  if (!unsupported) return 'Meeting recording did not start';
+  if (browserLabel) return `Meeting tab audio is not supported in ${browserLabel}`;
+  return 'Meeting tab audio is not supported in this browser';
+}
+
+function renderMeetingNoticeActions(params: Readonly<{
+  meetingTabAudioUnsupported: boolean;
+  captureBusy: boolean;
+  onDismissMeetingCaptureNotice?: () => void;
+  onFallbackToMicrophone?: () => void;
+  onRetryMeetingCapture?: () => void;
+}>) {
+  const {
+    meetingTabAudioUnsupported,
+    captureBusy,
+    onDismissMeetingCaptureNotice,
+    onFallbackToMicrophone,
+    onRetryMeetingCapture,
+  } = params;
+
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-2">
+      {onDismissMeetingCaptureNotice ? (
+        <CustomButton variant="ghost" size="sm" onClick={onDismissMeetingCaptureNotice}>
+          Dismiss
+        </CustomButton>
+      ) : null}
+      {meetingTabAudioUnsupported && onFallbackToMicrophone ? (
+        <CustomButton
+          variant="primary"
+          size="sm"
+          disabled={captureBusy}
+          onClick={onFallbackToMicrophone}
+        >
+          <Icon name="mic" size={14} />
+          <span>Record with Microphone</span>
+        </CustomButton>
+      ) : null}
+      {!meetingTabAudioUnsupported && onFallbackToMicrophone ? (
+        <CustomButton
+          variant="secondary"
+          size="sm"
+          disabled={captureBusy}
+          onClick={onFallbackToMicrophone}
+        >
+          <Icon name="mic" size={14} />
+          <span>Use Microphone</span>
+        </CustomButton>
+      ) : null}
+      {!meetingTabAudioUnsupported && onRetryMeetingCapture ? (
+        <CustomButton
+          variant="primary"
+          size="sm"
+          disabled={captureBusy}
+          onClick={onRetryMeetingCapture}
+        >
+          Choose Screen
+        </CustomButton>
+      ) : null}
+    </div>
+  );
+}
 
 function renderInterruptedBanner(params: Readonly<{
   interruptedLecture: Readonly<{ id: string; title: string }>;
@@ -106,6 +176,8 @@ export function SetupAndAlertBanners({
   isMeetingSource = false,
   pendingCaptureSourceKind = null,
   meetingCaptureNotice = null,
+  meetingTabAudioUnsupported = false,
+  meetingTabAudioBrowserLabel = null,
   lastAbnormalTermination = null,
   batteryDismissed,
   interruptedLecture = null,
@@ -116,6 +188,7 @@ export function SetupAndAlertBanners({
   onRequestPermission,
   onResumeLecture,
   onRetryMeetingCapture,
+  onFallbackToMicrophone,
   onDismissMeetingCaptureNotice,
 }: SetupAndAlertBannersProps) {
   const showSilenced = isSilenced && lectureId !== null;
@@ -191,22 +264,22 @@ export function SetupAndAlertBanners({
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
             <Icon name="monitor" size={18} className="mt-0.5 shrink-0" />
             <div className="min-w-0 flex-1">
-              <div className="text-[14px] font-medium">Meeting recording did not start</div>
+              <div className="text-[14px] font-medium">
+                {resolveMeetingNoticeTitle(
+                  meetingTabAudioUnsupported,
+                  meetingTabAudioBrowserLabel,
+                )}
+              </div>
               <div className="text-[12.5px] opacity-90">{meetingCaptureNotice}</div>
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-2">
-            {onDismissMeetingCaptureNotice ? (
-              <CustomButton variant="ghost" size="sm" onClick={onDismissMeetingCaptureNotice}>
-                Dismiss
-              </CustomButton>
-            ) : null}
-            {onRetryMeetingCapture ? (
-              <CustomButton variant="primary" size="sm" onClick={onRetryMeetingCapture}>
-                Choose Screen
-              </CustomButton>
-            ) : null}
-          </div>
+          {renderMeetingNoticeActions({
+            meetingTabAudioUnsupported,
+            captureBusy,
+            onDismissMeetingCaptureNotice,
+            onFallbackToMicrophone,
+            onRetryMeetingCapture,
+          })}
         </div>
       ) : null}
 

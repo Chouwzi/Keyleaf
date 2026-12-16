@@ -7,6 +7,9 @@ import {
 } from 'react';
 import {
   createDefaultHostRuntime,
+  hasAndroidHostLink,
+  hasTauriHostLink,
+  hasWebKitHostLink,
   HostRuntimeProvider,
   planStudyRecapBlocks,
   useCaptureFacet,
@@ -43,6 +46,10 @@ import {
   formatTimestampMs,
   type EditorMode,
 } from '../living-editor';
+import {
+  detectBrowserTabAudioSupport,
+  isTabAudioUnsupportedNotice,
+} from '../shared/browserCaptureSupport';
 import { STUDY_RECAP_PROMPT, toSafeExportFilename } from '../shared/noteFormatting';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
@@ -79,6 +86,7 @@ import { RecorderPill } from './RecorderPill';
 import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
+import { NewLectureModeDialog } from './NewLectureModeDialog';
 import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
@@ -339,6 +347,13 @@ function WorkspaceShellInner() {
   const [pendingCaptureSourceKind, setPendingCaptureSourceKind] =
     useState<CaptureSourceKind | null>(null);
   const [meetingCaptureNotice, setMeetingCaptureNotice] = useState<string | null>(null);
+  const [meetingNoticeTarget, setMeetingNoticeTarget] = useState<
+    { kind: 'start'; courseId: string } | { kind: 'resume'; lectureId: string } | null
+  >(null);
+  const [newLecturePrompt, setNewLecturePrompt] = useState<{
+    courseId: string;
+    allowCourseChange: boolean;
+  } | null>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true,
@@ -1078,6 +1093,7 @@ function WorkspaceShellInner() {
         .capture.captureSources.find((source) => source.id === sourceId)?.kind;
       if (nextKind !== 'meeting') {
         setMeetingCaptureNotice(null);
+        setMeetingNoticeTarget(null);
       }
       void capture.selectSource(sourceId);
     },
@@ -1094,6 +1110,8 @@ function WorkspaceShellInner() {
       const resolvedSourceKind: CaptureSourceKind =
         captureSnap.captureSources.find((source) => source.id === resolvedSourceId)?.kind ?? 'mic';
       setMeetingCaptureNotice(null);
+      setMeetingNoticeTarget(null);
+      setNewLecturePrompt(null);
       setPendingCaptureSourceKind(resolvedSourceKind);
       if (isCompact) {
         setSidebarOpen(false);
@@ -1125,6 +1143,7 @@ function WorkspaceShellInner() {
             );
             if (resolvedSourceKind === 'meeting') {
               setMeetingCaptureNotice(plainErr);
+              setMeetingNoticeTarget({ kind: 'start', courseId });
             }
             pushToast({
               id,
@@ -1135,6 +1154,7 @@ function WorkspaceShellInner() {
             return;
           }
           setMeetingCaptureNotice(null);
+          setMeetingNoticeTarget(null);
           if (runtime.read().capture.captureState !== 'RECORDING') {
             return;
           }
@@ -1154,6 +1174,7 @@ function WorkspaceShellInner() {
           );
           if (resolvedSourceKind === 'meeting') {
             setMeetingCaptureNotice(plainErr);
+            setMeetingNoticeTarget({ kind: 'start', courseId });
           }
           pushToast({
             id,
@@ -1204,6 +1225,7 @@ function WorkspaceShellInner() {
           ?.kind ?? 'mic';
       if (wasIdle && resolvedSourceKind === 'meeting') {
         setMeetingCaptureNotice(null);
+        setMeetingNoticeTarget(null);
         setPendingCaptureSourceKind('meeting');
         pushToast({
           id: 'recording-status',
@@ -1225,6 +1247,7 @@ function WorkspaceShellInner() {
             );
             if (wasIdle && resolvedSourceKind === 'meeting') {
               setMeetingCaptureNotice(plainErr);
+              setMeetingNoticeTarget({ kind: 'resume', lectureId });
             }
             pushToast({
               id: wasIdle && resolvedSourceKind === 'meeting' ? 'recording-status' : undefined,
@@ -1235,6 +1258,7 @@ function WorkspaceShellInner() {
             return;
           }
           setMeetingCaptureNotice(null);
+          setMeetingNoticeTarget(null);
           setDismissedInterruptedIds((prev) => {
             if (!prev.has(lectureId)) return prev;
             const next = new Set(prev);
@@ -1270,6 +1294,7 @@ function WorkspaceShellInner() {
           );
           if (wasIdle && resolvedSourceKind === 'meeting') {
             setMeetingCaptureNotice(plainErr);
+            setMeetingNoticeTarget({ kind: 'resume', lectureId });
           }
           pushToast({
             kind: 'error',
@@ -1289,6 +1314,158 @@ function WorkspaceShellInner() {
     },
     [capture, isCompact, pushToast, runtime, setEditorMode],
   );
+
+  const isNativeHost = hasTauriHostLink() || hasAndroidHostLink() || hasWebKitHostLink();
+  const browserTabAudioSupport = detectBrowserTabAudioSupport({ isNativeHost });
+  const micCaptureSource = useMemo(
+    () =>
+      capture.state.captureSources.find((source) => source.kind === 'mic') ??
+      capture.state.captureSources[0] ??
+      null,
+    [capture.state.captureSources],
+  );
+  const meetingTabAudioUnsupported =
+    isTabAudioUnsupportedNotice(meetingCaptureNotice) || !browserTabAudioSupport.supported;
+
+  const handleRequestNewLecture = useCallback(
+    (courseId: string, allowCourseChange = false) => {
+      const captureSnap = runtime.read().capture;
+      if (pendingCaptureOpRef.current !== null || captureSnap.captureState !== 'IDLE') {
+        return;
+      }
+      if (captureSnap.captureSources.length > 1) {
+        setNewLecturePrompt({ courseId, allowCourseChange });
+        return;
+      }
+      handleStartLecture(courseId);
+    },
+    [handleStartLecture, runtime],
+  );
+
+  const handleConfirmNewLectureMode = useCallback(
+    (courseId: string, sourceId: string) => {
+      setNewLecturePrompt(null);
+      if (courseId !== runtime.read().document.activeCourseId) {
+        void doc.selectCourse(courseId);
+      }
+      handleStartLecture(courseId, sourceId);
+    },
+    [doc, handleStartLecture, runtime],
+  );
+
+  const handleContinueWithMicrophone = useCallback(
+    (lectureId: string) => {
+      if (!micCaptureSource) return;
+      const captureSnap = runtime.read().capture;
+      if (
+        pendingCaptureOpRef.current !== null ||
+        captureSnap.captureState === 'FINALIZING'
+      ) {
+        return;
+      }
+      pendingCaptureOpRef.current = 'resume';
+      setPendingCaptureOp('resume');
+      setMeetingCaptureNotice(null);
+      setMeetingNoticeTarget(null);
+      void capture
+        .selectSource(micCaptureSource.id)
+        .then((reply) => {
+          if (pendingCaptureOpRef.current === 'resume') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          if (!reply.ok) {
+            pushToast({
+              kind: 'error',
+              title: 'Could not continue recording',
+              description: sanitizePlainError(
+                reply.error?.userMessage,
+                'Could not continue this lecture right now.',
+              ),
+            });
+            return;
+          }
+          handleResumeLecture(lectureId);
+        })
+        .catch((err) => {
+          if (pendingCaptureOpRef.current === 'resume') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          pushToast({
+            kind: 'error',
+            title: 'Could not continue recording',
+            description: sanitizePlainError(
+              err instanceof Error ? err.message : undefined,
+              'Could not continue this lecture right now.',
+            ),
+          });
+        });
+    },
+    [capture, handleResumeLecture, micCaptureSource, pushToast, runtime],
+  );
+
+  const handleFallbackToMicrophone = useCallback(() => {
+    if (!micCaptureSource) return;
+    if (meetingNoticeTarget?.kind === 'resume') {
+      handleContinueWithMicrophone(meetingNoticeTarget.lectureId);
+      return;
+    }
+    const targetCourseId =
+      meetingNoticeTarget?.kind === 'start' ? meetingNoticeTarget.courseId : activeCourse?.id;
+    if (!targetCourseId) return;
+    handleStartLecture(targetCourseId, micCaptureSource.id);
+  }, [
+    activeCourse?.id,
+    handleContinueWithMicrophone,
+    handleStartLecture,
+    meetingNoticeTarget,
+    micCaptureSource,
+  ]);
+
+  const handleRetryMeetingCapture = useCallback(() => {
+    if (meetingNoticeTarget?.kind === 'resume') {
+      handleResumeLecture(meetingNoticeTarget.lectureId);
+      return;
+    }
+    const targetCourseId =
+      meetingNoticeTarget?.kind === 'start' ? meetingNoticeTarget.courseId : activeCourse?.id;
+    if (!targetCourseId) return;
+    const meetingSourceId =
+      capture.state.captureSources.find((source) => source.kind === 'meeting')?.id ??
+      capture.state.activeSourceId;
+    handleStartLecture(targetCourseId, meetingSourceId);
+  }, [
+    activeCourse?.id,
+    capture.state.activeSourceId,
+    capture.state.captureSources,
+    handleResumeLecture,
+    handleStartLecture,
+    meetingNoticeTarget,
+  ]);
+
+  const meetingTabAudioFallback = useMemo(() => {
+    if (
+      browserTabAudioSupport.supported ||
+      !browserTabAudioSupport.shortHint ||
+      !activeCourse ||
+      !micCaptureSource
+    ) {
+      return null;
+    }
+    return {
+      hint: browserTabAudioSupport.shortHint,
+      onRecordWithMicrophone: () => handleStartLecture(activeCourse.id, micCaptureSource.id),
+      onContinueWithMicrophone: handleContinueWithMicrophone,
+    };
+  }, [
+    activeCourse,
+    browserTabAudioSupport.shortHint,
+    browserTabAudioSupport.supported,
+    handleContinueWithMicrophone,
+    handleStartLecture,
+    micCaptureSource,
+  ]);
 
   useMeetingRecordingPrompt({
     enabled: preferences.autoRecordMeetings,
@@ -2016,6 +2193,7 @@ function WorkspaceShellInner() {
       activeSourceId={capture.state.activeSourceId}
       onSelectSource={handleSelectCaptureSource}
       isMeetingSource={activeCaptureSource?.kind === 'meeting'}
+      meetingTabAudioFallback={meetingTabAudioFallback}
       pendingCaptureSourceKind={pendingCaptureSourceKind}
       onStartLecture={handleStartLecture}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
@@ -2247,7 +2425,7 @@ function WorkspaceShellInner() {
             setEditingCourse(null);
             setCourseDialogOpen(true);
           }}
-          onStartNewLecture={handleStartLecture}
+          onStartNewLecture={(courseId) => handleRequestNewLecture(courseId, true)}
           onNewBlankNote={handleCreateBlankNote}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
@@ -2278,7 +2456,7 @@ function WorkspaceShellInner() {
             setCourseDialogOpen(true);
           }}
           onSelectLecture={handleSelectLecture}
-          onStartNewLecture={handleStartLecture}
+          onStartNewLecture={(courseId) => handleRequestNewLecture(courseId, false)}
           onAskAiForCourse={handleAskAiForCourse}
           onEditCourse={(course) => {
             setEditingCourse(course);
@@ -2494,6 +2672,8 @@ function WorkspaceShellInner() {
                 isMeetingSource={activeCaptureSource?.kind === 'meeting'}
                 pendingCaptureSourceKind={pendingCaptureSourceKind}
                 meetingCaptureNotice={meetingCaptureNotice}
+                meetingTabAudioUnsupported={meetingTabAudioUnsupported}
+                meetingTabAudioBrowserLabel={browserTabAudioSupport.browserLabel}
                 lastAbnormalTermination={capture.state.lastAbnormalTermination ?? null}
                 batteryDismissed={batteryDismissed}
                 interruptedLecture={interruptedLecture}
@@ -2504,16 +2684,19 @@ function WorkspaceShellInner() {
                 onRequestPermission={(kind) => void capture.requestPermissions(kind)}
                 onResumeLecture={handleResumeLecture}
                 onRetryMeetingCapture={
-                  activeCourse
-                    ? () =>
-                        handleStartLecture(
-                          activeCourse.id,
-                          capture.state.captureSources.find((source) => source.kind === 'meeting')
-                            ?.id ?? capture.state.activeSourceId,
-                        )
+                  meetingNoticeTarget !== null || activeCourse !== null
+                    ? handleRetryMeetingCapture
                     : undefined
                 }
-                onDismissMeetingCaptureNotice={() => setMeetingCaptureNotice(null)}
+                onFallbackToMicrophone={
+                  micCaptureSource && (meetingNoticeTarget !== null || activeCourse !== null)
+                    ? handleFallbackToMicrophone
+                    : undefined
+                }
+                onDismissMeetingCaptureNotice={() => {
+                  setMeetingCaptureNotice(null);
+                  setMeetingNoticeTarget(null);
+                }}
               />
 
               <RefinementStatusBanner
@@ -2793,6 +2976,7 @@ function WorkspaceShellInner() {
         isStarred={activeLecture ? isStarred(activeLecture.id) : false}
         captureSources={capture.state.captureSources}
         activeSourceId={capture.state.activeSourceId}
+        meetingTabAudioHint={browserTabAudioSupport.shortHint}
         studioPreferences={preferences}
         onSaveStudioPreferences={savePreferences}
         onToggleStarred={handleToggleStarred}
@@ -2882,6 +3066,19 @@ function WorkspaceShellInner() {
           onClose={() => setFileSummaryLecture(null)}
         />
       ) : null}
+
+      <NewLectureModeDialog
+        open={newLecturePrompt !== null}
+        courses={doc.state.courses}
+        initialCourseId={newLecturePrompt?.courseId ?? null}
+        allowCourseChange={newLecturePrompt?.allowCourseChange ?? false}
+        captureSources={capture.state.captureSources}
+        activeSourceId={capture.state.activeSourceId}
+        tabAudioSupport={browserTabAudioSupport}
+        captureBusy={captureBusy}
+        onClose={() => setNewLecturePrompt(null)}
+        onConfirmStart={handleConfirmNewLectureMode}
+      />
 
       <CourseDialog
         open={courseDialogOpen}

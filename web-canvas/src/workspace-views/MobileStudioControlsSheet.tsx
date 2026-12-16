@@ -33,6 +33,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   isStarred?: boolean;
   captureSources?: readonly CaptureSourceOption[];
   activeSourceId?: string;
+  meetingTabAudioHint?: string | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onToggleStarred?: (lectureId: string) => void;
@@ -56,6 +57,7 @@ export function MobileStudioControlsSheet({
   isStarred = false,
   captureSources = [],
   activeSourceId,
+  meetingTabAudioHint = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
   onToggleStarred,
@@ -126,6 +128,22 @@ export function MobileStudioControlsSheet({
               className="w-full"
               options={captureSources.map((src) => ({ value: src.id, label: src.label }))}
             />
+            {meetingTabAudioHint &&
+            captureSources.find((src) => src.id === selectedSourceId)?.kind === 'meeting' ? (
+              <div
+                role="status"
+                data-testid="mobile-controls-meeting-unsupported"
+                className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+                style={{
+                  backgroundColor: 'var(--warning-bg)',
+                  color: 'var(--warning-text)',
+                  borderLeft: '2.5px solid var(--warning-border)',
+                }}
+              >
+                <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+                <span>{meetingTabAudioHint}</span>
+              </div>
+            ) : null}
           </div>
         ) : null}
 

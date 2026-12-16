@@ -28,7 +28,7 @@ import {
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
@@ -99,6 +99,11 @@ export type DesktopStudioRailProps = Readonly<{
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
   isMeetingSource?: boolean;
+  meetingTabAudioFallback?: Readonly<{
+    hint: string;
+    onRecordWithMicrophone: () => void;
+    onContinueWithMicrophone?: (lectureId: string) => void;
+  }> | null;
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
@@ -143,6 +148,8 @@ function resolveActiveRms(
   return -60;
 }
 
+type TranslateFn = (key: TranslationKey) => string;
+
 function resolveVoiceMonitorStatus(params: Readonly<{
   isRecording: boolean;
   isMeetingSource: boolean;
@@ -154,19 +161,23 @@ function resolveVoiceMonitorStatus(params: Readonly<{
   isPlayingAudio: boolean;
   isCapturing: boolean;
   activeLectureStatus: Lecture['status'] | null;
+  t: TranslateFn;
 }>): string {
+  const { t } = params;
   if (params.isRecording) {
-    return params.isMeetingSource ? 'Listening to meeting' : 'Listening live';
+    return params.isMeetingSource
+      ? t('desktopStudioRail.listeningToMeeting')
+      : t('desktopStudioRail.listeningLive');
   }
-  if (params.isPaused) return 'Recording paused';
-  if (params.isAwaitingScreenSelection) return 'Waiting for screen selection';
-  if (params.isAwaitingCaptureStart) return 'Waiting for microphone';
+  if (params.isPaused) return t('desktopStudioRail.recordingPaused');
+  if (params.isAwaitingScreenSelection) return t('desktopStudioRail.waitingForScreen');
+  if (params.isAwaitingCaptureStart) return t('desktopStudioRail.waitingForMic');
   if (params.isRefiningActive && params.refinementLabel) return params.refinementLabel;
-  if (params.isPlayingAudio) return 'Playing audio';
+  if (params.isPlayingAudio) return t('desktopStudioRail.playingAudio');
   if (!params.isCapturing && params.activeLectureStatus === 'PAUSED') {
-    return 'Recording paused';
+    return t('desktopStudioRail.recordingPaused');
   }
-  return 'Voice monitor ready';
+  return t('desktopStudioRail.voiceMonitorReady');
 }
 
 function resolveVoiceMonitorTimer(
@@ -176,8 +187,9 @@ function resolveVoiceMonitorTimer(
   activeLecture: Lecture | null,
   playbackLectureId: string | null,
   livePosition: number,
+  notRecordingYetLabel: string,
 ): string {
-  if (isAwaitingCaptureStart) return 'Not recording yet';
+  if (isAwaitingCaptureStart) return notRecordingYetLabel;
   if (isCapturing) return formatTimestampMs(liveElapsed);
   if (activeLecture !== null && playbackLectureId === activeLecture.id) {
     return formatTimestampMs(livePosition);
@@ -315,6 +327,7 @@ function StudioVoiceMonitor({
     isPlayingAudio,
     isCapturing,
     activeLectureStatus: activeLecture?.status ?? null,
+    t,
   });
 
   const timerText = resolveVoiceMonitorTimer(
@@ -324,6 +337,7 @@ function StudioVoiceMonitor({
     activeLecture,
     playback.lectureId,
     livePosition,
+    t('desktopStudioRail.notRecordingYet'),
   );
 
   const captionText = resolveVoiceMonitorCaption(fallbackTranscript, captionTel);
@@ -445,6 +459,7 @@ type DesktopAudioSourceParams = Readonly<{
   supportsMeetingAudio: boolean;
   captureMode: AudioCaptureMode;
   onChangeCaptureMode?: (mode: AudioCaptureMode) => void;
+  t: TranslateFn;
 }>;
 
 function renderDesktopAudioSourceControl({
@@ -457,13 +472,14 @@ function renderDesktopAudioSourceControl({
   supportsMeetingAudio,
   captureMode,
   onChangeCaptureMode,
+  t,
 }: DesktopAudioSourceParams): ReactNode {
   if (isCapturing || activeCourse === null) return null;
 
   if (captureSources.length > 1 && onSelectSource) {
     return (
       <SegmentedControl<string>
-        ariaLabel="Audio source"
+        ariaLabel={t('desktopStudioRail.audioSource')}
         disabled={isAwaitingCaptureStart}
         fullWidth
         size="sm"
@@ -471,8 +487,18 @@ function renderDesktopAudioSourceControl({
         onChange={onSelectSource}
         options={captureSources.map((src) => ({
           value: src.id,
-          label: src.kind === 'meeting' ? 'Meeting' : src.label,
-          ariaLabel: src.label,
+          label:
+            src.kind === 'meeting'
+              ? t('desktopStudioRail.meeting')
+              : src.kind === 'mic' && src.label === 'Microphone'
+                ? t('desktopStudioRail.microphone')
+                : src.label,
+          ariaLabel:
+            src.kind === 'meeting' && src.label === 'Online meeting'
+              ? t('desktopStudioRail.onlineMeeting')
+              : src.kind === 'mic' && src.label === 'Microphone'
+                ? t('desktopStudioRail.microphone')
+                : src.label,
         }))}
       />
     );
@@ -481,15 +507,15 @@ function renderDesktopAudioSourceControl({
   if (supportsMeetingAudio && onChangeCaptureMode) {
     return (
       <SegmentedControl<'mic' | 'meeting'>
-        ariaLabel="Audio source"
+        ariaLabel={t('desktopStudioRail.audioSource')}
         disabled={isAwaitingCaptureStart}
         fullWidth
         size="sm"
         value={captureMode}
         onChange={onChangeCaptureMode}
         options={[
-          { value: 'mic', label: 'Microphone', ariaLabel: 'Microphone' },
-          { value: 'meeting', label: 'Meeting', ariaLabel: 'Online meeting' },
+          { value: 'mic', label: t('desktopStudioRail.microphone'), ariaLabel: t('desktopStudioRail.microphone') },
+          { value: 'meeting', label: t('desktopStudioRail.meeting'), ariaLabel: t('desktopStudioRail.onlineMeeting') },
         ]}
       />
     );
@@ -506,10 +532,17 @@ type DesktopCaptureControlsParams = Readonly<{
   isAwaitingCaptureStart: boolean;
   isAwaitingScreenSelection: boolean;
   showEmptyInspector: boolean;
+  meetingTabAudioFallback?: Readonly<{
+    hint: string;
+    onRecordWithMicrophone: () => void;
+    onContinueWithMicrophone?: (lectureId: string) => void;
+  }> | null;
+  resolvedIsMeetingSource?: boolean;
   onStartLecture?: (courseId: string) => void;
   onPauseLecture?: (lectureId: string) => void;
   onResumeLecture?: (lectureId: string) => void;
   onRequestStopLecture?: (lectureId: string, requiresConfirm: boolean) => void;
+  t: TranslateFn;
 }>;
 
 function renderDesktopCaptureControls({
@@ -520,16 +553,19 @@ function renderDesktopCaptureControls({
   isAwaitingCaptureStart,
   isAwaitingScreenSelection,
   showEmptyInspector,
+  meetingTabAudioFallback = null,
+  resolvedIsMeetingSource = false,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
   onRequestStopLecture,
+  t,
 }: DesktopCaptureControlsParams): ReactNode {
   if (!onStartLecture || activeCourse === null) {
     if (!showEmptyInspector) return null;
     return (
       <p className="m-0 text-[12.5px] leading-[1.45]" style={{ color: 'var(--text-secondary)' }}>
-        Ready to listen when you start a lecture.
+        {t('desktopStudioRail.readyToListen')}
       </p>
     );
   }
@@ -552,7 +588,7 @@ function renderDesktopCaptureControls({
           onClick={() => onPauseLecture(captureLectureId)}
         >
           <Icon name="pause" size={14} />
-          <span>Pause</span>
+          <span>{t('desktopStudioRail.pause')}</span>
         </CustomButton>
         <CustomButton
           variant="danger"
@@ -561,7 +597,7 @@ function renderDesktopCaptureControls({
           onClick={() => onRequestStopLecture(captureLectureId, true)}
         >
           <Icon name="stop" size={14} />
-          <span>End</span>
+          <span>{t('desktopStudioRail.end')}</span>
         </CustomButton>
       </div>
     );
@@ -583,7 +619,7 @@ function renderDesktopCaptureControls({
           onClick={() => onResumeLecture(captureLectureId)}
         >
           <Icon name="play" size={14} />
-          <span>Resume</span>
+          <span>{t('desktopStudioRail.resume')}</span>
         </CustomButton>
         <CustomButton
           variant="secondary"
@@ -592,7 +628,7 @@ function renderDesktopCaptureControls({
           onClick={() => onRequestStopLecture(captureLectureId, false)}
         >
           <Icon name="stop" size={14} />
-          <span>End</span>
+          <span>{t('desktopStudioRail.end')}</span>
         </CustomButton>
       </div>
     );
@@ -604,10 +640,39 @@ function renderDesktopCaptureControls({
         <Icon name={isAwaitingScreenSelection ? 'monitor' : 'mic'} size={14} />
         <span>
           {isAwaitingScreenSelection
-            ? 'Choose screen to start...'
-            : 'Waiting for permission...'}
+            ? t('desktopStudioRail.chooseScreen')
+            : t('desktopStudioRail.waitingPermission')}
         </span>
       </CustomButton>
+    );
+  }
+
+  if (!isCapturing && resolvedIsMeetingSource && meetingTabAudioFallback) {
+    return (
+      <div className="flex flex-col gap-2">
+        <CustomButton
+          variant="primary"
+          visualSize="md"
+          className="w-full"
+          disabled={captureBusy}
+          onClick={meetingTabAudioFallback.onRecordWithMicrophone}
+        >
+          <Icon name="mic" size={14} />
+          <span>{t('desktopStudioRail.recordWithMic')}</span>
+        </CustomButton>
+        {activeLecture !== null && meetingTabAudioFallback.onContinueWithMicrophone ? (
+          <CustomButton
+            variant="secondary"
+            visualSize="md"
+            className="w-full"
+            disabled={captureBusy}
+            onClick={() => meetingTabAudioFallback.onContinueWithMicrophone!(activeLecture.id)}
+          >
+            <Icon name="play" size={14} />
+            <span>{t('desktopStudioRail.continueWithMic')}</span>
+          </CustomButton>
+        ) : null}
+      </div>
     );
   }
 
@@ -623,7 +688,7 @@ function renderDesktopCaptureControls({
             onClick={() => onResumeLecture(activeLecture.id)}
           >
             <Icon name="play" size={14} />
-            <span>Continue Recording</span>
+            <span>{t('desktopStudioRail.continueRecording')}</span>
           </CustomButton>
           {onRequestStopLecture ? (
             <div className="flex items-center gap-2">
@@ -635,7 +700,7 @@ function renderDesktopCaptureControls({
                 onClick={() => onRequestStopLecture(activeLecture.id, false)}
               >
                 <Icon name="check" size={14} />
-                <span>Finish</span>
+                <span>{t('desktopStudioRail.finish')}</span>
               </CustomButton>
               <CustomButton
                 variant="secondary"
@@ -645,7 +710,7 @@ function renderDesktopCaptureControls({
                 onClick={() => onStartLecture(activeCourse.id)}
               >
                 <Icon name="plus" size={14} />
-                <span>Start Lecture</span>
+                <span>{t('desktopStudioRail.startLecture')}</span>
               </CustomButton>
             </div>
           ) : (
@@ -657,7 +722,7 @@ function renderDesktopCaptureControls({
               onClick={() => onStartLecture(activeCourse.id)}
             >
               <Icon name="plus" size={14} />
-              <span>Start Lecture</span>
+              <span>{t('desktopStudioRail.startLecture')}</span>
             </CustomButton>
           )}
         </div>
@@ -674,7 +739,7 @@ function renderDesktopCaptureControls({
           onClick={() => onStartLecture(activeCourse.id)}
         >
           <Icon name="play" size={14} />
-          <span>Start Lecture</span>
+          <span>{t('desktopStudioRail.startLecture')}</span>
         </CustomButton>
         <CustomButton
           variant="secondary"
@@ -684,7 +749,7 @@ function renderDesktopCaptureControls({
           onClick={() => onResumeLecture(activeLecture.id)}
         >
           <Icon name="mic" size={14} />
-          <span>Continue Recording</span>
+          <span>{t('desktopStudioRail.continueRecording')}</span>
         </CustomButton>
       </div>
     );
@@ -700,7 +765,7 @@ function renderDesktopCaptureControls({
       onClick={() => onStartLecture(activeCourse.id)}
     >
       <Icon name="play" size={14} />
-      <span>Start Lecture</span>
+      <span>{t('desktopStudioRail.startLecture')}</span>
     </CustomButton>
   );
 }
@@ -1447,6 +1512,49 @@ function useStudioRailResize(enabled: boolean) {
   };
 }
 
+function renderRailMeetingNotice(params: Readonly<{
+  isAwaitingScreenSelection: boolean;
+  showUnsupportedHint: boolean;
+  unsupportedHint: string | null;
+}>): ReactNode {
+  if (params.isAwaitingScreenSelection) {
+    return (
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        style={{
+          backgroundColor: 'var(--warning-bg)',
+          color: 'var(--warning-text)',
+          borderLeft: '2.5px solid var(--warning-border)',
+        }}
+      >
+        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <span>
+          Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
+        </span>
+      </div>
+    );
+  }
+  if (params.showUnsupportedHint && params.unsupportedHint) {
+    return (
+      <div
+        role="status"
+        data-testid="studio-rail-meeting-unsupported"
+        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        style={{
+          backgroundColor: 'var(--warning-bg)',
+          color: 'var(--warning-text)',
+          borderLeft: '2.5px solid var(--warning-border)',
+        }}
+      >
+        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <span>{params.unsupportedHint}</span>
+      </div>
+    );
+  }
+  return null;
+}
+
 export function DesktopStudioRail({
   theme,
   activeLecture,
@@ -1482,6 +1590,7 @@ export function DesktopStudioRail({
   onPolishLecture,
   onRebuildFromAudio,
   isMeetingSource = false,
+  meetingTabAudioFallback = null,
   pendingCaptureSourceKind = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
@@ -1647,22 +1756,11 @@ export function DesktopStudioRail({
           onCollapse={onCollapse}
         />
 
-        {isAwaitingScreenSelection ? (
-          <div
-            role="status"
-            className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
-            style={{
-              backgroundColor: 'var(--warning-bg)',
-              color: 'var(--warning-text)',
-              borderLeft: '2.5px solid var(--warning-border)',
-            }}
-          >
-            <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
-            <span>
-              Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
-            </span>
-          </div>
-        ) : null}
+        {renderRailMeetingNotice({
+          isAwaitingScreenSelection,
+          showUnsupportedHint: resolvedIsMeetingSource && !isCapturing,
+          unsupportedHint: meetingTabAudioFallback?.hint ?? null,
+        })}
 
         <div className="flex flex-col gap-2">
           {renderDesktopAudioSourceControl({
@@ -1675,6 +1773,7 @@ export function DesktopStudioRail({
             supportsMeetingAudio,
             captureMode,
             onChangeCaptureMode,
+            t,
           })}
 
           {renderDesktopCaptureControls({
@@ -1685,10 +1784,13 @@ export function DesktopStudioRail({
             isAwaitingCaptureStart,
             isAwaitingScreenSelection,
             showEmptyInspector,
+            meetingTabAudioFallback,
+            resolvedIsMeetingSource,
             onStartLecture,
             onPauseLecture,
             onResumeLecture,
             onRequestStopLecture,
+            t,
           })}
 
           {showRecordingNotice ? (
@@ -1718,7 +1820,7 @@ export function DesktopStudioRail({
           <div
             id="inspector-panel-outline"
             role="region"
-            aria-label="Section outline"
+            aria-label={t('desktopStudioRail.sectionOutline')}
             className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
           >
             {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
@@ -1727,7 +1829,7 @@ export function DesktopStudioRail({
           <div
             id="inspector-panel-tasks"
             role="region"
-            aria-label="Open tasks"
+            aria-label={t('desktopStudioRail.openTasks')}
             className="flex min-h-0 flex-1 flex-col"
           >
             {taskOverviewSlot}
@@ -1736,7 +1838,7 @@ export function DesktopStudioRail({
           <div
             id="inspector-panel-ask"
             role="region"
-            aria-label="Ask AI"
+            aria-label={t('desktopStudioRail.askAi')}
             className="flex min-h-0 flex-1 flex-col"
           >
             {renderAskTabPanel({

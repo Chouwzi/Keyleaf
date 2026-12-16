@@ -1,5 +1,6 @@
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { useEffect, useId, useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 import { CustomButton, Icon } from '../ui-primitives';
 import { usePublicSearchHits } from './NotePrivacyControls';
 import { useDismissibleDisclosure } from './useDismissibleDisclosure';
@@ -49,6 +50,7 @@ export function TaskOverview({
   onToggle: (block: NoteBlock, lineIndex: number) => void;
   onToggleRemote: (hit: SearchHit, lineIndex: number) => Promise<void> | void;
 }) {
+  const { t } = useI18n();
   const [showCompleted, setShowCompleted] = useState(false);
   const [allNotesSelected, setAllNotesSelected] = useState(false);
   const containerRef = useRef<HTMLElement | null>(null);
@@ -116,7 +118,7 @@ export function TaskOverview({
             setAllNotesSelected((visible) => !visible);
           }}
         >
-          All notes
+          {t('taskOverview.allNotes')}
         </CustomButton>
       ) : null}
       <CustomButton
@@ -125,7 +127,7 @@ export function TaskOverview({
         aria-pressed={showCompleted}
         onClick={() => setShowCompleted((visible) => !visible)}
       >
-        Show completed
+        {t('taskOverview.showCompleted')}
       </CustomButton>
     </div>
   );
@@ -145,7 +147,7 @@ export function TaskOverview({
             <CustomButton
               variant={task.done ? 'secondary' : 'outline'}
               size="sm"
-              aria-label={task.done ? 'Mark task incomplete' : 'Complete task'}
+              aria-label={task.done ? t('taskOverview.markIncomplete') : t('taskOverview.completeTask')}
               aria-pressed={task.done}
               className="min-w-[88px] shrink-0"
               disabled={Boolean(task.hit && savingRemoteTask)}
@@ -165,7 +167,7 @@ export function TaskOverview({
                 }
               }}
             >
-              {task.done ? 'Done' : 'Complete'}
+              {task.done ? t('taskOverview.done') : t('taskOverview.complete')}
             </CustomButton>
             <div className="min-w-0 flex-1 break-words pt-2 text-[13.5px] leading-[1.45]">
               <span className={task.done ? 'line-through opacity-60' : ''}>{task.text}</span>
@@ -180,23 +182,23 @@ export function TaskOverview({
       </ul>
       {showAllNotes && allNotesLoading ? (
         <p role="status" className="m-0 px-1 py-3 text-sm text-[var(--text-secondary)]">
-          Searching other notes…
+          {t('taskOverview.searchingOther')}
         </p>
       ) : null}
       {showAllNotes && !allNotesLoading && allNotesLoadFailed ? (
         <p role="status" className="m-0 px-1 py-3 text-sm text-[var(--text-secondary)]">
-          Could not load tasks from other notes. Try again.
+          {t('taskOverview.loadError')}
         </p>
       ) : null}
       {!allNotesLoading && !allNotesLoadFailed && visibleTasks.length === 0 ? (
         <p role="status" className="m-0 px-1 py-3 text-[13px] leading-[1.5] text-[var(--text-secondary)]">
           {tasks.length > 0
-            ? 'No open tasks. Show completed tasks to review them.'
+            ? t('taskOverview.noneOpen')
             : currentSearch?.status === 'ready'
-              ? 'No tasks found in other notes.'
+              ? t('taskOverview.noneOther')
               : hasOtherLectures
-                ? 'No tasks in this note. Turn on All notes to include tasks from other notes.'
-                : 'No tasks in this note yet.'}
+                ? t('taskOverview.noneHereWithOthers')
+                : t('taskOverview.noneYet')}
         </p>
       ) : null}
     </>
@@ -207,7 +209,7 @@ export function TaskOverview({
       <div className="flex min-h-0 flex-1 flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[13px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-            Open tasks · {openTasks.length}
+            {t('taskOverview.openTasksCount', { count: openTasks.length })}
           </span>
           {taskControls}
         </div>
@@ -220,7 +222,7 @@ export function TaskOverview({
 
   if (variant === 'collapsible') {
     return (
-      <section ref={containerRef} aria-label="Open tasks" className="relative w-full shrink-0">
+      <section ref={containerRef} aria-label={t('desktopStudioRail.openTasks')} className="relative w-full shrink-0">
         <div className="w-full overflow-hidden pt-2 pb-1.5 [scrollbar-gutter:stable_both-edges]">
           <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
@@ -232,7 +234,7 @@ export function TaskOverview({
                 onClick={() => setExpanded((open) => !open)}
                 className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-sm font-medium"
               >
-                <span>Open tasks · {openTasks.length}</span>
+                <span>{t('taskOverview.openTasksCount', { count: openTasks.length })}</span>
                 <Icon
                   name="chevron-down"
                   aria-hidden="true"
@@ -266,12 +268,12 @@ export function TaskOverview({
 
   return (
     <section
-      aria-label="Open tasks"
+      aria-label={t('desktopStudioRail.openTasks')}
       className="kl-scroll-subtle mx-auto my-3 max-h-56 w-[calc(100%-24px)] max-w-[760px] overflow-y-auto overscroll-contain rounded-xl border p-3 sm:p-4"
       style={{ borderColor: 'var(--border-hairline)', background: 'var(--bg-rail)' }}
     >
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <span className="text-sm font-semibold">Open tasks · {openTasks.length}</span>
+        <span className="text-sm font-semibold">{t('taskOverview.openTasksCount', { count: openTasks.length })}</span>
         {taskControls}
       </div>
       {taskBody}

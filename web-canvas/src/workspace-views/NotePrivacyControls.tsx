@@ -6,6 +6,7 @@ import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, readPrivateSearchMarkers, setPrivateNote,
 } from '../shared/notePrivacy';
 import { getVisualBlockKind } from '../shared/noteFormatting';
+import { useI18n } from '../i18n';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { useDismissibleDisclosure } from './useDismissibleDisclosure';
 import './notePrivacy.css';
@@ -93,6 +94,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   blocks: readonly NoteBlock[];
   children: ReactNode;
 }) {
+  const { t } = useI18n();
   const host = useRef<HTMLDivElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
   const toggleBtnRef = useRef<HTMLButtonElement>(null);
@@ -197,7 +199,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
                   onClick={() => setExpanded((open) => !open)}
                   className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 text-sm font-medium"
                 >
-                  <span>Private Notes{privateCount ? ` (${privateCount})` : ''}</span>
+                  <span>{t('notePrivacy.title')}{privateCount ? ` (${privateCount})` : ''}</span>
                   <Icon
                     name="chevron-down"
                     aria-hidden="true"
@@ -217,28 +219,28 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
                   className="kl-popover-enter kl-scroll-subtle pointer-events-auto max-h-[min(45dvh,260px)] overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-2.5 shadow-[var(--shadow-float)]"
                 >
                   <p className="m-0 pb-2 text-xs leading-[1.45] text-[var(--text-secondary)]">
-                    Private notes stay out of note copies, exports and shares on this device. AI can still use them when processing notes.
+                    {t('notePrivacy.description')}
                   </p>
                   {unavailable ? (
-                    <p role="status" className="text-sm">Private note settings are unavailable.</p>
+                    <p role="status" className="text-sm">{t('notePrivacy.unavailable')}</p>
                   ) : visibleBlocks.map((block, index) => (
                     <div
                       key={block.id}
                       className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]"
                     >
                       <span className="min-w-0 truncate text-sm">
-                        {ids.has(block.id) ? `Private note ${index + 1}` : notePreview(block, index)}
+                        {ids.has(block.id) ? t('notePrivacy.privateNoteItem', { index: index + 1 }) : notePreview(block, index)}
                       </span>
                       <CustomButton
                         variant="secondary"
                         size="sm"
-                        aria-label={`${ids.has(block.id) ? 'Make public' : 'Make private'}, note ${index + 1}`}
+                        aria-label={`${ids.has(block.id) ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')}, note ${index + 1}`}
                         onClick={async () => {
                           try { await setPrivateNote(lectureId, block.id, !ids.has(block.id)); }
                           catch { pushToast({ kind: 'error', title: 'Could not save privacy setting' }); }
                         }}
                       >
-                        {ids.has(block.id) ? 'Make public' : 'Make private'}
+                        {ids.has(block.id) ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')}
                       </CustomButton>
                     </div>
                   ))}
@@ -254,6 +256,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
 }
 
 export function RecordingNotice({ className }: { className?: string } = {}) {
+  const { t } = useI18n();
   const { pushToast } = useToast();
   return (
     <CustomButton
@@ -269,7 +272,7 @@ export function RecordingNotice({ className }: { className?: string } = {}) {
         }
       }}
     >
-      Copy recording notice
+      {t('notePrivacy.copyRecordingNotice')}
     </CustomButton>
   );
 }

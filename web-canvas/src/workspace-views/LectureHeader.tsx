@@ -14,6 +14,7 @@ import {
   type RefinementStatus,
 } from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
+import { useI18n } from '../i18n';
 import { CustomButton, Icon, KeyleafLogo, Tooltip } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
@@ -397,6 +398,8 @@ type DesktopHeaderRightParams = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   fallbackElapsedMs?: number;
+  editNotesLabel: string;
+  doneEditingLabel: string;
   onChangeEditorMode: (mode: EditorMode) => void;
 }>;
 
@@ -408,6 +411,8 @@ function renderDesktopHeaderRight({
   activeCourse,
   activeLecture,
   fallbackElapsedMs,
+  editNotesLabel,
+  doneEditingLabel,
   onChangeEditorMode,
 }: DesktopHeaderRightParams): ReactNode {
   return (
@@ -416,7 +421,7 @@ function renderDesktopHeaderRight({
       <button
         type="button"
         data-testid="edit-notes-toggle"
-        aria-label={isEditing ? 'Done editing' : 'Edit notes'}
+        aria-label={isEditing ? doneEditingLabel : editNotesLabel}
         aria-pressed={isEditing}
         onClick={() => onChangeEditorMode(isEditing ? 'live' : 'edit')}
         className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center bg-transparent py-1.5"
@@ -429,7 +434,7 @@ function renderDesktopHeaderRight({
           }}
         >
           <Icon name={isEditing ? 'check' : 'pencil'} size={13} />
-          <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
+          <span>{isEditing ? doneEditingLabel : editNotesLabel}</span>
         </span>
       </button>
       ) : null}
@@ -468,6 +473,7 @@ export function LectureHeader({
   onClearExportResult,
   onQuickMark,
 }: LectureHeaderProps) {
+  const { t } = useI18n();
   useEffect(() => {
     if (exportResult === null) return;
     const timer = setTimeout(() => {
@@ -621,6 +627,8 @@ export function LectureHeader({
             activeCourse,
             activeLecture,
             fallbackElapsedMs: audioStatus.elapsedMs,
+            editNotesLabel: t('lectureHeader.editNotes'),
+            doneEditingLabel: t('lectureHeader.doneEditing'),
             onChangeEditorMode,
           })}
           {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
