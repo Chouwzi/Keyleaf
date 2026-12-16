@@ -11,6 +11,7 @@ import android.webkit.MimeTypeMap
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import com.keyleaf.core.model.AndroidSelectedFile
+import com.keyleaf.core.model.AndroidImportProgress
 import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.LectureMedia
 import com.keyleaf.core.model.LectureStatus
@@ -72,23 +73,28 @@ internal class AudioImportPicker(
 
     fun selectedFile(id: String): AndroidSelectedFile? = selected[id]?.second
 
-    suspend fun importSelectedAudio(courseId: String, selectionId: String): Lecture =
-        useSelectedFile(selectionId, keepFile = true) { directory, audio, media ->
+    suspend fun importSelectedAudio(
+        courseId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): Lecture =
+        useSelectedFile(selectionId, true, onProgress) { directory, audio, media ->
+            if (media.durationMs == null) throw MediaImportException("This file has no readable audio.")
             saveAudioLecture(courseId, directory, audio, media)
         }
 
     suspend fun <T> summarizeSelectedFile(
         selectionId: String,
+        onProgress: (AndroidImportProgress) -> Unit,
         summarize: suspend (File, LectureMedia) -> T,
-    ): T = useSelectedFile(selectionId, keepFile = false) { _, file, media -> summarize(file, media) }
+    ): T = useSelectedFile(selectionId, false, onProgress) { _, file, media -> summarize(file, media) }
 
     private suspend fun <T> useSelectedFile(
         selectionId: String,
         keepFile: Boolean,
+        onProgress: (AndroidImportProgress) -> Unit,
         action: suspend (File, File, LectureMedia) -> T,
     ): T {
         val uri = selected[selectionId]?.first ?: throw MediaImportException("Choose this file again.")
-        return withContext(Dispatchers.IO) { saveMedia(uri, keepFile, action) }
+        return withContext(Dispatchers.IO) { saveMedia(uri, keepFile, onProgress, action, requireVideoAudio = true) }
     }
 
     suspend fun importAudio(courseId: String): Lecture? = pickMedia { directory, audio, media ->
@@ -130,7 +136,7 @@ internal class AudioImportPicker(
             } finally {
                 pending = null
             } ?: return null
-            return withContext(Dispatchers.IO) { saveMedia(uri, true, commit) }
+            return withContext(Dispatchers.IO) { saveMedia(uri, true, {}, commit) }
         } finally {
             importLock.unlock()
         }
@@ -150,7 +156,9 @@ internal class AudioImportPicker(
     private suspend fun <T> saveMedia(
         uri: Uri,
         keepFile: Boolean,
+        onProgress: (AndroidImportProgress) -> Unit,
         commit: suspend (File, File, LectureMedia) -> T,
+        requireVideoAudio: Boolean = false,
     ): T {
         require(uri.scheme == "content")
         val (displayName, size) = readFileInfo(uri)
@@ -176,7 +184,7 @@ internal class AudioImportPicker(
         try {
             val imported = if (isVideo) {
                 try {
-                    extractVideoAudio(uri, directory, size)
+                    extractVideoAudio(uri, directory, size, onProgress)
                 } catch (error: kotlinx.coroutines.CancellationException) {
                     throw error
                 } catch (error: Exception) {
@@ -187,8 +195,11 @@ internal class AudioImportPicker(
             } else {
                 null
             }
+            if (isVideo && requireVideoAudio && imported == null) {
+                throw MediaImportException("Could not extract audio from this video.")
+            }
             val file = imported ?: File(directory, "import.$extension").also {
-                copyFromUri(uri, it, size, limit)
+                copyFromUri(uri, it, size, limit, onProgress)
             }
             val duration = if (isVideo || isAudio) readDuration(file, requireAudio = imported != null || !isVideo)
                 else null
@@ -207,7 +218,9 @@ internal class AudioImportPicker(
         }
     }
 
-    private suspend fun extractVideoAudio(uri: Uri, directory: File, size: Long): File {
+    private suspend fun extractVideoAudio(
+        uri: Uri, directory: File, size: Long, onProgress: (AndroidImportProgress) -> Unit,
+    ): File {
         resolver.openAssetFileDescriptor(uri, "r")?.use { source ->
             val offset = source.startOffset
             val length = source.declaredLength.takeIf { it >= 0 }
@@ -222,7 +235,7 @@ internal class AudioImportPicker(
                 checkImportSize(length, MAX_VIDEO_BYTES)
                 MediaAudioTrack.open { setDataSource(source.fileDescriptor, offset, length) }.use { track ->
                     val audio = File(directory, "import.${track.extension}")
-                    writeVideoTrack(track, audio)
+                    writeVideoTrack(track, audio, onProgress)
                     return audio
                 }
             }
@@ -231,10 +244,10 @@ internal class AudioImportPicker(
         // Providers without a seekable file descriptor are copied to a bounded temporary file.
         val staged = File.createTempFile("keyleaf-import-", ".media", cacheDir)
         try {
-            copyFromUri(uri, staged, size, MAX_VIDEO_BYTES)
+            copyFromUri(uri, staged, size, MAX_VIDEO_BYTES, onProgress)
             MediaAudioTrack.open { setDataSource(staged.absolutePath) }.use { track ->
                 val audio = File(directory, "import.${track.extension}")
-                writeVideoTrack(track, audio)
+                writeVideoTrack(track, audio, onProgress)
                 return audio
             }
         } finally {
@@ -242,10 +255,15 @@ internal class AudioImportPicker(
         }
     }
 
-    private suspend fun writeVideoTrack(track: MediaAudioTrack, file: File) {
+    private suspend fun writeVideoTrack(
+        track: MediaAudioTrack, file: File, onProgress: (AndroidImportProgress) -> Unit,
+    ) {
         try {
-            track.writeNext(file, maxPayloadBytes = MAX_VIDEO_BYTES)
+            val report = importProgress("extracting", track.durationMs?.times(1_000L) ?: 0L, onProgress)
+            report(0L)
+            track.writeNext(file, maxPayloadBytes = MAX_VIDEO_BYTES, onPositionUs = report)
             if (track.hasSample) throw MediaImportException(VIDEO_AUDIO_LIMIT_ERROR)
+            onProgress(AndroidImportProgress("extracting", 100))
         } catch (error: Exception) {
             file.delete()
             throw error
@@ -264,15 +282,20 @@ internal class AudioImportPicker(
             }
         }.getOrNull()?.takeIf { it > 0 }
 
-    private suspend fun copyFromUri(uri: Uri, target: File, size: Long, limit: Long) {
+    private suspend fun copyFromUri(
+        uri: Uri, target: File, size: Long, limit: Long, onProgress: (AndroidImportProgress) -> Unit,
+    ) {
         if (size > StatFs(checkNotNull(target.parentFile).absolutePath).availableBytes) {
             throw MediaImportException("Free up some storage and try the import again.")
         }
         checkNotNull(resolver.openInputStream(uri)).use { input ->
             target.outputStream().use { output ->
-                if (copyImportedMedia(input, output, limit) == 0L) {
+                val report = importProgress("copying", size, onProgress)
+                report(0L)
+                if (copyImportedMedia(input, output, limit, report) == 0L) {
                     throw MediaImportException("This file is empty.")
                 }
+                onProgress(AndroidImportProgress("copying", 100))
             }
         }
     }
@@ -299,6 +322,7 @@ internal suspend fun copyImportedMedia(
     input: InputStream,
     output: OutputStream,
     limit: Long = MAX_VIDEO_BYTES,
+    onBytesCopied: (Long) -> Unit = {},
 ): Long {
     val buffer = ByteArray(64 * 1024)
     var total = 0L
@@ -309,5 +333,19 @@ internal suspend fun copyImportedMedia(
         total += read
         checkImportSize(total, limit)
         output.write(buffer, 0, read)
+        onBytesCopied(total)
+    }
+}
+
+internal fun importProgress(
+    stage: String, total: Long, onProgress: (AndroidImportProgress) -> Unit,
+): (Long) -> Unit {
+    var last = -2
+    return { count ->
+        val percent = if (total > 0L) (count.toDouble() / total * 100).toInt().coerceIn(0, 99) else -1
+        if (percent > last) {
+            last = percent
+            onProgress(AndroidImportProgress(stage, percent.takeIf { it >= 0 }))
+        }
     }
 }

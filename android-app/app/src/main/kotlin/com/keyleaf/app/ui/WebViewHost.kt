@@ -225,7 +225,7 @@ class WebViewHost(
             }
             return DEFAULT_DEV_URL
         }
-        return if (BuildConfig.APPLICATION_ID.endsWith(".webpreview")) "$PRODUCTION_URL&view=home" else PRODUCTION_URL
+        return if (BuildConfig.APPLICATION_ID.endsWith(".webpreviewsummary")) "$PRODUCTION_URL&view=home" else PRODUCTION_URL
     }
 
     internal enum class NavigationDecision {

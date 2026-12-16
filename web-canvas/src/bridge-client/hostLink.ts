@@ -1194,7 +1194,9 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
           isMinLen1String(payload.courseId) && isOptionalNullableString(payload.lectureId) &&
           (payload.selection === undefined || payload.selection === 'pick'
             ? payload.selectionId === undefined || payload.selectionId === null
-            : (payload.selection === 'import' || payload.selection === 'cancel') && isMinLen1String(payload.selectionId));
+            : isMinLen1String(payload.selectionId) && (payload.selection === 'import' ||
+              payload.selection === 'cancel' || payload.selection === 'progress' ||
+              (payload.selection === 'summarizeSaved' && isMinLen1String(payload.lectureId))));
       case 'notebook.listMedia':
         return hasOnlyKeys(payload, LECTURE_ID_KEYS) && isMinLen1String(payload.lectureId);
       case 'notebook.openMedia':

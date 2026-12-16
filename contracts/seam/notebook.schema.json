@@ -374,18 +374,22 @@
               "properties": {
                 "courseId": { "type": "string", "minLength": 1 },
                 "lectureId": { "type": ["string", "null"] },
-                "selection": { "enum": ["pick", "import", "cancel"] },
+                "selection": { "enum": ["pick", "import", "cancel", "progress", "summarizeSaved"] },
                 "selectionId": { "type": ["string", "null"], "minLength": 1 }
               },
               "if": {
                 "required": ["selection"],
-                "properties": { "selection": { "enum": ["import", "cancel"] } }
+                "properties": { "selection": { "enum": ["import", "cancel", "progress", "summarizeSaved"] } }
               },
               "then": {
                 "required": ["selectionId"],
                 "properties": { "selectionId": { "type": "string" } }
               },
-              "else": { "properties": { "selectionId": { "type": "null" } } }
+              "else": { "properties": { "selectionId": { "type": "null" } } },
+              "allOf": [{
+                "if": { "required": ["selection"], "properties": { "selection": { "const": "summarizeSaved" } } },
+                "then": { "required": ["lectureId"], "properties": { "lectureId": { "type": "string", "minLength": 1 } } }
+              }]
             }
           }
         },

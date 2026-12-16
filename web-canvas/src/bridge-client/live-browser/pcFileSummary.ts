@@ -14,6 +14,7 @@ import type { SanitizedPcOp } from './pcAiPipeline';
 
 const FAILURE_MESSAGE = 'Could not summarize this file. Please try again.';
 const STAGE_ORDER: Record<FileSummaryProgress['stage'], number> = {
+  copying: 0,
   uploading: 0,
   preparing: 1,
   extracting: 2,

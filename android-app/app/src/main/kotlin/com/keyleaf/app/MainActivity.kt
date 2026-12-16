@@ -25,11 +25,16 @@ import com.keyleaf.app.bridge.WebBridge
 import com.keyleaf.app.bridge.WebMessageBridgeTransport
 import com.keyleaf.app.ui.AudioImportPicker
 import com.keyleaf.app.ui.ExportHelper
+import com.keyleaf.app.ui.GeminiImportSummary
 import com.keyleaf.app.ui.PermissionHelper
 import com.keyleaf.app.ui.SystemBarsSync
 import com.keyleaf.app.ui.WebViewHost
 import com.keyleaf.core.model.AppTheme
+import com.keyleaf.core.model.AppSettings
+import com.keyleaf.core.model.AndroidImportProgress
 import com.keyleaf.core.model.PermissionStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 
@@ -132,26 +137,47 @@ class MainActivity : AppCompatActivity() {
 
             override fun selectedImportFile(selectionId: String) = audioImportPicker.selectedFile(selectionId)
 
-            override suspend fun importSelectedAudio(courseId: String, selectionId: String) =
-                audioImportPicker.importSelectedAudio(courseId, selectionId)
+            override suspend fun importSelectedAudio(
+                courseId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+            ) = audioImportPicker.importSelectedAudio(courseId, selectionId, onProgress)
 
-            override suspend fun summarizeSelectedFile(courseId: String, selectionId: String): String =
-                audioImportPicker.summarizeSelectedFile(selectionId) { file, media ->
-                    val duration = media.durationMs
+            override suspend fun summarizeSelectedFile(
+                selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+            ): String {
+                val settings = importGeminiSettings()
+                return audioImportPicker.summarizeSelectedFile(selectionId, onProgress) { file, media ->
                     when {
-                        duration != null -> appGraph.pipeline.summarizeImportedMedia(courseId, file, duration)
-                        media.canSummarizeWord -> appGraph.pipeline.summarizeWordDocument(file, inVietnamese = true)
-                        media.mimeType == "application/pdf" || file.extension.equals("pdf", ignoreCase = true) -> {
-                            val settings = appGraph.settingsRepository.getSettings()
-                            val endpoint = runCatching { java.net.URI(settings.baseUrl) }.getOrNull()
-                            if (endpoint == null || endpoint.scheme != "https" || endpoint.host != "generativelanguage.googleapis.com") {
-                                throw AiAdapterException("Connect Gemini in Settings to summarize PDF files.")
-                            }
-                            com.keyleaf.app.ui.GeminiPdfSummary.summarize(file, settings.apiKey)
+                        media.durationMs != null -> GeminiImportSummary.summarize(
+                            file, GeminiImportSummary.audioMime(file, media.mimeType), settings.apiKey, onProgress,
+                        )
+                        media.canSummarizeWord -> {
+                            onProgress(AndroidImportProgress("summarizing"))
+                            appGraph.pipeline.summarizeWordDocument(file, inVietnamese = true, settingsOverride = settings)
                         }
+                        media.mimeType == "application/pdf" || file.extension.equals("pdf", ignoreCase = true) ->
+                            GeminiImportSummary.summarize(file, "application/pdf", settings.apiKey, onProgress)
                         else -> throw AiAdapterException("No readable content was found to summarize.")
                     }
                 }
+            }
+
+            override suspend fun summarizeSavedImport(
+                audioPath: String, onProgress: (AndroidImportProgress) -> Unit,
+            ): String = withContext(Dispatchers.IO) {
+                val audio = File(audioPath)
+                if (!audio.isFile) throw AiAdapterException("The saved audio is unavailable. Import the file again.")
+                val settings = importGeminiSettings()
+                GeminiImportSummary.summarize(audio, GeminiImportSummary.audioMime(audio), settings.apiKey, onProgress)
+            }
+
+            private suspend fun importGeminiSettings(): AppSettings = withContext(Dispatchers.IO) {
+                val settings = appGraph.settingsRepository.getSettings()
+                val endpoint = runCatching { java.net.URI(settings.baseUrl) }.getOrNull()
+                if (endpoint?.host != "generativelanguage.googleapis.com" || endpoint.scheme != "https" ||
+                    endpoint.userInfo != null || endpoint.port !in setOf(-1, 443) || settings.apiKey.isBlank()
+                ) throw AiAdapterException("Connect Gemini in Settings to summarize files.")
+                settings.copy(consolidatorModel = GeminiImportSummary.MODEL)
+            }
 
             override suspend fun deleteLectureMedia(lectureId: String) {
                 mediaStore.delete(lectureId)

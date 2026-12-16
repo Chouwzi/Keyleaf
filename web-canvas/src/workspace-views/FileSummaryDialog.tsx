@@ -21,7 +21,7 @@ interface SelectedFile {
 
 export interface NativeFileImport {
   chooseFiles(): Promise<readonly AndroidSelectedFile[]>;
-  importFile(file: AndroidSelectedFile, signal: AbortSignal): Promise<void>;
+  importFile(file: AndroidSelectedFile, signal: AbortSignal, onProgress: (progress: FileSummaryProgress) => void): Promise<void>;
 }
 
 type FileSummaryDialogProps = {
@@ -33,6 +33,7 @@ type FileSummaryDialogProps = {
 );
 
 const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
+  copying: 'Reading file',
   uploading: 'Uploading to Keyleaf',
   preparing: 'Preparing file',
   extracting: 'Extracting audio',
@@ -97,11 +98,13 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         setActiveIndex(index);
         const format = summaryFileFormat(summaryFileExtension(item.file.name), item.file.type.startsWith('audio/'));
         const savesAudio = isCourseImport && format?.type !== 'document';
-        setProgress(savesAudio ? { stage: 'preparing' } : { stage: 'uploading', percent: null });
+        setProgress(savesAudio || nativeImport ? { stage: 'preparing' } : { stage: 'uploading', percent: null });
         let error: string | null = null;
         try {
           if ('selectionId' in item.file && nativeImport) {
-            await nativeImport.importFile(item.file, controller.signal);
+            await nativeImport.importFile(item.file, controller.signal, (update) => {
+              if (!controller.signal.aborted) setProgress(update);
+            });
           } else if (!('selectionId' in item.file) && importFile) {
             await importFile(destination.id, item.file, controller.signal, (update) => {
               if (!controller.signal.aborted) setProgress(update);
@@ -171,15 +174,17 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         <p className="m-0 text-sm text-[var(--text-secondary)]">
           Up to 10 files. Word and audio can be up to 200 MB, PDF up to 50 MB, and video up to 2 GB per file.
           {' '}{isCourseImport
-            ? 'Gemini summarizes Word and PDF files. Audio and video are saved as playable audio.'
-            : 'Keyleaf extracts video audio on this computer and sends only the audio to Gemini.'}
+          ? (nativeImport ? 'Gemini summarizes each file. Audio and video are saved as playable audio.'
+            : 'Gemini summarizes Word and PDF files. Audio and video are saved as playable audio.')
+            : (nativeImport ? 'Keyleaf extracts video audio on this device and sends only the audio to Gemini.'
+              : 'Keyleaf extracts video audio on this computer and sends only the audio to Gemini.')}
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">{selectionError}</p> : null}
         {files.length ? (
           <ul className="m-0 list-none divide-y divide-[var(--border-hairline)] p-0">
             {files.map((item, index) => {
               const activeProgress = activeIndex === index ? progress : null;
-              const stage = activeProgress ? PROGRESS_LABELS[activeProgress.stage] : undefined;
+              const stage = activeProgress ? labelForProgress(activeProgress, Boolean(nativeImport)) : undefined;
               const percent = activeProgress && 'percent' in activeProgress ? activeProgress.percent : null;
               const error = activeProgress ? null : item.error;
               return (
@@ -207,10 +212,14 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         ) : null}
         <div role="status" className="text-sm text-[var(--text-secondary)]">
           {progress && activeIndex !== null
-            ? PROGRESS_LABELS[progress.stage] + ': ' + files[activeIndex]?.file.name
+            ? labelForProgress(progress, Boolean(nativeImport)) + ': ' + files[activeIndex]?.file.name
             : savedCount > 0 ? savedCount + (isCourseImport ? ' imported.' : ' added to notes.') : ''}
         </div>
       </div>
     </CustomDialog>
   );
+}
+
+export function labelForProgress(progress: FileSummaryProgress, native: boolean): string {
+  return native && progress.stage === 'uploading' ? 'Uploading to Gemini' : PROGRESS_LABELS[progress.stage];
 }

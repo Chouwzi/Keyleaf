@@ -12,7 +12,7 @@ export const SUMMARY_PDF_SIZE_MESSAGE = 'Choose a PDF that is 50 MB or smaller.'
 export const SUMMARY_VIDEO_SIZE_MESSAGE = 'Choose a video that is 2 GB or smaller.';
 
 export type FileSummaryProgress =
-  | { stage: 'uploading' | 'extracting'; percent: number | null }
+  | { stage: 'copying' | 'uploading' | 'extracting'; percent: number | null }
   | { stage: 'preparing' | 'summarizing' | 'switchingModel' | 'saving' };
 
 export type LectureFileImporter = (
@@ -38,10 +38,11 @@ export function readFileSummaryProgress(value: unknown): FileSummaryProgress | n
   if (!value || typeof value !== 'object') return null;
   const { stage, percent } = value as { stage?: unknown; percent?: unknown };
   switch (stage) {
+    case 'copying':
     case 'uploading':
     case 'extracting':
-      return percent === null || (typeof percent === 'number' && Number.isFinite(percent) &&
-        percent >= 0 && percent <= 100) ? { stage, percent } : null;
+      return percent == null || (typeof percent === 'number' && Number.isFinite(percent) &&
+        percent >= 0 && percent <= 100) ? { stage, percent: percent ?? null } : null;
     case 'preparing':
     case 'summarizing':
     case 'switchingModel':

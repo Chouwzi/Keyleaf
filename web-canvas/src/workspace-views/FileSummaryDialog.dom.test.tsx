@@ -108,7 +108,12 @@ it('Home import accepts all four formats at their limits and rejects oversized f
 it('keeps the Android file picker separate from confirmation in the shared dialog', async () => {
   const selection = { selectionId: 'android-selection', name: 'slides.pdf', size: 1024, type: 'application/pdf' };
   const chooseFiles = vi.fn().mockResolvedValue([selection]);
-  const importFile = vi.fn().mockResolvedValue(undefined);
+  let finishImport!: () => void;
+  const importFile = vi.fn<NonNullable<Parameters<typeof FileSummaryDialog>[0]['nativeImport']>['importFile']>()
+    .mockImplementation((_file, _signal, onProgress) => {
+      onProgress({ stage: 'uploading', percent: 42 });
+      return new Promise<void>((resolve) => { finishImport = resolve; });
+    });
   host = document.createElement('div');
   document.body.append(host);
   root = createRoot(host);
@@ -121,6 +126,9 @@ it('keeps the Android file picker separate from confirmation in the shared dialo
   expect(importFile).not.toHaveBeenCalled();
   click(dialog, 'Summarize');
   await act(async () => {});
-  expect(importFile).toHaveBeenCalledWith(selection, expect.any(AbortSignal));
+  expect(importFile).toHaveBeenCalledWith(selection, expect.any(AbortSignal), expect.any(Function));
+  expect(dialog.textContent).toContain('Uploading to Gemini · 42%');
+  expect(dialog.querySelector('progress')?.value).toBe(42);
+  await act(async () => finishImport());
   expect(dialog.textContent).toContain('1 added to notes.');
 });

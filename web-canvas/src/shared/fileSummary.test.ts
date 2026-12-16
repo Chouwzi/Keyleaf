@@ -46,7 +46,9 @@ describe('summary response validation', () => {
     expect(readFileSummaryProgress({ stage: 'extracting', percent: null })).toEqual({ stage: 'extracting', percent: null });
     expect(readFileSummaryProgress({ stage: 'uploading', percent: 100 })).toEqual({ stage: 'uploading', percent: 100 });
     expect(readFileSummaryProgress({ stage: 'switchingModel' })).toEqual({ stage: 'switchingModel' });
-    for (const percent of [-1, 101, NaN, '10', undefined]) {
+    expect(readFileSummaryProgress({ stage: 'copying', percent: 0 })).toEqual({ stage: 'copying', percent: 0 });
+    expect(readFileSummaryProgress({ stage: 'extracting' })).toEqual({ stage: 'extracting', percent: null });
+    for (const percent of [-1, 101, NaN, '10']) {
       expect(readFileSummaryProgress({ stage: 'uploading', percent })).toBeNull();
     }
     expect(readFileSummaryProgress({ stage: 'other' })).toBeNull();

@@ -106,7 +106,7 @@ export type PermissionKind = 'microphone' | 'notifications' | 'battery' | 'all';
 export interface NotebookImportAudioPayload {
   courseId: string;
   lectureId?: string | null;
-  selection?: 'pick' | 'import' | 'cancel';
+  selection?: 'pick' | 'import' | 'cancel' | 'progress' | 'summarizeSaved';
   selectionId?: string | null;
 }
 
@@ -121,6 +121,7 @@ export interface LectureFile {
 export interface NotebookImportAudioResult {
   lectureId: string | null;
   files?: readonly AndroidSelectedFile[];
+  progress?: { stage: string; percent?: number | null } | null;
 }
 
 export interface AndroidSelectedFile {

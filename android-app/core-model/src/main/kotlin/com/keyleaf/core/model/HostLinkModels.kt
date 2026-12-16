@@ -985,7 +985,8 @@ data class NotebookImportAudioPayload(
         require(lectureId == null || lectureId.isNotBlank())
         require(when (selection) {
             null, "pick" -> selectionId == null
-            "import", "cancel" -> !selectionId.isNullOrBlank()
+            "import", "cancel", "progress" -> !selectionId.isNullOrBlank()
+            "summarizeSaved" -> lectureId != null && !selectionId.isNullOrBlank()
             else -> false
         })
     }
@@ -993,6 +994,9 @@ data class NotebookImportAudioPayload(
 
 @Serializable
 data class AndroidSelectedFile(val selectionId: String, val name: String, val type: String, val size: Long)
+
+@Serializable
+data class AndroidImportProgress(val stage: String, val percent: Int? = null)
 
 @Serializable
 data class LectureMedia(val id: String, val title: String, val durationMs: Long?, val mimeType: String)

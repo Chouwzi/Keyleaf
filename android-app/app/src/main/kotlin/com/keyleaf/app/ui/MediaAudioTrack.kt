@@ -28,10 +28,11 @@ internal class MediaAudioTrack private constructor(
         target: File,
         maxDurationUs: Long = Long.MAX_VALUE,
         maxPayloadBytes: Long = Long.MAX_VALUE,
+        onPositionUs: (Long) -> Unit = {},
     ): Interval {
         if (container.outputFormat == null) {
             return target.outputStream().use { output ->
-                writeSamples(maxDurationUs, maxPayloadBytes) { bytes, _ ->
+                writeSamples(maxDurationUs, maxPayloadBytes, onPositionUs) { bytes, _ ->
                     while (bytes.hasRemaining()) output.channel.write(bytes)
                 }
             }
@@ -40,7 +41,7 @@ internal class MediaAudioTrack private constructor(
         try {
             val track = muxer.addTrack(format)
             muxer.start()
-            val interval = writeSamples(maxDurationUs, maxPayloadBytes) { bytes, info ->
+            val interval = writeSamples(maxDurationUs, maxPayloadBytes, onPositionUs) { bytes, info ->
                 muxer.writeSampleData(track, bytes, info)
             }
             muxer.stop()
@@ -53,6 +54,7 @@ internal class MediaAudioTrack private constructor(
     private suspend fun writeSamples(
         maxDurationUs: Long,
         maxPayloadBytes: Long,
+        onPositionUs: (Long) -> Unit,
         write: (ByteBuffer, BufferInfo) -> Unit,
     ): Interval {
         val startUs = extractor.sampleTime
@@ -85,6 +87,7 @@ internal class MediaAudioTrack private constructor(
             write(buffer, info)
             total += count
             lastUs = timeUs
+            onPositionUs((timeUs - startUs).coerceAtLeast(0))
             extractor.advance()
         }
         if (total == 0L) throw MediaImportException("This file has no readable audio.")

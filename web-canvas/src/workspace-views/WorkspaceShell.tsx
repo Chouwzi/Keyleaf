@@ -64,6 +64,7 @@ import {
   useToast,
 } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
+import { AndroidSavedAudioActions } from './AndroidSavedAudioActions';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseDetailView } from './CourseDetailView';
 import { CourseDialog } from './CourseDialog';
@@ -2838,7 +2839,20 @@ function WorkspaceShellInner() {
                         activePlaybackMs={null}
                         highlightedBlockId={highlightedBlockId}
                         restoreAnchorBlockId={restoreAnchorBlockId}
-                        headerSlot={isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
+                        headerSlot={<>
+                          {isCompact ? renderMobileInlineMeta() : renderDesktopMetaBar()}
+                          {isAndroidFileImportAvailable && !isCapturing &&
+                          activeLecture.status === 'COMPLETED' && activeLecture.audioPath ? (
+                            <AndroidSavedAudioActions
+                              key={activeLecture.id}
+                              lecture={activeLecture}
+                              runtime={runtime}
+                              playerOpen={playback.state.lectureId === activeLecture.id}
+                              hasSummary={doc.state.blocks.some((block) => block.type === 'h2' && block.contentMd === 'Audio summary')}
+                              onPlay={() => void playback.togglePlayPause(activeLecture.id)}
+                            />
+                          ) : null}
+                        </>}
                         bottomOverlayRef={mobileDockRef}
                         onFinishEditing={isCompact ? () => setEditorMode('live') : undefined}
                         onAnchorRestored={handleAnchorRestored}

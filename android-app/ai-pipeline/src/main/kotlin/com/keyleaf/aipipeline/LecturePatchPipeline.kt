@@ -124,8 +124,10 @@ class LecturePatchPipeline(
         }
     }
 
-    suspend fun summarizeWordDocument(file: File, inVietnamese: Boolean = false): String {
-        val settings = settingsRepository.getSettings()
+    suspend fun summarizeWordDocument(
+        file: File, inVietnamese: Boolean = false, settingsOverride: AppSettings? = null,
+    ): String {
+        val settings = settingsOverride ?: settingsRepository.getSettings()
         if (settings.baseUrl.isBlank()) throw AiAdapterException("Enter a valid server address.")
         val activeCoroutine = coroutineContext
         val document = WordDocumentText.read(file) { activeCoroutine.ensureActive() }

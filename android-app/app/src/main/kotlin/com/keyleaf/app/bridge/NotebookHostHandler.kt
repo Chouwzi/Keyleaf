@@ -3,6 +3,7 @@ package com.keyleaf.app.bridge
 import com.keyleaf.app.ui.MediaImportException
 import com.keyleaf.app.ui.canSummarizeWord
 import com.keyleaf.aipipeline.AiAdapterException
+import com.keyleaf.core.model.AndroidImportProgress
 import com.keyleaf.core.model.LectureMediaPayload
 import com.keyleaf.core.model.NotebookImportAudioPayload
 import kotlinx.serialization.json.JsonArray
@@ -52,6 +53,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
@@ -75,6 +77,8 @@ internal class NotebookHostHandler(
     private val json = HostLinkCodec.strictJson
     private val pendingFileExportIntentId = AtomicReference<String?>(null)
     private val selectedImports = ConcurrentHashMap<String, Job>()
+    private val importProgress = ConcurrentHashMap<String, AndroidImportProgress>()
+    private val savedSelections = ConcurrentHashMap<String, String>()
 
     /** Runs `block` on the IO dispatcher, collapsing non-cancellation failures to `null`. */
     private suspend fun <T> withIOResultOrNull(block: suspend () -> T): T? =
@@ -246,6 +250,7 @@ internal class NotebookHostHandler(
             when (payload.selection) {
                 "pick" -> {
                     val files = platformActions.selectImportFiles()
+                    if (files.isNotEmpty()) savedSelections.keys.removeAll { it !in selectedImports.keys }
                     emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
                         put("lectureId", JsonNull)
                         put("files", JsonArray(files.map { HostLinkCodec.encodeObject(it) }))
@@ -255,15 +260,32 @@ internal class NotebookHostHandler(
                     selectedImports[checkNotNull(fileId)]?.cancel()
                     emitter.emitReply(IntentReplyFrame.success(request.intentId))
                 }
-                "import" -> supervisorScope {
+                "progress" -> {
+                    val progress = importProgress[checkNotNull(fileId)]
+                    emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                        put("lectureId", JsonNull)
+                        put("progress", progress?.let { HostLinkCodec.encodeObject(it) } ?: JsonNull)
+                    }))
+                }
+                "import", "summarizeSaved" -> supervisorScope {
                     val id = checkNotNull(fileId)
                     val transfer = async(start = CoroutineStart.LAZY) {
-                        importPickedFile(payload.courseId, payload.lectureId, id)
+                        val onProgress: (AndroidImportProgress) -> Unit = { progress ->
+                            importProgress.computeIfPresent(id) { _, _ -> progress }
+                        }
+                        withTimeoutOrNull(10 * 60_000L) {
+                            if (payload.selection == "summarizeSaved") {
+                                summarizeSavedImport(payload.courseId, checkNotNull(payload.lectureId), onProgress)
+                            } else {
+                                importPickedFile(payload.courseId, payload.lectureId, id, onProgress)
+                            }
+                        } ?: throw MediaImportException("Import took too long. Try again.")
                     }
                     if (selectedImports.putIfAbsent(id, transfer) != null) {
                         transfer.cancel()
                         throw MediaImportException("An import is already in progress.")
                     }
+                    importProgress[id] = AndroidImportProgress("preparing")
                     try {
                         val lectureId = transfer.await()
                         emitter.emitNotebookReset()
@@ -271,6 +293,7 @@ internal class NotebookHostHandler(
                             put("lectureId", lectureId)
                         }))
                     } finally {
+                        importProgress.remove(id)
                         selectedImports.remove(id, transfer)
                     }
                 }
@@ -287,7 +310,9 @@ internal class NotebookHostHandler(
         }
     }
 
-    private suspend fun importPickedFile(courseId: String, lectureId: String?, fileId: String): String {
+    private suspend fun importPickedFile(
+        courseId: String, lectureId: String?, fileId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): String {
         val file = platformActions.selectedImportFile(fileId)
             ?: throw MediaImportException("Choose this file again.")
         if (captureController.activeLectureId() != null) {
@@ -295,26 +320,65 @@ internal class NotebookHostHandler(
         }
         val document = file.name.substringAfterLast('.', "").lowercase() in setOf("doc", "docx", "pdf")
         if (lectureId == null && !document) {
-            return platformActions.importSelectedAudio(courseId, fileId)?.id
-                ?: throw MediaImportException("Could not read the audio in this file.")
+            val saved = savedSelections[fileId] ?: run {
+                val lecture = platformActions.importSelectedAudio(courseId, fileId, onProgress)
+                    ?: throw MediaImportException("Could not read the audio in this file.")
+                savedSelections[fileId] = lecture.id
+                emitter.emitNotebookReset()
+                lecture.id
+            }
+            return try {
+                summarizeSavedImport(courseId, saved, onProgress)
+            } catch (error: AiAdapterException) {
+                throw MediaImportException("Audio saved. ${error.userMessage}")
+            }
         }
         if (lectureId != null) withContext(ioDispatcher) { validateSummaryLecture(courseId, lectureId) }
-        val summary = platformActions.summarizeSelectedFile(courseId, fileId)
+        val summary = platformActions.summarizeSelectedFile(fileId, onProgress)
             ?: throw MediaImportException("No readable content was found to summarize.")
+        return commitFileSummary(courseId, lectureId, file.name, summary)
+    }
+
+    private suspend fun summarizeSavedImport(
+        courseId: String, lectureId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): String {
+        if (captureController.activeLectureId() != null) {
+            throw MediaImportException("Finish recording before summarizing files.")
+        }
+        val snapshot = withContext(ioDispatcher) {
+            validateSummaryLecture(courseId, lectureId)
+            repository.getLectureSnapshot(lectureId)
+        }
+        val lecture = snapshot.lecture
+        if (snapshot.blocks.any { it.type == BlockType.H2 && it.contentMd == "Audio summary" }) return lectureId
+        if (lecture.audioPath.isBlank()) throw MediaImportException("The saved audio is unavailable.")
+        val summary = platformActions.summarizeSavedImport(lecture.audioPath, onProgress)
+            ?: throw MediaImportException("No readable content was found to summarize.")
+        return commitFileSummary(courseId, lectureId, lecture.title, summary, savedAudio = true)
+    }
+
+    private suspend fun commitFileSummary(
+        courseId: String, lectureId: String?, sourceName: String, summary: String, savedAudio: Boolean = false,
+    ): String {
+        if (summary.isBlank()) throw MediaImportException("No readable content was found to summarize.")
         currentCoroutineContext().ensureActive()
         if (captureController.activeLectureId() != null) {
             throw MediaImportException("Finish recording before importing files.")
         }
         return withContext(ioDispatcher + NonCancellable) {
-            val filename = file.name.replace(Regex("[^\\p{L}\\p{N} ._()-]"), " ").trim().take(160)
+            val filename = sourceName.replace(Regex("[^\\p{L}\\p{N} ._()-]"), " ").trim().take(160)
                 .ifBlank { "Imported file" }
             val title = filename.substringBeforeLast('.').trim().take(120).ifBlank { "Imported file" }
             val target = lectureId?.also { validateSummaryLecture(courseId, it) }
                 ?: repository.createLecture(courseId, title, "").id
             try {
                 if (lectureId == null) repository.updateLectureStatus(target, LectureStatus.COMPLETED, 0)
+                if (savedAudio && repository.getLectureSnapshot(target).blocks.any {
+                    it.type == BlockType.H2 && it.contentMd == "Audio summary"
+                }) return@withContext target
                 repository.commitLivePatchBatch(target, listOf(
-                    SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "Summary: $filename",
+                    SanitizedBlockMutation.AppendBlock(type = BlockType.H2,
+                        contentMd = if (savedAudio) "Audio summary" else "Summary: $filename",
                         audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),
                     SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = summary,
                         audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),

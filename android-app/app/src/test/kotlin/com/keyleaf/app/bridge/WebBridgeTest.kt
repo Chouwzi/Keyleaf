@@ -22,6 +22,8 @@ import com.keyleaf.core.model.AppTheme
 import com.keyleaf.core.model.AudioStatusPayload
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.BlockStatus
+import com.keyleaf.core.model.AndroidImportProgress
+import com.keyleaf.core.model.AndroidSelectedFile
 import com.keyleaf.core.model.BlockType
 import com.keyleaf.core.model.CapturePace
 import com.keyleaf.core.model.CaptureProjection
@@ -1081,6 +1083,76 @@ class WebBridgeTest {
         )
         advanceUntilIdle()
         assertTrue(outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_start_fallback" }.ok)
+        bridge.stopObserving()
+    }
+
+    @Test
+    fun reportsImportProgressAndWritesNotesToTheSavedAudioLecture() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val repo = InMemoryNotebookRepository()
+        val course = repo.createCourse("History", "#2563EB", "")
+        val selection = AndroidSelectedFile("file-1", "class.mp4", "video/mp4", 5_000L)
+        val releaseSummary = CompletableDeferred<Unit>()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val platform = object : PlatformActions by FakePlatformActions() {
+            override fun selectedImportFile(selectionId: String) = selection.takeIf { it.selectionId == selectionId }
+
+            override suspend fun importSelectedAudio(
+                courseId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+            ): com.keyleaf.core.model.Lecture {
+                val lecture = repo.createLecture(courseId, "Class", "/audio/class.m4a")
+                repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 4_000L)
+                return lecture
+            }
+
+            override suspend fun summarizeSavedImport(
+                audioPath: String, onProgress: (AndroidImportProgress) -> Unit,
+            ): String {
+                assertEquals("/audio/class.m4a", audioPath)
+                onProgress(AndroidImportProgress("uploading", 42))
+                releaseSummary.await()
+                return "The lecture covers history."
+            }
+        }
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings()),
+            aiPort = FakeAiCompletionPort(),
+            player = RecordingMetadataLecturePlayer(),
+            captureController = FakeCaptureController(repo),
+            sessionStateStore = SessionStateStore(InMemoryStorage()),
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = MutableSharedFlow(),
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            ioDispatcher = dispatcher,
+        )
+        fun sendSelection(mode: String, intentId: String) {
+            bridge.onRawMessage(encodeIntent(
+                intentId, HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_IMPORT_AUDIO,
+                buildJsonObject { put("courseId", course.id); put("selection", mode); put("selectionId", "file-1") },
+            ))
+        }
+        bridge.startObserving()
+        sendSelection("import", "import-video")
+        testScheduler.runCurrent()
+        val lecture = repo.listLectures(course.id).single()
+        assertEquals("/audio/class.m4a", lecture.audioPath)
+        sendSelection("progress", "poll-upload")
+        testScheduler.runCurrent()
+        val status = outbound.filterIsInstance<IntentReplyFrame>().single { it.intentId == "poll-upload" }
+        assertTrue(status.ok)
+        val progress = (status.data as? JsonObject)?.get("progress") as? JsonObject
+        assertEquals("42", progress?.get("percent")?.jsonPrimitive?.content)
+        releaseSummary.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().single { it.intentId == "import-video" }.ok)
+        sendSelection("import", "repeat-import")
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().single { it.intentId == "repeat-import" }.ok)
+        assertEquals(lecture.id, repo.listLectures(course.id).single().id)
+        assertEquals(listOf("Audio summary", "The lecture covers history."),
+            repo.getLectureSnapshot(lecture.id).blocks.map { it.contentMd })
         bridge.stopObserving()
     }
 
