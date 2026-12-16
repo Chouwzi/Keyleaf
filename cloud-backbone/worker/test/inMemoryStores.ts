@@ -339,8 +339,8 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       let lectureId = op.lectureId;
       if (op.opKind === 'upsert_course') {
         entityType = 'course';
-        const normalized = normalizeCourseUpsertPayload(op.payload);
         const existing = this.courses.get(this.tenantKey(userId, op.entityId));
+        const normalized = normalizeCourseUpsertPayload(op.payload, existing);
         this.courses.set(this.tenantKey(userId, op.entityId), {
           id: op.entityId,
           userId,
@@ -356,13 +356,24 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
           existing.deletedAt = nowMs;
           existing.updatedAt = nowMs;
         }
+        for (const lec of this.lectures.values()) {
+          if (lec.userId === userId && lec.courseId === op.entityId && lec.deletedAt === null) {
+            lec.deletedAt = nowMs;
+            lec.updatedAt = nowMs;
+          }
+        }
       } else if (op.opKind === 'upsert_lecture') {
         entityType = 'lecture';
         lectureId = op.entityId;
         const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
         const normalized = normalizeLectureUpsertPayload(op.payload, nowMs, existing);
-        if (!this.courses.has(this.tenantKey(userId, normalized.courseId))) {
+        const parentCourseKey = this.tenantKey(userId, normalized.courseId);
+        const parentCourse = this.courses.get(parentCourseKey);
+        if (!parentCourse) {
           this.seedCourse({ userId, id: normalized.courseId });
+        } else if (parentCourse.deletedAt !== null) {
+          parentCourse.deletedAt = null;
+          parentCourse.updatedAt = nowMs;
         }
         this.lectures.set(this.tenantKey(userId, op.entityId), {
           id: op.entityId,
@@ -495,6 +506,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
     return {
       ops: page,
       latestSeq,
+      nextAfterSeq: latestSeq,
       hasMore,
     };
   }

@@ -88,6 +88,9 @@ export interface SyncOpPayload {
   endedAt?: number | null;
   durationMs?: number;
   audioPath?: string;
+  starred?: boolean;
+  privateNoteBlockIds?: string[];
+  publicNoteBlockIds?: string[];
   summaryStyle?: StudioPreferences['summaryStyle'];
   customSummaryPrompt?: string;
   finalReviewDepth?: StudioPreferences['finalReviewDepth'];
@@ -136,6 +139,7 @@ export interface SyncOpResult {
 export interface PullOpsResult {
   ops: SyncOpRecord[];
   latestSeq: number;
+  nextAfterSeq: number;
   hasMore: boolean;
 }
 
@@ -307,7 +311,10 @@ export function resolveOpUpdatedAt(payload: SyncOpPayload, nowMs: number): numbe
     : nowMs;
 }
 
-export function normalizeCourseUpsertPayload(payload: SyncOpPayload): {
+export function normalizeCourseUpsertPayload(
+  payload: SyncOpPayload,
+  existing?: { title: string; colorHex: string; glossaryHint: string },
+): {
   title: string;
   colorHex: string;
   glossaryHint: string;
@@ -315,13 +322,15 @@ export function normalizeCourseUpsertPayload(payload: SyncOpPayload): {
   const title =
     typeof payload.title === 'string' && payload.title.trim().length > 0
       ? payload.title.trim().slice(0, 200)
-      : 'Untitled Course';
+      : (existing?.title ?? 'Untitled Course');
   const colorHex =
     typeof payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(payload.colorHex)
       ? payload.colorHex
-      : '#2563EB';
+      : (existing?.colorHex ?? '#2563EB');
   const glossaryHint =
-    typeof payload.glossaryHint === 'string' ? payload.glossaryHint.slice(0, 4000) : '';
+    typeof payload.glossaryHint === 'string'
+      ? payload.glossaryHint.slice(0, 4000)
+      : (existing?.glossaryHint ?? '');
   return { title, colorHex, glossaryHint };
 }
 
@@ -341,7 +350,7 @@ export function normalizeLectureUpsertPayload(
   const courseId =
     typeof payload.courseId === 'string' && isValidEntityId(payload.courseId)
       ? payload.courseId
-      : 'course-default';
+      : (existing?.courseId ?? 'course-default');
   const title =
     typeof payload.title === 'string' && payload.title.trim().length > 0
       ? payload.title.trim().slice(0, 300)
@@ -356,13 +365,13 @@ export function normalizeLectureUpsertPayload(
       ? Math.floor(payload.startedAt)
       : nowMs);
   const endedAt =
-    typeof payload.endedAt === 'number' &&
-    Number.isFinite(payload.endedAt) &&
-    payload.endedAt >= startedAt
-      ? Math.floor(payload.endedAt)
-      : payload.endedAt === null
-        ? null
-        : (existing?.endedAt ?? null);
+    payload.endedAt === null
+      ? null
+      : typeof payload.endedAt === 'number' && Number.isFinite(payload.endedAt) && payload.endedAt >= 0
+        ? Math.max(startedAt, Math.floor(payload.endedAt))
+        : existing?.endedAt !== undefined && existing.endedAt !== null
+          ? Math.max(startedAt, existing.endedAt)
+          : null;
   const durationMs =
     typeof payload.durationMs === 'number' &&
     Number.isFinite(payload.durationMs) &&
@@ -707,6 +716,10 @@ export class OpLogSyncEngine {
         ? op.lectureId === '' || op.lectureId === undefined || isValidEntityId(op.lectureId)
         : isValidEntityId(op?.lectureId);
 
+      const lectureMatchesEntity =
+        (op?.opKind !== 'upsert_lecture' && op?.opKind !== 'delete_lecture') ||
+        op.lectureId === op.entityId;
+
       if (
         !op ||
         typeof op !== 'object' ||
@@ -716,6 +729,7 @@ export class OpLogSyncEngine {
         op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX) ||
         !lectureValid ||
         !isValidEntityId(op.entityId) ||
+        !lectureMatchesEntity ||
         !VALID_CLIENT_OP_KINDS.has(op.opKind) ||
         (op.actor !== 'user' && op.actor !== 'ai_synthesis') ||
         !op.payload ||
@@ -753,10 +767,10 @@ export class OpLogSyncEngine {
 
   async pullOps(userId: string, afterSeq: number = 0, limit: number = 100): Promise<PullOpsResult> {
     const uid = normalizeUuid(userId);
-    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
-    if (!Number.isInteger(limit) || limit < 1) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
     const clampedLimit = Math.min(limit, MAX_PULL_LIMIT);

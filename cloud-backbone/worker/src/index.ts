@@ -117,6 +117,15 @@ interface CloudBackboneDependencies {
   logSink?: (line: string) => void;
 }
 
+interface AuthSessionUserPayload {
+  id: string;
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  accessMode: StoredUserRecord['accessMode'];
+}
+
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw.trim(), 10);
@@ -546,13 +555,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     expiresAt: number;
     refreshExpiresAt: number;
     tokenType: 'Bearer';
-    user: {
-      id: string;
-      email: string;
-      displayName: string;
-      role: string;
-      status: string;
-    };
+    user: AuthSessionUserPayload;
   }> {
     const keyBundle = await getLocalEs256Key(env);
     const nowSec = Math.floor(clock() / 1000);
@@ -607,6 +610,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
         displayName: user.displayName,
         role: user.role,
         status: user.status,
+        accessMode: user.accessMode,
       },
     };
   }
@@ -620,13 +624,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     refreshToken: string;
     expiresAt: number;
     tokenType: 'Bearer';
-    user: {
-      id: string;
-      email: string;
-      displayName: string;
-      role: string;
-      status: string;
-    };
+    user: AuthSessionUserPayload;
   }> {
     const familyId = crypto.randomUUID();
     const jti = crypto.randomUUID();

@@ -97,6 +97,7 @@ import {
   type CalloutKind,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
+  type D1ResultLike,
   type ErrorSeverity,
   type KeyPoolStrategy,
   type ModelProvider,
@@ -332,18 +333,7 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
     this.clock = clock;
   }
 
-  async getLecture(userId: string, lectureId: string): Promise<LectureRecord | null> {
-    const uid = normalizeUuid(userId);
-    const row = await this.db
-      .prepare(
-        `SELECT id, user_id, course_id, title, status, started_at, ended_at, duration_ms,
-                audio_path, rebalance_epoch, updated_at, deleted_at
-         FROM lectures
-         WHERE user_id = ? AND id = ? AND deleted_at IS NULL`,
-      )
-      .bind(uid, lectureId)
-      .first<Record<string, unknown>>();
-    if (!row) return null;
+  private mapLectureRow(row: Record<string, unknown>): LectureRecord {
     return {
       id: String(row['id']),
       userId: String(row['user_id']),
@@ -358,6 +348,42 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
       updatedAt: asInt(row['updated_at']),
       deletedAt: asNullableInt(row['deleted_at']),
     };
+  }
+
+  private async getCourseRow(
+    uid: string,
+    courseId: string,
+  ): Promise<{ title: string; colorHex: string; glossaryHint: string } | null> {
+    const row = await this.db
+      .prepare(`SELECT title, color_hex, glossary_hint FROM courses WHERE user_id = ? AND id = ?`)
+      .bind(uid, courseId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      title: String(row['title']),
+      colorHex: String(row['color_hex'] ?? '#2563EB'),
+      glossaryHint: String(row['glossary_hint'] ?? ''),
+    };
+  }
+
+  private async getLectureRow(uid: string, lectureId: string): Promise<LectureRecord | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT id, user_id, course_id, title, status, started_at, ended_at, duration_ms,
+                audio_path, rebalance_epoch, updated_at, deleted_at
+         FROM lectures
+         WHERE user_id = ? AND id = ?`,
+      )
+      .bind(uid, lectureId)
+      .first<Record<string, unknown>>();
+    return row ? this.mapLectureRow(row) : null;
+  }
+
+  async getLecture(userId: string, lectureId: string): Promise<LectureRecord | null> {
+    const uid = normalizeUuid(userId);
+    const row = await this.getLectureRow(uid, lectureId);
+    if (!row || row.deletedAt !== null) return null;
+    return row;
   }
 
   async listBlocks(userId: string, lectureId: string): Promise<NoteBlockRecord[]> {
@@ -388,7 +414,22 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
     return row ? mapNoteBlockRow(row) : null;
   }
 
-  private async insertSyncOpLog(params: {
+  private async findDuplicateSyncOp(
+    uid: string,
+    clientOpId: string,
+  ): Promise<{ serverSeq: number; resultingRevision: number | null } | null> {
+    const dup = await this.db
+      .prepare(`SELECT server_seq, resulting_revision FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
+      .bind(uid, clientOpId)
+      .first<Record<string, unknown>>();
+    if (!dup) return null;
+    return {
+      serverSeq: asInt(dup['server_seq']),
+      resultingRevision: asNullableInt(dup['resulting_revision']),
+    };
+  }
+
+  private prepareInsertSyncOpStmt(params: {
     uid: string;
     clientOpId: string;
     lectureId: string | null;
@@ -401,8 +442,8 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
     rebalanceEpoch: number | null;
     payload: unknown;
     createdAt: number;
-  }): Promise<number> {
-    const res = await this.db
+  }): D1PreparedStatementLike {
+    return this.db
       .prepare(
         `INSERT INTO sync_ops (
           user_id, client_op_id, lecture_id, entity_type, entity_id, op_kind, actor,
@@ -422,16 +463,28 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
         params.rebalanceEpoch,
         JSON.stringify(params.payload),
         params.createdAt,
-      )
-      .run();
+      );
+  }
 
+  private async insertSyncOpLog(params: {
+    uid: string;
+    clientOpId: string;
+    lectureId: string | null;
+    entityType: SyncOpRecord['entityType'];
+    entityId: string;
+    opKind: SyncOpRecord['opKind'];
+    actor: SyncOpRecord['actor'];
+    baseRevision: number | null;
+    resultingRevision: number | null;
+    rebalanceEpoch: number | null;
+    payload: unknown;
+    createdAt: number;
+  }): Promise<number> {
+    const res = await this.prepareInsertSyncOpStmt(params).run();
     const seq = asInt(res.meta?.last_row_id, 0);
     if (seq > 0) return seq;
-    const fetched = await this.db
-      .prepare(`SELECT server_seq FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
-      .bind(params.uid, params.clientOpId)
-      .first<Record<string, unknown>>();
-    return asInt(fetched?.['server_seq'], 1);
+    const fetched = await this.findDuplicateSyncOp(params.uid, params.clientOpId);
+    return fetched?.serverSeq ?? 1;
   }
 
   private async insertNoteBlockIfAbsent(block: NoteBlockRecord): Promise<boolean> {
@@ -482,7 +535,8 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
 
     if (op.opKind === 'upsert_course') {
       entityType = 'course';
-      const normalized = normalizeCourseUpsertPayload(op.payload);
+      const existingCourse = await this.getCourseRow(uid, op.entityId);
+      const normalized = normalizeCourseUpsertPayload(op.payload, existingCourse ?? undefined);
       stmts.push(
         this.db
           .prepare(
@@ -503,17 +557,26 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
         this.db
           .prepare(`UPDATE courses SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND id = ?`)
           .bind(nowMs, nowMs, uid, op.entityId),
+        this.db
+          .prepare(
+            `UPDATE lectures SET deleted_at = ?, updated_at = ? WHERE user_id = ? AND course_id = ? AND deleted_at IS NULL`,
+          )
+          .bind(nowMs, nowMs, uid, op.entityId),
       );
     } else if (op.opKind === 'upsert_lecture') {
       entityType = 'lecture';
       lectureIdForLog = op.entityId;
-      const existingLec = await this.getLecture(uid, op.entityId);
+      const existingLec = await this.getLectureRow(uid, op.entityId);
       const normalized = normalizeLectureUpsertPayload(op.payload, nowMs, existingLec ?? undefined);
       stmts.push(
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
-             VALUES (?, ?, ?, '#2563EB', '', ?, ?, NULL)`,
+            `INSERT INTO courses (id, user_id, title, color_hex, glossary_hint, created_at, updated_at, deleted_at)
+             VALUES (?, ?, ?, '#2563EB', '', ?, ?, NULL)
+             ON CONFLICT (user_id, id) DO UPDATE SET
+               deleted_at = NULL,
+               updated_at = excluded.updated_at
+             WHERE courses.deleted_at IS NOT NULL`,
           )
           .bind(
             normalized.courseId,
@@ -527,8 +590,12 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
             `INSERT INTO lectures (id, user_id, course_id, title, started_at, ended_at, duration_ms, audio_path, status, rebalance_epoch, updated_at, deleted_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)
              ON CONFLICT (user_id, id) DO UPDATE SET
+               course_id = excluded.course_id,
                title = excluded.title,
-               ended_at = COALESCE(excluded.ended_at, lectures.ended_at),
+               ended_at = CASE
+                 WHEN excluded.ended_at IS NULL THEN NULL
+                 ELSE MAX(excluded.ended_at, lectures.started_at)
+               END,
                duration_ms = CASE WHEN excluded.duration_ms > 0 THEN excluded.duration_ms ELSE lectures.duration_ms END,
                audio_path = CASE WHEN excluded.audio_path <> '' THEN excluded.audio_path ELSE lectures.audio_path END,
                status = excluded.status,
@@ -607,21 +674,41 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
       );
     }
 
-    await this.db.batch(stmts);
-    const serverSeq = await this.insertSyncOpLog({
-      uid,
-      clientOpId: op.clientOpId,
-      lectureId: lectureIdForLog,
-      entityType,
-      entityId: op.entityId,
-      opKind: op.opKind,
-      actor: op.actor,
-      baseRevision: null,
-      resultingRevision: null,
-      rebalanceEpoch: null,
-      payload: op.payload,
-      createdAt: nowMs,
-    });
+    stmts.push(
+      this.prepareInsertSyncOpStmt({
+        uid,
+        clientOpId: op.clientOpId,
+        lectureId: lectureIdForLog,
+        entityType,
+        entityId: op.entityId,
+        opKind: op.opKind,
+        actor: op.actor,
+        baseRevision: null,
+        resultingRevision: null,
+        rebalanceEpoch: null,
+        payload: op.payload,
+        createdAt: nowMs,
+      }),
+    );
+
+    let batchResults: D1ResultLike<Record<string, unknown>>[];
+    try {
+      batchResults = await this.db.batch(stmts);
+    } catch (err) {
+      if (isUniqueConstraintError(err)) {
+        const dup = await this.findDuplicateSyncOp(uid, op.clientOpId);
+        if (dup) {
+          return makeSyncResult(op.clientOpId, 'DUPLICATE', null, dup.resultingRevision, dup.serverSeq);
+        }
+      }
+      throw err;
+    }
+    const lastMeta = batchResults[batchResults.length - 1]?.meta;
+    let serverSeq = asInt(lastMeta?.last_row_id, 0);
+    if (serverSeq <= 0) {
+      const fetched = await this.findDuplicateSyncOp(uid, op.clientOpId);
+      serverSeq = fetched?.serverSeq ?? 1;
+    }
     return makeSyncResult(op.clientOpId, 'APPLIED', null, null, serverSeq);
   }
 
@@ -631,17 +718,14 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
       return makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD');
     }
 
-    const dup = await this.db
-      .prepare(`SELECT server_seq, resulting_revision FROM sync_ops WHERE user_id = ? AND client_op_id = ?`)
-      .bind(uid, op.clientOpId)
-      .first<Record<string, unknown>>();
+    const dup = await this.findDuplicateSyncOp(uid, op.clientOpId);
     if (dup) {
       return makeSyncResult(
         op.clientOpId,
         'DUPLICATE',
         null,
-        asNullableInt(dup['resulting_revision']),
-        asInt(dup['server_seq']),
+        dup.resultingRevision,
+        dup.serverSeq,
       );
     }
 
@@ -826,7 +910,7 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
       createdAt: asInt(r['created_at']),
     }));
     const latestSeq = ops.length > 0 ? ops[ops.length - 1]!.serverSeq : afterSeq;
-    return { ops, latestSeq, hasMore };
+    return { ops, latestSeq, nextAfterSeq: latestSeq, hasMore };
   }
 
   async rebalanceLecture(userId: string, lectureId: string): Promise<RebalanceResult> {
