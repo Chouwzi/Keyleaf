@@ -140,6 +140,8 @@ export interface MindmapStudioProps {
   scopeKind: StudioScopeKind;
   scopeId: string;
   scopeTitle: string;
+  /** Cloud account isolation key (changes on sign-out / account switch). */
+  accountScopeKey?: string;
   theme: AppTheme;
   isCompact: boolean;
   privacy: StudioScopePrivacyInfo;
@@ -510,6 +512,7 @@ export function MindmapStudio({
   scopeKind,
   scopeId,
   scopeTitle,
+  accountScopeKey,
   theme: colorMode,
   isCompact,
   privacy,
@@ -543,15 +546,20 @@ export function MindmapStudio({
   const [measuredSizes, setMeasuredSizes] = useState<Map<string, MindmapSize>>(() => new Map());
 
   const morphTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeScopeEpochRef = useRef(0);
   const docRef = useRef<MindmapDocument | null>(doc);
   docRef.current = doc;
   const historyRef = useRef<MindmapHistoryState>(history);
   historyRef.current = history;
 
-  // Load persisted mindmap whenever scope changes.
+  // Load persisted mindmap whenever scope or signed-in account changes.
   useEffect(() => {
     let cancelled = false;
+    activeScopeEpochRef.current += 1;
+    const loadEpoch = activeScopeEpochRef.current;
     setLoading(true);
+    setBusy(false);
+    setDoc(null);
     setSelectedId(null);
     setEditingId(null);
     setHistory(EMPTY_MINDMAP_HISTORY);
@@ -566,23 +574,23 @@ export function MindmapStudio({
     void studioArtifacts
       .listMindmaps({ scopeKind, scopeId })
       .then((list) => {
-        if (cancelled) return;
+        if (cancelled || activeScopeEpochRef.current !== loadEpoch) return;
         const sorted = [...list].sort((a, b) => b.updatedAt - a.updatedAt);
         const latest = sorted[0] ? normalizeMindmapDocument(sorted[0]) : null;
         setDoc(latest);
         onMindmapCountChange?.(list.length);
       })
       .catch(() => {
-        if (!cancelled) setDoc(null);
+        if (!cancelled && activeScopeEpochRef.current === loadEpoch) setDoc(null);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && activeScopeEpochRef.current === loadEpoch) setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [onMindmapCountChange, scopeId, scopeKind, studioArtifacts]);
+  }, [accountScopeKey, onMindmapCountChange, scopeId, scopeKind, studioArtifacts]);
 
   useEffect(() => {
     return () => {
@@ -682,6 +690,7 @@ export function MindmapStudio({
   const handleGenerate = useCallback(
     async (useAi: boolean) => {
       if (busy) return;
+      const startEpoch = activeScopeEpochRef.current;
       setBusy(true);
       try {
         let generated: MindmapDocument | null = null;
@@ -698,6 +707,7 @@ export function MindmapStudio({
               stylePreset: docRef.current?.stylePreset,
             },
           );
+          if (activeScopeEpochRef.current !== startEpoch) return;
           generated = res.doc;
           usedAi = res.usedAi;
           fallbackReason = res.fallbackReason;
@@ -718,7 +728,7 @@ export function MindmapStudio({
           });
         }
 
-        if (!generated) return;
+        if (activeScopeEpochRef.current !== startEpoch || !generated) return;
         const normalized = normalizeMindmapDocument(generated);
         if (docRef.current) {
           setHistory((prev) =>
@@ -740,7 +750,9 @@ export function MindmapStudio({
           });
         }
       } finally {
-        setBusy(false);
+        if (activeScopeEpochRef.current === startEpoch) {
+          setBusy(false);
+        }
       }
     },
     [
@@ -918,6 +930,7 @@ export function MindmapStudio({
       const current = docRef.current;
       const targetId = selectedId ?? current?.rootId ?? null;
       if (!current || !targetId || busy || !studioArtifacts) return;
+      const startEpoch = activeScopeEpochRef.current;
       setBusy(true);
       try {
         const res = await studioArtifacts.transformMindmapBranch(
@@ -927,6 +940,7 @@ export function MindmapStudio({
           action,
           { language: noteLanguage, useAi: true },
         );
+        if (activeScopeEpochRef.current !== startEpoch) return;
         if (res.changed) {
           triggerMorph();
           commitChange(res.doc, t('studio.mindmap.actionAiBranch'));
@@ -946,7 +960,9 @@ export function MindmapStudio({
           });
         }
       } finally {
-        setBusy(false);
+        if (activeScopeEpochRef.current === startEpoch) {
+          setBusy(false);
+        }
       }
     },
     [busy, commitChange, noteLanguage, pushToast, scopeId, scopeKind, selectedId, studioArtifacts, t, triggerMorph],

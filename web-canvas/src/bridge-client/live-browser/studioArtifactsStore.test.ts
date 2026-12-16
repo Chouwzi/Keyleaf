@@ -396,5 +396,26 @@ describe('StudioArtifactsStore — IndexedDB CRUD, memory fallback & cascade cle
     expect((await store.getScopeCounts(scope)).mindmapCount).toBe(1);
     await store.deleteScope('lecture', 'lec_mm');
     expect(await store.listMindmaps(scope)).toEqual([]);
+
+    // Switching cloud account clears in-memory mindmaps and advances scopeEpoch
+    await store.saveMindmap({
+      id: 'mm_user_a',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_mm',
+      title: 'User A Map',
+      layout: 'radial',
+      stylePreset: 'color-branches',
+      rootId: 'r',
+      nodes: { r: { id: 'r', parentId: null, order: 0, label: 'User A Map' } },
+      crossLinks: [],
+      createdAt: 2,
+      updatedAt: 2,
+      sourceSignature: 'sig_2',
+    });
+    const beforeEpoch = store.getScopeEpoch();
+    store.setUserScope('user_b');
+    expect(store.getScopeEpoch()).toBeGreaterThan(beforeEpoch);
+    expect(await store.listMindmaps(scope)).toEqual([]);
   });
 });

@@ -461,17 +461,24 @@ export class BrowserLiveHostLink implements HostLink {
       listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
       saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
       deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
-      generateMindmap: (scope, genOptions) =>
-        runLiveStudioMindmapGeneration({
+      generateMindmap: async (scope, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapGeneration({
           ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
           language: genOptions?.language ?? readStoredNoteLanguage(),
           useAi: genOptions?.useAi ?? true,
           maskSensitive: genOptions?.maskSensitive ?? false,
           layout: genOptions?.layout,
           stylePreset: genOptions?.stylePreset,
-        }),
-      transformMindmapBranch: (scope, doc, nodeId, action, genOptions) =>
-        runLiveStudioMindmapBranchAction({
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc: null, privacy: res.privacy, usedAi: false };
+        }
+        return res;
+      },
+      transformMindmapBranch: async (scope, doc, nodeId, action, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapBranchAction({
           ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
           language: genOptions?.language ?? readStoredNoteLanguage(),
           useAi: genOptions?.useAi ?? true,
@@ -479,7 +486,12 @@ export class BrowserLiveHostLink implements HostLink {
           doc,
           nodeId,
           action,
-        }),
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc, usedAi: false, changed: false };
+        }
+        return res;
+      },
     };
 
     this.aiClient = options.aiClient ?? new PcAiClient();

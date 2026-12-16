@@ -21,20 +21,24 @@ const STYLE_LABEL_KEYS: Readonly<Record<MindmapStylePreset, TranslationKey>> = {
   'monochrome-print': 'studio.mindmap.stylePrint',
 };
 
-function LayoutGlyph({ layout }: Readonly<{ layout: MindmapLayout }>) {
-  return (
-    <svg width={18} height={18} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      {layout === 'radial' ? (
+function renderLayoutGlyphPaths(layout: MindmapLayout) {
+  switch (layout) {
+    case 'radial':
+      return (
         <>
           <rect x="7" y="8" width="6" height="4" rx="2" fill="currentColor" stroke="none" />
           <path d="M7 10C5 10 5 6 3 6M7 10C5 10 5 14 3 14M13 10C15 10 15 6 17 6M13 10C15 10 15 14 17 14" />
         </>
-      ) : layout === 'logic-tree' ? (
+      );
+    case 'logic-tree':
+      return (
         <>
           <rect x="2" y="8" width="5" height="4" rx="1.5" fill="currentColor" stroke="none" />
           <path d="M7 10h3M10 5h7M10 10h7M10 15h7M10 5v10" />
         </>
-      ) : layout === 'org-chart' ? (
+      );
+    case 'org-chart':
+      return (
         <>
           <rect x="7" y="2.5" width="6" height="3.5" rx="1" fill="currentColor" stroke="none" />
           <path d="M10 6v4M4 10h12M4 10v4M10 10v4M16 10v4" />
@@ -42,13 +46,17 @@ function LayoutGlyph({ layout }: Readonly<{ layout: MindmapLayout }>) {
           <rect x="8.5" y="14" width="3" height="3" rx="0.8" />
           <rect x="14.5" y="14" width="3" height="3" rx="0.8" />
         </>
-      ) : layout === 'flowchart' ? (
+      );
+    case 'flowchart':
+      return (
         <>
           <rect x="6.5" y="2" width="7" height="3.5" rx="1" />
           <polygon points="10,7.5 14,10.5 10,13.5 6,10.5" />
           <path d="M10 5.5v2M10 13.5v4M14 10.5h3v5" />
         </>
-      ) : (
+      );
+    default:
+      return (
         <>
           <path d="M2 10h16" />
           <circle cx="5" cy="10" r="1.8" fill="currentColor" />
@@ -56,7 +64,14 @@ function LayoutGlyph({ layout }: Readonly<{ layout: MindmapLayout }>) {
           <circle cx="15" cy="10" r="1.8" fill="currentColor" />
           <path d="M5 8V4.5M10 12v3.5M15 8V4.5" />
         </>
-      )}
+      );
+  }
+}
+
+function LayoutGlyph({ layout }: Readonly<{ layout: MindmapLayout }>) {
+  return (
+    <svg width={18} height={18} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      {renderLayoutGlyphPaths(layout)}
     </svg>
   );
 }

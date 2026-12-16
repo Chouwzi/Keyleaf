@@ -124,7 +124,10 @@ function renderNodeSvg(
   const isRoot = depth === 0;
   const isDecision = layout === 'flowchart' && node.nodeKind === 'decision';
   const roundedCapsule = isRoot && (layout === 'radial' || layout === 'logic-tree');
-  const radius = roundedCapsule ? box.height / 2 : isRoot ? 14 : depth === 1 ? 12 : 9;
+  let radius = 9;
+  if (roundedCapsule) radius = box.height / 2;
+  else if (isRoot) radius = 14;
+  else if (depth === 1) radius = 12;
   const parts: string[] = ['<g>'];
 
   if (isDecision) {
@@ -132,11 +135,13 @@ function renderNodeSvg(
       `<polygon points="${decisionPolygon(box, 16)}" fill="${fill}" stroke="${accent}" stroke-width="1.5" stroke-linejoin="round"/>`,
     );
   } else {
-    const strokeWidth = isRoot ? 0 : depth === 1 ? (theme.l1Accent === 'border' ? 1.5 : 1) : 1;
+    let strokeWidth = 1;
+    if (isRoot) strokeWidth = 0;
+    else if (depth === 1 && theme.l1Accent === 'border') strokeWidth = 1.5;
+    const borderColor = depth === 1 && theme.l1Accent === 'border' ? accent : stroke;
+    const strokeAttr = strokeWidth > 0 ? ` stroke="${borderColor}" stroke-width="${num(strokeWidth)}"` : '';
     parts.push(
-      `<rect x="${num(box.x)}" y="${num(box.y)}" width="${num(box.width)}" height="${num(box.height)}" rx="${num(radius)}" ry="${num(radius)}" fill="${fill}"${
-        strokeWidth > 0 ? ` stroke="${depth === 1 && theme.l1Accent === 'border' ? accent : stroke}" stroke-width="${num(strokeWidth)}"` : ''
-      }/>`,
+      `<rect x="${num(box.x)}" y="${num(box.y)}" width="${num(box.width)}" height="${num(box.height)}" rx="${num(radius)}" ry="${num(radius)}" fill="${fill}"${strokeAttr}/>`,
     );
     if (depth === 1 && theme.l1Accent === 'spine') {
       parts.push(

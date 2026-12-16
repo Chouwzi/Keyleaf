@@ -881,15 +881,14 @@ export function parseMindmapJson(raw: string, ctx: MindmapParseContext): Mindmap
     for (const item of flatRaw) {
       const rec = asRecord(item) as RawNodeShape | null;
       if (!rec) continue;
-      const alias = typeof rec.id === 'string' ? rec.id.slice(0, 64) : typeof rec.id === 'number' ? String(rec.id) : null;
+      let alias: string | null = null;
+      if (typeof rec.id === 'string') alias = rec.id.slice(0, 64);
+      else if (typeof rec.id === 'number') alias = String(rec.id);
       if (!alias || seenAlias.has(alias)) continue;
       seenAlias.add(alias);
-      const parentAlias =
-        typeof rec.parentId === 'string' && rec.parentId
-          ? rec.parentId.slice(0, 64)
-          : typeof rec.parentId === 'number'
-            ? String(rec.parentId)
-            : null;
+      let parentAlias: string | null = null;
+      if (typeof rec.parentId === 'string' && rec.parentId) parentAlias = rec.parentId.slice(0, 64);
+      else if (typeof rec.parentId === 'number') parentAlias = String(rec.parentId);
       entries.push({ alias, parentAlias, raw: rec });
     }
     const rootEntry = entries.find((e) => e.parentAlias === null);
@@ -1262,16 +1261,15 @@ export function buildMindmapFromOutline(params: Readonly<{
     const grandChildren = Object.values(nodes).filter((n) => n.parentId === neck.id);
     if (grandChildren.length >= 2) {
       const rootNode = nodes[rootId]!;
-      const noteText =
-        neck.label !== rootNode.label
-          ? rootNode.note
-            ? `${neck.label} · ${rootNode.note}`
-            : neck.label
-          : rootNode.note;
+      let noteText = rootNode.note;
+      if (neck.label !== rootNode.label) {
+        noteText = rootNode.note ? `${neck.label} · ${rootNode.note}` : neck.label;
+      }
+      const nextSourceRef = rootNode.sourceRef ?? neck.sourceRef;
       nodes[rootId] = {
         ...rootNode,
         ...(noteText ? { note: clampMindmapNote(noteText) } : {}),
-        ...(rootNode.sourceRef ? {} : neck.sourceRef ? { sourceRef: neck.sourceRef } : {}),
+        ...(nextSourceRef ? { sourceRef: nextSourceRef } : {}),
       };
       delete nodes[neck.id];
       grandChildren.forEach((child, i) => {

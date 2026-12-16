@@ -21,6 +21,30 @@ const ALL_HANDLES: ReadonlyArray<{ side: 'top' | 'right' | 'bottom' | 'left'; po
   { side: 'left', pos: Position.Left },
 ];
 
+function resolveCardBorder(
+  isRoot: boolean,
+  isPrimary: boolean,
+  l1Accent: string,
+  stroke: string,
+): string {
+  if (isRoot) return '1px solid transparent';
+  if (isPrimary && l1Accent === 'border') return `1.5px solid ${stroke}`;
+  return `1px solid ${stroke}`;
+}
+
+function resolveCardRadius(isCapsule: boolean, isRoot: boolean, isPrimary: boolean): string {
+  if (isCapsule) return '9999px';
+  if (isRoot) return '14px';
+  if (isPrimary) return '12px';
+  return '9px';
+}
+
+function resolveCardShadow(isRoot: boolean, isPrimary: boolean): string {
+  if (isRoot) return 'var(--shadow-float)';
+  if (isPrimary) return 'var(--shadow-sm)';
+  return 'none';
+}
+
 export const MindmapNodeCard = memo(function MindmapNodeCard({
   id,
   data,
@@ -106,26 +130,18 @@ export const MindmapNodeCard = memo(function MindmapNodeCard({
         padding: `${metrics.padY}px ${metrics.padX}px`,
         backgroundColor: paint.fill,
         color: paint.ink,
-        border: isRoot
-          ? '1px solid transparent'
-          : isPrimary && theme.l1Accent === 'border'
-            ? `1.5px solid ${paint.stroke}`
-            : `1px solid ${paint.stroke}`,
-        borderRadius: isCapsule ? '9999px' : isRoot ? '14px' : isPrimary ? '12px' : '9px',
-        boxShadow: isRoot
-          ? 'var(--shadow-float)'
-          : isPrimary
-            ? 'var(--shadow-sm)'
-            : 'none',
+        border: resolveCardBorder(isRoot, isPrimary, theme.l1Accent, paint.stroke),
+        borderRadius: resolveCardRadius(isCapsule, isRoot, isPrimary),
+        boxShadow: resolveCardShadow(isRoot, isPrimary),
       };
 
   const showCollapseButton = !isRoot && hasChildren && (hiddenCount > 0 || selected);
-  const collapsePosClass =
-    collapseSide === 'left'
-      ? 'right-full top-1/2 -translate-y-1/2 -mr-1.5'
-      : collapseSide === 'bottom'
-        ? 'top-full left-1/2 -translate-x-1/2 -mt-1.5'
-        : 'left-full top-1/2 -translate-y-1/2 -ml-1.5';
+  let collapsePosClass = 'left-full top-1/2 -translate-y-1/2 -ml-1.5';
+  if (collapseSide === 'left') {
+    collapsePosClass = 'right-full top-1/2 -translate-y-1/2 -mr-1.5';
+  } else if (collapseSide === 'bottom') {
+    collapsePosClass = 'top-full left-1/2 -translate-x-1/2 -mt-1.5';
+  }
 
   return (
     <div

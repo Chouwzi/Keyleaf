@@ -260,6 +260,88 @@ export function PostSessionStudioView({
     );
   };
 
+  const renderToolStage = () => {
+    if (tool === 'mindmap') {
+      return (
+        <Suspense
+          fallback={
+            <div
+              data-testid="mindmap-studio-loading"
+              className="flex min-h-[360px] flex-1 items-center justify-center rounded-[16px] border text-[13.5px]"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {t('studio.mindmap.loading')}
+            </div>
+          }
+        >
+          <LazyMindmapStudio
+            scopeKind={scopeKind}
+            scopeId={scopeId}
+            scopeTitle={scopeTitle}
+            accountScopeKey={accountScopeKey}
+            theme={theme}
+            isCompact={isCompact}
+            privacy={studio.privacy}
+            studioArtifacts={studioArtifacts}
+            noteLanguage={noteLanguage}
+            fallbackPublicBlocks={
+              scopeKind === 'lecture'
+                ? studio.getPublicBlocksForLecture(scopeId)
+                : undefined
+            }
+            onCreateBlock={onCreateBlock}
+            onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
+            onPeekSource={handlePeekSource}
+            onExploreNodeInAi={onExploreInAi ? handleExploreNodeInAi : undefined}
+          />
+        </Suspense>
+      );
+    }
+    if (tool === 'tasks') {
+      return (
+        <ActionHubView
+          scopeKind={scopeKind}
+          scopeTitle={scopeTitle}
+          isCompact={isCompact}
+          items={studio.items}
+          detectedParticipants={studio.detectedParticipants}
+          privacy={studio.privacy}
+          loading={studio.loading}
+          extracting={studio.extracting}
+          userName={userName}
+          canAddToNotes={scopeKind === 'lecture' && Boolean(onCreateBlock)}
+          onExtract={() => studio.extractFromNotes(true)}
+          onAddManual={studio.addManualItem}
+          onToggleStatus={studio.toggleItemStatus}
+          onUpdateItem={studio.updateItem}
+          onDeleteItem={studio.deleteItem}
+          onRestoreItem={studio.restoreItem}
+          onAddOpenTasksToNotes={
+            scopeKind === 'lecture'
+              ? () => studio.addOpenTasksToNotes(scopeId)
+              : undefined
+          }
+          onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
+          onPeekSource={handlePeekSource}
+          onAskAiForItem={onExploreInAi ? handleAskAiForItem : undefined}
+        />
+      );
+    }
+    return renderUpcomingPlaceholder(tool);
+  };
+
+  let stageContainerClass = 'flex w-full flex-col gap-4';
+  if (scopeKind === 'lecture') {
+    stageContainerClass =
+      tool === 'mindmap'
+        ? 'mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-4'
+        : 'mx-auto flex w-full max-w-[840px] flex-col gap-4';
+  }
+
   return (
     <div
       data-testid="post-session-studio-view"
@@ -278,15 +360,7 @@ export function PostSessionStudioView({
               : 'pt-1 pb-10'
           }`}
         >
-          <div
-            className={
-              scopeKind === 'lecture'
-                ? tool === 'mindmap'
-                  ? 'mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-4'
-                  : 'mx-auto flex w-full max-w-[840px] flex-col gap-4'
-                : 'flex w-full flex-col gap-4'
-            }
-          >
+          <div className={stageContainerClass}>
             {headerSlot}
 
             {/* Calm Studio Sub-Bar */}
@@ -337,72 +411,7 @@ export function PostSessionStudioView({
             </div>
 
             {/* Tool Content Stage */}
-            {tool === 'mindmap' ? (
-              <Suspense
-                fallback={
-                  <div
-                    data-testid="mindmap-studio-loading"
-                    className="flex min-h-[360px] flex-1 items-center justify-center rounded-[16px] border text-[13.5px]"
-                    style={{
-                      backgroundColor: 'var(--bg-card)',
-                      borderColor: 'var(--border-hairline)',
-                      color: 'var(--text-secondary)',
-                    }}
-                  >
-                    {t('studio.mindmap.loading')}
-                  </div>
-                }
-              >
-                <LazyMindmapStudio
-                  scopeKind={scopeKind}
-                  scopeId={scopeId}
-                  scopeTitle={scopeTitle}
-                  theme={theme}
-                  isCompact={isCompact}
-                  privacy={studio.privacy}
-                  studioArtifacts={studioArtifacts}
-                  noteLanguage={noteLanguage}
-                  fallbackPublicBlocks={
-                    scopeKind === 'lecture'
-                      ? studio.getPublicBlocksForLecture(scopeId)
-                      : undefined
-                  }
-                  onCreateBlock={onCreateBlock}
-                  onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
-                  onPeekSource={handlePeekSource}
-                  onExploreNodeInAi={onExploreInAi ? handleExploreNodeInAi : undefined}
-                />
-              </Suspense>
-            ) : tool === 'tasks' ? (
-              <ActionHubView
-                scopeKind={scopeKind}
-                scopeTitle={scopeTitle}
-                isCompact={isCompact}
-                items={studio.items}
-                detectedParticipants={studio.detectedParticipants}
-                privacy={studio.privacy}
-                loading={studio.loading}
-                extracting={studio.extracting}
-                userName={userName}
-                canAddToNotes={scopeKind === 'lecture' && Boolean(onCreateBlock)}
-                onExtract={() => studio.extractFromNotes(true)}
-                onAddManual={studio.addManualItem}
-                onToggleStatus={studio.toggleItemStatus}
-                onUpdateItem={studio.updateItem}
-                onDeleteItem={studio.deleteItem}
-                onRestoreItem={studio.restoreItem}
-                onAddOpenTasksToNotes={
-                  scopeKind === 'lecture'
-                    ? () => studio.addOpenTasksToNotes(scopeId)
-                    : undefined
-                }
-                onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
-                onPeekSource={handlePeekSource}
-                onAskAiForItem={onExploreInAi ? handleAskAiForItem : undefined}
-              />
-            ) : (
-              renderUpcomingPlaceholder(tool)
-            )}
+            {renderToolStage()}
           </div>
         </div>
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../../i18n';
 import { formatTimestampMs, RichInlineText } from '../../../living-editor';
 import {
@@ -51,6 +51,16 @@ export function MindmapOutlineView({
 }: MindmapOutlineViewProps) {
   const { t } = useI18n();
   const [draftLabel, setDraftLabel] = useState('');
+  const editInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!editingId) return;
+    const frame = requestAnimationFrame(() => {
+      editInputRef.current?.focus();
+      editInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editingId]);
 
   const rows = useMemo<FlatOutlineRow[]>(() => {
     const index = buildMindmapChildrenIndex(doc);
@@ -145,8 +155,8 @@ export function MindmapOutlineView({
               <div className="min-w-0 flex-1">
                 {isEditing ? (
                   <input
+                    ref={editInputRef}
                     type="text"
-                    autoFocus
                     aria-label={t('studio.mindmap.editNode')}
                     className="kl-mindmap-inline-input w-full text-[14px] font-medium"
                     style={{ color: 'var(--text-primary)' }}
@@ -176,10 +186,8 @@ export function MindmapOutlineView({
                     className={`leading-[1.45] [overflow-wrap:anywhere] break-words ${
                       isRoot
                         ? 'text-[15px] font-semibold'
-                        : depth === 1
-                          ? 'text-[14px] font-semibold'
-                          : 'text-[13.5px] font-normal'
-                    }`}
+                        : 'text-[13.5px]'
+                    } ${!isRoot && depth === 1 ? 'text-[14px] font-semibold' : ''}`}
                     style={{ color: 'var(--text-primary)' }}
                   >
                     <RichInlineText text={node.label} />

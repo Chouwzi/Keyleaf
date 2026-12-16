@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   InMemoryHostLink,
   type StudioArtifactsBridge,
+  type StudioMindmapGenerateResult,
 } from '../../../bridge-client';
 import { I18nProvider } from '../../../i18n';
 import {
@@ -473,5 +474,62 @@ describe('MindmapStudio DOM interactions, layouts, privacy & exports', () => {
     expect(queryTestId('mindmap-export-svg')).not.toBeNull();
     expect(queryTestId('mindmap-export-png')).not.toBeNull();
     expect(queryTestId('mindmap-export-outline')).not.toBeNull();
+  });
+
+  it('drops in-flight Mindmap generation results when accountScopeKey switches mid-request (cross-account isolation)', async () => {
+    const userADoc = makeRichSeedDoc();
+    let resolveGenerate: ((value: StudioMindmapGenerateResult) => void) | null = null;
+    const { bridge, savedDocs } = makeFakeBridge(null);
+    const slowBridge: StudioArtifactsBridge = {
+      ...bridge,
+      generateMindmap: vi.fn(
+        () =>
+          new Promise<StudioMindmapGenerateResult>((resolve) => {
+            resolveGenerate = resolve;
+          }),
+      ),
+    };
+
+    await mountStudio({
+      studioArtifacts: slowBridge,
+      accountScopeKey: 'user_a',
+    });
+
+    // Kick off User A generation while mounted as user_a
+    await clickEl(queryTestId('mindmap-create-ai')!);
+    expect(resolveGenerate).not.toBeNull();
+
+    // Switch signed-in account to user_b BEFORE User A's request settles
+    await act(async () => {
+      root!.render(
+        <I18nProvider>
+          <ToastProvider>
+            <MindmapStudio
+              scopeKind="lecture"
+              scopeId="lec_1"
+              scopeTitle="Thuật toán Dijkstra"
+              accountScopeKey="user_b"
+              theme="light"
+              isCompact={false}
+              privacy={DEFAULT_PRIVACY}
+              studioArtifacts={slowBridge}
+            />
+            <ToastViewport />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+    await flushUi();
+
+    // Now resolve User A's stale generation -> MUST NOT render or save into User B
+    await act(async () => {
+      resolveGenerate!({ doc: userADoc, privacy: DEFAULT_PRIVACY, usedAi: true });
+      await Promise.resolve();
+    });
+    await flushUi();
+
+    expect(savedDocs).toHaveLength(0);
+    expect(queryTestId('mindmap-studio-empty')).not.toBeNull();
+    expect(document.body.textContent).not.toContain('Hàng đợi ưu tiên');
   });
 });
