@@ -181,7 +181,7 @@ export function AiChatComposer({
         onSubmit={handleFormSubmit}
         data-testid="ai-chat-composer"
         data-docked={docked ? 'true' : 'false'}
-        className="flex min-h-[56px] w-full items-end gap-1.5 rounded-[28px] border px-2 py-1.5 transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]"
+        className="flex min-h-[56px] w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-[24px] border px-2.5 pt-2 pb-1.5 transition-[border-color,box-shadow] duration-150 focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)] sm:flex-nowrap sm:items-end sm:gap-1.5 sm:rounded-[28px] sm:px-2 sm:py-1.5"
         style={{
           backgroundColor: 'var(--bg-elevated)',
           borderColor: 'var(--border-hairline)',
@@ -202,7 +202,7 @@ export function AiChatComposer({
             setThinkingMenuOpen(false);
             setScopeMenuOpen((prev) => !prev);
           }}
-          className="kl-hit-target-btn group inline-flex min-h-[44px] max-w-[132px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0 sm:max-w-[196px]"
+          className="kl-hit-target-btn group order-2 mr-auto inline-flex min-h-[44px] max-w-[184px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0 sm:order-1 sm:mr-0 sm:max-w-[196px]"
           style={{ touchAction: 'manipulation' }}
         >
           <span
@@ -251,7 +251,7 @@ export function AiChatComposer({
           disabled={disabled}
           onChange={(event) => onChangeValue(event.target.value)}
           onKeyDown={handleTextareaKeyDown}
-          className="kl-input-bare kl-scroll-subtle min-h-[40px] max-h-[168px] min-w-0 flex-1 resize-none bg-transparent px-1.5 py-2 text-[16px] leading-[1.45] outline-none placeholder:text-[var(--text-muted)] min-[960px]:text-[14.5px]"
+          className="kl-input-bare kl-scroll-subtle order-1 min-h-[40px] max-h-[168px] w-full min-w-0 basis-full resize-none bg-transparent px-1.5 py-1.5 text-[16px] leading-[1.45] outline-none placeholder:text-[var(--text-muted)] sm:order-2 sm:w-auto sm:basis-auto sm:flex-1 sm:py-2 min-[960px]:text-[14.5px]"
           style={{ color: 'var(--text-primary)' }}
         />
 
@@ -269,7 +269,7 @@ export function AiChatComposer({
             setScopeMenuOpen(false);
             setThinkingMenuOpen((prev) => !prev);
           }}
-          className="kl-hit-target-btn group inline-flex min-h-[44px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0"
+          className="kl-hit-target-btn group order-3 inline-flex min-h-[44px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0"
           style={{ touchAction: 'manipulation' }}
         >
           <span
@@ -294,6 +294,7 @@ export function AiChatComposer({
         <Tooltip
           content={isGenerating ? t('aiChat.stopGenerating') : t('lectureAssistantPanel.sendQuestion')}
           placement="top"
+          wrapperClassName="order-4 shrink-0"
         >
           <button
             type={isGenerating ? 'button' : 'submit'}

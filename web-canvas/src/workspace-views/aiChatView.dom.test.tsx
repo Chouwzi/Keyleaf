@@ -467,6 +467,13 @@ describe('AiChatView — Full-Page AI Chat Workspace under <StrictMode>', () => 
     });
     const drawer = first.el.querySelector('[data-testid="ai-chat-history-drawer"]')!;
     expect(drawer).not.toBeNull();
+    // #205 regression: Desktop 264px drawer heading stays single-line & new-chat button is compact icon
+    const drawerHeading = drawer.querySelector('h2')!;
+    expect(drawerHeading.className).toContain('whitespace-nowrap');
+    expect(drawerHeading.className).toContain('truncate');
+    const drawerNewBtn = drawer.querySelector<HTMLButtonElement>('[data-testid="ai-chat-drawer-new"]')!;
+    expect(drawerNewBtn.textContent?.trim()).toBe('');
+    expect(drawerNewBtn.getAttribute('aria-label')).toBeTruthy();
 
     const searchInput = drawer.querySelector<HTMLInputElement>(
       '[data-testid="ai-chat-history-search"]',
@@ -546,9 +553,24 @@ describe('AiChatView — Full-Page AI Chat Workspace under <StrictMode>', () => 
       initialUrl: '/?view=ai-chat',
     });
 
-    // Mobile composer enforces >= 16px class and mobile history opens as bottom sheet modal
+    // Mobile composer enforces >= 16px class and 2-row responsive wrap (#205) so textarea spans full width
+    const mobileComposer = second.el.querySelector<HTMLFormElement>('[data-testid="ai-chat-composer"]')!;
+    expect(mobileComposer.className).toContain('flex-wrap');
     const mobileInput = second.el.querySelector<HTMLTextAreaElement>('[data-testid="ai-chat-input"]')!;
     expect(mobileInput.className).toContain('text-[16px]');
+    expect(mobileInput.className).toContain('order-1');
+    expect(mobileInput.className).toContain('basis-full');
+    expect(
+      second.el.querySelector<HTMLButtonElement>('[data-testid="ai-chat-scope-trigger"]')!.className,
+    ).toContain('order-2');
+    expect(
+      second.el.querySelector<HTMLButtonElement>('[data-testid="ai-chat-thinking-trigger"]')!.className,
+    ).toContain('order-3');
+    expect(
+      second.el
+        .querySelector<HTMLButtonElement>('[data-testid="ai-chat-send"]')!
+        .parentElement?.className,
+    ).toContain('order-4');
 
     // Switch scope to Algorithms course via custom Popover
     await act(async () => {

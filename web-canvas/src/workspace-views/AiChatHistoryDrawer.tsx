@@ -341,25 +341,39 @@ export function AiChatHistoryDrawer({
         <div className="flex w-full items-center justify-between gap-2 px-3 py-2">
           <h2
             id={titleId}
-            className="m-0 pl-1 text-[13.5px] font-semibold"
+            className="m-0 min-w-0 flex-1 truncate whitespace-nowrap pl-1 text-[13.5px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
             {t('aiChat.chats')}
           </h2>
 
-          <div className="flex items-center gap-0.5">
-            <CustomButton
-              variant="ghost"
-              size="sm"
-              data-testid="ai-chat-drawer-new"
-              onClick={() => {
-                onNewChat();
-                if (isCompact) onClose();
-              }}
-            >
-              <Icon name="plus" size={14} />
-              <span>{t('aiChat.newChat')}</span>
-            </CustomButton>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {isCompact ? (
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                data-testid="ai-chat-drawer-new"
+                onClick={() => {
+                  onNewChat();
+                  onClose();
+                }}
+              >
+                <Icon name="plus" size={14} />
+                <span>{t('aiChat.newChat')}</span>
+              </CustomButton>
+            ) : (
+              <Tooltip content={t('aiChat.newChat')} placement="bottom">
+                <CustomButton
+                  variant="icon"
+                  visualSize="sm"
+                  aria-label={t('aiChat.newChat')}
+                  data-testid="ai-chat-drawer-new"
+                  onClick={onNewChat}
+                >
+                  <Icon name="plus" size={15} />
+                </CustomButton>
+              </Tooltip>
+            )}
             <CustomButton
               variant="icon"
               visualSize="sm"
