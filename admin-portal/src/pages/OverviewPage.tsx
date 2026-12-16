@@ -666,16 +666,26 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
                 content="Usage Units measure total input and output AI units processed by each model. Select a row to manage it."
               />
             </div>
-            <SegmentedControl<ModelMetricView>
-              ariaLabel="Model chart metric"
-              value={modelView}
-              onChange={setModelView}
-              options={[
-                { value: 'requests', label: 'Requests' },
-                { value: 'units', label: 'Usage Units' },
-                { value: 'cost', label: 'Est. Spend' },
-              ]}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <SegmentedControl<ModelMetricView>
+                ariaLabel="Model chart metric"
+                value={modelView}
+                onChange={setModelView}
+                options={[
+                  { value: 'requests', label: 'Requests' },
+                  { value: 'units', label: 'Usage Units' },
+                  { value: 'cost', label: 'Est. Spend' },
+                ]}
+              />
+              <CustomButton
+                variant="ghost"
+                visualSize="xs"
+                onClick={() => onNavigate('/usage', 'overview')}
+              >
+                <span>Usage & Cache</span>
+                <Icon name="chevron-right" size={14} />
+              </CustomButton>
+            </div>
           </div>
 
           <HorizontalBarChart

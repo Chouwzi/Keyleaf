@@ -2,10 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import type { AdminRoutePath } from './api/types';
 import { stripTrailingSlashes } from './utils/url';
 
-const VALID_ROUTES = new Set<AdminRoutePath>(['/', '/models', '/users', '/content', '/system']);
+const VALID_ROUTES = new Set<AdminRoutePath>([
+  '/',
+  '/usage',
+  '/models',
+  '/users',
+  '/content',
+  '/system',
+]);
 
 const VALID_TABS_BY_ROUTE: Record<AdminRoutePath, ReadonlySet<string>> = {
   '/': new Set<string>(),
+  '/usage': new Set<string>(['overview', 'users', 'cache']),
   '/models': new Set<string>(['catalog', 'keys']),
   '/users': new Set<string>(),
   '/content': new Set<string>(['lectures', 'courses', 'audio']),

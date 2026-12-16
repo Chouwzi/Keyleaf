@@ -3,6 +3,7 @@ import { useAdmin } from '../api/AdminContext';
 import { isAbortError } from '../api/adminApiClient';
 import type {
   AdminUserRecord,
+  UsageUserDetailResponse,
   UserAccessMode,
   UserDetailResponse,
   UserQuotas,
@@ -34,6 +35,7 @@ import {
   formatDurationMs,
   formatNumber,
   formatTimestamp,
+  formatUsd,
   shortId,
 } from '../utils/format';
 import { useDebouncedValue } from '../utils/hooks';
@@ -93,7 +95,11 @@ function parseQuotaFields(
   };
 }
 
-export function UsersPage() {
+export interface UsersPageProps {
+  onOpenUsage?: () => void;
+}
+
+export function UsersPage({ onOpenUsage }: UsersPageProps = {}) {
   const { client, adminUser, refreshNonce } = useAdmin();
   const { pushToast } = useToast();
 
@@ -104,7 +110,9 @@ export function UsersPage() {
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [modeFilter, setModeFilter] = useState('all');
-  const [sortBy, setSortBy] = useState<'lastActiveAt' | 'requests' | 'storage'>('lastActiveAt');
+  const [sortBy, setSortBy] = useState<'lastActiveAt' | 'requests' | 'tokens' | 'storage'>(
+    'lastActiveAt',
+  );
   const [page, setPage] = useState(1);
 
   // Add User modal
@@ -123,7 +131,12 @@ export function UsersPage() {
   // Inspector drawer
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [detail, setDetail] = useState<UserDetailResponse | null>(null);
+  const [usageDetail, setUsageDetail] = useState<UsageUserDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  // Purge user cache confirm
+  const [purgeCacheTarget, setPurgeCacheTarget] = useState<AdminUserRecord | null>(null);
+  const [purgingCache, setPurgingCache] = useState(false);
 
   // Edit user modal
   const [editTarget, setEditTarget] = useState<AdminUserRecord | null>(null);
@@ -207,10 +220,15 @@ export function UsersPage() {
     setInspectingId(userId);
     setLoadingDetail(true);
     setDetail(null);
+    setUsageDetail(null);
     try {
-      const res = await client.getUserDetail(userId);
+      const [res, usageRes] = await Promise.all([
+        client.getUserDetail(userId),
+        client.getUsageUserDetail(userId, '30d').catch(() => null),
+      ]);
       if (reqId !== detailReqIdRef.current) return;
       setDetail(res);
+      setUsageDetail(usageRes);
     } catch (err) {
       if (reqId !== detailReqIdRef.current) return;
       pushToast({
@@ -223,6 +241,33 @@ export function UsersPage() {
       if (reqId === detailReqIdRef.current) {
         setLoadingDetail(false);
       }
+    }
+  };
+
+  const handlePurgeUserCache = async () => {
+    if (!purgeCacheTarget) return;
+    setPurgingCache(true);
+    try {
+      const res = await client.purgeCache('user', purgeCacheTarget.id);
+      pushToast({
+        kind: 'success',
+        title: 'User cache cleared',
+        description: `Removed ${formatNumber(res.deletedEntries)} cached entries (${formatBytes(res.freedBytes)}) for ${purgeCacheTarget.email}.`,
+      });
+      const targetId = purgeCacheTarget.id;
+      setPurgeCacheTarget(null);
+      if (inspectingId === targetId) {
+        const refreshedUsage = await client.getUsageUserDetail(targetId, '30d').catch(() => null);
+        if (refreshedUsage) setUsageDetail(refreshedUsage);
+      }
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not purge user cache',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setPurgingCache(false);
     }
   };
 
@@ -563,9 +608,10 @@ export function UsersPage() {
               id="users-sort"
               ariaLabel="Sort users"
               value={sortBy}
-              onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'storage')}
+              onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'tokens' | 'storage')}
               options={[
                 { value: 'lastActiveAt', label: 'Sort: Last active' },
+                { value: 'tokens', label: 'Sort: AI units' },
                 { value: 'requests', label: 'Sort: Highest usage' },
                 { value: 'storage', label: 'Sort: Audio storage' },
               ]}
@@ -1025,6 +1071,91 @@ export function UsersPage() {
               </div>
             </div>
 
+            {usageDetail ? (
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="m-0 text-[13.5px] font-semibold">AI Units & Cache (30d)</h3>
+                  {onOpenUsage ? (
+                    <CustomButton
+                      variant="ghost"
+                      visualSize="xs"
+                      onClick={() => {
+                        setInspectingId(null);
+                        onOpenUsage();
+                      }}
+                    >
+                      <span>Open Full Usage</span>
+                      <Icon name="chevron-right" size={14} />
+                    </CustomButton>
+                  ) : null}
+                </div>
+                <div
+                  className="grid grid-cols-2 gap-px overflow-hidden rounded-[9px]"
+                  style={{
+                    backgroundColor: 'var(--border-hairline)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Total AI Units
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatCompactNumber(usageDetail.period.totalTokens)}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      In {formatCompactNumber(usageDetail.period.inputTokens)} · Out{' '}
+                      {formatCompactNumber(usageDetail.period.outputTokens)}
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Cache Hit Rate
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {usageDetail.period.cacheHitRatePct.toFixed(1)}%
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatCompactNumber(usageDetail.period.tokensSaved)} saved
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Est. Net Spend
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatUsd(usageDetail.period.netCostUsd)}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--success-text)' }}>
+                      Saved {formatUsd(usageDetail.period.costSavedUsd)}
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Server Cache
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatNumber(usageDetail.cacheFootprint.activeEntries)} entries
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatBytes(usageDetail.cacheFootprint.totalBytes)} · {formatNumber(usageDetail.period.syncOps)} sync
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center justify-end">
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    disabled={usageDetail.cacheFootprint.activeEntries === 0}
+                    onClick={() => setPurgeCacheTarget(detail.user)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Purge User Cache</span>
+                  </CustomButton>
+                </div>
+              </div>
+            ) : null}
+
             <div>
               <h3 className="m-0 mb-2 text-[13.5px] font-semibold">Quota Utilization</h3>
               <div
@@ -1414,6 +1545,24 @@ export function UsersPage() {
           ) : undefined
         }
         confirmLabel={suspendTarget?.status === 'active' ? 'Suspend Account' : 'Activate Account'}
+      />
+
+      {/* Purge User Cache Confirmation */}
+      <CustomAlertDialog
+        open={Boolean(purgeCacheTarget)}
+        onCancel={() => setPurgeCacheTarget(null)}
+        onConfirm={() => {
+          void handlePurgeUserCache();
+        }}
+        loading={purgingCache}
+        confirmVariant="danger"
+        title="Purge user response cache?"
+        description={
+          purgeCacheTarget
+            ? `Clear cached AI responses for ${purgeCacheTarget.email}. Future repeat requests will compute fresh answers.`
+            : ''
+        }
+        confirmLabel="Purge User Cache"
       />
 
       {/* Revoke All Sessions Confirmation */}

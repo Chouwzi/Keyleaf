@@ -14,6 +14,7 @@ import {
   normalizeModelTestResult,
   normalizeOverviewResponse,
   normalizeSystemConfig,
+  normalizeUsageSummaryResponse,
 } from './adminApiClient';
 import { isValidModelIdentifier } from './types';
 
@@ -753,5 +754,141 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
     // Older server omitting oauth field returns oauth: null without throwing
     const legacy = normalizeAdminProvidersResponse({ providers: [] });
     expect(legacy.oauth).toBeNull();
+  });
+
+  it('calls locked /v1/admin/usage/* and /v1/admin/cache/purge endpoints with exact params and normalizes cache/unit metrics', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown; accept: string | null }> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        accept: headers.Accept ?? null,
+      });
+      if (url.includes('format=csv')) {
+        return new Response('user_id,email\nu_1,a@keyleaf.dev', {
+          status: 200,
+          headers: { 'Content-Type': 'text/csv' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          range: '30d',
+          generatedAt: 1765450000000,
+          totals: {
+            inputTokens: 1_000_000,
+            outputTokens: 250_000,
+            cachedInputTokens: 420_000,
+            thoughtTokens: 50_000,
+            totalTokens: 1_300_000,
+            tokensSaved: 510_000,
+            aiRequests: 800,
+            cacheHits: { promptHits: 240, serverHits: 120, misses: 440, hitRatePct: 45 },
+            grossCostUsd: 12.5,
+            netCostUsd: 8.1,
+            costSavedUsd: 4.4,
+            savingsPct: 35.2,
+            syncOps: 2400,
+            audioUploadBytes: 50_000_000,
+            r2StorageBytes: 500_000_000,
+            errorCount: 5,
+            rateLimitedCount: 3,
+            p95ResponseMs: 410,
+          },
+          series: {
+            timeline: [{ bucket: '2026-12-10', inputTokens: 1000, outputTokens: 300, cachedInputTokens: 400 }],
+            byModel: [{ modelId: 'gemini-flash-lite-latest', displayName: 'Gemini Flash Lite', provider: 'gemini', requests: 800, inputTokens: 1_000_000, outputTokens: 250_000, cachedInputTokens: 420_000 }],
+            byAction: [{ action: 'chunk_synthesis', requests: 500, inputTokens: 700_000, outputTokens: 150_000 }],
+          },
+          cache: {
+            enabled: true,
+            ttlSec: 3600,
+            activeEntries: 42,
+            expiredEntries: 4,
+            totalBytes: 820_000,
+            totalHits: 190,
+            totalCostSavedUsd: 4.4,
+            totalTokensSaved: 510_000,
+            runtime: {
+              systemConfigCache: { hits: 1200, misses: 12 },
+              jwksCache: { hits: 600, misses: 4 },
+            },
+          },
+          user: { id: 'u_1', email: 'a@keyleaf.dev', usage: { monthlyCachedTokensUsed: 12_000 } },
+          items: [
+            {
+              userId: 'u_1',
+              email: 'a@keyleaf.dev',
+              displayName: 'Alice',
+              accessMode: 'hosted',
+              period: { inputTokens: 5000, outputTokens: 1000, cachedInputTokens: 2000, netCostUsd: 0.42 },
+              cacheFootprint: { activeEntries: 5, totalBytes: 96_000, totalHits: 14 },
+            },
+          ],
+          pagination: { page: 1, pageSize: 20, total: 1, totalPages: 1 },
+          purged: true,
+          scope: 'user',
+          userId: 'u_1',
+          deletedEntries: 5,
+          freedBytes: 96_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new AdminApiClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthCredential: () => 'adm_tok',
+      fetchImpl: fetchSpy,
+    });
+
+    const summary = await client.getUsageSummary('30d');
+    expect(summary.totals.cachedInputTokens).toBe(420_000);
+    expect(summary.cache.runtime.systemConfigCache.hits).toBe(1200);
+
+    const list = await client.listUsageUsers({
+      range: '30d',
+      quotaStatus: 'near_quota',
+      sort: 'cachedTokens',
+      order: 'desc',
+    });
+    expect(list.items[0]?.period.cachedInputTokens).toBe(2000);
+
+    const csv = await client.exportUsageUsersCsv({ range: '7d', sort: 'cost' });
+    expect(csv).toContain('a@keyleaf.dev');
+
+    const detail = await client.getUsageUserDetail('u_1', '7d');
+    expect(detail.user.usage.monthlyCachedTokensUsed).toBe(12_000);
+
+    const purged = await client.purgeCache('user', 'u_1');
+    expect(purged).toEqual({
+      purged: true,
+      scope: 'user',
+      userId: 'u_1',
+      deletedEntries: 5,
+      freedBytes: 96_000,
+    });
+
+    expect(calls[0]?.url).toBe('https://api.keyleaf.dev/v1/admin/usage/summary?range=30d');
+    expect(calls[1]?.url).toBe(
+      'https://api.keyleaf.dev/v1/admin/usage/users?range=30d&quotaStatus=near_quota&sort=cachedTokens&order=desc',
+    );
+    expect(calls[2]).toMatchObject({
+      url: 'https://api.keyleaf.dev/v1/admin/usage/users?range=7d&sort=cost&format=csv',
+      accept: 'text/csv',
+    });
+    expect(calls[3]?.url).toBe('https://api.keyleaf.dev/v1/admin/usage/users/u_1?range=7d');
+    expect(calls[4]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.keyleaf.dev/v1/admin/cache/purge',
+      body: { scope: 'user', userId: 'u_1' },
+    });
+
+    // Defensive normalization when sparse payload returned
+    const sparse = normalizeUsageSummaryResponse({}, '7d');
+    expect(sparse.totals.totalTokens).toBe(0);
+    expect(sparse.cache.ttlSec).toBe(3600);
   });
 });

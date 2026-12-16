@@ -40,12 +40,16 @@ describe('Router sanitization & ErrorBoundary recovery', () => {
     expect(normalizeRoute('/admin')).toBe('/');
     expect(normalizeRoute('/admin/')).toBe('/');
     expect(normalizeRoute('/admin/models///')).toBe('/models');
+    expect(normalizeRoute('/admin/usage')).toBe('/usage');
     expect(normalizeRoute('/admin/system')).toBe('/system');
     expect(normalizeRoute('/users?nearQuota=true')).toBe('/');
     expect(normalizeRoute('https://evil.example/admin')).toBe('/');
     expect(normalizeRoute('/unknown/path')).toBe('/');
+    expect(normalizeRouteTab('/usage', 'cache')).toBe('cache');
+    expect(normalizeRouteTab('/usage', 'users')).toBe('users');
     expect(normalizeRouteTab('/system', 'errors')).toBe('errors');
     expect(normalizeRouteTab('/system', 'evil-tab')).toBeNull();
+    expect(buildAdminUrl('/usage', 'cache', '/admin')).toBe('/admin/usage?tab=cache');
     expect(buildAdminUrl('/system', 'errors', '/admin')).toBe('/admin/system?tab=errors');
     expect(buildAdminUrl('/models', 'keys', '/admin')).toBe('/admin/models?tab=keys');
     expect(buildAdminUrl('/', null, '/admin')).toBe('/admin/');

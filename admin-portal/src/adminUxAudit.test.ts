@@ -111,7 +111,7 @@ describe('admin-portal mechanical UX invariants', () => {
     expect(loginEl.querySelectorAll('[title]').length, 'LoginPage native title=').toBe(0);
     unmountApp();
 
-    const routes: AdminRoutePath[] = ['/', '/models', '/users', '/content', '/system'];
+    const routes: AdminRoutePath[] = ['/', '/usage', '/models', '/users', '/content', '/system'];
     for (const route of routes) {
       const el = await mountApp('preview', route);
       assertNoBannedCopy(el.textContent ?? '', `Route ${route}`);
@@ -135,8 +135,8 @@ describe('admin-portal mechanical UX invariants', () => {
         });
       }
 
-      // Also click through segmented tabs on /models, /content, and /system so hidden tabs are audited too
-      if (route === '/models' || route === '/content' || route === '/system') {
+      // Also click through segmented tabs on /usage, /models, /content, and /system so hidden tabs are audited too
+      if (route === '/usage' || route === '/models' || route === '/content' || route === '/system') {
         const radios = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
         for (const radio of radios) {
           await act(async () => {
@@ -151,6 +151,40 @@ describe('admin-portal mechanical UX invariants', () => {
             el.querySelectorAll('[title]').length,
             `Route ${route} tab "${radio.textContent?.trim()}" native title=`,
           ).toBe(0);
+
+          if (route === '/usage' && /By User/i.test(radio.textContent ?? '')) {
+            const inspectBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+              (b) => /^Inspect$/i.test(b.textContent?.trim() ?? ''),
+            );
+            if (inspectBtn) {
+              await act(async () => {
+                inspectBtn.click();
+              });
+              await flushMicrotasks();
+              assertNoBannedCopy(document.body.textContent ?? '', 'Usage User Inspector Drawer');
+              await act(async () => {
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              });
+              await flushMicrotasks();
+            }
+          }
+
+          if (route === '/usage' && /Server Cache/i.test(radio.textContent ?? '')) {
+            const purgeAllBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
+              (b) => /Purge All Cache/i.test(b.textContent ?? ''),
+            );
+            if (purgeAllBtn && !purgeAllBtn.disabled) {
+              await act(async () => {
+                purgeAllBtn.click();
+              });
+              await flushMicrotasks();
+              assertNoBannedCopy(document.body.textContent ?? '', 'Purge All Cache Dialog');
+              await act(async () => {
+                window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              });
+              await flushMicrotasks();
+            }
+          }
 
           if (route === '/system' && /Key Pool/i.test(radio.textContent ?? '')) {
             const addBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>

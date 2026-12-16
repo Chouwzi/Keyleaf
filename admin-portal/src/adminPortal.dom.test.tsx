@@ -480,4 +480,85 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     const snap = await store.listGeminiKeys();
     expect(snap.summary.active).toBe(snap.summary.healthy + snap.summary.cooldown);
   });
+
+  it('renders Usage & Cache dashboard Summary, By User leaderboard + inspector, and Server Cache policy & purge flows', async () => {
+    const store = new SampleAdminDataStore();
+    const el = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/usage',
+      dataSourceOverride: store,
+    });
+
+    // Summary tab KPI ledger & charts
+    expect(el.textContent).toContain('Total AI Units');
+    expect(el.textContent).toContain('Cache Hit Rate');
+    expect(el.textContent).toContain('Est. Net Spend');
+    expect(el.textContent).toContain('Cache Footprint & Load');
+    expect(el.textContent).toContain('AI Units & Cache Over Time');
+    expect(el.textContent).toContain('Usage by Action');
+    expect(el.textContent).toContain('Live Synthesis');
+    expect(el.textContent).toContain('Ask Notes');
+
+    // Switch to By User tab -> inspect user -> verify drawer & Purge User Cache confirmation
+    await act(async () => {
+      findButton(el, /By User/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Export CSV');
+    expect(el.textContent).toContain('minh.nguyen@hcmut.edu.vn');
+
+    await act(async () => {
+      findButton(el, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Activity Timeline');
+    expect(document.body.textContent).toContain('Monthly Quota Utilization');
+    expect(document.body.textContent).toContain('Purge User Cache');
+
+    const closeBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close inspector"]',
+    );
+    await act(async () => {
+      closeBtn?.click();
+    });
+    await flush();
+
+    // Switch to Server Cache tab -> validate TTL bounds, save valid TTL, purge all cache
+    await act(async () => {
+      findButton(el, /Server Cache/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Server Response Cache Policy');
+    expect(el.textContent).toContain('System Settings Cache');
+    expect(el.textContent).toContain('Signing Key Cache');
+
+    const ttlInput = el.querySelector<HTMLInputElement>('#cache-ttl-sec')!;
+    await setFieldValue(ttlInput, '30');
+    await act(async () => {
+      findButton(el, /Save Cache Settings/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('between 60 and 86,400 seconds');
+
+    await setFieldValue(ttlInput, '1800');
+    await act(async () => {
+      findButton(el, /Save Cache Settings/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Cache settings saved');
+
+    // Confirm Purge All Cache
+    await act(async () => {
+      findButton(el, /Purge All Cache/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Purge entire server response cache?');
+    const alertDialog = document.body.querySelector('[role="alertdialog"]')!;
+    await act(async () => {
+      findButton(alertDialog, /Purge All Cache/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Server cache purged');
+    expect(el.textContent).toContain('0 entries');
+  });
 });

@@ -24,6 +24,7 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { path: '/', label: 'Overview', icon: 'overview' },
+  { path: '/usage', label: 'Usage & Cache', icon: 'activity' },
   { path: '/models', label: 'AI & Keys', icon: 'cpu' },
   { path: '/users', label: 'Users & Quotas', icon: 'users' },
   { path: '/content', label: 'Content & Audio', icon: 'folder' },
@@ -32,6 +33,7 @@ const NAV_ITEMS: readonly NavItem[] = [
 
 const ROUTE_TITLES: Record<AdminRoutePath, string> = {
   '/': 'Overview',
+  '/usage': 'Usage & Cache',
   '/models': 'AI & Keys',
   '/users': 'Users & Quotas',
   '/content': 'Content & Audio',

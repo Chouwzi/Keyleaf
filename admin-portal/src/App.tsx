@@ -9,6 +9,7 @@ import { LoginPage } from './pages/LoginPage';
 import { ModelsPage } from './pages/ModelsPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SystemPage } from './pages/SystemPage';
+import { UsagePage } from './pages/UsagePage';
 import { UsersPage } from './pages/UsersPage';
 import { useAdminRouter } from './router';
 import { ToastProvider, ToastViewport } from './ui';
@@ -43,6 +44,7 @@ function AdminPortalContent({
         {route === '/' ? (
           <OverviewPage onNavigate={navigate} onDefaultsLoaded={setActiveDefaultModel} />
         ) : null}
+        {route === '/usage' ? <UsagePage activeTab={tab} onTabChange={setTab} /> : null}
         {route === '/models' ? (
           <ModelsPage
             activeTab={tab}
@@ -50,7 +52,9 @@ function AdminPortalContent({
             onDefaultsChanged={setActiveDefaultModel}
           />
         ) : null}
-        {route === '/users' ? <UsersPage /> : null}
+        {route === '/users' ? (
+          <UsersPage onOpenUsage={() => navigate('/usage', 'users')} />
+        ) : null}
         {route === '/content' ? (
           <ContentPage activeTab={tab} onTabChange={setTab} />
         ) : null}
