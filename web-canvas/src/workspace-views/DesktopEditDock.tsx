@@ -236,7 +236,7 @@ export function DesktopEditDock({
                 <CustomButton
                   variant="icon"
                   visualSize="sm"
-                  aria-label="Close"
+                  aria-label={t('common.close')}
                   onClick={handleCloseAsk}
                 >
                   <Icon name="x" size={16} />

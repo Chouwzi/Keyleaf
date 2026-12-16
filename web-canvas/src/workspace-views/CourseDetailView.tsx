@@ -13,7 +13,7 @@ import {
   useToast,
   type SelectOption,
 } from '../ui-primitives';
-import { LibraryCourseSidebar, MobileCoursesSheet } from './LibraryCourseSidebar';
+import { LibraryCourseSidebar } from './LibraryCourseSidebar';
 
 export type CourseDetailViewProps = Readonly<{
   isCompact: boolean;
@@ -138,7 +138,6 @@ export function CourseDetailView({
   const [sortKey, setSortKey] = useState<CourseSortKey>('newest');
   const [searchQuery, setSearchQuery] = useState('');
   const [courseMenuOpen, setCourseMenuOpen] = useState(false);
-  const [mobileCoursesOpen, setMobileCoursesOpen] = useState(false);
   const [confirmDeleteCourseOpen, setConfirmDeleteCourseOpen] = useState(false);
   const [pendingDeleteLecture, setPendingDeleteLecture] = useState<Lecture | null>(null);
 
@@ -809,21 +808,6 @@ export function CourseDetailView({
         </div>
       </main>
       </div>
-
-      {isCompact && courses && onSelectCourse ? (
-        <MobileCoursesSheet
-          open={mobileCoursesOpen}
-          onClose={() => setMobileCoursesOpen(false)}
-          courses={courses}
-          lectures={lectures}
-          starredLectureIds={starredLectureIds}
-          selection={{ kind: 'course', courseId: course.id }}
-          onSelectAll={onBackHome}
-          onSelectStarred={onOpenStarred}
-          onSelectCourse={onSelectCourse}
-          onNewCourse={onNewCourse}
-        />
-      ) : null}
 
       {/* Course Options Popover */}
       <Popover

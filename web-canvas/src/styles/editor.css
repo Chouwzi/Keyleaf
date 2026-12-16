@@ -1377,7 +1377,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   flex-direction: column;
   align-items: center;
   width: 56px;
-  max-height: min(620px, calc(100% - 32px));
+  max-height: min(620px, calc(100% - 104px));
   padding: 6px;
   border-radius: 9999px;
   pointer-events: auto;

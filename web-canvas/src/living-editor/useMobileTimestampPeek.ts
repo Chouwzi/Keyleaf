@@ -211,7 +211,7 @@ export function useMobileTimestampPeek({
       lastPeekEndedAtRef.current = Date.now();
       if (prefersReducedMotion()) {
         proseEl.dataset.tsPeeking = 'idle';
-        trackEl.style.transform = 'translate3d(0px, 0, 0)';
+        trackEl.style.transform = '';
         return;
       }
 

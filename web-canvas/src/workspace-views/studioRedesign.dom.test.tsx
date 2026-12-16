@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act } from 'react';
+import { act, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -32,6 +32,7 @@ import {
   computeMagneticTargetY,
   computeMaxPillOffsetY,
   isPointerInEditZone,
+  useMagneticEdgePill,
 } from './useMagneticEdgePill';
 import { TranscriptStrip } from './TranscriptStrip';
 import { WorkspaceShell } from './WorkspaceShell';
@@ -159,6 +160,100 @@ describe('Apple HIG Studio Redesign — Group 1: Magnetic Edge Pill Physics & Cl
     // Outside vertical hysteresis -> returns to 0
     expect(computeMagneticTargetY(1348, 20, editRect, pillHeight)).toBe(0);
     expect(computeMagneticTargetY(1348, 700, editRect, pillHeight)).toBe(0);
+  });
+
+  it('re-measures edit bar rect after transform transitionend and 380ms settle so magnetic left edge is never stale (+16px bug)', () => {
+    vi.useFakeTimers();
+    mockViewport(1440, false);
+
+    let settled = false;
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    function MagneticHarness() {
+      const editBarRef = useRef<HTMLDivElement | null>(null);
+      const pillTrackRef = useRef<HTMLDivElement | null>(null);
+      useMagneticEdgePill({
+        enabled: true,
+        hasOpenPopover: false,
+        editBarRef,
+        pillTrackRef,
+      });
+      return (
+        <div>
+          <div ref={editBarRef} data-testid="harness-edit" />
+          <div ref={pillTrackRef} data-testid="harness-pill" />
+        </div>
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<MagneticHarness />);
+    });
+
+    const editEl = container.querySelector<HTMLElement>('[data-testid="harness-edit"]')!;
+    const pillEl = container.querySelector<HTMLElement>('[data-testid="harness-pill"]')!;
+
+    vi.spyOn(editEl, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          left: settled ? 1320 : 1336,
+          right: settled ? 1376 : 1392,
+          top: 100,
+          bottom: 600,
+          width: 56,
+          height: 500,
+          x: settled ? 1320 : 1336,
+          y: 100,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+    vi.spyOn(pillEl, 'getBoundingClientRect').mockReturnValue({
+      left: 1254,
+      right: 1310,
+      top: 260,
+      bottom: 440,
+      width: 56,
+      height: 180,
+      x: 1254,
+      y: 260,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    // Transition settles from +16px offset (1336) to resting left=1320
+    settled = true;
+    const transitionEvent = new Event('transitionend', { bubbles: true }) as TransitionEvent;
+    Object.defineProperty(transitionEvent, 'propertyName', { value: 'transform' });
+    act(() => {
+      editEl.dispatchEvent(transitionEvent);
+    });
+
+    // Pointer at clientX=1316 (4px left of settled editRect.left=1320, well inside leftPaddingPx=8,
+    // which would FAIL if cachedEditRect were still stale at 1336!)
+    act(() => {
+      const move = new Event('pointermove', { bubbles: true }) as PointerEvent;
+      Object.defineProperty(move, 'pointerType', { value: 'mouse' });
+      Object.defineProperty(move, 'clientX', { value: 1316 });
+      Object.defineProperty(move, 'clientY', { value: 200 });
+      window.dispatchEvent(move);
+      const step = rafQueue.shift();
+      step?.(16);
+      const step2 = rafQueue.shift();
+      step2?.(32);
+    });
+
+    const transform = pillEl.style.transform;
+    const match = transform.match(/translate3d\(0,\s*(-?[\d.]+)px,\s*0\)/);
+    expect(match).not.toBeNull();
+    expect(Number(match![1])).toBeLessThan(-1);
+    vi.useRealTimers();
   });
 });
 
@@ -467,6 +562,28 @@ describe('Apple HIG Studio Redesign — Group 7: Centered Toasts & 1-Tap Home/Co
     });
     expect(el.querySelector('[data-view="home"]')).not.toBeNull();
     expect(el.querySelector('[data-testid="home-mobile-courses"]')).not.toBeNull();
+  });
+
+  it('restores focus cleanly to Studio controls after closing mobile CourseSidebar via Escape', () => {
+    const { el } = mountShell({ widthPx: 390 });
+    const controlsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Studio controls"]')!;
+    act(() => {
+      controlsBtn.focus();
+      controlsBtn.click();
+    });
+    const showSidebarBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show sidebar"]',
+    )!;
+    act(() => {
+      showSidebarBtn.click();
+    });
+    expect(el.querySelector('[role="dialog"][aria-label="Keyleaf"]')).not.toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(el.querySelector('[role="dialog"][aria-label="Keyleaf"]')).toBeNull();
+    expect(document.activeElement).toBe(controlsBtn);
   });
 });
 

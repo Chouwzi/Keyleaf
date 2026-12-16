@@ -229,6 +229,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
       expect(focusInside).toBe(true);
       await page.keyboard.press('Escape');
       await expect(drawerDialog).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Studio controls' })).toBeFocused();
     }
 
     // Toggle Dark mode and verify colors change cleanly

@@ -865,6 +865,13 @@ export class PcAudioPlayerController {
 
   async seek(lectureId: string, positionMs: number, fallbackDurationMs: number): Promise<boolean> {
     const seq = ++this.opSeq;
+    if (
+      this.options?.resolveLiveAudio &&
+      this.state.lectureId === lectureId &&
+      positionMs >= Math.max(0, this.state.durationMs - 250)
+    ) {
+      this.staleMedia = true;
+    }
     this.primePlaybackContextSync(lectureId, seq);
     const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs, seq);
     if (seq !== this.opSeq) return true;

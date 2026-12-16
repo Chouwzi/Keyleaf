@@ -243,6 +243,22 @@ export function useMagneticEdgePill({
     measureRects();
     applyTransform(0);
 
+    let settleMeasureTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      settleMeasureTimer = null;
+      measureRects();
+    }, 380);
+
+    const handleEditTransitionEnd = (event: TransitionEvent) => {
+      if (event.target === editEl && event.propertyName === 'transform') {
+        if (settleMeasureTimer !== null) {
+          clearTimeout(settleMeasureTimer);
+          settleMeasureTimer = null;
+        }
+        measureRects();
+      }
+    };
+    editEl.addEventListener('transitionend', handleEditTransitionEnd);
+
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
@@ -280,6 +296,11 @@ export function useMagneticEdgePill({
     return () => {
       centerTriggerRef.current = null;
       stopLoop();
+      if (settleMeasureTimer !== null) {
+        clearTimeout(settleMeasureTimer);
+        settleMeasureTimer = null;
+      }
+      editEl.removeEventListener('transitionend', handleEditTransitionEnd);
       resizeObserver?.disconnect();
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('resize', measureRects);
