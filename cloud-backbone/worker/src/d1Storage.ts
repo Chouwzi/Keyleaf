@@ -18,6 +18,7 @@ import {
   type ListUsersResult,
   type PatchSystemConfigInput,
   type PatchUserInput,
+  type RefreshTokenLogoutLookup,
   type RefreshTokenRecord,
   type RotateRefreshTokenParams,
   type RotateRefreshTokenResult,
@@ -59,6 +60,7 @@ import {
 import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
   CloudApiError,
+  isUniqueConstraintError,
   isValidKeyPoolStrategy,
   normalizeEmail,
   normalizeUuid,
@@ -133,12 +135,6 @@ function asNullableFloat(value: unknown): number | null {
 
 function asBool(value: unknown): boolean {
   return value === true || value === 1 || value === '1';
-}
-
-function isSqliteUniqueError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = err.message.toLowerCase();
-  return msg.includes('unique constraint') || msg.includes('primary key');
 }
 
 function escapeSqlLike(term: string): string {
@@ -1041,7 +1037,7 @@ export class D1AdminStore implements ControlPlaneStore {
     try {
       await this.db.batch(stmts);
     } catch (err) {
-      if (isSqliteUniqueError(err)) {
+      if (isUniqueConstraintError(err)) {
         throw new CloudApiError(409, 'MODEL_DUPLICATE');
       }
       throw err;
@@ -1458,7 +1454,7 @@ export class D1AdminStore implements ControlPlaneStore {
         )
         .run();
     } catch (err) {
-      if (isSqliteUniqueError(err)) {
+      if (isUniqueConstraintError(err)) {
         throw new CloudApiError(409, 'USER_DUPLICATE');
       }
       throw err;
@@ -1759,6 +1755,34 @@ export class D1AdminStore implements ControlPlaneStore {
     ]);
 
     return { ok: true, familyId };
+  }
+
+  async inspectRefreshTokenForLogout(params: {
+    jti: string;
+    userId: string;
+    tokenHash: string;
+    nowMs: number;
+  }): Promise<RefreshTokenLogoutLookup> {
+    const uid = params.userId.toLowerCase();
+    const row = await this.db
+      .prepare(
+        `SELECT family_id, token_hash, expires_at, revoked_at
+         FROM refresh_tokens
+         WHERE jti = ? AND user_id = ?`,
+      )
+      .bind(params.jti, uid)
+      .first<Record<string, unknown>>();
+    if (!row || !constantTimeEqual(String(row['token_hash']), params.tokenHash)) {
+      return { status: 'NOT_FOUND' };
+    }
+    const familyId = String(row['family_id']);
+    if (asNullableInt(row['revoked_at']) !== null) {
+      return { status: 'REVOKED', familyId };
+    }
+    if (asInt(row['expires_at']) <= params.nowMs) {
+      return { status: 'EXPIRED', familyId };
+    }
+    return { status: 'ACTIVE', familyId };
   }
 
   async revokeRefreshToken(params: {

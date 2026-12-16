@@ -274,6 +274,11 @@ export type RotateRefreshTokenResult =
   | { ok: true; familyId: string }
   | { ok: false; reason: 'NOT_FOUND' | 'REUSED' | 'EXPIRED' | 'REVOKED' };
 
+export type RefreshTokenLogoutLookup =
+  | { status: 'NOT_FOUND' }
+  | { status: 'REVOKED' | 'EXPIRED'; familyId: string }
+  | { status: 'ACTIVE'; familyId: string };
+
 export interface ControlPlaneStore {
   // Models Catalog (Issue #78)
   listModels(): Promise<AdminModelRecord[]>;
@@ -323,6 +328,12 @@ export interface ControlPlaneStore {
   consumeAndRotateRefreshToken(
     params: RotateRefreshTokenParams,
   ): Promise<RotateRefreshTokenResult>;
+  inspectRefreshTokenForLogout(params: {
+    jti: string;
+    userId: string;
+    tokenHash: string;
+    nowMs: number;
+  }): Promise<RefreshTokenLogoutLookup>;
   revokeRefreshToken(params: {
     jti?: string;
     userId: string;
@@ -1441,6 +1452,26 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       createdAt: params.nowMs,
     });
     return { ok: true, familyId: current.familyId };
+  }
+
+  async inspectRefreshTokenForLogout(params: {
+    jti: string;
+    userId: string;
+    tokenHash: string;
+    nowMs: number;
+  }): Promise<RefreshTokenLogoutLookup> {
+    const uid = params.userId.toLowerCase();
+    const found = this.refreshTokens.get(params.jti);
+    if (!found || found.userId !== uid || !constantTimeEqual(found.tokenHash, params.tokenHash)) {
+      return { status: 'NOT_FOUND' };
+    }
+    if (found.revokedAt !== null && found.revokedAt !== undefined) {
+      return { status: 'REVOKED', familyId: found.familyId };
+    }
+    if (found.expiresAt <= params.nowMs) {
+      return { status: 'EXPIRED', familyId: found.familyId };
+    }
+    return { status: 'ACTIVE', familyId: found.familyId };
   }
 
   async revokeRefreshToken(params: {

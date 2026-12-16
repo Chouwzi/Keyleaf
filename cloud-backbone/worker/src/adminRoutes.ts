@@ -28,6 +28,7 @@ import {
   isValidEntityId,
   isValidModelId,
   isValidUuid,
+  jsonResponse,
   maskSecretHint,
   normalizeEmail,
   validateCorsOriginEntry,
@@ -67,17 +68,6 @@ export interface AdminRouteContext {
   bucket?: R2BucketLike;
   readJsonBody: () => Promise<Record<string, unknown>>;
   clock: () => number;
-}
-
-function jsonResponse(body: unknown, status: number = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-    },
-  });
 }
 
 const STRICT_NON_NEG_INT_REGEX = /^\d+$/;

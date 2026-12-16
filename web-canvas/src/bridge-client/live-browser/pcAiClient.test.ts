@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleAiProxyRequest, type AiProxyTimeouts } from '../../../vite.config';
+import { isBlockedMetadataHost } from '../pwa/cloudSyncClient';
 import type { AppSettings, NoteBlock } from '../types';
 import {
   classifyHttpErrorPayload,
@@ -2927,6 +2928,151 @@ describe('9. Differential-review proxy & PcAiClient hardening', () => {
         });
         // These payloads carry no capability-rejection words, so no fallback round trip is needed.
         expect(fakeFetch, label).toHaveBeenCalledTimes(1);
+      }
+    });
+  });
+
+  describe('Bucket C / MISSED-1 — SSRF metadata host blocking and plaintext credential guard', () => {
+    it('blocks full 0.0.0.0/8, embedded IPv6 metadata/0.0.0.0/8, and .ec2.internal / .metadata.internal hosts while preserving query strings', () => {
+      for (const blockedUrl of [
+        'http://0.0.0.0/v1',
+        'http://0.0.0.1/v1',
+        'http://0.1.2.3:8045/v1',
+        'http://[::ffff:0.0.0.1]/v1',
+        'http://169.254.169.254/latest/meta-data',
+        'https://169.254.169.254/v1',
+        'http://[fd00:ec2::254]/v1',
+        'http://metadata.google.internal/v1',
+        'http://foo.instance-data.ec2.internal/v1',
+        'https://node.metadata.internal/v1',
+      ]) {
+        expect(normalizeCompletionsUrl(blockedUrl), blockedUrl).toBeNull();
+      }
+
+      expect(isBlockedMetadataHost('0.0.0.1')).toBe(true);
+      expect(isBlockedMetadataHost('0.255.255.255')).toBe(true);
+      expect(isBlockedMetadataHost('::ffff:0.0.0.1')).toBe(true);
+      expect(isBlockedMetadataHost('foo.ec2.internal')).toBe(true);
+      expect(isBlockedMetadataHost('foo.metadata.internal')).toBe(true);
+      expect(isBlockedMetadataHost('127.0.0.1')).toBe(false);
+      expect(isBlockedMetadataHost('[::1]')).toBe(false);
+
+      // Legitimate loopback + HTTPS with query params still normalize cleanly.
+      expect(normalizeCompletionsUrl('http://127.0.0.1:8045/v1')).toBe(
+        'http://127.0.0.1:8045/v1/chat/completions',
+      );
+      expect(normalizeCompletionsUrl('http://[::1]:8045/v1')).toBe(
+        'http://[::1]:8045/v1/chat/completions',
+      );
+      expect(normalizeCompletionsUrl('https://gateway.example.com/v1?api-version=2025')).toBe(
+        'https://gateway.example.com/v1/chat/completions?api-version=2025',
+      );
+    });
+
+    it('strips credentials on plaintext non-loopback HTTP in PcAiClient and enforces hardened direct fetch options', async () => {
+      const captured: Array<{ url: string; init?: RequestInit }> = [];
+      const fakeFetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+        captured.push({ url: String(url), init });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as unknown as typeof fetch;
+
+      const client = new PcAiClient({ fetchImpl: fakeFetch });
+      const baseCreds: AppSettings = {
+        ...LOCAL_SETTINGS,
+        apiKey: 'sk-secret-token',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret-value',
+      };
+
+      // Plaintext non-loopback HTTP -> strip all sensitive headers, keep safe direct fetch options.
+      await client.testConnection({ ...baseCreds, baseUrl: 'http://api.example.com/v1' });
+      const httpCall = captured.at(-1)!;
+      const httpHeaders = (httpCall.init?.headers ?? {}) as Record<string, string>;
+      expect(httpHeaders.Authorization).toBeUndefined();
+      expect(httpHeaders['CF-Access-Client-Id']).toBeUndefined();
+      expect(httpHeaders['CF-Access-Client-Secret']).toBeUndefined();
+      expect(httpHeaders['Content-Type']).toBe('application/json');
+      expect(httpCall.init?.redirect).toBe('error');
+      expect(httpCall.init?.credentials).toBe('omit');
+      expect(httpCall.init?.cache).toBe('no-store');
+
+      // HTTPS and loopback HTTP (127.0.0.1, localhost, [::1]) -> preserve credentials.
+      for (const safeBaseUrl of [
+        'https://api.example.com/v1',
+        'http://127.0.0.1:8045/v1',
+        'http://localhost:8045/v1',
+        'http://[::1]:8045/v1',
+      ]) {
+        await client.testConnection({ ...baseCreds, baseUrl: safeBaseUrl });
+        const headers = (captured.at(-1)!.init?.headers ?? {}) as Record<string, string>;
+        expect(headers.Authorization, safeBaseUrl).toBe('Bearer sk-secret-token');
+        expect(headers['CF-Access-Client-Id'], safeBaseUrl).toBe('cf-client-id.access');
+        expect(headers['CF-Access-Client-Secret'], safeBaseUrl).toBe('cf-client-secret-value');
+      }
+
+      // Non-visible-ASCII / whitespace credential values are never attached even on HTTPS.
+      await client.testConnection({
+        ...baseCreds,
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-bad\r\nX-Injected: 1',
+        cfAccessClientId: 'bad id with spaces',
+        cfAccessClientSecret: 'bad\x00secret',
+      });
+      const badCredHeaders = (captured.at(-1)!.init?.headers ?? {}) as Record<string, string>;
+      expect(badCredHeaders.Authorization).toBeUndefined();
+      expect(badCredHeaders['CF-Access-Client-Id']).toBeUndefined();
+      expect(badCredHeaders['CF-Access-Client-Secret']).toBeUndefined();
+    });
+
+    it('strips credential headers in Vite handleAiProxyRequest for plaintext non-loopback HTTP while preserving HTTPS and loopback', async () => {
+      const runProxy = async (targetUrl: string) => {
+        let seenHeaders: Headers | null = null;
+        const fakeFetch = vi.fn(async (_u: RequestInfo | URL, init?: RequestInit) => {
+          seenHeaders = new Headers(init?.headers);
+          return new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }) as unknown as typeof fetch;
+
+        const pair = makeMockProxyPair();
+        handleAiProxyRequest(pair.req, pair.res, vi.fn(), fakeFetch);
+        emitProxyPayload(pair, {
+          targetUrl,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Authorization: 'Bearer sk-proxy-secret',
+            'CF-Access-Client-Id': 'proxy-cf-id',
+            'CF-Access-Client-Secret': 'proxy-cf-secret',
+          },
+          body: '{}',
+        });
+        await vi.waitFor(() => expect(pair.state.resEnded).toBe(true));
+        expect(pair.res.statusCode).toBe(200);
+        return seenHeaders!;
+      };
+
+      const insecureHttpHeaders = await runProxy('http://api.example.com/v1/chat/completions');
+      expect(insecureHttpHeaders.get('authorization')).toBeNull();
+      expect(insecureHttpHeaders.get('cf-access-client-id')).toBeNull();
+      expect(insecureHttpHeaders.get('cf-access-client-secret')).toBeNull();
+      expect(insecureHttpHeaders.get('content-type')).toBe('application/json');
+      expect(insecureHttpHeaders.get('accept')).toBe('application/json');
+
+      for (const allowedTarget of [
+        'https://api.example.com/v1/chat/completions',
+        'http://127.0.0.1:8045/v1/chat/completions',
+        'http://localhost:8045/v1/chat/completions',
+        'http://[::1]:8045/v1/chat/completions',
+      ]) {
+        const safeHeaders = await runProxy(allowedTarget);
+        expect(safeHeaders.get('authorization'), allowedTarget).toBe('Bearer sk-proxy-secret');
+        expect(safeHeaders.get('cf-access-client-id'), allowedTarget).toBe('proxy-cf-id');
+        expect(safeHeaders.get('cf-access-client-secret'), allowedTarget).toBe('proxy-cf-secret');
       }
     });
   });

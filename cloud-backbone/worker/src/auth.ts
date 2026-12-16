@@ -1,4 +1,12 @@
-import { CloudApiError, isValidUuid, stripTrailingSlashes, validateUpstreamUrl } from './types';
+import {
+  bytesToHex,
+  CloudApiError,
+  isValidUuid,
+  readBoundedResponseBytes,
+  StreamBodyExceededError,
+  stripTrailingSlashes,
+  validateUpstreamUrl,
+} from './types';
 
 export type AllowedJwtAlg = 'ES256' | 'RS256';
 
@@ -397,41 +405,19 @@ export interface JwksFetcherOptions {
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
-  const contentLength = response.headers.get('content-length');
-  if (contentLength !== null && /^\d+$/.test(contentLength.trim())) {
-    const declared = Number.parseInt(contentLength.trim(), 10);
-    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readBoundedResponseBytes(response, maxBytes);
+  } catch (err) {
+    if (err instanceof StreamBodyExceededError) {
       throw new JwtAuthError('UNKNOWN_KEY');
     }
+    throw err;
   }
-  if (!response.body) {
+  if (!bytes || bytes.byteLength === 0) {
     return '';
   }
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new JwtAuthError('UNKNOWN_KEY');
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder('utf-8', { fatal: true }).decode(combined);
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 
 /**
@@ -498,14 +484,6 @@ export interface Es256SigningKeyBundle {
   readonly kid: string;
   readonly privateKey: CryptoKey;
   readonly publicJwk: PublicJwk;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    out += bytes[i]!.toString(16).padStart(2, '0');
-  }
-  return out;
 }
 
 function hexToBytes(hex: string): Uint8Array | null {

@@ -1,4 +1,5 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
+import { isBlockedMetadataHost, isLoopbackHost } from '../pwa/cloudSyncClient';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 import { resolveThinkingEffort, withThinkingEffort } from './pcThinkingOptions';
@@ -93,6 +94,7 @@ const SSE_FALLBACK_SNIFF_RE = /^[ \t]*\uFEFF?data:[ \t]*(\{|\[|\[DONE\])/m;
 const MAX_AI_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_AI_RESPONSE_CHARS = 4 * 1024 * 1024;
 const MAX_UNSUPPORTED_REASONING_MODELS = 64;
+const VALID_CREDENTIAL_HEADER_VALUE_RE = /^[!-~]+$/;
 const CANONICAL_NETWORK_ERROR = 'Could not reach server. Check the server address or Wi-Fi.';
 
 const GRPC_STATUS_TO_HTTP: Record<string, number> = {
@@ -174,6 +176,7 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
   const lowerHost = parsed.hostname.toLowerCase();
   const normalizedHost = stripTrailingChar(lowerHost, 0x2e);
   if (!normalizedHost) return null;
+  if (isBlockedMetadataHost(normalizedHost)) return null;
   if (normalizedHost !== lowerHost) {
     parsed.hostname = normalizedHost;
   }
@@ -195,6 +198,15 @@ export function normalizeCompletionsUrl(rawBaseUrl: string): string | null {
     parsed.pathname = `${cleanPath}/v1/chat/completions`;
   }
   return parsed.toString();
+}
+
+function canTransmitCredentialsToUrl(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    return parsed.protocol === 'https:' || isLoopbackHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function isGoogleOpenAiUrl(targetUrl: string): boolean {
@@ -1191,14 +1203,19 @@ export class PcAiClient implements PcAiClientLike {
       'Content-Type': 'application/json',
       Accept: acceptStream ? 'text/event-stream, application/json' : 'application/json',
     };
-    if (settings.apiKey.trim()) {
-      headers.Authorization = `Bearer ${settings.apiKey.trim()}`;
-    }
-    if (settings.cfAccessClientId.trim()) {
-      headers['CF-Access-Client-Id'] = settings.cfAccessClientId.trim();
-    }
-    if (settings.cfAccessClientSecret.trim()) {
-      headers['CF-Access-Client-Secret'] = settings.cfAccessClientSecret.trim();
+    if (canTransmitCredentialsToUrl(targetUrl)) {
+      const apiKey = settings.apiKey.trim();
+      if (apiKey && VALID_CREDENTIAL_HEADER_VALUE_RE.test(apiKey)) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+      const cfClientId = settings.cfAccessClientId.trim();
+      if (cfClientId && VALID_CREDENTIAL_HEADER_VALUE_RE.test(cfClientId)) {
+        headers['CF-Access-Client-Id'] = cfClientId;
+      }
+      const cfClientSecret = settings.cfAccessClientSecret.trim();
+      if (cfClientSecret && VALID_CREDENTIAL_HEADER_VALUE_RE.test(cfClientSecret)) {
+        headers['CF-Access-Client-Secret'] = cfClientSecret;
+      }
     }
 
     const model = String(payload.model ?? '');
@@ -1242,6 +1259,9 @@ export class PcAiClient implements PcAiClientLike {
         method: 'POST',
         headers,
         body: bodyStr,
+        redirect: 'error',
+        credentials: 'omit',
+        cache: 'no-store',
         signal,
       });
     };
