@@ -793,7 +793,7 @@ export function LivingEditor({
       }
       const trackRect = trackEl.getBoundingClientRect();
       const blockRect = blockEl.getBoundingClientRect();
-      const topPx = Math.max(-20, blockRect.top - trackRect.top - 24);
+      const topPx = Math.max(-24, blockRect.top - trackRect.top - 28);
       setSelectedReadBlock((prev) =>
         prev?.blockId === blockId
           ? null
@@ -1912,14 +1912,17 @@ export function LivingEditor({
                   className="absolute right-1.5 z-20 inline-flex items-center"
                   style={{ top: `${selectedReadBlock.topPx}px` }}
                 >
-                  <div className="inline-flex items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1 shadow-[var(--shadow-popover)]">
+                  <div
+                    data-testid="block-inline-action-pill-shell"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
+                  >
                     {showReplayAction ? (
                       <>
                         <button
                           type="button"
                           data-testid="block-inline-replay-pill"
                           aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
-                          className="inline-flex min-h-[44px] min-w-[44px] -my-2 cursor-pointer items-center justify-center border-0 bg-transparent px-0.5 focus-visible:outline-none"
+                          className="group inline-flex h-[44px] min-h-[44px] min-w-[44px] -my-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
                           onClick={(event) => {
                             event.stopPropagation();
                             if (lectureId) {
@@ -1928,7 +1931,8 @@ export function LivingEditor({
                           }}
                         >
                           <span
-                            className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-2 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                            data-testid="block-inline-replay-visual"
+                            className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-2.5 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
                             style={{ color: 'var(--accent-text)' }}
                           >
                             <Icon name="play" size={11} />
@@ -1948,7 +1952,7 @@ export function LivingEditor({
                       aria-label={
                         isSelectedPrivate ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')
                       }
-                      className="inline-flex min-h-[44px] min-w-[44px] -my-2 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                      className="group inline-flex size-[44px] min-h-[44px] min-w-[44px] -m-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
                       onClick={(event) => {
                         event.stopPropagation();
                         if (!lectureId) return;
@@ -1962,7 +1966,8 @@ export function LivingEditor({
                       }}
                     >
                       <span
-                        className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                        data-testid="block-inline-privacy-visual"
+                        className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
                         style={
                           isSelectedPrivate
                             ? {

@@ -10,6 +10,8 @@ export interface PopoverProps {
   anchorRef: RefObject<HTMLElement | null>;
   arrowAnchorRef?: RefObject<HTMLElement | null>;
   ariaLabel: string;
+  /** Semantic ARIA role for the portal surface (defaults to 'dialog'). */
+  role?: 'dialog' | 'region';
   align?: 'start' | 'center' | 'end';
   placement?: 'bottom' | 'top' | 'left' | 'right';
   offsetPx?: number;
@@ -34,6 +36,7 @@ export function Popover({
   anchorRef,
   arrowAnchorRef,
   ariaLabel,
+  role = 'dialog',
   align = 'end',
   placement = 'bottom',
   offsetPx,
@@ -195,7 +198,7 @@ export function Popover({
     <div
       ref={panelRef}
       id={id}
-      role="dialog"
+      role={role}
       aria-label={ariaLabel}
       tabIndex={-1}
       data-vn-floating={floating ? 'true' : undefined}

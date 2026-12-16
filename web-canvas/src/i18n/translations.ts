@@ -293,6 +293,14 @@ const en = {
   'meetingCopies.copied': 'Copied',
   'meetingCopies.copiedStatus': 'Copied {kind}',
   'meetingCopies.privacyUnavailable': 'Copies are off until private notes can be checked on this device.',
+
+  'sessionFind.label': 'Find in note',
+  'sessionFind.placeholder': 'Find in this note...',
+  'sessionFind.triggerTooltip': 'Find in note (Ctrl+F)',
+  'sessionFind.previous': 'Previous match',
+  'sessionFind.next': 'Next match',
+  'sessionFind.clear': 'Clear find query',
+  'sessionFind.close': 'Close find bar',
 } as const;
 
 export type TranslationKey = keyof typeof en;
@@ -587,6 +595,14 @@ const vi: Record<TranslationKey, string> = {
   'meetingCopies.copied': 'Đã chép',
   'meetingCopies.copiedStatus': 'Đã sao chép {kind}',
   'meetingCopies.privacyUnavailable': 'Tạm tắt sao chép cho đến khi kiểm tra được ghi chú riêng tư trên thiết bị này.',
+
+  'sessionFind.label': 'Tìm trong ghi chú',
+  'sessionFind.placeholder': 'Tìm trong ghi chú này...',
+  'sessionFind.triggerTooltip': 'Tìm trong ghi chú (Ctrl+F)',
+  'sessionFind.previous': 'Kết quả trước',
+  'sessionFind.next': 'Kết quả tiếp theo',
+  'sessionFind.clear': 'Xóa từ khóa tìm kiếm',
+  'sessionFind.close': 'Đóng thanh tìm kiếm',
 };
 
 export const TRANSLATIONS: Record<Language, Record<TranslationKey, string>> = { en, vi };

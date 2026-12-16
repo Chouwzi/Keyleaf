@@ -45,6 +45,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   onSetTheme: (theme: AppTheme) => void;
   mobileShowTimestamps?: boolean;
   onToggleMobileShowTimestamps?: (show: boolean) => void;
+  onOpenFindInNote?: () => void;
   onOpenSidebar?: () => void;
   onOpenExportModal?: () => void;
   onOpenSettings: () => void;
@@ -72,6 +73,7 @@ export function MobileStudioControlsSheet({
   onSetTheme,
   mobileShowTimestamps = false,
   onToggleMobileShowTimestamps,
+  onOpenFindInNote,
   onOpenSidebar,
   onOpenExportModal,
   onOpenSettings,
@@ -247,6 +249,20 @@ export function MobileStudioControlsSheet({
           className="flex flex-col gap-2 pt-2"
           style={{ borderTop: '1px solid var(--border-hairline)' }}
         >
+          {activeLecture && onOpenFindInNote ? (
+            <CustomButton
+              variant="secondary"
+              data-testid="mobile-controls-find-in-note"
+              className="w-full justify-center"
+              onClick={() => {
+                onClose();
+                onOpenFindInNote();
+              }}
+            >
+              <Icon name="search" size={16} />
+              <span>{t('sessionFind.label')}</span>
+            </CustomButton>
+          ) : null}
           {onOpenSidebar ? (
             <CustomButton
               variant="secondary"

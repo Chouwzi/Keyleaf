@@ -63,6 +63,7 @@ export function DesktopEditDock({
   const askAiButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const showDock = !studioRailOpen || isEditing;
+  const showRecorderPill = !studioRailOpen;
   const shouldShowEditRail = isEditing && editor !== null;
 
   useEffect(() => {
@@ -96,7 +97,7 @@ export function DesktopEditDock({
   }, [shouldShowEditRail]);
 
   useMagneticEdgePill({
-    enabled: showDock && isEditing && editPhase === 'open',
+    enabled: showRecorderPill && isEditing && editPhase === 'open',
     hasOpenPopover: formattingPopoverOpen || askOpen,
     layoutKey: studioRailOpen,
     editBarRef,
@@ -151,29 +152,32 @@ export function DesktopEditDock({
     <div
       data-testid="desktop-edit-stage"
       data-editing={isEditing ? 'true' : 'false'}
+      data-rail-open={studioRailOpen ? 'true' : 'false'}
       className="kl-edge-dock-stage"
     >
-      <div
-        ref={pillShiftWrapperRef}
-        data-editing={isEditing ? 'true' : 'false'}
-        className="kl-edge-pill-shift"
-      >
+      {showRecorderPill ? (
         <div
-          ref={pillTrackRef}
-          data-testid="desktop-edit-pill-track"
-          className="kl-edge-pill-track"
+          ref={pillShiftWrapperRef}
+          data-editing={isEditing ? 'true' : 'false'}
+          className="kl-edge-pill-shift"
         >
-          <RecorderPill
-            {...pill}
-            orientation="vertical"
-            open={pillOpen}
-            onOpenChange={setPillOpen}
-            isAskAiOpen={showFloatingAskPopover}
-            onOpenAskAi={handleToggleAskAi}
-            askAiButtonRef={askAiButtonRef}
-          />
+          <div
+            ref={pillTrackRef}
+            data-testid="desktop-edit-pill-track"
+            className="kl-edge-pill-track"
+          >
+            <RecorderPill
+              {...pill}
+              orientation="vertical"
+              open={pillOpen}
+              onOpenChange={setPillOpen}
+              isAskAiOpen={showFloatingAskPopover}
+              onOpenAskAi={handleToggleAskAi}
+              askAiButtonRef={askAiButtonRef}
+            />
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {editPhase !== null && editor ? (
         <div
@@ -186,7 +190,7 @@ export function DesktopEditDock({
             editor={editor}
             orientation="vertical"
             popoverPlacement="left"
-            popoverOffsetPx={76}
+            popoverOffsetPx={showRecorderPill ? 76 : 12}
             onPopoverOpenChange={setFormattingPopoverOpen}
             onFinishEditing={onFinishEditing}
             finishEditingLabel={t('toolbar.finishEditing')}

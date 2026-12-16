@@ -133,11 +133,14 @@ export function HomeView({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Wire Ctrl+K / Cmd+K shortcut to Global Search
+  // Wire Ctrl+K / Cmd+K shortcut to Global Search (when no modal dialog is open)
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+          return;
+        }
         event.preventDefault();
         onOpenGlobalSearch(searchQuery.trim() || undefined);
       }

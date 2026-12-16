@@ -1009,7 +1009,15 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       editToggleBtn.click();
     });
 
-    // Entering Edit mode auto-collapses the right rail and exposes the 1-tap Ask AI popover on the edge RecorderPill
+    // Entering Edit mode keeps the right StudioRail open (#136) and hides the duplicate RecorderPill (#135).
+    // Collapse StudioRail to verify the 1-tap Ask AI popover on the edge RecorderPill while editing.
+    const railToggleBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="top-studio-rail-toggle"]',
+    );
+    expect(railToggleBtn).not.toBeNull();
+    act(() => {
+      railToggleBtn!.click();
+    });
     const askPillBtn = container.querySelector<HTMLButtonElement>(
       '[data-testid="recorder-pill-ask-ai"]',
     );

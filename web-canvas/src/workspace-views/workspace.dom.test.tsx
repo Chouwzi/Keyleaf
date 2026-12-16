@@ -1591,7 +1591,8 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         patch: { searchQuery: 'b', searchHits: [hit] },
       });
     });
-    expect(container.textContent).toContain('Binary search tree');
+    const searchPortal = document.body.querySelector('[role="region"][aria-label="Search results"]');
+    expect(searchPortal?.textContent).toContain('Binary search tree');
 
     // 2. User types 'b ' then immediately clears to '' inside 180ms debounce
     await act(async () => {
@@ -2122,7 +2123,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     scrollIntoViewMock.mockClear();
 
-    const hitBtn = Array.from(el.querySelectorAll('aside button')).find((btn) =>
+    const hitBtn = Array.from(
+      document.body.querySelectorAll('[role="region"][aria-label="Search results"] button, aside button'),
+    ).find((btn) =>
       btn.textContent?.includes('Dijkstra'),
     ) as HTMLButtonElement;
     expect(hitBtn).toBeDefined();

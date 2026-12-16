@@ -52,6 +52,8 @@ export type LectureHeaderProps = Readonly<{
   privateCount?: number;
   canPlayAudio?: boolean;
   isPlayingAudio?: boolean;
+  isFindOpen?: boolean;
+  onOpenFindInNote?: () => void;
   onOpenPrivacyTool?: () => void;
   onPlaySessionAudio?: (lectureId: string) => void;
   onOpenSidebar: () => void;
@@ -484,6 +486,8 @@ export function LectureHeader({
   privateCount = 0,
   canPlayAudio = false,
   isPlayingAudio = false,
+  isFindOpen = false,
+  onOpenFindInNote,
   onOpenPrivacyTool,
   onPlaySessionAudio,
   onOpenSidebar,
@@ -716,6 +720,29 @@ export function LectureHeader({
                 <span>{privateCount}</span>
               </span>
             </button>
+          ) : null}
+          {!isCapturing && activeLecture !== null && onOpenFindInNote ? (
+            <Tooltip content={t('sessionFind.triggerTooltip')} placement="bottom">
+              <button
+                type="button"
+                data-testid="lecture-find-trigger"
+                aria-label={t('sessionFind.label')}
+                aria-pressed={isFindOpen}
+                onClick={onOpenFindInNote}
+                className="group -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+              >
+                <span
+                  className="inline-flex size-[30px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                  style={
+                    isFindOpen
+                      ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  <Icon name="search" size={14} />
+                </span>
+              </button>
+            </Tooltip>
           ) : null}
           {renderDesktopHeaderRight({
             isCapturing,

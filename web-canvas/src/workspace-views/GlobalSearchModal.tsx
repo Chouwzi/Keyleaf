@@ -209,6 +209,7 @@ export function GlobalSearchModal({
       }
       queueMicrotask(() => {
         inputRef.current?.focus();
+        inputRef.current?.select();
       });
     }
     wasOpenRef.current = open;

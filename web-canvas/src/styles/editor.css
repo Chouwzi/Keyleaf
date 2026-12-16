@@ -84,6 +84,17 @@
   background-color: var(--accent-soft);
 }
 
+.vn-block.vn-find-match {
+  border-color: var(--accent-surface-border);
+  background-color: var(--accent-soft);
+}
+
+.vn-block.vn-find-active {
+  border-color: var(--accent-text);
+  background-color: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent-surface-border);
+}
+
 .vn-block[data-read-selected="true"]:not([data-active-playback="true"]):not([data-search-highlight="true"]) {
   border-color: var(--border-hairline);
   background-color: var(--bg-rail);

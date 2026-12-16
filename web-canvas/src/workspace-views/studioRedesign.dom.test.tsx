@@ -56,6 +56,8 @@ import {
 } from './usePaneShiftGlide';
 import { CourseDetailView } from './CourseDetailView';
 import { HomeView } from './HomeView';
+import { matchBlocksByQuery, normalizeFindText } from './SessionFindBar';
+import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { WorkspaceShell } from './WorkspaceShell';
 
@@ -316,14 +318,24 @@ describe('Apple HIG Studio Redesign — Group 1: Magnetic Edge Pill Physics & Cl
 });
 
 describe('Apple HIG Studio Redesign — Group 2: Thanh Edit PC 3-State Choreography & Escape', () => {
-  it('auto-collapses studio rail on Edit entry, reveals desktop-edit-rail behind shifted RecorderPill, and restores rail on Escape', () => {
+  it('runs 3-state RecorderPill shift + desktop-edit-rail behind it when rail is collapsed, and exits cleanly on Escape without forcing rail state', () => {
     const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
 
     // Rail starts open -> edge dock hidden (zero duplicate RecorderPill)
     expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
     expect(el.querySelector('[data-testid="desktop-edit-stage"]')).toBeNull();
 
-    // Enter Edit Mode -> studio rail auto-collapses, edge dock appears with shifted pill + vertical Thanh edit PC
+    // Collapse studio rail -> State 1 (right-edge RecorderPill visible, no edit rail yet)
+    const railToggle = el.querySelector<HTMLButtonElement>('[data-testid="top-studio-rail-toggle"]');
+    expect(railToggle).not.toBeNull();
+    act(() => {
+      railToggle!.click();
+    });
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('false');
+    expect(el.querySelector('[data-testid="desktop-edit-pill-track"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="desktop-edit-rail"]')).toBeNull();
+
+    // Enter Edit Mode with rail collapsed -> States 2 & 3 (RecorderPill shifts left, vertical Thanh edit PC reveals behind it)
     const editBtn = el.querySelector<HTMLButtonElement>('[data-testid="edit-notes-toggle"]');
     expect(editBtn).not.toBeNull();
     act(() => {
@@ -339,12 +351,13 @@ describe('Apple HIG Studio Redesign — Group 2: Thanh Edit PC 3-State Choreogra
     expect(editRail!.getAttribute('data-phase')).toBe('open');
     expect(editRail!.querySelector('[data-testid="desktop-edit-done"]')).not.toBeNull();
 
-    // Press Escape -> exits edit mode and restores the auto-collapsed studio rail
+    // Press Escape -> exits edit mode cleanly while preserving user's collapsed studio rail state
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(el.querySelector('[data-testid="desktop-edit-rail"]')).toBeNull();
-    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('false');
+    expect(el.querySelector('.kl-edge-pill-shift')?.getAttribute('data-editing')).toBe('false');
   });
 });
 
@@ -745,7 +758,7 @@ describe('Apple HIG Studio Redesign — Group 9: Round 2 Visual QA & User Refine
     }
   });
 
-  it('uses grid-cols-1 when studio-document-tools has 1 tool and keeps Edit mode active when manually reopening StudioRail', () => {
+  it('uses grid-cols-1 when studio-document-tools has 1 tool, keeps StudioRail open on Edit, and hides RecorderPill while rail is open', () => {
     const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
     const toolsBar = el.querySelector<HTMLElement>('[data-testid="studio-document-tools"]');
     expect(toolsBar).not.toBeNull();
@@ -753,21 +766,34 @@ describe('Apple HIG Studio Redesign — Group 9: Round 2 Visual QA & User Refine
     expect(toolsBar!.className).toContain('grid-cols-1');
     expect(toolsBar!.className).not.toContain('grid-cols-2');
 
-    // Enter Edit mode -> auto-collapses StudioRail and mounts DesktopEditDock
+    // Enter Edit mode with StudioRail OPEN -> StudioRail STAYS open (#136), RecorderPill STAYS hidden (#135),
+    // and vertical thanh edit slides out cleanly right beside the open StudioRail.
     const editBtn = el.querySelector<HTMLButtonElement>('[data-testid="edit-notes-toggle"]');
     act(() => {
       editBtn!.click();
     });
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
+    expect(el.querySelector('[data-testid="desktop-edit-rail"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="desktop-edit-pill-track"]')).toBeNull();
+    expect(el.querySelector('[role="toolbar"][aria-label="Recorder controls"]')).toBeNull();
+
+    // Collapsing StudioRail while editing reveals the shifted RecorderPill alongside thanh edit (States 2 & 3).
+    const railToggle = el.querySelector<HTMLButtonElement>('[data-testid="top-studio-rail-toggle"]');
+    act(() => {
+      railToggle!.click();
+    });
     expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('false');
     expect(el.querySelector('[data-testid="desktop-edit-rail"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="desktop-edit-pill-track"]')).not.toBeNull();
+    expect(el.querySelector('.kl-edge-pill-shift')?.getAttribute('data-editing')).toBe('true');
 
-    // Manually reopen StudioRail -> Edit mode and DesktopEditDock MUST remain mounted side-by-side
-    const railToggle = el.querySelector<HTMLButtonElement>('[data-testid="top-studio-rail-toggle"]');
+    // Reopening StudioRail keeps Edit mode active and hides RecorderPill again.
     act(() => {
       railToggle!.click();
     });
     expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
     expect(el.querySelector('[data-testid="desktop-edit-rail"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="desktop-edit-pill-track"]')).toBeNull();
   });
 
   it('keeps RecorderPill Edit button enabled while paused/recording when notes can be edited', async () => {
@@ -1426,5 +1452,306 @@ describe('Apple HIG Studio Redesign — Group 10: Round 3 Live-Test Fixes', () =
     expect(homePrimaryBtn.className).toContain('after:absolute');
     expect(homePrimaryBtn.className).toContain('after:inset-0');
     expect(homeChevron.className).toContain('pointer-events-none');
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipped Top Search, SessionFindBar & StudioRail Edit Matrix (#132, #134, #135, #136)', () => {
+  it('#132 renders strictly concentric 4-side p-1 inset on block-inline-action-pill with equal-height inner pills and uniform rounded TopCourseStrip course pills', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+
+    const block = el.querySelector<HTMLElement>('.vn-block[data-block-id]');
+    expect(block).not.toBeNull();
+    act(() => {
+      block!.click();
+    });
+
+    const shell = el.querySelector<HTMLElement>('[data-testid="block-inline-action-pill-shell"]');
+    const replayBtn = el.querySelector<HTMLButtonElement>('[data-testid="block-inline-replay-pill"]');
+    const replayVisual = el.querySelector<HTMLElement>('[data-testid="block-inline-replay-visual"]');
+    const lockBtn = el.querySelector<HTMLButtonElement>('[data-testid="block-inline-privacy-toggle"]');
+    const lockVisual = el.querySelector<HTMLElement>('[data-testid="block-inline-privacy-visual"]');
+
+    expect(shell).not.toBeNull();
+    expect(shell!.className).toContain('p-1');
+    expect(shell!.className).toContain('rounded-full');
+    expect(shell!.className).not.toMatch(/\bpx-\d/);
+
+    expect(replayBtn!.className).toContain('p-0');
+    expect(replayBtn!.className).toContain('min-h-[44px]');
+    expect(replayBtn!.className).toContain('-my-2');
+    expect(replayVisual!.className).toContain('h-[28px]');
+    expect(replayVisual!.className).toContain('rounded-full');
+
+    expect(lockBtn!.className).toContain('p-0');
+    expect(lockBtn!.className).toContain('size-[44px]');
+    expect(lockBtn!.className).toContain('-m-2');
+    expect(lockVisual!.className).toContain('size-[28px]');
+    expect(lockVisual!.className).toContain('rounded-full');
+
+    // Split course crumb + switcher both use uniform rounded-[8px] (zero floating flat vertical seam)
+    const courseCrumbSpan = el.querySelector<HTMLElement>('[data-testid="nav-crumb-course"] > span');
+    const courseSwitcherSpan = el.querySelector<HTMLElement>('[data-testid="top-course-switcher"] > span');
+    expect(courseCrumbSpan!.className).toContain('rounded-[8px]');
+    expect(courseCrumbSpan!.className).not.toContain('rounded-l-');
+    expect(courseSwitcherSpan!.className).toContain('rounded-[8px]');
+    expect(courseSwitcherSpan!.className).not.toContain('rounded-r-');
+  });
+
+  it('#134.1 gives #sidebar-search unclipped h-[36px] breathing room, portals quick matches via Popover region, and wires Ctrl+K with modal guard', () => {
+    vi.useFakeTimers();
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+
+    const searchBox = el.querySelector<HTMLElement>('[data-testid="top-search-box"]');
+    const searchInput = el.querySelector<HTMLInputElement>('#sidebar-search');
+    expect(searchBox).not.toBeNull();
+    expect(searchBox!.className).toContain('h-[36px]');
+    expect(searchInput!.className).toContain('min-h-[44px]');
+    expect(searchInput!.className).toContain('py-[12px]');
+    expect(searchInput!.className).toContain('leading-[20px]');
+
+    // Typing opens Quick matches in a document.body Popover portal with role="region"
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(searchInput, 'AVL');
+      searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
+      vi.advanceTimersByTime(220);
+    });
+    const portalRegion = document.body.querySelector<HTMLElement>(
+      '[role="region"][aria-label="Search results"]',
+    );
+    expect(portalRegion).not.toBeNull();
+    expect(portalRegion!.parentElement).toBe(document.body);
+    expect(el.contains(portalRegion!)).toBe(false);
+
+    // Pressing Escape dismisses quick-matches portal cleanly
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[role="region"][aria-label="Search results"]')).toBeNull();
+
+    // Opening Settings modal suppresses Ctrl+K so modals are never stacked
+    const settingsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!;
+    act(() => {
+      settingsBtn.click();
+    });
+    expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    });
+    expect(document.body.querySelectorAll('[role="dialog"][aria-modal="true"]').length).toBe(1);
+
+    vi.useRealTimers();
+
+    // Standalone TopCourseStrip without onOpenGlobalSearch focuses #sidebar-search on Ctrl+K
+    const standaloneHost = document.createElement('div');
+    document.body.appendChild(standaloneHost);
+    const standaloneRoot = createRoot(standaloneHost);
+    const inputRef = { current: null as HTMLInputElement | null };
+    const closeExistingModal = document.body.querySelector<HTMLButtonElement>(
+      '[role="dialog"][aria-modal="true"] button[aria-label="Close"]',
+    );
+    if (closeExistingModal) {
+      act(() => closeExistingModal.click());
+    }
+    act(() => {
+      standaloneRoot.render(
+        <I18nProvider>
+          <TopCourseStrip
+            courses={[
+              {
+                id: 'c1',
+                title: 'Algorithms',
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ]}
+            activeCourseId="c1"
+            lectures={[]}
+            activeLectureId={null}
+            theme="light"
+            searchQuery=""
+            searchHits={[]}
+            searchInputRef={inputRef}
+            onOpenSettings={vi.fn()}
+            onToggleTheme={vi.fn()}
+            onNewCourse={vi.fn()}
+            onEditCourse={vi.fn()}
+            onDeleteCourse={vi.fn()}
+            onSelectCourse={vi.fn()}
+            onSelectLecture={vi.fn()}
+            onDeleteLecture={vi.fn()}
+            onSearchChange={vi.fn()}
+            onSelectSearchHit={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(inputRef.current);
+    act(() => {
+      standaloneRoot.unmount();
+    });
+    standaloneHost.remove();
+  });
+
+  it('#134.2 supports Vietnamese diacritic-insensitive matching, Ctrl+F / Enter / Shift+Enter / Escape focus restore, lecture-switch reset, and Desktop/Mobile 1-tap Find triggers', async () => {
+    // Pure normalization & block matching checks
+    expect(normalizeFindText('Đường đi ngắn nhất')).toBe('duong di ngan nhat');
+    const matched = matchBlocksByQuery(
+      [
+        {
+          id: 'b1',
+          lectureId: 'l1',
+          sortKey: 'a0',
+          type: 'paragraph',
+          contentMd: 'Thuật toán đường đi ngắn nhất',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 0,
+          audioEndMs: 1000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+        {
+          id: 'b2',
+          lectureId: 'l1',
+          sortKey: 'a1',
+          type: 'paragraph',
+          contentMd: 'Retracted đường đi',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 1000,
+          audioEndMs: 2000,
+          status: 'retracted',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+      ],
+      'duong di',
+    );
+    expect(matched).toEqual(['b1']);
+
+    // Desktop integrated Ctrl+F flow
+    const { el, runtime } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const triggerBtn = el.querySelector<HTMLButtonElement>('[data-testid="lecture-find-trigger"]');
+    expect(triggerBtn).not.toBeNull();
+    act(() => {
+      triggerBtn!.focus();
+    });
+
+    const ctrlF = new KeyboardEvent('keydown', {
+      key: 'f',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(ctrlF);
+    });
+    expect(ctrlF.defaultPrevented).toBe(true);
+
+    const findBar = el.querySelector<HTMLElement>('[data-testid="session-find-bar"]');
+    const findInput = el.querySelector<HTMLInputElement>('[data-testid="session-find-input"]');
+    expect(findBar).not.toBeNull();
+    expect(findInput).not.toBeNull();
+    expect(document.activeElement).toBe(findInput);
+
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    // Vietnamese diacritic-insensitive query matches "đường đi" in seeded demo lecture
+    act(() => {
+      setter?.call(findInput, 'duong di');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('1 / 1');
+    expect(el.querySelectorAll('.vn-block.vn-find-match').length).toBe(1);
+    expect(el.querySelectorAll('.vn-block.vn-find-active').length).toBe(1);
+
+    // Multi-match cycling with Enter & Shift+Enter
+    act(() => {
+      setter?.call(findInput, 'AVL');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const initialCountText = el.querySelector('[data-testid="session-find-count"]')?.textContent ?? '';
+    const totalMatches = Number(initialCountText.split('/')[1]?.trim() ?? '0');
+    expect(totalMatches).toBeGreaterThanOrEqual(2);
+    expect(initialCountText).toBe(`1 / ${totalMatches}`);
+
+    act(() => {
+      findInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe(
+      `2 / ${totalMatches}`,
+    );
+
+    act(() => {
+      findInput!.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true }),
+      );
+    });
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe(
+      `1 / ${totalMatches}`,
+    );
+
+    // Non-matching query displays 0 / 0
+    act(() => {
+      setter?.call(findInput, 'zzzz-nonexistent-term');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('0 / 0');
+
+    // Escape closes bar, strips highlight classes, and restores focus to trigger
+    act(() => {
+      findInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="session-find-bar"]')).toBeNull();
+    expect(el.querySelectorAll('.vn-block.vn-find-match, .vn-block.vn-find-active').length).toBe(0);
+    expect(document.activeElement).toBe(triggerBtn);
+
+    // 1-tap Desktop trigger reopens bar, and switching lectures closes & resets it
+    act(() => {
+      triggerBtn!.click();
+    });
+    expect(el.querySelector('[data-testid="session-find-bar"]')).not.toBeNull();
+
+    const otherLecture = runtime.read().document.lectures.find(
+      (l) => l.id !== runtime.read().document.activeLectureId,
+    );
+    if (otherLecture) {
+      await act(async () => {
+        await runtime.submit('notebook.selectLecture', { lectureId: otherLecture.id });
+      });
+      expect(el.querySelector('[data-testid="session-find-bar"]')).toBeNull();
+    }
+
+    // Mobile 1-tap trigger + Studio Controls trigger open SessionFindBar with >= 16px input font
+    act(() => {
+      root?.unmount();
+      root = null;
+    });
+    activeRuntime?.dispose();
+    activeRuntime = null;
+    container?.remove();
+    container = null;
+
+    const mobile = mountShell({ widthPx: 390, reducedMotion: true });
+    const mobileTrigger = mobile.el.querySelector<HTMLButtonElement>(
+      '[data-testid="mobile-find-trigger"]',
+    );
+    expect(mobileTrigger).not.toBeNull();
+    act(() => {
+      mobileTrigger!.click();
+    });
+    const mobileFindInput = mobile.el.querySelector<HTMLInputElement>(
+      '[data-testid="session-find-input"]',
+    );
+    expect(mobileFindInput).not.toBeNull();
+    expect(mobileFindInput!.className).toContain('text-[16px]');
   });
 });

@@ -74,6 +74,7 @@ import { CourseDialog } from './CourseDialog';
 import { CourseSidebar } from './CourseSidebar';
 import { DesktopEditDock } from './DesktopEditDock';
 import { MobileEditDock } from './MobileEditDock';
+import { SessionFindBar } from './SessionFindBar';
 import { SessionSidebar } from './SessionSidebar';
 import {
   DesktopStudioRail,
@@ -374,6 +375,8 @@ function WorkspaceShellInner() {
   const [globalSearchInitialQuery, setGlobalSearchInitialQuery] = useState<string | undefined>(
     undefined,
   );
+  const [sessionFindOpen, setSessionFindOpen] = useState(false);
+  const [sessionFindFocusNonce, setSessionFindFocusNonce] = useState(0);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
@@ -415,7 +418,6 @@ function WorkspaceShellInner() {
   const lecturePaneRef = useRef<HTMLElement | null>(null);
   const mobileDockRef = useRef<HTMLDivElement | null>(null);
   const mobileEditDockRef = useRef<HTMLDivElement | null>(null);
-  const autoCollapsedRailForEditRef = useRef<boolean>(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deepLinkAppliedRef = useRef<boolean>(false);
@@ -478,25 +480,15 @@ function WorkspaceShellInner() {
   const handleChangeEditorMode = useCallback(
     (nextMode: EditorMode) => {
       setEditorMode(nextMode);
-      if (!isCompact) {
-        if (nextMode === 'edit') {
-          setDesktopAskOpen(false);
-          if (studioRailOpen) {
-            autoCollapsedRailForEditRef.current = true;
-            setStudioRailOpen(false);
-          }
-        } else if (autoCollapsedRailForEditRef.current) {
-          autoCollapsedRailForEditRef.current = false;
-          setStudioRailOpen(true);
-        }
+      if (!isCompact && nextMode === 'edit') {
+        setDesktopAskOpen(false);
       }
     },
-    [isCompact, setStudioRailOpen, studioRailOpen],
+    [isCompact],
   );
 
   const handleManualToggleStudioRail = useCallback(
     (nextOpen?: boolean) => {
-      autoCollapsedRailForEditRef.current = false;
       const resolved = typeof nextOpen === 'boolean' ? nextOpen : !studioRailOpen;
       if (resolved) {
         setDesktopAskOpen(false);
@@ -863,7 +855,16 @@ function WorkspaceShellInner() {
     }
   }, [doc, runtime]);
 
-  // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F focuses inline search in Lecture Studio
+  const openSessionFind = useCallback(() => {
+    setSessionFindOpen(true);
+    setSessionFindFocusNonce((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    setSessionFindOpen(false);
+  }, [activeView, doc.state.activeLectureId]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F opens In-Session Find Bar
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -872,6 +873,12 @@ function WorkspaceShellInner() {
 
       if (key === 'k') {
         if (activeView === 'welcome') return;
+        if (
+          !globalSearchOpen &&
+          document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+        ) {
+          return;
+        }
         event.preventDefault();
         setGlobalSearchOpen((wasOpen) => {
           if (wasOpen) {
@@ -889,18 +896,17 @@ function WorkspaceShellInner() {
       }
 
       if (key === 'f' && activeView === 'lecture') {
-        event.preventDefault();
-        if (isCompact) {
-          setSidebarOpen(true);
+        if (!doc.state.activeLectureId) return;
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+          return;
         }
-        requestAnimationFrame(() => {
-          searchInputRef.current?.focus();
-        });
+        event.preventDefault();
+        openSessionFind();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeView, doc, isCompact, runtime]);
+  }, [activeView, doc, globalSearchOpen, openSessionFind, runtime]);
 
   // Track subtle reading progress bar on .vn-canvas-scroll
   useEffect(() => {
@@ -2519,6 +2525,8 @@ function WorkspaceShellInner() {
       privateCount={privateNoteCount}
       canPlayAudio={canPlayActiveSession}
       isPlayingAudio={showPlayer}
+      isFindOpen={sessionFindOpen}
+      onOpenFindInNote={openSessionFind}
       onOpenPrivacyTool={() => {
         handleManualToggleStudioRail(true);
         setExternalRailToolPanel('privacy');
@@ -2683,6 +2691,26 @@ function WorkspaceShellInner() {
               {formatLectureShortMeta(activeLecture)}
             </span>
           ) : null}
+
+          <button
+            type="button"
+            data-testid="mobile-find-trigger"
+            aria-label={t('sessionFind.label')}
+            aria-pressed={sessionFindOpen}
+            onClick={openSessionFind}
+            className="group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+          >
+            <span
+              className="inline-flex size-[30px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+              style={
+                sessionFindOpen
+                  ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                  : { color: 'var(--text-secondary)' }
+              }
+            >
+              <Icon name="search" size={14} />
+            </span>
+          </button>
 
           <button
             type="button"
@@ -3063,6 +3091,18 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {activeLecture ? (
+                <SessionFindBar
+                  open={sessionFindOpen}
+                  isCompact={isCompact}
+                  lectureId={doc.state.activeLectureId}
+                  blocks={doc.state.blocks}
+                  containerRef={lecturePaneRef}
+                  focusNonce={sessionFindFocusNonce}
+                  onClose={() => setSessionFindOpen(false)}
+                />
+              ) : null}
+
               <main
                 id="main-content"
                 ref={lecturePaneRef}
@@ -3435,6 +3475,7 @@ function WorkspaceShellInner() {
         onSetTheme={(theme) => void vault.setTheme(theme)}
         mobileShowTimestamps={uiPreferences.mobileShowTimestamps}
         onToggleMobileShowTimestamps={(show) => saveUiPreferences({ mobileShowTimestamps: show })}
+        onOpenFindInNote={openSessionFind}
         onOpenSidebar={() => setSidebarOpen(true)}
         onOpenExportModal={() => setExportModalOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
