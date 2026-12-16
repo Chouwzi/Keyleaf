@@ -8,7 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
-import type { LectureFileImporter } from '../shared/fileSummary';
+import type { CourseFileImporter, LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
@@ -62,6 +62,7 @@ export interface SubmitOptions {
 
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly importCourseFile?: CourseFileImporter;
   /**
    * Whether an assistant turn can also write note blocks. The browser host
    * applies the model's ops itself; the desktop and Android hosts only answer
@@ -110,6 +111,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly importCourseFile?: CourseFileImporter;
   readonly assistantEditsNotes: boolean;
   readonly addLectureVisualNote?: VisualNoteWriter;
   readonly probePersonalModels?: (
@@ -138,6 +140,7 @@ export class DefaultHostRuntime implements HostRuntime {
       link instanceof BrowserLiveHostLink || link instanceof InMemoryHostLink;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
+      this.importCourseFile = link.importCourseFile.bind(link);
       this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
     }
     if (link.probePersonalModels) {

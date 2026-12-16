@@ -678,7 +678,7 @@ export function ExportShareModal({
       disabled={importingFile}
     >
       <Icon name="upload" size={15} />
-      <span>Import File</span>
+      <span>Import File & Video</span>
     </CustomButton>
   ) : null;
 

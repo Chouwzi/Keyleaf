@@ -8,7 +8,8 @@ import {
   type ProbePersonalModelsResult,
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
-import type { FileSummaryProgress } from '../shared/fileSummary';
+import { summaryFileExtension, summaryFileFormat, validateSummaryFile, type FileSummaryProgress } from '../shared/fileSummary';
+import { sanitizeImportedAudioTitle } from './audioImportValidation';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
@@ -496,6 +497,39 @@ export class BrowserLiveHostLink implements HostLink {
     const notes = await summarizeFileAsNotes(file, signal, onProgress);
     ensureCanSummarize();
     onProgress?.({ stage: 'saving' });
+    this.sessionController.commitSanitizedOps(lectureId, notes, { renameSession: false });
+  }
+
+  async importCourseFile(
+    courseId: string,
+    file: File,
+    signal: AbortSignal,
+    onProgress?: (progress: FileSummaryProgress) => void,
+  ): Promise<void> {
+    const ensureCourseAvailable = () => {
+      signal.throwIfAborted();
+      if (this.disposed || !this.store.getCourses().some((course) => course.id === courseId)) {
+        throw new Error('That course could not be found.');
+      }
+      if (this.sessionController.getCaptureState() !== 'IDLE') {
+        throw new Error('Finish recording before importing files.');
+      }
+    };
+    ensureCourseAvailable();
+    const validation = validateSummaryFile(file);
+    if (validation) throw new Error(validation);
+    const format = summaryFileFormat(summaryFileExtension(file.name), file.type.startsWith('audio/'));
+    if (format?.type !== 'document') {
+      const lectureId = await this.sessionController.importAudioFile(courseId, file, signal);
+      signal.throwIfAborted();
+      if (!lectureId) throw new Error('Check that the file can be played and try again.');
+      return;
+    }
+    const notes = await summarizeFileAsNotes(file, signal, onProgress);
+    ensureCourseAvailable();
+    onProgress?.({ stage: 'saving' });
+    const lectureId = this.sessionController.createBlankLecture(courseId, sanitizeImportedAudioTitle(file.name));
+    if (!lectureId) throw new Error('That course could not be found.');
     this.sessionController.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }
 

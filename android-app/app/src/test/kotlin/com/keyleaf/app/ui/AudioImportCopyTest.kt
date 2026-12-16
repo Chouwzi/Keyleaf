@@ -22,23 +22,28 @@ class AudioImportCopyTest {
     fun stopsWritingWhenTheSizeLimitIsExceeded() = runTest {
         val destination = CountingOutputStream()
         val result = runCatching {
-            copyImportedMedia(CountingInputStream(2_000_000_001L), destination)
+            copyImportedMedia(CountingInputStream(MAX_VIDEO_BYTES + 1), destination)
         }
         assertTrue(result.exceptionOrNull() is MediaImportException)
-        assertTrue(destination.bytes in (2_000_000_000L - 64 * 1024)..2_000_000_000L)
+        assertTrue(destination.bytes in (MAX_VIDEO_BYTES - 64 * 1024)..MAX_VIDEO_BYTES)
     }
 
     @Test
-    fun appliesThe500MbLimitWhileStreamingDocuments() = runTest {
-        val limit = 500_000_000L
-        val valid = CountingOutputStream()
-        assertEquals(limit, copyImportedMedia(CountingInputStream(limit), valid, limit))
-        val oversized = CountingOutputStream()
-        val result = runCatching {
-            copyImportedMedia(CountingInputStream(limit + 1), oversized, limit)
+    fun appliesThePdfAndWordOrAudioLimitsWhileStreaming() = runTest {
+        val limits = mapOf(
+            MAX_PDF_BYTES to "Choose a PDF up to 50 MB.",
+            MAX_FILE_BYTES to "Choose a file up to 200 MB.",
+        )
+        for ((limit, message) in limits) {
+            val valid = CountingOutputStream()
+            assertEquals(limit, copyImportedMedia(CountingInputStream(limit), valid, limit))
+            val oversized = CountingOutputStream()
+            val result = runCatching {
+                copyImportedMedia(CountingInputStream(limit + 1), oversized, limit)
+            }
+            assertEquals(message, (result.exceptionOrNull() as MediaImportException).userMessage)
+            assertTrue(oversized.bytes <= limit)
         }
-        assertEquals("Choose a file up to 500 MB.", (result.exceptionOrNull() as MediaImportException).userMessage)
-        assertTrue(oversized.bytes <= limit)
     }
 
     private class CountingInputStream(private var remaining: Long) : InputStream() {

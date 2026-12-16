@@ -1,12 +1,14 @@
 export const FILE_SUMMARY_PATH = '/__file_summary';
+export const VIDEO_AUDIO_IMPORT_PATH = '/__video_audio_import';
+export const VIDEO_AUDIO_DURATION_HEADER = 'X-Keyleaf-Audio-Duration-Ms';
 export const FILE_SUMMARY_STREAM = 'application/x-ndjson';
-export const MAX_SUMMARY_FILE_BYTES = 50 * 1024 * 1024;
-export const MAX_SUMMARY_WORD_BYTES = 200 * 1024 * 1024;
+export const MAX_SUMMARY_FILE_BYTES = 200 * 1024 * 1024;
+export const MAX_SUMMARY_PDF_BYTES = 50_000_000;
 export const MAX_VISUAL_IMAGE_BYTES = 8 * 1024 * 1024;
 export const MAX_SUMMARY_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_SUMMARY_FILES = 10;
-export const SUMMARY_FILE_SIZE_MESSAGE = 'Choose a file that is 50 MB or smaller.';
-export const SUMMARY_WORD_SIZE_MESSAGE = 'Choose a Word file that is 200 MB or smaller.';
+export const SUMMARY_FILE_SIZE_MESSAGE = 'Choose a file that is 200 MB or smaller.';
+export const SUMMARY_PDF_SIZE_MESSAGE = 'Choose a PDF that is 50 MB or smaller.';
 export const SUMMARY_VIDEO_SIZE_MESSAGE = 'Choose a video that is 2 GB or smaller.';
 
 export type FileSummaryProgress =
@@ -15,6 +17,13 @@ export type FileSummaryProgress =
 
 export type LectureFileImporter = (
   lectureId: string,
+  file: File,
+  signal: AbortSignal,
+  onProgress?: (progress: FileSummaryProgress) => void,
+) => Promise<void>;
+
+export type CourseFileImporter = (
+  courseId: string,
   file: File,
   signal: AbortSignal,
   onProgress?: (progress: FileSummaryProgress) => void,
@@ -84,7 +93,7 @@ export function summaryFileFormat(extension: string, isWebmAudio: boolean): File
 export function summaryFileLimit(format: FileFormat): { bytes: number; message: string } {
   if (format.type === 'image') return { bytes: MAX_VISUAL_IMAGE_BYTES, message: 'Choose an image that is 8 MB or smaller.' };
   if (format.type === 'video') return { bytes: MAX_SUMMARY_VIDEO_BYTES, message: SUMMARY_VIDEO_SIZE_MESSAGE };
-  if (format.word) return { bytes: MAX_SUMMARY_WORD_BYTES, message: SUMMARY_WORD_SIZE_MESSAGE };
+  if (format.mimeType === 'application/pdf') return { bytes: MAX_SUMMARY_PDF_BYTES, message: SUMMARY_PDF_SIZE_MESSAGE };
   return { bytes: MAX_SUMMARY_FILE_BYTES, message: SUMMARY_FILE_SIZE_MESSAGE };
 }
 

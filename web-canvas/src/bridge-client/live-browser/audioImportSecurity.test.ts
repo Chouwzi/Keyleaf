@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MAX_SUMMARY_VIDEO_BYTES } from '../../shared/fileSummary';
 import {
   MAX_IMPORT_AUDIO_BYTES,
   MAX_IMPORT_TITLE_LENGTH,
@@ -41,12 +42,22 @@ afterEach(() => {
 });
 
 describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
-  it('rejects 0-byte, >100MB, and non-audio files, while sanitizing titles and allowing valid audio MIME/ext', () => {
+  it.each([['lecture.mp4', 'video/mp4'], ['lecture.webm', 'video/webm'], ['lecture.MP4', ''], ['lecture.mkv', 'video/x-matroska']])(
+    'validates %s against the 2 GB video boundary', (name, type) => {
+      expect(validateImportedAudioFile(makeFakeOversizedAudioFile(name, type, MAX_SUMMARY_VIDEO_BYTES)).ok).toBe(true);
+      expect(validateImportedAudioFile(makeFakeOversizedAudioFile(name, type, MAX_SUMMARY_VIDEO_BYTES + 1)))
+        .toEqual({ ok: false, reason: 'Choose a video that is 2 GB or smaller.' });
+    },
+  );
+
+  it('rejects 0-byte, >200MB, and non-audio files, while sanitizing titles and allowing valid audio MIME/ext', () => {
     const empty = new File([], 'empty.wav', { type: 'audio/wav' });
     expect(validateImportedAudioFile(empty).ok).toBe(false);
 
     const huge = makeFakeOversizedAudioFile('huge.mp3', 'audio/mpeg', MAX_IMPORT_AUDIO_BYTES + 1);
     expect(validateImportedAudioFile(huge).ok).toBe(false);
+    const atLimit = makeFakeOversizedAudioFile('long.mp3', 'audio/mpeg', MAX_IMPORT_AUDIO_BYTES);
+    expect(validateImportedAudioFile(atLimit).ok).toBe(true);
 
     const html = new File(['<script>alert(1)</script>'], 'evil.html', { type: 'text/html' });
     expect(validateImportedAudioFile(html).ok).toBe(false);
@@ -80,7 +91,7 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
     }
   });
 
-  it('rejects 0-byte, >100MB, text/html, and unknown courseId on InMemoryHostLink without mutating state', async () => {
+  it('rejects 0-byte, >200MB, text/html, and unknown courseId on InMemoryHostLink without mutating state', async () => {
     const mock = new InMemoryHostLink({ autoInstallHook: false, seedDemo: true });
     let lastLectureCount = 0;
     mock.subscribe((frame) => {

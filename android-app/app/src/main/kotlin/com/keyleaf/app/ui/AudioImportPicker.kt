@@ -104,7 +104,11 @@ internal class AudioImportPicker(
             (!mimeType.startsWith("audio/") && extension in VIDEO_EXTENSIONS)
         val isAudio = mimeType.startsWith("audio/") || mimeType == "application/ogg" ||
             extension in AUDIO_EXTENSIONS
-        val limit = if (isVideo || isAudio) MAX_MEDIA_BYTES else MAX_FILE_BYTES
+        val limit = when {
+            isVideo -> MAX_VIDEO_BYTES
+            mimeType == "application/pdf" || extension == "pdf" -> MAX_PDF_BYTES
+            else -> MAX_FILE_BYTES
+        }
         checkImportSize(size, limit)
         val title = displayName.trim().take(180).ifBlank { "Imported file" }
         val directory = File(lecturesDir, UUID.randomUUID().toString())
@@ -156,7 +160,7 @@ internal class AudioImportPicker(
                 false
             }
             if (length > 0 && seekable) {
-                checkImportSize(length, MAX_MEDIA_BYTES)
+                checkImportSize(length, MAX_VIDEO_BYTES)
                 val originalDuration = runCatching {
                     MediaMetadataRetriever().use { metadata ->
                         metadata.setDataSource(source.fileDescriptor, offset, length)
@@ -175,7 +179,7 @@ internal class AudioImportPicker(
         // Providers without a seekable file descriptor are copied to a bounded temporary file.
         val staged = File.createTempFile("keyleaf-import-", ".media", cacheDir)
         try {
-            copyFromUri(uri, staged, size, MAX_MEDIA_BYTES)
+            copyFromUri(uri, staged, size, MAX_VIDEO_BYTES)
             checkVideoDuration(readDuration(staged, requireAudio = false))
             MediaAudioTrack.open { setDataSource(staged.absolutePath) }.use { track ->
                 val audio = File(directory, "import.${track.extension}")
@@ -232,22 +236,26 @@ internal class AudioImportPicker(
 
 private val VIDEO_EXTENSIONS = setOf("mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp", "ts")
 private val AUDIO_EXTENSIONS = setOf("aac", "aiff", "amr", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma")
-private const val MAX_MEDIA_BYTES = 2_000_000_000L
-private const val MAX_FILE_BYTES = 500_000_000L
+internal const val MAX_VIDEO_BYTES = 2L * 1024 * 1024 * 1024
+internal const val MAX_FILE_BYTES = 200L * 1024 * 1024
+internal const val MAX_PDF_BYTES = 50_000_000L
 private const val MAX_VIDEO_DURATION_MS = 7_200_000L
 private const val VIDEO_DURATION_ERROR = "Choose a video up to 2 hours."
 
 private fun checkImportSize(size: Long, limit: Long) {
     if (size <= limit) return
-    val message = if (limit == MAX_MEDIA_BYTES) "Choose an audio or video file up to 2 GB."
-        else "Choose a file up to 500 MB."
+    val message = when (limit) {
+        MAX_VIDEO_BYTES -> "Choose a video up to 2 GB."
+        MAX_PDF_BYTES -> "Choose a PDF up to 50 MB."
+        else -> "Choose a file up to 200 MB."
+    }
     throw MediaImportException(message)
 }
 
 internal suspend fun copyImportedMedia(
     input: InputStream,
     output: OutputStream,
-    limit: Long = MAX_MEDIA_BYTES,
+    limit: Long = MAX_VIDEO_BYTES,
 ): Long {
     val buffer = ByteArray(64 * 1024)
     var total = 0L

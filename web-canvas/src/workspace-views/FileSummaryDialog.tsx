@@ -2,11 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   MAX_SUMMARY_FILES,
   SUMMARY_FILE_ACCEPT,
+  summaryFileExtension,
+  summaryFileFormat,
   validateSummaryFile,
+  type CourseFileImporter,
   type FileSummaryProgress,
   type LectureFileImporter,
 } from '../shared/fileSummary';
 import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
 
 interface SelectedFile {
   file: File;
@@ -14,11 +18,12 @@ interface SelectedFile {
   error: string | null;
 }
 
-interface FileSummaryDialogProps {
-  importLectureFile: LectureFileImporter;
-  lecture: { id: string; title: string };
+type FileSummaryDialogProps = {
   onClose: () => void;
-}
+} & (
+  | { importLectureFile: LectureFileImporter; lecture: { id: string; title: string } }
+  | { importCourseFile: CourseFileImporter; course: { id: string; title: string } }
+);
 
 const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   uploading: 'Uploading to Keyleaf',
@@ -29,7 +34,11 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   saving: 'Saving notes',
 };
 
-export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileSummaryDialogProps) {
+export function FileSummaryDialog(props: FileSummaryDialogProps) {
+  const { onClose } = props;
+  const isCourseImport = 'course' in props;
+  const destination = isCourseImport ? props.course : props.lecture;
+  const importFile = isCourseImport ? props.importCourseFile : props.importLectureFile;
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [selectionError, setSelectionError] = useState('');
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
@@ -44,7 +53,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
 
   const isWorking = activeIndex !== null;
   const savedCount = files.filter((item) => item.saved).length;
-  const canSummarize = files.some((item) => !item.saved && !validateSummaryFile(item.file));
+  const canImport = files.some((item) => !item.saved && !validateSummaryFile(item.file));
 
   const selectFiles = (selected: File[]) => {
     setSelectionError(selected.length > MAX_SUMMARY_FILES ? 'Choose up to 10 files at a time.' : '');
@@ -53,7 +62,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
     })));
   };
 
-  const summarize = async () => {
+  const importFiles = async () => {
     if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
@@ -62,16 +71,20 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
         if (controller.signal.aborted) break;
         if (item.saved || validateSummaryFile(item.file)) continue;
         setActiveIndex(index);
-        setProgress({ stage: 'uploading', percent: null });
+        const format = summaryFileFormat(summaryFileExtension(item.file.name), item.file.type.startsWith('audio/'));
+        const savesAudio = isCourseImport && format?.type !== 'document';
+        setProgress(savesAudio ? { stage: 'preparing' } : { stage: 'uploading', percent: null });
         let error: string | null = null;
         try {
-          await importLectureFile(lecture.id, item.file, controller.signal, (update) => {
+          await importFile(destination.id, item.file, controller.signal, (update) => {
             if (!controller.signal.aborted) setProgress(update);
           });
         } catch (cause) {
           if (controller.signal.aborted) break;
-          error = cause instanceof Error && cause.name !== 'TypeError'
-            ? cause.message : 'Could not summarize this file. Please try again.';
+          const message = cause instanceof Error && cause.name !== 'TypeError' ? cause.message : '';
+          error = savesAudio
+            ? sanitizePlainError(message, 'Could not import this file. Please try again.')
+            : message || 'Could not summarize this file. Please try again.';
         }
         if (controller.signal.aborted) break;
         setFiles((current) => current.map((entry, i) => i === index
@@ -89,7 +102,9 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
     <CustomDialog
       open
       title="Import File & Video"
-      description={'Add a Vietnamese summary to ' + lecture.title + '.'}
+      description={isCourseImport
+        ? 'Create a new lecture for each file in ' + destination.title + '.'
+        : 'Add a Vietnamese summary to ' + destination.title + '.'}
       onClose={close}
       footer={
         <>
@@ -99,8 +114,8 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
               Stop
             </CustomButton>
           ) : (
-            <CustomButton variant="primary" onClick={() => void summarize()} disabled={!canSummarize}>
-              Summarize
+            <CustomButton variant="primary" onClick={() => void importFiles()} disabled={!canImport}>
+              {isCourseImport ? 'Import' : 'Summarize'}
             </CustomButton>
           )}
         </>
@@ -110,7 +125,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
         <input
           ref={input}
           type="file"
-          aria-label="Files to summarize"
+          aria-label={isCourseImport ? 'Files to import' : 'Files to summarize'}
           accept={SUMMARY_FILE_ACCEPT}
           multiple
           hidden
@@ -124,8 +139,10 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
           Choose Files
         </CustomButton>
         <p className="m-0 text-sm text-[var(--text-secondary)]">
-          Up to 10 files. Word can be up to 200 MB, PDF and audio up to 50 MB, and video up to 2 GB per file.
-          Keyleaf extracts video audio on this computer and sends only the audio to Gemini.
+          Up to 10 files. Word and audio can be up to 200 MB, PDF up to 50 MB, and video up to 2 GB per file.
+          {' '}{isCourseImport
+            ? 'Gemini summarizes Word and PDF files. Audio and video are saved as playable audio.'
+            : 'Keyleaf extracts video audio on this computer and sends only the audio to Gemini.'}
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">{selectionError}</p> : null}
         {files.length ? (
@@ -142,7 +159,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
                     role={error ? 'alert' : undefined}
                     className={error ? 'text-[var(--danger-text)]' : 'text-[var(--text-secondary)]'}
                   >
-                    {stage ?? (item.saved ? 'Added to notes' : error ?? (isWorking ? 'Waiting' : 'Ready'))}
+                    {stage ?? (item.saved ? (isCourseImport ? 'Imported' : 'Added to notes') : error ?? (isWorking ? 'Waiting' : 'Ready'))}
                     {percent !== null ? ' · ' + percent + '%' : null}
                   </span>
                   {stage ? (
@@ -161,7 +178,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
         <div role="status" className="text-sm text-[var(--text-secondary)]">
           {progress && activeIndex !== null
             ? PROGRESS_LABELS[progress.stage] + ': ' + files[activeIndex]?.file.name
-            : savedCount > 0 ? savedCount + ' added to notes.' : ''}
+            : savedCount > 0 ? savedCount + (isCourseImport ? ' imported.' : ' added to notes.') : ''}
         </div>
       </div>
     </CustomDialog>

@@ -3,7 +3,8 @@ import { addAbortSignal } from 'node:stream';
 import {
   FILE_SUMMARY_PATH,
   FILE_SUMMARY_STREAM,
-  MAX_SUMMARY_FILE_BYTES,
+  VIDEO_AUDIO_DURATION_HEADER,
+  VIDEO_AUDIO_IMPORT_PATH,
   summaryFileFormat,
   summaryFileLimit,
   type FileFormat,
@@ -13,11 +14,12 @@ import {
 } from '../src/shared/fileSummary.ts';
 import { createGeminiFileSummarizer, GeminiFileSummaryError, type GeminiSummaryInput } from './geminiFileSummary.ts';
 import { readVisualTask, visualFormat, visualPage } from '../src/shared/lectureVisuals.ts';
-import { GeminiWordFileError, withGeminiWordFile } from './geminiWordFile.ts';
+import { GeminiUploadedFileError, withGeminiUploadedFile } from './geminiUploadedFile.ts';
 import { isLocalAiRequest } from './localAiRequest.ts';
 import { extractVideoAudio, VideoAudioError, type VideoAudioTools } from './videoAudio.ts';
 
 const MAX_ACTIVE_SUMMARIES = 2;
+export const MAX_INLINE_SUMMARY_BYTES = 50 * 1024 * 1024;
 
 class SummaryError extends Error {
   constructor(readonly status: number, message: string) {
@@ -113,16 +115,19 @@ export function createFileSummaryMiddleware(
   const summarize = key ? createGeminiFileSummarizer(key, fetchImpl) : undefined;
   let active = 0;
   return (req: IncomingMessage, res: ServerResponse, next: () => void): void => {
-    if (req.url !== FILE_SUMMARY_PATH || req.method !== 'POST') {
+    const extractOnly = req.url === VIDEO_AUDIO_IMPORT_PATH;
+    if ((!extractOnly && req.url !== FILE_SUMMARY_PATH) || req.method !== 'POST') {
       next();
       return;
     }
 
     if (!isLocalAiRequest(req)) {
-      reply(res, 403, { error: 'Open Keyleaf on this computer to summarize files.' });
+      reply(res, 403, { error: extractOnly
+        ? 'Open Keyleaf on this computer to import videos.'
+        : 'Open Keyleaf on this computer to summarize files.' });
       return;
     }
-    if (!key || !summarize) {
+    if (!extractOnly && !summarize) {
       reply(res, 503, { error: 'Connect Gemini on the local Keyleaf server to summarize files.' });
       return;
     }
@@ -139,12 +144,18 @@ export function createFileSummaryMiddleware(
     const media = typeof extension === 'string'
       ? task ? visualFormat(extension, task) : summaryFileFormat(extension, req.headers['x-keyleaf-file-kind'] === 'audio')
       : undefined;
+    if (extractOnly && media?.type !== 'video') {
+      reply(res, 415, { error: 'Choose a supported video file.' });
+      return;
+    }
     if (!media || req.headers['content-type'] !== 'application/octet-stream') {
       reply(res, 415, { error: task ? 'Choose a supported PDF or image.' : 'Choose a supported Word, PDF, audio, or video file.' });
       return;
     }
     if (active >= MAX_ACTIVE_SUMMARIES) {
-      reply(res, 429, { error: 'Other files are still being summarized. Try again shortly.' });
+      reply(res, 429, { error: extractOnly
+        ? 'Other files are still being processed. Try again shortly.'
+        : 'Other files are still being summarized. Try again shortly.' });
       return;
     }
 
@@ -154,20 +165,22 @@ export function createFileSummaryMiddleware(
     });
     const response = summaryResponse(req, res);
     const isVideo = media.type === 'video';
+    const isPdf = media.mimeType === 'application/pdf';
     const size = Number(req.headers['content-length']);
-    const largeDocument = media.word && (!Number.isSafeInteger(size) || size > MAX_SUMMARY_FILE_BYTES)
-      || task && media.type === 'document' && (!Number.isSafeInteger(size) || size > 14 * 1024 * 1024);
+    const unknownSize = !Number.isSafeInteger(size);
+    const useFileUpload = (media.word || media.type === 'audio') && (unknownSize || size > MAX_INLINE_SUMMARY_BYTES)
+      || Boolean(task && isPdf && (unknownSize || size > 14 * 1024 * 1024));
     const preparationTimeout = AbortSignal.timeout(30 * 60_000);
     const preparationSignal = AbortSignal.any([disconnect.signal, preparationTimeout]);
     let summaryTimeout: AbortSignal | undefined;
     const generateSummary = async (input: GeminiSummaryInput): Promise<FileSummary> => {
       preparationSignal.throwIfAborted();
       summaryTimeout = AbortSignal.timeout(180_000);
-      const signal = AbortSignal.any([disconnect.signal, summaryTimeout]);
+      const signal = AbortSignal.any([preparationSignal, summaryTimeout]);
       const type = media.type === 'video' ? 'audio' : media.type;
       const mimeType = isVideo ? 'audio/mp3' : media.mimeType;
       response.progress({ stage: 'summarizing' });
-      const result = await summarize({ type, mimeType }, input, signal,
+      const result = await summarize!({ type, mimeType }, input, signal,
         () => response.progress({ stage: 'switchingModel' }), task ? { task, ...(page ? { page } : {}) } : undefined);
       signal.throwIfAborted();
       return result;
@@ -176,17 +189,30 @@ export function createFileSummaryMiddleware(
     void (async () => {
       try {
         const source = checkedUpload(req, media, preparationSignal);
+        if (extractOnly) {
+          const { audio, durationMs } = await extractVideoAudio(source, preparationSignal, () => {}, mediaTools);
+          preparationSignal.throwIfAborted();
+          res.writeHead(200, {
+            'Content-Type': 'audio/mpeg',
+            'Content-Length': audio.length,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            [VIDEO_AUDIO_DURATION_HEADER]: durationMs,
+          }).end(audio);
+          return;
+        }
         let summary: FileSummary;
-        if (largeDocument) {
-          summary = await withGeminiWordFile({
-            source, mimeType: media.mimeType, apiKey: key, signal: preparationSignal, fetchImpl,
-            onUpload: () => response.progress({ stage: 'preparing' }),
-            ...(task ? { displayName: 'Keyleaf slide PDF' } : {}),
-          }, (uri) => generateSummary({ uri }));
+        const upload = (input: AsyncIterable<Buffer> | Blob) => withGeminiUploadedFile({
+          source: input, mimeType: media.mimeType, apiKey: key!, signal: preparationSignal, fetchImpl,
+          onUpload: () => response.progress({ stage: 'preparing' }),
+          label: isPdf ? 'PDF' : media.word ? 'Word file' : 'audio file',
+        }, (uri) => generateSummary({ uri }));
+        if (useFileUpload) {
+          summary = await upload(source);
         } else {
           const data = isVideo
-            ? await extractVideoAudio(source, preparationSignal, (percent) =>
-              response.progress({ stage: 'extracting', percent }), mediaTools)
+            ? (await extractVideoAudio(source, preparationSignal, (percent) =>
+              response.progress({ stage: 'extracting', percent }), mediaTools)).audio
             : await bufferUpload(source);
           summary = await generateSummary({ data: data.toString('base64') });
         }
@@ -195,14 +221,14 @@ export function createFileSummaryMiddleware(
       } catch (error) {
         if (error instanceof SummaryError && error.status === 413) closeOversizedUpload(req, res);
         if (error instanceof SummaryError || error instanceof VideoAudioError ||
-            error instanceof GeminiWordFileError || error instanceof GeminiFileSummaryError) {
-          response.failure(error.status, task && error instanceof GeminiWordFileError
-            ? error.message.replaceAll('Word file', 'PDF').replaceAll('Word upload', 'PDF upload')
-            : error.message);
+            error instanceof GeminiUploadedFileError || error instanceof GeminiFileSummaryError) {
+          response.failure(error.status, error.message);
         } else if (preparationTimeout.aborted || summaryTimeout?.aborted) {
           response.failure(504, 'This file took too long to process. Try a shorter file.');
         } else {
-          response.failure(502, 'Could not summarize this file. Please try again.');
+          response.failure(502, extractOnly
+            ? 'Could not import this video. Please try again.'
+            : 'Could not summarize this file. Please try again.');
         }
       } finally {
         active -= 1;

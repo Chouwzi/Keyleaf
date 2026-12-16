@@ -485,7 +485,7 @@ describe('ExportShareModal', () => {
     const copyIndex = buttons.findIndex((button) => button.textContent?.trim() === 'Copy Notes');
     expect(copyIndex).toBeGreaterThanOrEqual(0);
     const importButton = buttons[copyIndex + 1]!;
-    expect(importButton.textContent?.trim()).toBe('Import File');
+    expect(importButton.textContent?.trim()).toBe('Import File & Video');
     act(() => importButton.click());
     expect(onImportFile).toHaveBeenCalledOnce();
   });

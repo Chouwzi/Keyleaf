@@ -32,6 +32,29 @@ beforeEach(() => {
 
 afterEach(() => link.dispose());
 
+it.each(['pdf', 'docx'])('creates a new lecture with the Home import summary for %s', async (extension) => {
+  const courseId = store.getCourses()[0]!.id;
+  const runtime = createHostRuntime(link);
+  runtime.start();
+  try {
+    summarize.mockResolvedValue([imported]);
+    await runtime.importCourseFile!(courseId, new File(['sample'], 'Unit handout.' + extension), new AbortController().signal);
+    const lecture = store.getLectures().find((item) => item.id !== lectureId);
+    expect(lecture).toMatchObject({ title: 'Unit handout', courseId, status: 'COMPLETED' });
+    expect(store.getBlocks(lecture!.id).map(({ contentMd }) => contentMd)).toContain(imported.contentMd);
+    expect(store.getBlocks(lectureId)).toEqual([]);
+  } finally {
+    runtime.dispose();
+  }
+});
+
+it('does not leave an empty Home lecture if a document summary fails', async () => {
+  summarize.mockRejectedValue(new Error('Gemini unavailable'));
+  await expect(link.importCourseFile(store.getCourses()[0]!.id, new File(['pdf'], 'handout.pdf'), new AbortController().signal))
+    .rejects.toThrow('Gemini unavailable');
+  expect(store.getLectures().map(({ id }) => id)).toEqual([lectureId]);
+});
+
 it('commits imported notes through the browser runtime and retains the session title', async () => {
   const runtime = createHostRuntime(link);
   runtime.start();

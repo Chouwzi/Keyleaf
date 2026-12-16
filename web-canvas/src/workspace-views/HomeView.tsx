@@ -35,6 +35,7 @@ export type HomeViewProps = Readonly<{
   onPickAudioFile?: (courseId: string) => void;
   importingMedia?: boolean;
   onImportAudioFile: (courseId: string, file: File) => void;
+  onOpenFileImport?: (courseId: string) => void;
   onToggleStarred: (lectureId: string) => void;
   onOpenGlobalSearch: (initialQuery?: string) => void;
   onToggleTheme: () => void;
@@ -111,6 +112,7 @@ export function HomeView({
   onImportAudioFile,
   onPickAudioFile,
   importingMedia = false,
+  onOpenFileImport,
   onToggleStarred,
   onOpenGlobalSearch,
   onToggleTheme,
@@ -204,12 +206,13 @@ export function HomeView({
       pushToast({
         kind: 'info',
         title: 'Create a course first',
-        description: 'Select or create a course before importing audio.',
+        description: 'Select or create a course before importing files.',
       });
       onNewCourse();
       return;
     }
     if (onPickAudioFile) onPickAudioFile(targetCourseId);
+    else if (onOpenFileImport) onOpenFileImport(targetCourseId);
     else fileInputRef.current?.click();
   };
 
@@ -224,7 +227,7 @@ export function HomeView({
     }
     pushToast({
       kind: 'info',
-      title: 'Importing audio',
+      title: 'Importing file',
       description: file.name,
     });
     onImportAudioFile(targetCourseId, file);
@@ -259,15 +262,15 @@ export function HomeView({
         color: 'var(--text-primary)',
       }}
     >
-      <input
+      {!onOpenFileImport ? <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*"
-        aria-label="Import audio file"
+        accept="audio/*,.mp4,.webm"
+        aria-label="Import audio or video file"
         data-testid="home-import-audio-input"
         style={{ display: 'none' }}
         onChange={handleFileChange}
-      />
+      /> : null}
 
       {/* Top Bar */}
       <header
