@@ -70,30 +70,28 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
           aria-pressed={isClipPlaying}
           aria-label={isClipPlaying ? t('audioBookmark.pauseClip') : undefined}
           onClick={handleClipClick}
-          className="inline-flex min-h-[44px] max-w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+          className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
           style={{
             backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'var(--bg-subtle)',
             border: `1px solid ${isHighlighted ? 'var(--accent-surface-border)' : 'var(--border-hairline)'}`,
             color: 'var(--text-primary)',
           }}
         >
-          <span
-            aria-hidden="true"
-            className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full transition-colors duration-150"
-            style={{
-              backgroundColor: isClipPlaying ? 'var(--accent)' : 'var(--accent-soft)',
-              color: isClipPlaying ? 'var(--on-accent)' : 'var(--accent-text)',
-            }}
-          >
-            <Icon name={isClipPlaying ? 'pause' : 'play'} size={11} />
+          <span className="flex min-w-0 items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              className="inline-flex size-[24px] shrink-0 items-center justify-center rounded-full transition-colors duration-150"
+              style={{
+                backgroundColor: isClipPlaying ? 'var(--accent)' : 'var(--accent-soft)',
+                color: isClipPlaying ? 'var(--on-accent)' : 'var(--accent-text)',
+              }}
+            >
+              <Icon name={isClipPlaying ? 'pause' : 'play'} size={11} />
+            </span>
+            <span className="min-w-0 truncate text-[13.5px] font-medium">
+              {displayLabel}
+            </span>
           </span>
-          <span className="min-w-0 truncate text-[13.5px] font-medium">
-            {displayLabel}
-          </span>
-          <span
-            aria-hidden="true"
-            className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
-          />
           <span
             className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
             style={{ color: isHighlighted ? 'var(--accent-text)' : 'var(--text-secondary)' }}

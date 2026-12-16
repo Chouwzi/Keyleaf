@@ -1730,7 +1730,7 @@ export function DesktopStudioRail({
           placement="left"
           delayMs={260}
           disabled={railResize.isResizing}
-          wrapperClassName="pointer-events-none absolute inset-y-0 left-[-11px] z-[var(--z-chrome)] w-[21px]"
+          wrapperClassName="pointer-events-none absolute inset-y-0 left-0 z-[var(--z-chrome)] w-[10px]"
         >
           <div
             role="separator"

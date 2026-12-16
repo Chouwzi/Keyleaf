@@ -26,6 +26,12 @@
     font-size: 1rem;
     line-height: 1.7;
   }
+
+  /* Keep collapsed left SessionSidebar reopen button (left:12px, 44px wide) clear of .kl-doc-meta-bar & prose on narrower desktop columns */
+  [data-sidebar-collapsed="true"] .vn-editor-prose,
+  [data-sidebar-collapsed="true"] .kl-listening-meta-wrap {
+    padding-left: max(40px, calc(68px - max(0px, (100% - 760px) / 2)));
+  }
 }
 
 @media (min-width: 1280px) {
@@ -1262,7 +1268,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   transform-origin: right center;
   transition:
     opacity 220ms ease,
-    transform 340ms cubic-bezier(0.34, 1.2, 0.64, 1);
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .kl-rail-panel[data-open='false'] {
   overflow: hidden;
@@ -1272,7 +1278,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   pointer-events: none;
   visibility: hidden;
   transition-property: opacity, transform, visibility;
-  transition-delay: 0s, 0s, 340ms;
+  transition-delay: 0s, 0s, 280ms;
 }
 .kl-rail-panel-inner { height: 100%; }
 

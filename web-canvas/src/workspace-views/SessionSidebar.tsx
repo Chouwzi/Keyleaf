@@ -5,8 +5,8 @@ import { CustomButton, Icon, Popover } from '../ui-primitives';
 import { formatLectureShortMeta } from './lectureDisplay';
 
 const SIDEBAR_WIDTH = 288;
-const EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
-const SLIDE_MS = 200;
+const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const SLIDE_MS = 280;
 
 export type SessionSidebarProps = Readonly<{
   open: boolean;
@@ -143,7 +143,8 @@ export function SessionSidebar({
         className="relative h-full shrink-0"
         style={{
           width: open ? SIDEBAR_WIDTH : 0,
-          overflow: 'hidden',
+          overflow: 'visible',
+          zIndex: 'var(--z-sticky)',
         }}
         aria-hidden={!open}
         ref={wrapperRef}
@@ -160,9 +161,13 @@ export function SessionSidebar({
             backgroundColor: 'var(--bg-rail)',
             border: '1px solid var(--border-hairline)',
             boxShadow: 'var(--shadow-float)',
-            transform: open ? 'translateX(0)' : `translateX(-${SIDEBAR_WIDTH}px)`,
+            transform: open ? 'translate3d(0, 0, 0)' : `translate3d(-${SIDEBAR_WIDTH}px, 0, 0)`,
             opacity: open ? 1 : 0,
-            transition: `transform ${SLIDE_MS}ms ${EASE}, opacity ${SLIDE_MS}ms ${EASE}`,
+            visibility: open ? 'visible' : 'hidden',
+            pointerEvents: open ? 'auto' : 'none',
+            transition: open
+              ? `transform ${SLIDE_MS}ms ${EASE}, opacity 220ms ease`
+              : `transform ${SLIDE_MS}ms ${EASE}, opacity 200ms ease, visibility 0s linear ${SLIDE_MS}ms`,
             willChange: 'transform, opacity',
           }}
         >

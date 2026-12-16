@@ -26,6 +26,48 @@ export interface TooltipProps {
   wrapperClassName?: string;
 }
 
+const RECENT_POINTER_MS = 280;
+let lastGlobalPointerDownAt = 0;
+let modalityListenersAttached = false;
+
+function ensureModalityListeners(): void {
+  if (modalityListenersAttached || typeof window === 'undefined') return;
+  modalityListenersAttached = true;
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      lastGlobalPointerDownAt = Date.now();
+    },
+    true,
+  );
+  window.addEventListener(
+    'keydown',
+    () => {
+      lastGlobalPointerDownAt = 0;
+    },
+    true,
+  );
+}
+
+function isFocusSuppressedByPointer(target: EventTarget | null): boolean {
+  if (lastGlobalPointerDownAt <= 0) return false;
+  if (Date.now() - lastGlobalPointerDownAt > RECENT_POINTER_MS) return false;
+  if (target instanceof Element) {
+    try {
+      if (target.matches(':focus-visible')) return false;
+    } catch {
+      // Ignore environments without :focus-visible selector support.
+    }
+  }
+  return true;
+}
+
+function hasExpandedTrigger(wrapper: HTMLElement | null, target: EventTarget | null): boolean {
+  if (Boolean(wrapper?.querySelector('[aria-expanded="true"]'))) return true;
+  if (target instanceof Element && target.closest('[aria-expanded="true"]') !== null) return true;
+  return false;
+}
+
 export function Tooltip({
   content,
   children,
@@ -39,7 +81,10 @@ export function Tooltip({
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressedRef = useRef(false);
   const [open, setOpen] = useState(false);
+
+  ensureModalityListeners();
   const [resolvedPlacement, setResolvedPlacement] = useState<TooltipPlacement>(placement);
   const [coords, setCoords] = useState<{ top: number; left: number }>({ top: -9999, left: -9999 });
 
@@ -166,11 +211,50 @@ export function Tooltip({
         ref={triggerRef}
         className={cn('inline-flex max-w-full items-center', wrapperClassName)}
         aria-describedby={!canAttachToChild && isVisible ? tooltipId : undefined}
-        onMouseEnter={isActive ? () => scheduleShow(false) : undefined}
-        onMouseLeave={hide}
-        onFocus={isActive ? () => scheduleShow(true) : undefined}
-        onBlur={hide}
-        onPointerDown={hide}
+        onMouseEnter={
+          isActive
+            ? (event) => {
+                if (suppressedRef.current || hasExpandedTrigger(triggerRef.current, event.target)) {
+                  return;
+                }
+                scheduleShow(false);
+              }
+            : undefined
+        }
+        onMouseLeave={() => {
+          suppressedRef.current = false;
+          hide();
+        }}
+        onPointerLeave={() => {
+          suppressedRef.current = false;
+          hide();
+        }}
+        onFocus={
+          isActive
+            ? (event) => {
+                if (
+                  suppressedRef.current ||
+                  hasExpandedTrigger(triggerRef.current, event.target) ||
+                  isFocusSuppressedByPointer(event.target)
+                ) {
+                  return;
+                }
+                scheduleShow(true);
+              }
+            : undefined
+        }
+        onBlur={() => {
+          suppressedRef.current = false;
+          hide();
+        }}
+        onPointerDown={() => {
+          suppressedRef.current = true;
+          hide();
+        }}
+        onClick={() => {
+          suppressedRef.current = true;
+          hide();
+        }}
       >
         {describedChild}
       </span>

@@ -13,6 +13,12 @@ export interface PopoverProps {
   align?: 'start' | 'center' | 'end';
   placement?: 'bottom' | 'top' | 'left' | 'right';
   offsetPx?: number;
+  /** Minimum distance (px) from the top of the viewport (e.g. to clear TopCourseStrip). */
+  minTopPx?: number;
+  /** Optional CSS max-height override (applied inline so it takes precedence over the default viewport cap). */
+  maxHeight?: string;
+  /** Optional CSS overflow-y override (e.g. 'hidden' for flex popovers with an internal scroll pane). */
+  overflowY?: 'auto' | 'hidden' | 'visible';
   focusFirst?: boolean;
   showArrow?: boolean;
   floating?: boolean;
@@ -31,6 +37,9 @@ export function Popover({
   align = 'end',
   placement = 'bottom',
   offsetPx,
+  minTopPx,
+  maxHeight,
+  overflowY,
   focusFirst = false,
   showArrow = false,
   floating = false,
@@ -47,57 +56,86 @@ export function Popover({
 
   useLayoutEffect(() => {
     if (!open || !anchorRef.current || !panelRef.current) return;
-    const anchorRect = anchorRef.current.getBoundingClientRect();
-    const panelRect = panelRef.current.getBoundingClientRect();
-    const vw = window.visualViewport?.width || window.innerWidth || 1024;
-    const vh = window.visualViewport?.height || window.innerHeight || 768;
-    const margin = 12;
-    const gap = offsetPx ?? (showArrow ? 10 : 6);
-    const width = panelRect.width || 240;
-    const height = panelRect.height || 120;
 
-    if (placement === 'left' || placement === 'right') {
-      let resolvedPlacement: 'left' | 'right' = placement;
-      let left =
-        placement === 'left' ? anchorRect.left - width - gap : anchorRect.right + gap;
-      if (placement === 'left' && left < margin && anchorRect.right + gap + width <= vw - margin) {
-        left = anchorRect.right + gap;
-        resolvedPlacement = 'right';
-      } else if (placement === 'right' && left + width > vw - margin && anchorRect.left - gap - width >= margin) {
-        left = anchorRect.left - width - gap;
-        resolvedPlacement = 'left';
+    const updatePosition = () => {
+      const anchor = anchorRef.current;
+      const panel = panelRef.current;
+      if (!anchor || !panel) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const panelRect = panel.getBoundingClientRect();
+      const vw = window.visualViewport?.width || window.innerWidth || 1024;
+      const vh = window.visualViewport?.height || window.innerHeight || 768;
+      const margin = 12;
+      const topMargin = minTopPx ?? margin;
+      const gap = offsetPx ?? (showArrow ? 10 : 6);
+      const width = panelRect.width || 240;
+      const height = panelRect.height || 120;
+
+      if (placement === 'left' || placement === 'right') {
+        let resolvedPlacement: 'left' | 'right' = placement;
+        let left =
+          placement === 'left' ? anchorRect.left - width - gap : anchorRect.right + gap;
+        if (placement === 'left' && left < margin && anchorRect.right + gap + width <= vw - margin) {
+          left = anchorRect.right + gap;
+          resolvedPlacement = 'right';
+        } else if (placement === 'right' && left + width > vw - margin && anchorRect.left - gap - width >= margin) {
+          left = anchorRect.left - width - gap;
+          resolvedPlacement = 'left';
+        }
+        left = Math.max(margin, Math.min(left, vw - width - margin));
+        const centeredTop = anchorRect.top + anchorRect.height / 2 - height / 2;
+        const maxTop = Math.max(topMargin, vh - height - margin);
+        const top = Math.max(topMargin, Math.min(centeredTop, maxTop));
+        setCoords((prev) =>
+          prev.top === top && prev.left === left && prev.resolvedPlacement === resolvedPlacement
+            ? prev
+            : { top, left, resolvedPlacement, arrowLeft: 24 },
+        );
+        return;
       }
+
+      let resolvedPlacement: 'bottom' | 'top' = placement;
+      let top =
+        placement === 'top' ? anchorRect.top - height - gap : anchorRect.bottom + gap;
+      if (top + height > vh - margin && anchorRect.top - height - gap >= topMargin) {
+        top = anchorRect.top - height - gap;
+        resolvedPlacement = 'top';
+      } else if (top < topMargin) {
+        top = Math.min(Math.max(topMargin, vh - height - margin), anchorRect.bottom + gap);
+        resolvedPlacement = 'bottom';
+      }
+      top = Math.max(topMargin, Math.min(top, Math.max(topMargin, vh - height - margin)));
+
+      const arrowRect = arrowAnchorRef?.current?.getBoundingClientRect() ?? anchorRect;
+      let left =
+        align === 'center'
+          ? arrowRect.left + arrowRect.width / 2 - width / 2
+          : align === 'end'
+            ? arrowRect.right - width
+            : arrowRect.left;
       left = Math.max(margin, Math.min(left, vw - width - margin));
-      const centeredTop = anchorRect.top + anchorRect.height / 2 - height / 2;
-      const top = Math.max(margin, Math.min(centeredTop, vh - height - margin));
-      setCoords({ top, left, resolvedPlacement, arrowLeft: 24 });
-      return;
-    }
+      const anchorCenterX = arrowRect.left + arrowRect.width / 2;
+      const arrowLeft = Math.max(18, Math.min(width - 18, anchorCenterX - left));
+      setCoords((prev) =>
+        prev.top === top &&
+        prev.left === left &&
+        prev.resolvedPlacement === resolvedPlacement &&
+        prev.arrowLeft === arrowLeft
+          ? prev
+          : { top, left, resolvedPlacement, arrowLeft },
+      );
+    };
 
-    let resolvedPlacement: 'bottom' | 'top' = placement;
-    let top =
-      placement === 'top' ? anchorRect.top - height - gap : anchorRect.bottom + gap;
-    if (top + height > vh - margin && anchorRect.top - height - gap >= margin) {
-      top = anchorRect.top - height - gap;
-      resolvedPlacement = 'top';
-    } else if (top < margin) {
-      top = Math.min(vh - height - margin, anchorRect.bottom + gap);
-      resolvedPlacement = 'bottom';
-    }
-    top = Math.max(margin, Math.min(top, vh - height - margin));
-
-    const arrowRect = arrowAnchorRef?.current?.getBoundingClientRect() ?? anchorRect;
-    let left =
-      align === 'center'
-        ? arrowRect.left + arrowRect.width / 2 - width / 2
-        : align === 'end'
-          ? arrowRect.right - width
-          : arrowRect.left;
-    left = Math.max(margin, Math.min(left, vw - width - margin));
-    const anchorCenterX = arrowRect.left + arrowRect.width / 2;
-    const arrowLeft = Math.max(18, Math.min(width - 18, anchorCenterX - left));
-    setCoords({ top, left, resolvedPlacement, arrowLeft });
-  }, [open, anchorRef, arrowAnchorRef, align, placement, offsetPx, showArrow]);
+    updatePosition();
+    const observer =
+      typeof ResizeObserver === 'function' ? new ResizeObserver(updatePosition) : null;
+    observer?.observe(panelRef.current);
+    window.addEventListener('resize', updatePosition);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updatePosition);
+    };
+  }, [open, anchorRef, arrowAnchorRef, align, placement, offsetPx, minTopPx, showArrow]);
 
   useLayoutEffect(() => {
     if (!open || !focusFirst) return;
@@ -167,8 +205,8 @@ export function Popover({
         top: `${coords.top}px`,
         left: `${coords.left}px`,
         maxWidth: 'calc(100vw - 24px)',
-        maxHeight: 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
-        overflowY: showArrow ? 'visible' : 'auto',
+        maxHeight: maxHeight ?? 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
+        overflowY: overflowY ?? (showArrow ? 'visible' : 'auto'),
         zIndex: floating ? 'calc(var(--z-modal) + 5)' : 'var(--z-popover)',
         backgroundColor: 'var(--bg-elevated)',
         color: 'var(--text-primary)',

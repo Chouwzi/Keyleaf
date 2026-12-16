@@ -97,9 +97,19 @@ for (const width of [1024, 1280]) {
       const expectSingleRow = async (label: string, isEditing: boolean) => {
         await expect(edit).toHaveAccessibleName(label);
         await expect(edit).toHaveAttribute('aria-pressed', String(isEditing));
+        const clock = header.getByRole('timer', { name: 'Capture elapsed time' });
+        await expect(clock).toHaveText('01:12');
+        await expect
+          .poll(async () =>
+            page.evaluate(() => {
+              const prose = document.querySelector<HTMLElement>('.vn-editor-prose');
+              return prose ? getComputedStyle(prose).transform : 'none';
+            }),
+          )
+          .toBe('none');
 
-        const [headerBox, courseBox, starBox, editBox] = await Promise.all(
-          [header, course, star, edit].map(async (element) => {
+        const [headerBox, courseBox, starBox, editBox, clockBox] = await Promise.all(
+          [header, course, star, edit, clock].map(async (element) => {
             await expect(element).toBeVisible();
             return (await element.boundingBox())!;
           }),
@@ -107,10 +117,6 @@ for (const width of [1024, 1280]) {
         expect(headerBox.height).toBeLessThanOrEqual(editBox.height + 16);
         expect(courseBox.y).toBeCloseTo(editBox.y, 0);
         expect(starBox.y).toBeCloseTo(editBox.y, 0);
-
-        const clock = header.getByRole('timer', { name: 'Capture elapsed time' });
-        await expect(clock).toHaveText('01:12');
-        const clockBox = (await clock.boundingBox())!;
         expect(clockBox.x).toBeGreaterThanOrEqual(editBox.x + editBox.width);
         expect(clockBox.x + clockBox.width).toBeLessThanOrEqual(headerBox.x + headerBox.width);
         expect(clockBox.y + clockBox.height / 2).toBeCloseTo(editBox.y + editBox.height / 2, 0);

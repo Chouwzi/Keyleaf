@@ -762,7 +762,7 @@ export function HomeView({
                     <article
                       key={lecture.id}
                       data-lecture-card={lecture.id}
-                      className="flex min-h-[58px] items-center gap-2 px-3.5 py-2.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                      className="relative flex min-h-[58px] items-center gap-2 px-3.5 py-2.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                       style={
                         idx > 0
                           ? { borderTop: '1px solid var(--border-subtle)' }
@@ -772,7 +772,7 @@ export function HomeView({
                       <button
                         type="button"
                         onClick={() => onSelectLecture(lecture.id)}
-                        className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left"
+                        className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left after:absolute after:inset-0 after:content-['']"
                       >
                         <h2
                           className="m-0 line-clamp-1 text-[14.5px] font-semibold leading-[1.3]"
@@ -809,7 +809,7 @@ export function HomeView({
                         ) : null}
                       </button>
 
-                      <div className="flex shrink-0 items-center gap-0.5">
+                      <div className="-mr-2 flex shrink-0 items-center">
                         <button
                           type="button"
                           aria-label={
@@ -819,20 +819,23 @@ export function HomeView({
                           }
                           aria-pressed={isStarred}
                           onClick={() => onToggleStarred(lecture.id)}
-                          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                          className="group/star relative z-10 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
                           style={{
                             color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
                           }}
                         >
-                          <Icon name="star" size={15} filled={isStarred} />
+                          <span className="inline-flex size-[28px] items-center justify-center rounded-[7px] transition-colors duration-150 group-hover/star:bg-[var(--bg-subtle)]">
+                            <Icon name="star" size={15} filled={isStarred} />
+                          </span>
                         </button>
-                        <Icon
-                          name="chevron-right"
-                          size={15}
+                        <span
                           aria-hidden="true"
-                          className="shrink-0"
+                          data-testid="home-lecture-chevron"
+                          className="pointer-events-none -ml-1.5 inline-flex size-[44px] shrink-0 items-center justify-center"
                           style={{ color: 'var(--text-muted)' }}
-                        />
+                        >
+                          <Icon name="chevron-right" size={15} />
+                        </span>
                       </div>
                     </article>
                   );

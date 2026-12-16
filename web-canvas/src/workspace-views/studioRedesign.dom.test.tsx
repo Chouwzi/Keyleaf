@@ -49,6 +49,13 @@ import {
   isPointerInsideLivePill,
   useMagneticEdgePill,
 } from './useMagneticEdgePill';
+import {
+  computePaneFlipDelta,
+  parseTranslateX,
+  usePaneShiftGlide,
+} from './usePaneShiftGlide';
+import { CourseDetailView } from './CourseDetailView';
+import { HomeView } from './HomeView';
 import { TranscriptStrip } from './TranscriptStrip';
 import { WorkspaceShell } from './WorkspaceShell';
 
@@ -443,7 +450,7 @@ describe('Apple HIG Studio Redesign — Group 4: 1-Tap Ask AI on RecorderPill & 
     });
     const popover = document.body.querySelector<HTMLElement>('[data-testid="desktop-ask-popover"]');
     expect(popover).not.toBeNull();
-    expect(popover!.parentElement?.className).toContain('min-h-[min(360px,calc(100dvh-112px))]');
+    expect(popover!.parentElement?.className).toContain('min-h-[min(360px,calc(100dvh-140px))]');
     const messagesPane = popover!.querySelector<HTMLElement>('[data-testid="ask-messages-pane"]');
     expect(messagesPane).not.toBeNull();
     expect(messagesPane!.className).toContain('min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-220px))]');
@@ -1159,5 +1166,265 @@ describe('Apple HIG Studio Redesign — Group 10: Round 3 Live-Test Fixes', () =
     expect(Math.abs(Number(returnedMatch?.[1] ?? 99))).toBeLessThan(1);
 
     vi.useRealTimers();
+  });
+
+  it('keeps DesktopStudioRail resize handle flush inside rail left gutter without overlapping canvas scrollbar', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const resizer = el.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]');
+    expect(resizer).not.toBeNull();
+    const wrapper = resizer!.parentElement;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper!.className).toContain('left-0');
+    expect(wrapper!.className).toContain('w-[10px]');
+    expect(wrapper!.className).not.toMatch(/(?:^|\s)-?left-\[-/);
+
+    const tokensCss = readFileSync(resolve(process.cwd(), 'src/styles/tokens.css'), 'utf8');
+    expect(tokensCss).toMatch(/\.kl-rail-resizer-line\s*\{[\s\S]*?left:\s*-1px;[\s\S]*?pointer-events:\s*none;/);
+    expect(tokensCss).toMatch(/\.kl-rail-resizer-pill\s*\{[\s\S]*?left:\s*0;[\s\S]*?pointer-events:\s*none;/);
+    expect(tokensCss).toMatch(/\.kl-rail-width-badge\s*\{[\s\S]*?pointer-events:\s*none;/);
+    expect(tokensCss).toMatch(/\.kl-tooltip\s*\{[\s\S]*?pointer-events:\s*none;/);
+  });
+
+  it('usePaneShiftGlide performs GPU-only FLIP inversion on sidebar toggle, cleans up on transitionend, and respects reduced motion', () => {
+    expect(parseTranslateX('none')).toBe(0);
+    expect(parseTranslateX('matrix(1, 0, 0, 1, -72.5, 0)')).toBe(-72.5);
+    expect(parseTranslateX('matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 64, 0, 0, 1)')).toBe(64);
+    expect(computePaneFlipDelta(340, 484)).toBe(-144);
+    expect(computePaneFlipDelta(484, 484.2)).toBe(0);
+
+    mockViewport(1440, false);
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+    let currentLeft = 340;
+    function GlideHarness({ sidebarOpen }: { sidebarOpen: boolean }) {
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      usePaneShiftGlide({
+        containerRef,
+        targetSelector: '.vn-editor-prose',
+        layoutKey: `${sidebarOpen}:false`,
+        enabled: true,
+      });
+      return (
+        <div ref={containerRef}>
+          <div className="vn-editor-prose" data-testid="glide-prose" />
+        </div>
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<GlideHarness sidebarOpen={false} />);
+    });
+
+    const prose = container.querySelector<HTMLElement>('[data-testid="glide-prose"]')!;
+    vi.spyOn(prose, 'getBoundingClientRect').mockImplementation(
+      () =>
+        ({
+          left: currentLeft,
+          right: currentLeft + 760,
+          top: 0,
+          bottom: 600,
+          width: 760,
+          height: 600,
+          x: currentLeft,
+          y: 0,
+          toJSON: () => ({}),
+        }) as DOMRect,
+    );
+
+    // Trigger ResizeObserver baseline or re-render with same key first so baseline = 340
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+
+    // Sidebar opens -> layout moves prose right from 340 -> 484 -> FLIP inverts to translate3d(-144px, 0, 0)
+    currentLeft = 484;
+    act(() => {
+      root!.render(<GlideHarness sidebarOpen={true} />);
+    });
+    expect(prose.style.transform).toBe('translate3d(-144px, 0, 0)');
+    expect(prose.style.transition).toBe('none');
+
+    // Next frame plays smooth GPU-only transform transition to 0
+    act(() => {
+      const cb = rafQueue.shift();
+      cb?.(16);
+    });
+    expect(prose.style.transition).toContain('transform 280ms cubic-bezier(0.22, 1, 0.36, 1)');
+    expect(prose.style.transform).toBe('translate3d(0, 0, 0)');
+
+    // transitionend clears all inline FLIP styles cleanly
+    act(() => {
+      const ev = new Event('transitionend', { bubbles: true }) as TransitionEvent;
+      Object.defineProperty(ev, 'propertyName', { value: 'transform' });
+      prose.dispatchEvent(ev);
+    });
+    expect(prose.style.transform).toBe('');
+    expect(prose.style.transition).toBe('');
+
+    // Reduced motion skips FLIP inversion completely
+    mockViewport(1440, true);
+    currentLeft = 340;
+    act(() => {
+      root!.render(<GlideHarness sidebarOpen={false} />);
+    });
+    expect(prose.style.transform).toBe('');
+    expect(prose.style.transition).toBe('');
+  });
+
+  it('caps DesktopAskPopover maxHeight <= 560px below TopCourseStrip (top >= 64) with inner scroll', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const collapseBtn = el.querySelector<HTMLButtonElement>('[data-testid="studio-rail-collapse"]')!;
+    act(() => {
+      collapseBtn.click();
+    });
+    const askBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Ask AI"]')!;
+    act(() => {
+      askBtn.click();
+    });
+
+    const popover = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="Ask AI"]');
+    expect(popover).not.toBeNull();
+    expect(popover!.style.maxHeight).toContain('560px');
+    expect(popover!.style.overflowY).toBe('hidden');
+    expect(Number.parseFloat(popover!.style.top)).toBeGreaterThanOrEqual(64);
+    expect(popover!.querySelector('[data-testid="ask-messages-pane"]')).not.toBeNull();
+  });
+
+  it('uses stretched row buttons with pointer-events-none chevrons and uniform trailing icon slots in CourseDetailView and HomeView', () => {
+    const sampleCourse = {
+      id: 'crs_1',
+      title: 'Artificial Intelligence',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    const sampleLecture = {
+      id: 'lec_1',
+      courseId: 'crs_1',
+      title: 'Session 1',
+      startedAt: 1_700_000_100_000,
+      endedAt: 1_700_000_700_000,
+      durationMs: 600_000,
+      status: 'COMPLETED' as const,
+      audioPath: '',
+      hasAudio: true,
+      hasTranscript: true,
+      notePreview: 'Summary',
+    };
+    const onSelectLecture = vi.fn();
+    const onToggleStarred = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <CourseDetailView
+            isCompact={false}
+            theme="light"
+            course={sampleCourse}
+            courses={[sampleCourse]}
+            lectures={[sampleLecture]}
+            starredLectureIds={new Set()}
+            supportsLectureQa={true}
+            onBackHome={vi.fn()}
+            onSelectCourse={vi.fn()}
+            onNewCourse={vi.fn()}
+            onSelectLecture={onSelectLecture}
+            onStartNewLecture={vi.fn()}
+            onImportAudioFile={vi.fn()}
+            onToggleStarred={onToggleStarred}
+            onEditCourse={vi.fn()}
+            onDeleteCourse={vi.fn()}
+            onDeleteLecture={vi.fn()}
+            onOpenExportForCourse={vi.fn()}
+            onAskAiForCourse={vi.fn()}
+            onToggleTheme={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const row = container.querySelector<HTMLElement>('[data-course-lecture="lec_1"]')!;
+    const primaryBtn = row.querySelector<HTMLButtonElement>('button')!;
+    const chevron = row.querySelector<HTMLElement>('[data-testid="course-lecture-chevron"]')!;
+    const starBtn = row.querySelector<HTMLButtonElement>('button[aria-label="Star Session 1"]')!;
+    const deleteBtn = row.querySelector<HTMLButtonElement>('button[aria-label="Delete Session 1"]')!;
+
+    expect(row.className).toContain('relative');
+    expect(primaryBtn.className).toContain('after:absolute');
+    expect(primaryBtn.className).toContain('after:inset-0');
+    expect(chevron.className).toContain('pointer-events-none');
+    expect(chevron.className).toContain('size-[44px]');
+    expect(starBtn.parentElement!.className).toContain('z-10');
+    expect(deleteBtn.parentElement!.className).toContain('z-10');
+
+    // Star button stays isolated above the stretched row button
+    act(() => {
+      starBtn.click();
+    });
+    expect(onToggleStarred).toHaveBeenCalledWith('lec_1');
+    expect(onSelectLecture).not.toHaveBeenCalled();
+
+    // Stretched primary row opens the session cleanly
+    act(() => {
+      primaryBtn.click();
+    });
+    expect(onSelectLecture).toHaveBeenCalledWith('lec_1');
+
+    // Verify HomeView mobile Recent Lectures row also stretches under chevron cleanly
+    onSelectLecture.mockClear();
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <HomeView
+            isCompact={true}
+            theme="light"
+            courses={[sampleCourse]}
+            lectures={[sampleLecture]}
+            activeCourseId="crs_1"
+            starredLectureIds={new Set()}
+            userProfile={{
+              name: 'Student',
+              initials: 'S',
+              email: '',
+              plan: 'Local',
+              provider: 'guest',
+              signedInAt: 1_700_000_000_000,
+            }}
+            onSelectLecture={onSelectLecture}
+            onOpenCourseDetail={vi.fn()}
+            onStartNewLecture={vi.fn()}
+            onNewCourse={vi.fn()}
+            onImportAudioFile={vi.fn()}
+            onToggleStarred={onToggleStarred}
+            onOpenGlobalSearch={vi.fn()}
+            onToggleTheme={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenAccount={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const homeRow = container.querySelector<HTMLElement>('[data-lecture-card="lec_1"]')!;
+    const homePrimaryBtn = homeRow.querySelector<HTMLButtonElement>('button')!;
+    const homeChevron = homeRow.querySelector<HTMLElement>('[data-testid="home-lecture-chevron"]')!;
+    expect(homeRow.className).toContain('relative');
+    expect(homePrimaryBtn.className).toContain('after:absolute');
+    expect(homePrimaryBtn.className).toContain('after:inset-0');
+    expect(homeChevron.className).toContain('pointer-events-none');
   });
 });

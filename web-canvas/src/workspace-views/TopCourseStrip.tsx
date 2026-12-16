@@ -254,6 +254,7 @@ export function TopCourseStrip({
               <Tooltip
                 content={t('nav.openCourse', { course: activeCourse.title })}
                 placement="bottom"
+                disabled={courseMenuOpen || lectureMenuOpen}
                 wrapperClassName="min-w-0 shrink"
               >
                 <button

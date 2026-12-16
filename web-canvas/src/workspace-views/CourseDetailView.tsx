@@ -705,7 +705,7 @@ export function CourseDetailView({
                   <article
                     key={lecture.id}
                     data-course-lecture={lecture.id}
-                    className={`group flex items-center justify-between gap-3 transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
+                    className={`group relative flex items-center justify-between gap-3 transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
                       isCompact ? 'min-h-[58px] px-3.5 py-2.5' : 'min-h-[62px] px-4 py-3'
                     }`}
                     style={
@@ -717,7 +717,7 @@ export function CourseDetailView({
                     <button
                       type="button"
                       onClick={() => onSelectLecture(lecture.id)}
-                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left"
+                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left after:absolute after:inset-0 after:content-['']"
                     >
                       <h2
                         className={
@@ -749,10 +749,11 @@ export function CourseDetailView({
                       ) : null}
                     </button>
 
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="-mr-2 flex shrink-0 items-center">
                       <Tooltip
                         content={isStarred ? 'Remove star' : 'Star lecture'}
                         placement="top"
+                        wrapperClassName="relative z-10"
                       >
                         <button
                           type="button"
@@ -763,7 +764,7 @@ export function CourseDetailView({
                           }
                           aria-pressed={isStarred}
                           onClick={() => onToggleStarred(lecture.id)}
-                          className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 transition-opacity duration-150 hover:bg-[var(--bg-subtle)] ${
+                          className={`group/star inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 transition-opacity duration-150 ${
                             isStarred || isCompact
                               ? 'opacity-100'
                               : 'opacity-55 group-hover:opacity-100 group-focus-within:opacity-100'
@@ -772,12 +773,18 @@ export function CourseDetailView({
                             color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
                           }}
                         >
-                          <Icon name="star" size={isCompact ? 15 : 14} filled={isStarred} />
+                          <span className="inline-flex size-[28px] items-center justify-center rounded-[7px] transition-colors duration-150 group-hover/star:bg-[var(--bg-subtle)]">
+                            <Icon name="star" size={isCompact ? 15 : 14} filled={isStarred} />
+                          </span>
                         </button>
                       </Tooltip>
 
                       {!isCompact ? (
-                        <Tooltip content="Delete lecture" placement="top">
+                        <Tooltip
+                          content="Delete lecture"
+                          placement="top"
+                          wrapperClassName="relative z-10 -ml-1.5"
+                        >
                           <CustomButton
                             variant="icon"
                             visualSize="xs"
@@ -792,13 +799,14 @@ export function CourseDetailView({
                         </Tooltip>
                       ) : null}
 
-                      <Icon
-                        name="chevron-right"
-                        size={15}
+                      <span
                         aria-hidden="true"
-                        className="shrink-0"
+                        data-testid="course-lecture-chevron"
+                        className="pointer-events-none -ml-1.5 inline-flex size-[44px] shrink-0 items-center justify-center"
                         style={{ color: 'var(--text-muted)' }}
-                      />
+                      >
+                        <Icon name="chevron-right" size={15} />
+                      </span>
                     </div>
                   </article>
                 );

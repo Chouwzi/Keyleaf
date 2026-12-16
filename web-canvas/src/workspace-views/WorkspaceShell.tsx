@@ -104,6 +104,7 @@ import { TaskOverview, type AllNoteTaskSearch } from './TaskOverview';
 import { collectTaskLines, toggleTaskLine } from '../shared/taskMarkdown';
 import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
+import { usePaneShiftGlide } from './usePaneShiftGlide';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
 import {
@@ -408,6 +409,7 @@ function WorkspaceShellInner() {
   }>({ lectureId: null, hasBlocks: false });
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
+  const lecturePaneRef = useRef<HTMLElement | null>(null);
   const mobileDockRef = useRef<HTMLDivElement | null>(null);
   const mobileEditDockRef = useRef<HTMLDivElement | null>(null);
   const autoCollapsedRailForEditRef = useRef<boolean>(false);
@@ -2192,6 +2194,14 @@ function WorkspaceShellInner() {
     capture.state.lectureId === doc.state.activeLectureId;
   const showListeningEmpty =
     isActiveLectureCapturing && doc.state.blocks.length === 0 && !editorHasVisualBlocks;
+
+  usePaneShiftGlide({
+    containerRef: lecturePaneRef,
+    targetSelector: '.vn-editor-prose',
+    layoutKey: `${sessionSidebarOpen}:${studioRailOpen}`,
+    resetKey: `${activeView}:${doc.state.activeLectureId ?? ''}:${showListeningEmpty ? 1 : 0}`,
+    enabled: !isCompact && activeView === 'lecture',
+  });
   const canEditActiveLectureNotes = Boolean(
     activeLecture &&
       !showListeningEmpty &&
@@ -3038,7 +3048,13 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
-              <main id="main-content" tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
+              <main
+                id="main-content"
+                ref={lecturePaneRef}
+                data-sidebar-collapsed={!isCompact && !sessionSidebarOpen ? 'true' : undefined}
+                tabIndex={-1}
+                className="flex min-h-0 flex-1 flex-col outline-none"
+              >
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -3077,7 +3093,7 @@ function WorkspaceShellInner() {
                     {showListeningEmpty ? (
                       <div className="flex flex-1 flex-col overflow-y-auto">
                         {!isCompact ? (
-                          <div className="mx-auto w-full max-w-[760px] px-10 pt-7">
+                          <div className="kl-listening-meta-wrap mx-auto w-full max-w-[760px] px-10 pt-7">
                             {renderDesktopMetaBar()}
                           </div>
                         ) : null}
