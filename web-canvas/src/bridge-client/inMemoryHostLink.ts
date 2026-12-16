@@ -352,7 +352,7 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'notebook.renameLecture': {
-        const title = frame.payload.title.replace(/\s+/g, ' ').trim().slice(0, 120);
+        const title = frame.payload.title.replace(/\s+/g, ' ').trim().slice(0, 120).trimEnd();
         if (title.length === 0) {
           this.replyError(frame.intentId, 'VALIDATION_ERROR', 'Enter a session name.');
           return;

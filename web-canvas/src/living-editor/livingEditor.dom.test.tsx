@@ -42,7 +42,8 @@ function expectJumpToLiveHidden(host: HTMLElement): void {
   expect(jumpBtn!.closest('[aria-hidden="true"]')).not.toBeNull();
 }
 
-function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {  return {
+function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
+  return {
     id: 'b1',
     lectureId: 'lec_1',
     sortKey: 'a0',

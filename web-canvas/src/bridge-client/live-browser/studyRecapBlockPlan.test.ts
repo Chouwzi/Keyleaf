@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { NoteBlock } from '../types';
-import { planStudyRecapBlocks, STUDY_RECAP_QUESTION } from './pcTutorChat';
+import { appendMockLectureQaTurn, planStudyRecapBlocks, STUDY_RECAP_QUESTION } from './pcTutorChat';
 import { STUDY_RECAP_SECTION_TITLES } from '../../shared/noteFormatting';
 import { makeAnchorBlock, makeNoteBlock } from '../../shared/noteTestFixtures';
 
@@ -92,5 +92,35 @@ describe('planStudyRecapBlocks — the recap a block-only host applies', () => {
     const decoyLine = makeNoteBlock('bullet', '- Ý của giảng viên', { lectureId: 'l1' });
     const plan = planStudyRecapBlocks([makeAnchorBlock('l1'), decoy, decoyLine], 'Buổi 1');
     expect(plan.retractIds).toEqual([]);
+  });
+
+  it('closes old recap scope at a user_locked h1/h2 heading in both planStudyRecapBlocks and mock recap rebuild', () => {
+    const oldRoot = makeNoteBlock('h2', 'Ôn tập sau giờ giảng', { lectureId: 'l1' });
+    const oldLine = makeNoteBlock('bullet', '- Dòng ôn tập cũ', { lectureId: 'l1' });
+    const lockedChapter = {
+      ...makeNoteBlock('h2', 'Chương tiếp theo', { lectureId: 'l1' }),
+      status: 'user_locked' as const,
+    };
+    const nextChapterNote = makeNoteBlock('paragraph', 'Nội dung quan trọng sau chương mới', {
+      lectureId: 'l1',
+    });
+    const blocks = [makeAnchorBlock('l1'), oldRoot, oldLine, lockedChapter, nextChapterNote];
+
+    const plan = planStudyRecapBlocks(blocks, 'Buổi 1');
+    expect(plan.retractIds).toEqual([oldRoot.id, oldLine.id]);
+    expect(plan.retractIds).not.toContain(lockedChapter.id);
+    expect(plan.retractIds).not.toContain(nextChapterNote.id);
+
+    let applied: NoteBlock[] = [];
+    appendMockLectureQaTurn([], 'l1', 'Buổi 1', blocks, STUDY_RECAP_QUESTION, {
+      onApplyBlocks: (next) => {
+        applied = next;
+      },
+    });
+    const byId = new Map(applied.map((b) => [b.id, b]));
+    expect(byId.get(oldRoot.id)?.status).toBe('retracted');
+    expect(byId.get(oldLine.id)?.status).toBe('retracted');
+    expect(byId.get(lockedChapter.id)?.status).toBe('user_locked');
+    expect(byId.get(nextChapterNote.id)?.status).toBe('stable');
   });
 });

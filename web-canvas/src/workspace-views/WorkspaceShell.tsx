@@ -77,6 +77,7 @@ import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { STUDY_RECAP_PROMPT } from './studyRecapPrompt';
 import { LectureHeader } from './LectureHeader';
 import { RecorderPill } from './RecorderPill';
+import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
 import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
@@ -535,7 +536,6 @@ function WorkspaceShellInner() {
     if (!isCompact) {
       setSidebarOpen(false);
       setStudioControlsOpen(false);
-    } else {
       setStudioRailSheetOpen(false);
     }
   }, [isCompact]);
@@ -917,6 +917,9 @@ function WorkspaceShellInner() {
   const applyStudyRecapThroughBlocks = useCallback(
     async (lectureId: string): Promise<QaTurn[]> => {
       const snapshot = runtime.read();
+      if (snapshot.document.activeLectureId !== lectureId) {
+        return snapshot.document.qaTurns;
+      }
       const lecture = snapshot.document.lectures.find((item) => item.id === lectureId) ?? null;
       const plan = planStudyRecapBlocks(snapshot.document.blocks, lecture?.title ?? 'this session');
       for (const blockId of plan.retractIds) {
@@ -1902,6 +1905,7 @@ function WorkspaceShellInner() {
 
   const showDesktopInspector =
     isWide && (activeLecture !== null || doc.state.courses.length > 0);
+  const [studioRailOpen, setStudioRailOpen] = useStudioRailOpen();
   const clampedScrollProgress = Math.min(1, Math.max(0, scrollProgress));
   const handleQuickMark = useCallback(async (kind: QuickMarkKind) => {
     const current = runtime.read();
@@ -1969,7 +1973,7 @@ function WorkspaceShellInner() {
       onExternalTabConsumed={handleConsumeStudioTab}
       captureSources={capture.state.captureSources}
       activeSourceId={capture.state.activeSourceId}
-      onSelectSource={(sourceId) => void capture.selectSource(sourceId)}
+      onSelectSource={handleSelectCaptureSource}
       isMeetingSource={activeCaptureSource?.kind === 'meeting'}
       pendingCaptureSourceKind={pendingCaptureSourceKind}
       onStartLecture={handleStartLecture}
@@ -2001,6 +2005,9 @@ function WorkspaceShellInner() {
       onUndoQaEdit={supportsLectureQa ? handleUndoQaEdit : undefined}
       onClearQa={supportsLectureQa ? handleClearQa : undefined}
       onSelectCitation={handleSelectCitation}
+      studyRecapEnabled={activeLecture?.status === 'COMPLETED'}
+      onBuildStudyRecap={supportsLectureQa ? handleBuildStudyRecap : undefined}
+      studyRecapBuilding={studyRecapBuildingLectureId === activeLecture?.id}
       {...extra}
     />
   );
@@ -2640,24 +2647,52 @@ function WorkspaceShellInner() {
 
               {isCompact && (activeLecture !== null || activeCourse !== null) ? (
                 <RecorderPill
+                  shellRef={mobileDockRef}
                   theme={vault.state.theme}
                   audioStatus={dockAudioStatus}
                   courseId={activeCourse?.id ?? null}
-                  canEdit={activeLecture !== null}
+                  canEdit={canEditActiveLectureNotes}
                   isEditing={editorMode === 'edit'}
                   onStart={handleStartLecture}
                   onPause={(lectureId) => void capture.pause(lectureId)}
-                  onResume={(lectureId) => void capture.resume(lectureId)}
-                  onRequestStop={(lectureId) =>
-                    setConfirmDialog({ type: 'end-lecture', lectureId })
-                  }
+                  onResume={handleResumeLecture}
+                  onRequestStop={(lectureId, requiresConfirm) => {
+                    if (requiresConfirm) {
+                      setConfirmDialog({ type: 'end-lecture', lectureId });
+                    } else {
+                      handleStopLectureWithFeedback(lectureId);
+                    }
+                  }}
                   onToggleEdit={() => setEditorMode(editorMode === 'edit' ? 'live' : 'edit')}
                 />
               ) : null}
             </div>
 
             {showDesktopInspector ? (
-              renderStudioRail()
+              <StudioRailDock
+                open={studioRailOpen}
+                onOpenChange={setStudioRailOpen}
+                pill={{
+                  theme: vault.state.theme,
+                  audioStatus: dockAudioStatus,
+                  courseId: activeCourse?.id ?? null,
+                  canEdit: canEditActiveLectureNotes,
+                  isEditing: editorMode === 'edit',
+                  onStart: handleStartLecture,
+                  onPause: (lectureId) => void capture.pause(lectureId),
+                  onResume: handleResumeLecture,
+                  onRequestStop: (lectureId, requiresConfirm) => {
+                    if (requiresConfirm) {
+                      setConfirmDialog({ type: 'end-lecture', lectureId });
+                    } else {
+                      handleStopLectureWithFeedback(lectureId);
+                    }
+                  },
+                  onToggleEdit: () => setEditorMode(editorMode === 'edit' ? 'live' : 'edit'),
+                }}
+              >
+                {renderStudioRail({ onCollapse: () => setStudioRailOpen(false) })}
+              </StudioRailDock>
             ) : null}
           </div>
         </>

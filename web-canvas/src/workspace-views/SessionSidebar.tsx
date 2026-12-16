@@ -64,14 +64,14 @@ export function SessionSidebar({
     [courseLectures],
   );
 
-  // Drop selections for sessions that no longer exist (e.g. after a delete).
+  // Drop selections for sessions that no longer exist or are no longer deletable.
   useEffect(() => {
     setSelectedIds((prev) => {
-      const alive = new Set(courseLectures.map((l) => l.id));
-      const next = new Set([...prev].filter((id) => alive.has(id)));
+      const deletableIds = new Set(deletable.map((l) => l.id));
+      const next = new Set([...prev].filter((id) => deletableIds.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [courseLectures]);
+  }, [deletable]);
 
   // Leave multi-select when the course changes or the sidebar closes.
   useEffect(() => {
@@ -116,14 +116,12 @@ export function SessionSidebar({
 
   return (
     <>
-      {/* Wrapper animates width so the main content glides over as it opens/closes. */}
+      {/* Wrapper reserves sidebar width when open; inner aside slides on GPU-only transform/opacity (UX-8). */}
       <div
         data-testid="session-sidebar-wrapper"
-        className="relative h-full shrink-0 motion-reduce:!transition-none"
+        className="relative h-full shrink-0"
         style={{
           width: open ? SIDEBAR_WIDTH : 0,
-          transition: `width ${SLIDE_MS}ms ${EASE}`,
-          willChange: 'width',
           overflow: 'hidden',
         }}
         aria-hidden={!open}
@@ -375,7 +373,9 @@ export function SessionSidebar({
                 size="sm"
                 disabled={selectedIds.size === 0}
                 onClick={() => {
-                  const targets = courseLectures.filter((l) => selectedIds.has(l.id));
+                  const targets = courseLectures.filter(
+                    (l) => l.status === 'COMPLETED' && selectedIds.has(l.id),
+                  );
                   if (targets.length > 0) onDeleteLectures(targets);
                 }}
               >

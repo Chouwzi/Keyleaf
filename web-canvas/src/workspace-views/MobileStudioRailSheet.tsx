@@ -20,6 +20,8 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
   const { t } = useI18n();
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useFocusRestore(open);
 
@@ -27,19 +29,27 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
     if (!open) return;
     const panel = panelRef.current;
     if (panel) (getFocusableElements(panel)[0] ?? panel).focus();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) return;
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       } else if (event.key === 'Tab' && panelRef.current) {
-        trapTabKey(event, panelRef.current);
+        const floatingDialogs = document.querySelectorAll<HTMLElement>(
+          '[data-vn-floating="true"][role="dialog"]',
+        );
+        const activeFloating = floatingDialogs.length > 0 ? floatingDialogs[floatingDialogs.length - 1] : null;
+        trapTabKey(event, activeFloating ?? panelRef.current);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -84,7 +94,7 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
           <button
             type="button"
             onClick={onClose}
-            aria-label={t('sessionSidebar.cancel')}
+            aria-label={t('common.close')}
             className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >

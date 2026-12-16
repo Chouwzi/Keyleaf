@@ -9,8 +9,8 @@ export type I18nValue = Readonly<{
 
 /**
  * Without a provider (isolated component tests, storybooks) components fall back to English
- * so they keep rendering their original copy. The app itself always mounts I18nProvider,
- * which defaults to Vietnamese.
+ * so they keep rendering their default copy. The app itself mounts I18nProvider,
+ * which also defaults to English until the user selects Vietnamese in Settings.
  */
 const FALLBACK_VALUE: I18nValue = {
   language: 'en',

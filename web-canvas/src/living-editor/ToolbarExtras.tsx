@@ -1,16 +1,34 @@
 import type { Editor } from '@tiptap/core';
-import { useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
-import { useI18n } from '../i18n';
+import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { useI18n, type TranslationKey } from '../i18n';
+import { toSafeHttpHref } from '../shared/markdownText';
 import { CustomButton, Icon, Popover } from '../ui-primitives';
 import {
   FONT_COLORS,
   FONT_COLOR_CSS,
   FONT_SIZES,
+  fontColorToCss,
   normalizePointSize,
   parseStrokes,
 } from './extensions/richTextExtras';
 
 const keepFocus = (event: MouseEvent) => event.preventDefault();
+
+const SIZE_LABEL_KEYS: Readonly<Record<(typeof FONT_SIZES)[number], TranslationKey>> = {
+  sm: 'toolbar.size.sm',
+  lg: 'toolbar.size.lg',
+  xl: 'toolbar.size.xl',
+  xxl: 'toolbar.size.xxl',
+};
+
+const COLOR_LABEL_KEYS: Readonly<Record<(typeof FONT_COLORS)[number], TranslationKey>> = {
+  red: 'toolbar.color.red',
+  orange: 'toolbar.color.orange',
+  green: 'toolbar.color.green',
+  blue: 'toolbar.color.blue',
+  purple: 'toolbar.color.purple',
+  gray: 'toolbar.color.gray',
+};
 
 export function Tip({ name, text, children }: { name: string; text: string; children: ReactNode }) {
   return (
@@ -67,10 +85,12 @@ function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
   const [color, setColor] = useState<string>('blue');
   const drawing = useRef(false);
 
-  const point = (event: PointerEvent<SVGSVGElement>) => {
+  const point = (event: PointerEvent<SVGSVGElement>): string | null => {
     const box = event.currentTarget.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return null;
     const x = Math.round(((event.clientX - box.left) / box.width) * 320);
     const y = Math.round(((event.clientY - box.top) / box.height) * 160);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     return `${Math.min(320, Math.max(0, x))} ${Math.min(160, Math.max(0, y))}`;
   };
   const stop = () => {
@@ -84,26 +104,34 @@ function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
         viewBox="0 0 320 160"
         aria-label={t('toolbar.drawingArea')}
         onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          drawing.current = true;
           const p = point(event);
+          if (!p) return;
+          try {
+            event.currentTarget.setPointerCapture(event.pointerId);
+          } catch {
+            // Pointer capture can throw for synthetic or already-released pointers.
+          }
+          drawing.current = true;
           setStrokes((prev) => [...prev, `${color}:M${p} L${p}`]);
         }}
         onPointerMove={(event) => {
           if (!drawing.current) return;
           const p = point(event);
-          setStrokes((prev) => [...prev.slice(0, -1), `${prev[prev.length - 1]} L${p}`]);
+          if (!p) return;
+          setStrokes((prev) =>
+            prev.length === 0 ? prev : [...prev.slice(0, -1), `${prev[prev.length - 1]} L${p}`],
+          );
         }}
         onPointerUp={stop}
         onPointerCancel={stop}
       >
         {parseStrokes(strokes.join(';')).map((stroke, index) => (
-          <path key={index} d={stroke.d} stroke={FONT_COLOR_CSS[stroke.color]} />
+          <path key={index} d={stroke.d} stroke={fontColorToCss(stroke.color) ?? 'currentColor'} />
         ))}
       </svg>
       <div className="flex items-center gap-1">
         {FONT_COLORS.map((c) => (
-          <button key={c} type="button" aria-label={t('toolbar.colorPencil', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
+          <button key={c} type="button" aria-label={t('toolbar.colorPencil', { color: t(COLOR_LABEL_KEYS[c]) })} aria-pressed={color === c}
             className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
             onClick={() => setColor(c)}>
             <span className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }} />
@@ -138,6 +166,13 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
   const colorRef = useRef<HTMLSpanElement>(null);
   const drawRef = useRef<HTMLSpanElement>(null);
   const linkRef = useRef<HTMLSpanElement>(null);
+  const sizeInputRef = useRef<HTMLInputElement>(null);
+  const linkInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (panel === 'size') sizeInputRef.current?.focus();
+    else if (panel === 'link') linkInputRef.current?.focus();
+  }, [panel]);
 
   const close = () => setPanel(null);
   const toggle = (next: Panel) => setPanel((prev) => (prev === next ? null : next));
@@ -159,7 +194,9 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
   const applyLink = () => {
     const trimmed = url.trim();
     if (!trimmed) return;
-    const href = /^(https?:\/\/|mailto:)/i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(trimmed);
+    const href = toSafeHttpHref(hasScheme ? trimmed : `https://${trimmed}`);
+    if (!href) return;
     const chain = editor.chain().focus();
     if (editor.state.selection.empty && !editor.isActive('link')) {
       chain.insertContent({ type: 'text', text: href, marks: [{ type: 'link', attrs: { href } }] }).run();
@@ -183,7 +220,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
       <span ref={colorRef}>
         <Tool name={t('toolbar.fontColor')} tip={t('toolbar.fontColor.tip')} onClick={() => toggle('color')}>
           <span className="text-sm font-semibold"
-            style={{ borderBottom: `3px solid ${color ? FONT_COLOR_CSS[color] : 'currentColor'}` }}>
+            style={{ borderBottom: `3px solid ${fontColorToCss(color) ?? 'currentColor'}` }}>
             A
           </span>
         </Tool>
@@ -216,6 +253,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
         <div className="flex flex-col items-start gap-1">
           <div className="flex items-center gap-2">
             <input
+              ref={sizeInputRef}
               className="vn-link-input"
               style={{ width: '72px' }}
               type="text"
@@ -223,7 +261,6 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
               aria-label={t('toolbar.fontSizeInput')}
               placeholder="18 pt"
               value={sizeInput}
-              autoFocus
               onChange={(event) => setSizeInput(event.target.value)}
               onKeyDown={(event) => {
                 if (event.key === 'Enter') applySize();
@@ -237,7 +274,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
           {[null, ...FONT_SIZES].map((value) => (
             <CustomButton key={value ?? 'normal'} variant="ghost" size="sm" aria-pressed={(size ?? null) === value}
               onMouseDown={keepFocus} onClick={() => setStyle('fontSize', value)}>
-              {value ? t(`toolbar.size.${value}`) : t('toolbar.size.normal')}
+              {value ? t(SIZE_LABEL_KEYS[value]) : t('toolbar.size.normal')}
             </CustomButton>
           ))}
         </div>
@@ -245,7 +282,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
       <Popover open={panel === 'color'} onClose={close} anchorRef={colorRef} ariaLabel={t('toolbar.fontColors')}>
         <div className="flex items-center gap-2">
           {FONT_COLORS.map((c) => (
-            <button key={c} type="button" aria-label={t('toolbar.colorText', { color: t(`toolbar.color.${c}`) })} aria-pressed={color === c}
+            <button key={c} type="button" aria-label={t('toolbar.colorText', { color: t(COLOR_LABEL_KEYS[c]) })} aria-pressed={color === c}
               className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
               onMouseDown={keepFocus} onClick={() => setStyle('textColor', c)}>
               <span className="vn-color-dot" style={{ backgroundColor: FONT_COLOR_CSS[c] }} />
@@ -267,7 +304,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
       </Popover>
       <Popover open={panel === 'link'} onClose={close} anchorRef={linkRef} ariaLabel={t('toolbar.editLink')}>
         <div className="flex items-center gap-2">
-          <input className="vn-link-input" aria-label={t('toolbar.linkAddress')} placeholder="https://" value={url} autoFocus
+          <input ref={linkInputRef} className="vn-link-input" aria-label={t('toolbar.linkAddress')} placeholder="https://" value={url}
             onChange={(event) => setUrl(event.target.value)}
             onKeyDown={(event) => event.key === 'Enter' && applyLink()} />
           <CustomButton variant="ghost" size="sm" onClick={applyLink}>{t('toolbar.linkApply')}</CustomButton>

@@ -11,7 +11,7 @@ import {
   type HighlightColor,
   type PresetHighlightColor,
 } from './colorUtils';
-import { decodeMarkdownText } from './markdownText';
+import { decodeMarkdownText, stripEditorOnlyTags } from './markdownText';
 import { filterPrivateNotesForExport } from './notePrivacy';
 
 // ---------------------------------------------------------------------------
@@ -1227,16 +1227,7 @@ const INLINE_HIGHLIGHT_PREFIX_RE =
 const FORMATTED_INLINE_TOKEN_RE =
   /(\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
-const EDITOR_ONLY_TAGS_RE =
-  /<draw>[a-zML0-9:; ]*<\/draw>|<\/?(?:fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)|fc-(?:red|orange|green|blue|purple|gray))>/g;
-
-/**
- * Size, colour and drawing marks are editor-only styling: their tags must never
- * reach exported files, digests or copy-to-clipboard payloads.
- */
-export function stripEditorOnlyTags(source: string): string {
-  return source.replace(EDITOR_ONLY_TAGS_RE, '');
-}
+export { stripEditorOnlyTags };
 
 export function parseFormattedInlines(source: string): FormattedInline[] {
   // Size, color and drawings are editor-only styling; hide their tags elsewhere.

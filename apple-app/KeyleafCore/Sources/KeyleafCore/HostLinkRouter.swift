@@ -983,10 +983,11 @@ public actor HostLinkRouter {
         if (try? storage.hasOutboxOp(intentId)) == true {
             return (IntentReply.ok(intentId), [])
         }
-        let trimmed = title
+        let collapsed = title
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
-            .prefix(120)
+        let trimmed = String(collapsed.prefix(120))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (
                 IntentReply.error(intentId, code: .validationError, userMessage: HostLinkMessages.sessionNameRequired),
@@ -995,7 +996,7 @@ public actor HostLinkRouter {
         }
         let now = clock()
         do {
-            guard try storage.renameLecture(lectureId, title: String(trimmed)) else {
+            guard try storage.renameLecture(lectureId, title: trimmed) else {
                 return (
                     IntentReply.error(intentId, code: .notFound, userMessage: HostLinkMessages.sessionNotFound),
                     [makeNotebookReset()]
@@ -1007,7 +1008,7 @@ public actor HostLinkRouter {
                 []
             )
         }
-        let opPayload = (try? HostLinkCodec.encodeValue(["lectureId": lectureId, "title": String(trimmed)])) ?? "{}"
+        let opPayload = (try? HostLinkCodec.encodeValue(["lectureId": lectureId, "title": trimmed])) ?? "{}"
         _ = try? storage.recordOutboxOp(
             clientOpId: intentId,
             domain: .notebook,

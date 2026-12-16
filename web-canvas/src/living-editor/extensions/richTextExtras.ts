@@ -10,7 +10,7 @@ export const FONT_SIZE_CSS: Record<string, string> = {
   xxl: '1.8em',
 };
 /** Custom point sizes are stored as e.g. "18pt" or "10.5pt". */
-export const POINT_SIZE_RE = /^\d{1,3}(?:\.\d)?pt$/;
+export const POINT_SIZE_RE = /^(?:[1-9]\d{0,2})(?:\.\d)?pt$/;
 export const MIN_POINT_SIZE = 1;
 export const MAX_POINT_SIZE = 400;
 
@@ -19,13 +19,23 @@ export function normalizePointSize(raw: string): string | null {
   const match = raw.trim().toLowerCase().replace(',', '.').match(/^(\d{1,3}(?:\.\d)?)\s*(?:pt)?$/);
   if (!match) return null;
   const n = Number(match[1]);
-  if (!(n >= MIN_POINT_SIZE && n <= MAX_POINT_SIZE)) return null;
+  if (!Number.isFinite(n) || !(n >= MIN_POINT_SIZE && n <= MAX_POINT_SIZE)) return null;
   return `${n}pt`;
 }
 
-export function fontSizeToCss(value: string): string | undefined {
-  if (FONT_SIZE_CSS[value]) return FONT_SIZE_CSS[value];
-  return POINT_SIZE_RE.test(value) ? value : undefined;
+export function normalizeFontSizeValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  if (Object.hasOwn(FONT_SIZE_CSS, raw)) return raw;
+  if (!POINT_SIZE_RE.test(raw)) return null;
+  const n = Number(raw.slice(0, -2));
+  if (!Number.isFinite(n) || !(n >= MIN_POINT_SIZE && n <= MAX_POINT_SIZE)) return null;
+  return `${n}pt`;
+}
+
+export function fontSizeToCss(value: unknown): string | undefined {
+  const normalized = normalizeFontSizeValue(value);
+  if (!normalized) return undefined;
+  return Object.hasOwn(FONT_SIZE_CSS, normalized) ? FONT_SIZE_CSS[normalized] : normalized;
 }
 
 export const FONT_COLOR_CSS: Record<string, string> = {
@@ -37,10 +47,21 @@ export const FONT_COLOR_CSS: Record<string, string> = {
   gray: '#808080',
 };
 
+export function normalizeFontColorValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  return Object.hasOwn(FONT_COLOR_CSS, raw) ? raw : null;
+}
+
+export function fontColorToCss(value: unknown): string | undefined {
+  const normalized = normalizeFontColorValue(value);
+  return normalized ? FONT_COLOR_CSS[normalized] : undefined;
+}
+
 function createStyleMark(
   name: 'fontSize' | 'textColor',
   dataAttr: string,
   cssProp: string,
+  normalize: (raw: unknown) => string | null,
   resolve: (value: string) => string | undefined,
 ) {
   return Mark.create({
@@ -49,10 +70,11 @@ function createStyleMark(
       return {
         value: {
           default: null,
-          parseHTML: (el) => el.getAttribute(dataAttr),
+          parseHTML: (el) => normalize(el.getAttribute(dataAttr)),
           renderHTML: (attrs) => {
-            const css = resolve(String(attrs.value));
-            return css ? { [dataAttr]: String(attrs.value), style: `${cssProp}: ${css}` } : {};
+            const normalized = normalize(attrs.value);
+            const css = normalized ? resolve(normalized) : undefined;
+            return normalized && css ? { [dataAttr]: normalized, style: `${cssProp}: ${css}` } : {};
           },
         },
       };
@@ -66,18 +88,48 @@ function createStyleMark(
   });
 }
 
-export const FontSizeMark = createStyleMark('fontSize', 'data-fs', 'font-size', fontSizeToCss);
-export const TextColorMark = createStyleMark('textColor', 'data-fc', 'color', (value) => FONT_COLOR_CSS[value]);
+export const FontSizeMark = createStyleMark(
+  'fontSize',
+  'data-fs',
+  'font-size',
+  normalizeFontSizeValue,
+  fontSizeToCss,
+);
+export const TextColorMark = createStyleMark(
+  'textColor',
+  'data-fc',
+  'color',
+  normalizeFontColorValue,
+  fontColorToCss,
+);
+
+const SAFE_STROKE_PATH_RE = /^M\d{1,3} \d{1,3}(?: L\d{1,3} \d{1,3})*$/;
+export const MAX_DRAWING_DATA_LENGTH = 32_768;
+export const MAX_DRAWING_STROKES = 128;
 
 /** Drawing data format: "color:M1 2 L3 4;color:M5 6 L7 8" in a 320x160 viewBox. */
 export function parseStrokes(data: string): { color: string; d: string }[] {
-  return data
-    .split(';')
-    .map((part) => {
-      const [color = '', d = ''] = part.split(':');
-      return { color, d };
-    })
-    .filter((stroke) => /^[ML0-9 ]+$/.test(stroke.d));
+  if (typeof data !== 'string' || !data || data.length > MAX_DRAWING_DATA_LENGTH) return [];
+  const out: { color: string; d: string }[] = [];
+  for (const part of data.split(';')) {
+    if (out.length >= MAX_DRAWING_STROKES) break;
+    const pieces = part.split(':');
+    if (pieces.length !== 2) continue;
+    const rawColor = pieces[0] ?? '';
+    const d = (pieces[1] ?? '').trim();
+    const color = rawColor === '' ? '' : normalizeFontColorValue(rawColor);
+    if (color === null || !SAFE_STROKE_PATH_RE.test(d)) continue;
+    out.push({ color, d });
+  }
+  return out;
+}
+
+/** Canonicalizes drawing stroke data so only safe allowlisted tokens survive parsing/serialization. */
+export function normalizeDrawingData(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return parseStrokes(raw)
+    .map((stroke) => `${stroke.color}:${stroke.d}`)
+    .join(';');
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -93,8 +145,11 @@ export const InlineDrawingNode = Node.create({
     return {
       data: {
         default: '',
-        parseHTML: (el) => el.getAttribute('data-vn-draw') ?? '',
-        renderHTML: (attrs) => ({ 'data-vn-draw': String(attrs.data) }),
+        parseHTML: (el) => normalizeDrawingData(el.getAttribute('data-vn-draw')),
+        renderHTML: (attrs) => {
+          const clean = normalizeDrawingData(attrs.data);
+          return clean ? { 'data-vn-draw': clean } : {};
+        },
       },
     };
   },
@@ -102,12 +157,13 @@ export const InlineDrawingNode = Node.create({
     return [{ tag: 'svg[data-vn-draw]' }];
   },
   renderHTML({ node, HTMLAttributes }) {
+    const cleanData = normalizeDrawingData(node.attrs.data);
     return [
       `${SVG_NS} svg`,
       { ...HTMLAttributes, class: 'vn-drawing', viewBox: '0 0 320 160', role: 'img', 'aria-label': 'Drawing' },
-      ...parseStrokes(String(node.attrs.data)).map((stroke) => [
+      ...parseStrokes(cleanData).map((stroke) => [
         `${SVG_NS} path`,
-        { d: stroke.d, stroke: FONT_COLOR_CSS[stroke.color] ?? 'currentColor' },
+        { d: stroke.d, stroke: fontColorToCss(stroke.color) ?? 'currentColor' },
       ]),
     ];
   },

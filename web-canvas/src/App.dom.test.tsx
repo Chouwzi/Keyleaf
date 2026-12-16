@@ -12,7 +12,7 @@ let root: Root | null = null;
 
 describe('App under React.StrictMode', () => {
   beforeEach(() => {
-    // The app defaults to Vietnamese; this suite asserts English chrome copy, so pin the language.
+    // Pin the interface language to English so the suite stays deterministic across storage state.
     window.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'en');
     window.history.replaceState({}, '', '/?demo=1');
     Object.defineProperty(window, 'matchMedia', {

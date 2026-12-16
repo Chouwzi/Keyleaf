@@ -8,10 +8,15 @@ import {
   type ParsedListTree,
 } from '../../shared/noteFormatting';
 import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
+import {
+  normalizeDrawingData,
+  normalizeFontColorValue,
+  normalizeFontSizeValue,
+} from '../extensions/richTextExtras';
 import { isMarkdownTable } from '../visual/tableParser';
 
 const INLINE_SIMPLE_TOKEN_RE =
-  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>|<fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)>[^\n]+?<\/fs-(?:sm|lg|xl|xxl|\d{1,3}(?:\.\d)?pt)>|<fc-(?:red|orange|green|blue|purple|gray)>[^\n]+?<\/fc-(?:red|orange|green|blue|purple|gray)>|<draw>[a-zML0-9:; ]+<\/draw>)/g;
+  /(&#(?:36|38|42|60|61|62|91|92|93|95|96|126);|\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>|<draw>[a-zML0-9:; ]+<\/draw>)/g;
 
 const LEADING_HEADING_HASHES_RE = /^\s*#{1,6}(?:\s+|$)/;
 
@@ -254,6 +259,96 @@ function tryParseMarkdownLink(
   return failAfterBracket(buildFullLineMatchCache(raw, openParenIdx, '(', ')', hrefLineEnd));
 }
 
+interface StyleTagMatch {
+  openEnd: number;
+  closeStart: number;
+  closeEnd: number;
+  mark: InlineMark;
+}
+
+interface LineStyleTagCache {
+  start: number;
+  end: number;
+  matches: Map<number, StyleTagMatch>;
+}
+
+function parseStyleTagHeader(tagName: string): InlineMark | null {
+  if (tagName.startsWith('fs-')) {
+    const rawValue = tagName.slice(3);
+    const normalized = normalizeFontSizeValue(rawValue);
+    if (normalized === null || normalized !== rawValue) return null;
+    return { type: 'fontSize', attrs: { value: normalized } };
+  }
+  if (tagName.startsWith('fc-')) {
+    const normalized = normalizeFontColorValue(tagName.slice(3));
+    if (normalized === null) return null;
+    return { type: 'textColor', attrs: { value: normalized } };
+  }
+  return null;
+}
+
+/**
+ * Builds an O(lineLength) match map for paired `<fs-...>...</fs-...>` and
+ * `<fc-...>...</fc-...>` tags on a single line so malformed lines with many
+ * unclosed tags never cause quadratic backtracking.
+ */
+function buildLineStyleTagCache(raw: string, anchorIdx: number): LineStyleTagCache {
+  const prevNl = anchorIdx > 0 ? raw.lastIndexOf('\n', anchorIdx - 1) : -1;
+  const lineStart = prevNl === -1 ? 0 : prevNl + 1;
+  const nextNl = raw.indexOf('\n', anchorIdx);
+  const lineEnd = nextNl === -1 ? raw.length : nextNl;
+  const matches = new Map<number, StyleTagMatch>();
+  const stacks = new Map<string, Array<{ openStart: number; openEnd: number; mark: InlineMark }>>();
+
+  for (let i = lineStart; i < lineEnd; i += 1) {
+    if (raw[i] !== '<') continue;
+    const isClosing = raw[i + 1] === '/';
+    const prefixStart = isClosing ? i + 2 : i + 1;
+    if (raw[prefixStart] !== 'f') continue;
+    const kindChar = raw[prefixStart + 1];
+    if ((kindChar !== 's' && kindChar !== 'c') || raw[prefixStart + 2] !== '-') continue;
+    const gt = raw.indexOf('>', prefixStart + 3);
+    if (gt === -1 || gt >= lineEnd || gt - prefixStart > 16) continue;
+    const tagName = raw.slice(prefixStart, gt);
+    const mark = parseStyleTagHeader(tagName);
+    if (!mark) continue;
+
+    if (isClosing) {
+      const stack = stacks.get(tagName);
+      const open = stack?.pop();
+      if (open && i > open.openEnd) {
+        matches.set(open.openStart, {
+          openEnd: open.openEnd,
+          closeStart: i,
+          closeEnd: gt + 1,
+          mark: open.mark,
+        });
+      }
+    } else {
+      let stack = stacks.get(tagName);
+      if (!stack) {
+        stack = [];
+        stacks.set(tagName, stack);
+      }
+      stack.push({ openStart: i, openEnd: gt + 1, mark });
+    }
+    i = gt;
+  }
+
+  return { start: lineStart, end: lineEnd, matches };
+}
+
+function ensureLineStyleTagCache(
+  raw: string,
+  startIdx: number,
+  existing: LineStyleTagCache | undefined,
+): LineStyleTagCache {
+  if (existing && startIdx >= existing.start && startIdx < existing.end) {
+    return existing;
+  }
+  return buildLineStyleTagCache(raw, startIdx);
+}
+
 function pushTextWithBreaks(nodes: JSONContent[], text: string): void {
   if (!text) return;
   if (!text.includes('\n') && !text.includes('\r')) {
@@ -364,19 +459,12 @@ function pushSimpleToken(nodes: JSONContent[], token: string, depth: number): vo
     } else {
       nodes.push({ type: 'text', text: inner, marks: [{ type: 'strike' }] });
     }
-  } else if (token.startsWith('<draw>')) {
-    nodes.push({ type: 'inlineDrawing', attrs: { data: token.slice(6, -7) } });
-  } else if (/^<f[sc]-/.test(token)) {
-    const open = token.indexOf('>');
-    const inner = token.slice(open + 1, token.lastIndexOf('</'));
-    const mark: InlineMark = {
-      type: token.startsWith('<fs-') ? 'fontSize' : 'textColor',
-      attrs: { value: token.slice(4, open) },
-    };
-    if (depth < MAX_INLINE_NESTING_DEPTH) {
-      nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), mark));
+  } else if (token.startsWith('<draw>') && token.endsWith('</draw>')) {
+    const cleanData = normalizeDrawingData(token.slice(6, -7));
+    if (cleanData) {
+      nodes.push({ type: 'inlineDrawing', attrs: { data: cleanData } });
     } else {
-      nodes.push({ type: 'text', text: inner, marks: [mark] });
+      pushTextWithBreaks(nodes, token);
     }
   } else if (token.startsWith('<u>') && token.endsWith('</u>') && token.length > 7) {
     const inner = token.slice(3, -4);
@@ -395,14 +483,17 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
   // Brackets past the last possible link separator can only be plain text or other markup.
   const lastLinkEnd = raw.lastIndexOf(')');
   const lastLinkSeparator = lastLinkEnd > 0 ? raw.lastIndexOf('](', lastLinkEnd - 1) : -1;
+  const lastStyleClose = raw.lastIndexOf('</f');
   const nodes: JSONContent[] = [];
   let textStart = 0;
   let scanPos = 0;
   let skipBracketsBefore = 0;
+  let skipStyleTagsBefore = 0;
   let cachedSimpleMatch: RegExpExecArray | null = null;
   let simpleDone = false;
   let lineBracketCache: LineMatchCache | undefined;
   let lineParenCache: LineMatchCache | undefined;
+  let lineStyleTagCache: LineStyleTagCache | undefined;
 
   while (scanPos < raw.length) {
     if (!simpleDone && (cachedSimpleMatch === null || cachedSimpleMatch.index < scanPos)) {
@@ -418,10 +509,45 @@ export function parseInlineMarkdown(raw: string, depth = 0): JSONContent[] {
     const linkBracketIdx = linkSearchStart < lastLinkSeparator
       ? raw.indexOf('[', linkSearchStart)
       : -1;
+    const styleSearchStart = scanPos > skipStyleTagsBefore ? scanPos : skipStyleTagsBefore;
+    const styleTagIdx = styleSearchStart < lastStyleClose
+      ? raw.indexOf('<f', styleSearchStart)
+      : -1;
+
+    const hasLinkCandidate = linkBracketIdx !== -1 && linkBracketIdx < lastLinkSeparator;
+    const hasStyleCandidate = styleTagIdx !== -1 && styleTagIdx < lastStyleClose;
 
     if (
-      linkBracketIdx !== -1 &&
-      linkBracketIdx < lastLinkSeparator &&
+      hasStyleCandidate &&
+      (!hasLinkCandidate || styleTagIdx < linkBracketIdx) &&
+      (match === null || styleTagIdx < match.index)
+    ) {
+      lineStyleTagCache = ensureLineStyleTagCache(raw, styleTagIdx, lineStyleTagCache);
+      const styleMatch = lineStyleTagCache.matches.get(styleTagIdx);
+      if (styleMatch) {
+        if (styleTagIdx > textStart) {
+          pushTextWithBreaks(nodes, raw.slice(textStart, styleTagIdx));
+        }
+        const inner = raw.slice(styleMatch.openEnd, styleMatch.closeStart);
+        if (depth < MAX_INLINE_NESTING_DEPTH) {
+          nodes.push(...attachMarkToNodes(parseInlineMarkdown(inner, depth + 1), styleMatch.mark));
+        } else {
+          nodes.push({ type: 'text', text: inner, marks: [styleMatch.mark] });
+        }
+        textStart = styleMatch.closeEnd;
+        scanPos = styleMatch.closeEnd;
+        if (cachedSimpleMatch !== null && cachedSimpleMatch.index < styleMatch.closeEnd) {
+          cachedSimpleMatch = null;
+        }
+      } else {
+        skipStyleTagsBefore =
+          lineStyleTagCache.matches.size === 0 ? lineStyleTagCache.end : styleTagIdx + 2;
+      }
+      continue;
+    }
+
+    if (
+      hasLinkCandidate &&
       (match === null || linkBracketIdx < match.index)
     ) {
       const attempt = tryParseMarkdownLink(
@@ -764,16 +890,22 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
             ? `==${text}==`
             : `==[${color}]${text}==`;
       }
-      for (const [markName, tag] of [['textColor', 'fc'], ['fontSize', 'fs']] as const) {
-        const value = child.marks.find((m) => m.type.name === markName)?.attrs?.value;
-        if (value) text = `<${tag}-${value}>${text}</${tag}-${value}>`;
-      }
-      if (linkMark?.attrs?.href) text = `[${text}](${String(linkMark.attrs.href)})`;
+      const textColorValue = normalizeFontColorValue(
+        child.marks.find((m) => m.type.name === 'textColor')?.attrs?.value,
+      );
+      if (textColorValue) text = `<fc-${textColorValue}>${text}</fc-${textColorValue}>`;
+      const fontSizeValue = normalizeFontSizeValue(
+        child.marks.find((m) => m.type.name === 'fontSize')?.attrs?.value,
+      );
+      if (fontSizeValue) text = `<fs-${fontSizeValue}>${text}</fs-${fontSizeValue}>`;
+      const safeHref = toSafeHttpHref(linkMark?.attrs?.href);
+      if (safeHref) text = `[${text}](${safeHref})`;
       out += text;
     } else if (child.type.name === 'inlineMath') {
       out += `$${String(child.attrs.latex ?? '')}$`;
     } else if (child.type.name === 'inlineDrawing') {
-      out += `<draw>${String(child.attrs.data ?? '')}</draw>`;
+      const cleanDraw = normalizeDrawingData(child.attrs.data);
+      if (cleanDraw) out += `<draw>${cleanDraw}</draw>`;
     } else if (child.type.name === 'hardBreak') {
       out += '\n';
     } else if (child.childCount > 0) {

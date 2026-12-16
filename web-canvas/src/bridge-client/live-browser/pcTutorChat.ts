@@ -1070,14 +1070,18 @@ export function planStudyRecapBlocks(
   const retractIds: string[] = [];
   let insideOldRecap = false;
   for (const b of blocks) {
-    if (b.status === 'retracted' || b.status === 'user_locked') continue;
+    if (b.status === 'retracted') continue;
     if (isStudyRecapRootHeading(b)) {
       insideOldRecap = true;
-      retractIds.push(b.id);
+      if (b.status !== 'user_locked') retractIds.push(b.id);
       continue;
     }
-    if (insideOldRecap && (b.type === 'h1' || b.type === 'h2')) insideOldRecap = false;
-    if (insideOldRecap) retractIds.push(b.id);
+    if (insideOldRecap && (b.type === 'h1' || b.type === 'h2')) {
+      insideOldRecap = false;
+    }
+    if (insideOldRecap && b.status !== 'user_locked') {
+      retractIds.push(b.id);
+    }
   }
 
   const made: StudyRecapPlan['blocks'] = [];
@@ -1127,28 +1131,11 @@ function buildMockStudyRecapBlocks(
   lectureTitle: string,
 ): NoteBlock[] {
   const now = Date.now();
-  const { blocks: specs } = planStudyRecapBlocks(blocks, lectureTitle);
-
-  // Retract an existing recap first: its root heading and everything after it
-  // up to the next h1/h2, so the note never holds two recaps. A user-locked
-  // block stays untouched for the same reason as in `planStudyRecapBlocks`.
-  const base: NoteBlock[] = [];
-  let insideOldRecap = false;
-  for (const b of blocks) {
-    if (b.status === 'retracted' || b.status === 'user_locked') {
-      base.push(b);
-      continue;
-    }
-    if (isStudyRecapRootHeading(b)) {
-      insideOldRecap = true;
-      base.push({ ...b, status: 'retracted', updatedAt: now });
-      continue;
-    }
-    if (insideOldRecap && (b.type === 'h1' || b.type === 'h2')) {
-      insideOldRecap = false;
-    }
-    base.push(insideOldRecap ? { ...b, status: 'retracted', updatedAt: now } : b);
-  }
+  const { retractIds, blocks: specs } = planStudyRecapBlocks(blocks, lectureTitle);
+  const retractSet = new Set(retractIds);
+  const base: NoteBlock[] = blocks.map((b) =>
+    retractSet.has(b.id) ? { ...b, status: 'retracted', updatedAt: now } : b,
+  );
 
   const made: NoteBlock[] = [];
   const push = (type: NoteBlock['type'], contentMd: string) => {

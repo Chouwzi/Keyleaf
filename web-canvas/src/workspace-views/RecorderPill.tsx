@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
 import type { AudioStatusPayload } from '../bridge-client/types';
 import { useI18n, type TranslationKey } from '../i18n';
 import { FluidDropletOrb } from '../ui-primitives';
@@ -13,8 +13,9 @@ export type RecorderPillProps = Readonly<{
   onStart: (courseId: string) => void;
   onPause: (lectureId: string) => void;
   onResume: (lectureId: string) => void;
-  onRequestStop: (lectureId: string) => void;
+  onRequestStop: (lectureId: string, requiresConfirm: boolean) => void;
   onToggleEdit: () => void;
+  shellRef?: Ref<HTMLDivElement>;
   defaultOpen?: boolean;
   /** Controlled open state (optional). */
   open?: boolean;
@@ -123,6 +124,7 @@ export function RecorderPill({
   onResume,
   onRequestStop,
   onToggleEdit,
+  shellRef,
   defaultOpen = true,
   open: openProp,
   onOpenChange,
@@ -201,7 +203,7 @@ export function RecorderPill({
               label={label('recorderPill.end')}
               tone="danger"
               disabled={!isCapturing || !lectureId}
-              onClick={() => lectureId && onRequestStop(lectureId)}
+              onClick={() => lectureId && onRequestStop(lectureId, isRecording)}
             >
               <StopGlyph />
             </PillBtn>
@@ -220,5 +222,9 @@ export function RecorderPill({
   );
 
   if (vertical) return pill;
-  return <div className="kl-pill-shell pointer-events-none">{pill}</div>;
+  return (
+    <div ref={shellRef} className="kl-pill-shell pointer-events-none">
+      {pill}
+    </div>
+  );
 }

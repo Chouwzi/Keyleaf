@@ -5,6 +5,7 @@ export const LANGUAGE_STORAGE_KEY = 'keyleaf.language.v1';
 
 const en = {
   'common.cancel': 'Cancel',
+  'common.close': 'Close',
   'common.save': 'Save',
   'common.keep': 'Keep',
   'common.clear': 'Clear',
@@ -103,7 +104,7 @@ const en = {
 
   'desktopStudioRail.listeningToMeeting': 'Listening to meeting',
   'desktopStudioRail.listeningLive': 'Listening live',
-  'desktopStudioRail.collapseToPill': 'Collapse to recorder pill',
+  'desktopStudioRail.collapseToPill': 'Collapse to recorder',
   'desktopStudioRail.recordingPaused': 'Recording paused',
   'desktopStudioRail.playingAudio': 'Playing audio',
   'desktopStudioRail.voiceMonitorReady': 'Voice monitor ready',
@@ -210,6 +211,7 @@ const en = {
   'lectureAssistantPanel.askAQuestion': 'Ask a question',
   'lectureAssistantPanel.askAQuestionAbout': 'Ask a question about this session...',
   'lectureAssistantPanel.send': 'Send',
+  'lectureAssistantPanel.sendQuestion': 'Send question',
   'lectureAssistantPanel.explainKeyPoints': 'Explain key points',
   'lectureAssistantPanel.checkFormulas': 'Check formulas',
   'lectureAssistantPanel.practiceQuestions': 'Practice questions',
@@ -291,18 +293,23 @@ const en = {
   'toolbar.redo': 'Redo',
   'toolbar.redo.tip': 'Restore the change you undid (Ctrl/+Shift+Z).',
 
-  'studyRecapPanel.studyRecap': 'Study recap',
-  'studyRecapPanel.buildRecap': 'Build recap',
-  'studyRecapPanel.building': 'Building recap...',
-  'studyRecapPanel.rebuild': 'Rebuild recap',
-  'studyRecapPanel.updating': 'Updating recap...',
-  'studyRecapPanel.hideMarks': 'Hide marks',
+  'meetingCopies.title': 'Copy the session',
+  'meetingCopies.chatShort': 'Chat',
+  'meetingCopies.chatLabel': 'Copy recap for chat',
+  'meetingCopies.emailShort': 'Email',
+  'meetingCopies.emailLabel': 'Copy client email',
+  'meetingCopies.tasksShort': 'Tasks',
+  'meetingCopies.tasksLabel': 'Copy task list',
+  'meetingCopies.copied': 'Copied',
+  'meetingCopies.copiedStatus': 'Copied {kind}',
+  'meetingCopies.privacyUnavailable': 'Copies are off until private notes can be checked on this device.',
 } as const;
 
 export type TranslationKey = keyof typeof en;
 
 const vi: Record<TranslationKey, string> = {
   'common.cancel': 'Hủy',
+  'common.close': 'Đóng',
   'common.save': 'Lưu',
   'common.keep': 'Giữ',
   'common.clear': 'Xóa',
@@ -402,7 +409,7 @@ const vi: Record<TranslationKey, string> = {
 
   'desktopStudioRail.listeningToMeeting': 'Đang nghe cuộc họp',
   'desktopStudioRail.listeningLive': 'Đang nghe trực tiếp',
-  'desktopStudioRail.collapseToPill': 'Thu gọn thành viên thuốc',
+  'desktopStudioRail.collapseToPill': 'Thu gọn thanh thu âm',
   'desktopStudioRail.recordingPaused': 'Đã tạm dừng ghi âm',
   'desktopStudioRail.playingAudio': 'Đang phát âm thanh',
   'desktopStudioRail.voiceMonitorReady': 'Sẵn sàng thu âm',
@@ -509,6 +516,7 @@ const vi: Record<TranslationKey, string> = {
   'lectureAssistantPanel.askAQuestion': 'Đặt câu hỏi',
   'lectureAssistantPanel.askAQuestionAbout': 'Hỏi về buổi học này...',
   'lectureAssistantPanel.send': 'Gửi',
+  'lectureAssistantPanel.sendQuestion': 'Gửi câu hỏi',
   'lectureAssistantPanel.explainKeyPoints': 'Giải thích ý chính',
   'lectureAssistantPanel.checkFormulas': 'Kiểm tra công thức',
   'lectureAssistantPanel.practiceQuestions': 'Câu hỏi luyện tập',
@@ -590,12 +598,16 @@ const vi: Record<TranslationKey, string> = {
   'toolbar.redo': 'Làm lại',
   'toolbar.redo.tip': 'Khôi phục thay đổi vừa hoàn tác (Ctrl/+Shift+Z).',
 
-  'studyRecapPanel.studyRecap': 'Tóm tắt ôn tập',
-  'studyRecapPanel.buildRecap': 'Tạo tóm tắt',
-  'studyRecapPanel.building': 'Đang tạo tóm tắt...',
-  'studyRecapPanel.rebuild': 'Tạo lại tóm tắt',
-  'studyRecapPanel.updating': 'Đang cập nhật tóm tắt...',
-  'studyRecapPanel.hideMarks': 'Ẩn đánh dấu',
+  'meetingCopies.title': 'Sao chép nhanh buổi họp',
+  'meetingCopies.chatShort': 'Nhắn tin',
+  'meetingCopies.chatLabel': 'Sao chép tóm tắt cho nhóm chat',
+  'meetingCopies.emailShort': 'Email',
+  'meetingCopies.emailLabel': 'Sao chép email gửi khách hàng',
+  'meetingCopies.tasksShort': 'Công việc',
+  'meetingCopies.tasksLabel': 'Sao chép danh sách công việc',
+  'meetingCopies.copied': 'Đã chép',
+  'meetingCopies.copiedStatus': 'Đã sao chép {kind}',
+  'meetingCopies.privacyUnavailable': 'Tạm tắt sao chép cho đến khi kiểm tra được ghi chú riêng tư trên thiết bị này.',
 };
 
 export const TRANSLATIONS: Record<Language, Record<TranslationKey, string>> = { en, vi };
@@ -612,7 +624,7 @@ export function translate(
   const template = TRANSLATIONS[language][key] ?? TRANSLATIONS.en[key] ?? key;
   if (!params) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    name in params ? String(params[name]) : match,
+    Object.hasOwn(params, name) ? String(params[name]) : match,
   );
 }
 

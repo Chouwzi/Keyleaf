@@ -671,7 +671,7 @@ describe('LectureAssistantPanel — post-lecture study recap (issue #53)', () =>
     expect(trigger(el)).toBeNull();
   });
 
-  it('builds the recap from the actions menu next to the input', async () => {
+  it('builds the recap from the actions menu next to the input with a >=44px touch target', async () => {
     const buildFn = vi.fn().mockResolvedValue([]);
     const el = mountPanel({ lecture: completedLecture, blocks, studyRecapEnabled: true, onBuildStudyRecap: buildFn });
     await act(async () => {
@@ -680,10 +680,42 @@ describe('LectureAssistantPanel — post-lecture study recap (issue #53)', () =>
     const item = Array.from(document.body.querySelectorAll('button')).find((btn) =>
       btn.textContent?.includes('Build study recap'),
     );
+    expect(item?.className).toContain('min-h-[44px]');
     await act(async () => {
       item!.click();
     });
     expect(buildFn).toHaveBeenCalledWith('lec_vis');
+  });
+
+  it('re-checks private notes at copy time and falls back to lectureId when lecture metadata is null', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    const meetingBlocks: NoteBlock[] = [
+      makeBlock({ id: 'h1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'pub1', type: 'bullet', contentMd: '- Chốt phương án công khai' }),
+      makeBlock({ id: 'priv1', type: 'bullet', contentMd: '- Ghi chú riêng chưa re-render' }),
+    ];
+
+    const el = mountPanel({ lecture: null, blocks: meetingBlocks });
+    const copyChat = el.querySelector<HTMLButtonElement>(
+      '[data-testid="meeting-quick-copies"] button[aria-label="Copy recap for chat"]',
+    );
+    expect(copyChat).not.toBeNull();
+
+    // Mutate localStorage directly right before clicking (simulating same-tick privacy toggle before React re-renders)
+    window.localStorage.setItem(
+      privateNoteKey('lec_vis'),
+      JSON.stringify({ marked: ['priv1'], publicIds: [] }),
+    );
+    await act(async () => {
+      copyChat!.click();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = writeText.mock.calls[0]?.[0] as string;
+    expect(copied).toContain('Chốt phương án công khai');
+    expect(copied).not.toContain('Ghi chú riêng');
   });
 });
 

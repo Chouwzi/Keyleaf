@@ -16,7 +16,8 @@ import {
   type QaTurn,
   type RefinementStatus,
 } from '../bridge-client';
-import type { AudioCaptureMode } from '../bridge-client/transport';import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
+import type { AudioCaptureMode } from '../bridge-client/transport';
+import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { useI18n } from '../i18n';
 import {
@@ -91,6 +92,9 @@ export type DesktopStudioRailProps = Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  studyRecapEnabled?: boolean;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
   /** Collapses the whole form into the floating recorder pill. */
   onCollapse?: () => void;
   /** Fill the parent's width (mobile sheet) instead of the fixed desktop rail width. */
@@ -256,6 +260,7 @@ function StudioVoiceMonitor({
     };
   }, [runtime, activeLecture?.id]);
 
+  const { t } = useI18n();
   const isRecording = audioStatus.captureState === 'RECORDING' && !audioStatus.isSilenced;
   const isPaused = audioStatus.captureState === 'PAUSED' || audioStatus.isSilenced;
   const isCapturing = audioStatus.captureState !== 'IDLE';
@@ -387,7 +392,7 @@ function StudioVoiceMonitor({
               visualSize="xs"
               data-testid="studio-rail-collapse"
               className="opacity-70 hover:opacity-100"
-              aria-label="Collapse to recorder"
+              aria-label={t('desktopStudioRail.collapseToPill')}
               onClick={onCollapse}
             >
               <Icon name="chevron-right" size={15} />
@@ -1045,9 +1050,14 @@ function renderAskTabPanel(params: Readonly<{
   onUndoQaEdit?: (lectureId: string, actionId: string) => boolean;
   onClearQa?: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  studyRecapEnabled?: boolean;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
   queuedQuestion: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
   blocks: readonly NoteBlock[];
+  askWaitingTitle: string;
+  askWaitingDescription: string;
 }>): ReactNode {
   const {
     activeLecture,
@@ -1058,9 +1068,14 @@ function renderAskTabPanel(params: Readonly<{
     onUndoQaEdit,
     onClearQa,
     onSelectCitation,
+    studyRecapEnabled,
+    onBuildStudyRecap,
+    studyRecapBuilding,
     queuedQuestion,
     onQueuedQuestionConsumed,
     blocks,
+    askWaitingTitle,
+    askWaitingDescription,
   } = params;
 
   if (activeLecture !== null && hasQaPanel && onAskQuestion && onClearQa) {
@@ -1073,6 +1088,9 @@ function renderAskTabPanel(params: Readonly<{
         onUndoEdit={onUndoQaEdit}
         onClearChat={onClearQa}
         onSelectCitation={onSelectCitation}
+        studyRecapEnabled={studyRecapEnabled}
+        onBuildStudyRecap={onBuildStudyRecap}
+        studyRecapBuilding={studyRecapBuilding}
         queuedQuestion={queuedQuestion}
         onQueuedQuestionConsumed={onQueuedQuestionConsumed}
         lecture={activeLecture}
@@ -1094,13 +1112,13 @@ function renderAskTabPanel(params: Readonly<{
         <Icon name="sparkles" size={16} />
       </span>
       <p className="m-0 text-[13px] font-medium" style={{ color: 'var(--text-primary)' }}>
-        Ask AI is waiting
+        {askWaitingTitle}
       </p>
       <p
         className="m-0 max-w-[230px] text-[12px] leading-[1.5]"
         style={{ color: 'var(--text-secondary)' }}
       >
-        Record a lecture or add notes first to ask questions and generate summaries.
+        {askWaitingDescription}
       </p>
     </div>
   );
@@ -1147,9 +1165,13 @@ export function DesktopStudioRail({
   onUndoQaEdit,
   onClearQa,
   onSelectCitation,
+  studyRecapEnabled = false,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
   onCollapse,
   fluid = false,
 }: DesktopStudioRailProps) {
+  const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
@@ -1178,7 +1200,6 @@ export function DesktopStudioRail({
   const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
-  // eslint-disable-next-line no-console
   const showEmptyInspector = emptyMode && activeLecture === null;
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
@@ -1191,7 +1212,7 @@ export function DesktopStudioRail({
 
   return (
     <aside
-      aria-label="Lecture overview"
+      aria-label={t('desktopStudioRail.lectureOverview')}
       data-inspector-mode={studioTab}
       data-fluid={fluid ? 'true' : undefined}
       className={
@@ -1205,7 +1226,7 @@ export function DesktopStudioRail({
       }}
     >
       {/* Card 1: Unified Recording & Audio Source Card */}
-      <section aria-label="Voice recording" className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
+      <section aria-label={t('desktopStudioRail.voiceRecording')} className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
         <StudioVoiceMonitor
           theme={theme}
           activeLecture={activeLecture}
@@ -1269,11 +1290,11 @@ export function DesktopStudioRail({
 
       {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}
       <section
-        aria-label="Outline and AI assistant"
+        aria-label={t('desktopStudioRail.outlineAndAiAssistant')}
         className="kl-inspector-card flex min-h-[260px] flex-1 flex-col p-3.5"
       >
         <SegmentedControl<StudioInspectorView>
-          ariaLabel="Studio view"
+          ariaLabel={t('desktopStudioRail.studioView')}
           fullWidth
           size="sm"
           value={studioTab}
@@ -1282,14 +1303,14 @@ export function DesktopStudioRail({
           options={[
             {
               value: 'outline',
-              label: 'Outline',
-              ariaLabel: 'Outline',
+              label: t('desktopStudioRail.outline'),
+              ariaLabel: t('desktopStudioRail.outline'),
               badge: outlineItems.length,
             },
             {
               value: 'ask',
-              label: 'Ask AI',
-              ariaLabel: 'Ask',
+              label: t('desktopStudioRail.askAi'),
+              ariaLabel: t('desktopStudioRail.ask'),
             },
           ]}
         />
@@ -1319,9 +1340,14 @@ export function DesktopStudioRail({
               onUndoQaEdit,
               onClearQa,
               onSelectCitation,
+              studyRecapEnabled,
+              onBuildStudyRecap,
+              studyRecapBuilding,
               queuedQuestion,
               onQueuedQuestionConsumed,
               blocks,
+              askWaitingTitle: t('desktopStudioRail.askAiIsWaiting'),
+              askWaitingDescription: t('desktopStudioRail.recordALectureOr'),
             })}
           </div>
         )}

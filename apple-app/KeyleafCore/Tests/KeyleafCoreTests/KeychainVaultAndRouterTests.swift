@@ -556,4 +556,77 @@ final class KeychainVaultAndRouterTests: XCTestCase {
         XCTAssertEqual(reply.data?["ok"]?.boolValue, true)
         XCTAssertEqual(reply.data?["model"]?.stringValue, EndpointConfig.defaultModel)
     }
+
+    func testNotebookRenameLectureNormalizationErrorsAndIdempotency() async throws {
+        let storage = try KeyleafSQLiteStore.openInMemory()
+        let vault = KeychainVault(backend: InMemorySecretBackend())
+        let clock = DeterministicClock(startMs: 1_700_000_000_000)
+        let router = HostLinkRouter(
+            storage: storage,
+            vault: vault,
+            clock: {
+                clock.advance(by: 1_000)
+                return clock.now()
+            }
+        )
+
+        let (courseReply, _) = await router.handleIntent(
+            IntentRequest(
+                intentId: "op_rename_course_1",
+                op: .notebookSaveCourse(SaveCoursePayload(title: "Algorithms", colorHex: "#2563EB", glossaryHint: ""))
+            )
+        )
+        let courseId = try XCTUnwrap(courseReply.data?["courseId"]?.stringValue)
+
+        let (startReply, _) = await router.handleIntent(
+            IntentRequest(
+                intentId: "op_rename_start_1",
+                op: .captureStart(CaptureStartPayload(courseId: courseId, title: .value("Initial")))
+            )
+        )
+        XCTAssertTrue(startReply.isOk)
+        let lectureId = try XCTUnwrap(startReply.data?["lectureId"]?.stringValue)
+
+        // 1. Valid rename: collapses whitespace, caps at 120 chars, trims trailing space after cap
+        let rawTitle = "  \(String(repeating: "a", count: 119))   extra words  "
+        let renameReq = IntentRequest(
+            intentId: "op_rename_ok",
+            op: .notebookRenameLecture(RenameLecturePayload(lectureId: lectureId, title: rawTitle))
+        )
+        let (okReply, okPatches) = await router.handleIntent(renameReq)
+        XCTAssertTrue(okReply.isOk)
+        XCTAssertEqual(okPatches.count, 1)
+        XCTAssertEqual(okPatches[0].domain, .notebook)
+        XCTAssertEqual(okPatches[0].kind, .reset)
+        guard case .notebookReset(let doc) = okPatches[0].body else {
+            XCTFail("Expected notebookReset patch after notebook.renameLecture")
+            return
+        }
+        XCTAssertEqual(doc.lectures.first(where: { $0.id == lectureId })?.title, String(repeating: "a", count: 119))
+
+        // Idempotent replay with same intentId succeeds without emitting duplicate patches
+        let (replayReply, replayPatches) = await router.handleIntent(renameReq)
+        XCTAssertTrue(replayReply.isOk)
+        XCTAssertTrue(replayPatches.isEmpty)
+
+        // 2. Blank title -> VALIDATION_ERROR
+        let (blankReply, _) = await router.handleIntent(
+            IntentRequest(
+                intentId: "op_rename_blank",
+                op: .notebookRenameLecture(RenameLecturePayload(lectureId: lectureId, title: "   \t\n  "))
+            )
+        )
+        XCTAssertFalse(blankReply.isOk)
+        XCTAssertEqual(blankReply.hostError?.code, .validationError)
+
+        // 3. Unknown lectureId -> NOT_FOUND
+        let (missingReply, _) = await router.handleIntent(
+            IntentRequest(
+                intentId: "op_rename_missing",
+                op: .notebookRenameLecture(RenameLecturePayload(lectureId: "l_missing", title: "Renamed"))
+            )
+        )
+        XCTAssertFalse(missingReply.isOk)
+        XCTAssertEqual(missingReply.hostError?.code, .notFound)
+    }
 }

@@ -468,6 +468,7 @@ function MeetingQuickCopies({
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
 }) {
+  const { t } = useI18n();
   const [copiedKind, setCopiedKind] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyGenerationRef = useRef(0);
@@ -514,27 +515,27 @@ function MeetingQuickCopies({
     () => [
       {
         kind: 'chat',
-        short: 'Chat',
-        label: 'Copy recap for chat',
+        short: t('meetingCopies.chatShort'),
+        label: t('meetingCopies.chatLabel'),
         build: (excluded: ReadonlySet<string>) =>
           formatMeetingChatRecap(lecture ?? undefined, blocks, excluded),
       },
       {
         kind: 'email',
-        short: 'Email',
-        label: 'Copy client email',
+        short: t('meetingCopies.emailShort'),
+        label: t('meetingCopies.emailLabel'),
         build: (excluded: ReadonlySet<string>) =>
           formatMeetingClientEmail(lecture ?? undefined, blocks, excluded),
       },
       {
         kind: 'tasks',
-        short: 'Tasks',
-        label: 'Copy task list',
+        short: t('meetingCopies.tasksShort'),
+        label: t('meetingCopies.tasksLabel'),
         build: (excluded: ReadonlySet<string>) =>
           formatMeetingTaskList(lecture ?? undefined, blocks, excluded),
       },
     ],
-    [lecture, blocks],
+    [lecture, blocks, t],
   );
 
   const handleCopy = (kind: string, build: (excluded: ReadonlySet<string>) => string) => {
@@ -585,14 +586,14 @@ function MeetingQuickCopies({
       data-testid="meeting-quick-copies"
     >
       <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-        Copy the session
+        {t('meetingCopies.title')}
       </span>
       <span role="status" aria-live="polite" className="sr-only">
-        {copiedKind ? `Copied ${copiedKind}` : ''}
+        {copiedKind ? t('meetingCopies.copiedStatus', { kind: copiedKind }) : ''}
       </span>
       {privacyUnavailable ? (
         <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-          Copies are off until private notes can be checked on this device.
+          {t('meetingCopies.privacyUnavailable')}
         </span>
       ) : null}
       {/* One row, not a column: three stacked buttons took 162px away from the
@@ -604,12 +605,18 @@ function MeetingQuickCopies({
             variant="ghost"
             visualSize="sm"
             disabled={privacyUnavailable}
-            aria-label={copiedKind === copy.kind ? `${copy.label} — Copied` : copy.label}
+            aria-label={
+              copiedKind === copy.kind
+                ? `${copy.label} — ${t('meetingCopies.copied')}`
+                : copy.label
+            }
             onClick={() => handleCopy(copy.kind, copy.build)}
             pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
           >
             <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
-            <span className="truncate">{copiedKind === copy.kind ? 'Copied' : copy.short}</span>
+            <span className="truncate">
+              {copiedKind === copy.kind ? t('meetingCopies.copied') : copy.short}
+            </span>
           </CustomButton>
         ))}
       </div>
@@ -999,7 +1006,7 @@ export function LectureAssistantPanel({
           pillClassName="px-2.5 text-[12px]"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
-          aria-label="Send question"
+          aria-label={t('lectureAssistantPanel.sendQuestion')}
         >
           <span>{t('lectureAssistantPanel.send')}</span>
         </CustomButton>
