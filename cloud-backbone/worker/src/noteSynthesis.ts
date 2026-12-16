@@ -449,9 +449,32 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
   }
   const cappedOutline =
     outline.length > MAX_OUTLINE_HEADINGS ? outline.slice(-MAX_OUTLINE_HEADINGS) : outline;
-  const blocksSinceHeading =
-    lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
+  let blocksSinceHeading = 0;
+  for (let i = lastHeadingIdx + 1; i < active.length; i += 1) {
+    const b = active[i]!;
+    if (b.type === 'bullet' || b.type === 'numbered') {
+      blocksSinceHeading += Math.max(1, countTopLevelListItems(b.contentMd));
+    } else {
+      blocksSinceHeading += 1;
+    }
+  }
   return { outline: cappedOutline, blocksSinceHeading };
+}
+
+function buildWorkerStyleDirective(style: StudioPreferences['summaryStyle']): string {
+  switch (style) {
+    case 'study':
+      return 'Notion-grade study notes: 1 singleton h1, 3-5 cohesive h2 chapters (never orphan 1-bullet h2), h3 sub-topics, consistent **Key Concept** + 2-space "  - detail" trees, compact GFM tables for >=3 parallel terms/algorithms, high-leverage definition/exam_tip/warning callouts, Q&A->Verified Answer->Reasoning.';
+    case 'concise':
+      return 'Notion-grade Executive Brief: 1 singleton h1, 3-5 crisp h2 chapters (never orphan 1-bullet h2), consistent **Key Concept** + 2-level "  - detail" trees, compact GFM tables for >=3 parallel items/phases, high-leverage callouts for core rules/decisions; zero repetition or housekeeping filler.';
+    case 'meeting':
+      return 'Meeting notes: 1 singleton h1, h2/h3 agenda chapters; prioritize agreed decisions (note/warning callouts), risks, comparison tables for weighed options, and action items with owner/deadline; ignore small talk and housekeeping.';
+    case 'custom':
+      return 'Prioritize the user instruction below while keeping Notion-grade hierarchy (1 h1, cohesive h2/h3, <=5 flat bullets, nested "  - detail"), factual accuracy, and strict JSON.';
+    case 'auto':
+    default:
+      return 'Notion-grade auto notes (never flat transcript walls): 1 singleton h1, 3-5 cohesive h2 chapters (never orphan 1-bullet h2), h3 chunks, consistent **Key Concept** + 2-space "  - detail" trees, compact GFM tables for >=3 parallel items/phases/algorithms, high-leverage callouts (definition|exam_tip|warning|note), decisions, and action items.';
+  }
 }
 
 const WORKER_LANGUAGE_LABELS: Record<Exclude<NoteLanguage, 'auto'>, string> = {
@@ -488,8 +511,8 @@ function buildSystemInstruction(
   const languageDirective = buildWorkerLanguageDirective(preferences?.noteLanguage);
   const silenceGuard =
     action === 'chunk_synthesis'
-      ? 'Silence / noise guard: NEVER invent, guess, or recall lecture topics from prior training when the audio is silent, near-silent, static, clicks, or unintelligible noise. If no clear human speech is audible, return verbatimTranscript:"" and mutations:[].'
-      : '';
+      ? 'Silence / noise & housekeeping guard: NEVER invent, guess, or recall lecture topics when audio is silent, static, clicks, or unintelligible noise. Also IGNORE non-substantive speaker/channel housekeeping (YouTube like/share/subscribe/comment outros, greetings, mic/screen checks, break announcements). If no substantive speech is audible, return verbatimTranscript:"" and mutations:[].'
+      : 'Housekeeping guard: drop/retract non-substantive speaker/channel housekeeping (YouTube like/share/subscribe/comment outros, greetings, mic/screen checks, break announcements) — never create headings or bullets for channel/meta chatter.';
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
@@ -497,10 +520,10 @@ function buildSystemInstruction(
 
   const actionNote =
     action === 'polish' || action === 'rebuild'
-      ? 'Reorganization & Idempotency: merge adjacent fragmented numbered blocks, deduplicate repeated content, and insert missing h2/h3 section headings. Never insert rewrites without retracting superseded originals; if existingBlocks are already clean and non-redundant, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
+      ? 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into 3-5 cohesive h2 chapters with h3 sub-topics, break walls of >=6 flat bullets into nested **Key Concept** + "  - detail" trees or compact GFM tables (>=3 parallel items), merge adjacent fragmented numbered blocks, deduplicate paraphrased same-topic blocks, and retract YouTube/housekeeping spam. Never insert rewrites without retracting superseded originals; if existingBlocks are already clean, scannable, and non-redundant, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
       : action === 'ask'
         ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
-        : 'Delta & No Dupes: emit ONLY new facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
+        : 'Delta & No Dupes: emit ONLY new substantive facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
 
   const expectedKeys =
     action === 'polish' || action === 'rebuild'
@@ -509,13 +532,13 @@ function buildSystemInstruction(
 
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
-    `Style: ${style}.`,
+    `Style: ${style}. ${buildWorkerStyleDirective(style)}`,
     languageDirective,
     silenceGuard,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
-    'Headings & Atomic Blocks: start with h1/h2 when outline is empty and clear speech is heard; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks).',
-    'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
+    'Headings & Atomic Blocks: strictly 1 singleton h1 total (start with h1/h2 when outline is empty and clear speech is heard); emit cohesive h2 (no 1-bullet orphan h2) or h3 on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks only for genuine high-leverage rules/warnings).',
+    'Lists: use consistent **Key Concept** bold anchors with 2-space nested sub-bullets ("  - detail") for reasons/examples/metrics; never emit >5 flat top bullets in one list block (break with h3, GFM table for >=3 parallel items, or callout); group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
     actionNote,
     lockedNote,
     expectedKeys,
@@ -898,6 +921,45 @@ function workerTryConsumeEmbeddedPart(
   return null;
 }
 
+function workerDedentLineBySpaces(line: string, minIndent: number): string {
+  if (line.trim().length === 0) return '';
+  let removed = 0;
+  let idx = 0;
+  while (idx < line.length && removed < minIndent) {
+    const ch = line[idx];
+    if (ch !== ' ' && ch !== '\t') break;
+    removed += ch === '\t' ? 2 : 1;
+    idx += 1;
+  }
+  const prefix = removed > minIndent ? ' '.repeat(removed - minIndent) : '';
+  return `${prefix}${line.slice(idx).trimEnd()}`;
+}
+
+function workerFindMinIndent(lines: readonly string[]): number {
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const indent = measureLineIndent(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  return Number.isFinite(minIndent) ? minIndent : 0;
+}
+
+function workerNormalizeListLines(rawLines: readonly string[]): string {
+  let start = 0;
+  while (start < rawLines.length && rawLines[start]!.trim().length === 0) start += 1;
+  let end = rawLines.length - 1;
+  while (end >= start && rawLines[end]!.trim().length === 0) end -= 1;
+  if (start > end) return '';
+
+  const slice = rawLines.slice(start, end + 1);
+  const minIndent = workerFindMinIndent(slice);
+  if (minIndent <= 0) {
+    return slice.map((line) => line.trimEnd()).join('\n');
+  }
+  return slice.map((line) => workerDedentLineBySpaces(line, minIndent)).join('\n');
+}
+
 function workerSplitBodyLines(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
   const lines = rawContentMd.split(LINE_BREAK_RE);
   const out: WorkerAtomicPart[] = [];
@@ -905,7 +967,10 @@ function workerSplitBodyLines(type: BlockType, rawContentMd: string): WorkerAtom
   const fenceState = { inFence: null as string | null, inMath: false };
 
   const flushBuf = () => {
-    const joined = buf.join('\n').trim();
+    const joined =
+      type === 'bullet' || type === 'numbered'
+        ? workerNormalizeListLines(buf)
+        : buf.join('\n').trim();
     buf = [];
     if (joined) out.push({ type, contentMd: joined, codeLang: null, calloutKind: null });
   };

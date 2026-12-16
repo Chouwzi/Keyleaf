@@ -14,6 +14,7 @@ import {
 } from '../../shared/noteFormatting';
 import {
   cleanHeadingTitle,
+  containsStructuralBreakInList,
   normalizeOpContentToAtomicBlocks,
   sanitizeTableAppendLines,
   type NormalizedAtomicBlock,
@@ -34,7 +35,12 @@ import {
   buildDeterministicCleanupPlan,
   evaluateNumberedCoalesce,
   extractBlockSignature,
+  listItemsMatch,
+  mergeMatchedListItemWithChildren,
+  parseTopLevelListItems,
+  renumberListItems,
   resolveLiveCandidateDedup,
+  resolveSingletonH1Action,
   tableRowsMatch,
   type CleanupAction,
   type LiveCandidateBlock,
@@ -68,6 +74,8 @@ export {
 };
 
 export const ACOUSTIC_OVERLAP_MS = 640;
+export const MAX_LIST_APPEND_TOP_ITEMS = 5;
+export const MAX_LIST_APPEND_SPAN_MS = 60_000;
 
 const MAX_OUTLINE_HEADINGS = 10;
 const MAX_RECENT_BLOCKS = 8;
@@ -104,7 +112,7 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
   switch (style) {
     case 'study':
       lines.push(
-        'STYLE (CORNELL STUDY): h2/h3 sections, definition/exam_tip/warning callouts, step-by-step formulas/code, Q&A -> Verified Answer -> Reasoning.',
+        'STYLE (CORNELL STUDY): 1 h1 + 3-5 cohesive h2 chapters (no 1-bullet h2), h3 sub-topics, **Key Concept** + "  - detail" trees, GFM tables (>=3 parallel items), definition/exam_tip/warning callouts, Q&A->Verified Answer->Reasoning.',
       );
       break;
     case 'meeting':
@@ -115,7 +123,7 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
       break;
     case 'concise':
       lines.push(
-        'STYLE (CONCISE): Distill conclusions, verified facts, key formulas/numbers, and decisions into crisp h2 sections and tight bullets.',
+        'STYLE (CONCISE / EXECUTIVE BRIEF): 1 h1 + 3-5 crisp h2 chapters (no 1-bullet h2), **Key Concept** + 2-level "  - detail" trees, GFM tables (>=3 parallel items/phases), callouts for core rules/decisions; zero repetition or filler.',
       );
       break;
     case 'custom':
@@ -126,7 +134,7 @@ export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): st
     case 'auto':
     default:
       lines.push(
-        'STYLE (AUTO): Adapt to lectures (h2/h3, definitions, exam_tip), Q&A (Question -> Verified Answer -> Reasoning), or meetings (decisions, owner/deadline action items).',
+        'STYLE (AUTO): Notion notes (no flat walls): 1 h1 + 3-5 cohesive h2, h3 chunks, **Key Concept** + "  - detail" trees, tables (>=3 parallel items/phases), callouts (definition|exam_tip|warning|note), decisions, action items.',
       );
       break;
   }
@@ -247,11 +255,11 @@ TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|no
 Inline: **b**,*i*,==highlight==,~~s~~,<u>u</u>,\`code\`,$math$,[t](url).
 
 RULES:
-1. Delta & Filter: NEVER invent facts. Silence/clicks/MC/conversational filler -> "verbatim_heard":"","no_lecture_content":true,"ops":[]. Emit ONLY new facts; on a recap of RECENT_BLOCKS, skip ONLY the repeat and STILL emit every new fact/formula/example ("ops":[] only if zero new facts).
-2. Atomic & No Dupes: NEVER repeat a concept (no list+table, bullets+numbered, 2 tips). Headings ONLY in h1/h2/h3 (no ### in body, no body in headings); tables ONLY standalone pipe tables. Start h1/h2 if OUTLINE empty; h2/h3 on topic shift or BLOCKS_SINCE_HEADING>=5 (no bold pseudo-headings). Use "  - detail"; group steps in 1 "numbered" block.
-3. Fidelity: Exact numbers, inequalities (<= vs <), formulas, Big-O, traps, decisions, action items. Fuse Q&A->Answer->Reasoning.
-4. RECENT_BLOCKS & Tables: Use ONLY existing b1..b8 in target_id/after_id (never invent bN). Extend tables via append_lines ("| col |") or update_block (no bullets/dup tables). Fix via update_block; drop dupes via retract_block. Never edit locked blocks.
-5. Overlap (640ms): LAST_BOUNDARY_TAIL & RECENT_TRANSCRIPTS are ALREADY PROCESSED — never re-note; finish open_construct_target_id via update_block/append_lines without "...".
+1. Delta & Filter: NEVER invent facts. Ignore silence/clicks/conversational filler & housekeeping (like/subscribe/comment outros, mic/screen checks, breaks) -> "verbatim_heard":"","no_lecture_content":true,"ops":[]. Emit ONLY new facts; on a recap of RECENT_BLOCKS, skip repeats and STILL emit new facts/formulas ("ops":[] only if none).
+2. Structure & No Dupes: Distill—<=5 flat bullets (break with h3/table/callout); NEVER repeat a concept (no list+table, 2 tips). Strictly 1 h1 (h1 if OUTLINE empty); cohesive h2 (no 1-bullet h2) or h3 on shift/BLOCKS_SINCE_HEADING>=5 (no ###/bold pseudo-headings). Group steps in 1 "numbered" block.
+3. Fidelity: Exact numbers, inequalities (<= vs <), formulas, Big-O, traps, decisions, action items. Q&A->Answer->Reasoning.
+4. RECENT_BLOCKS & Lists: Use ONLY b1..b8 in target_id/after_id. Never append_lines past 5 top bullets (start new h3/block). Extend tables via append_lines ("| col |") or update_block. Fix via update_block; drop dupes via retract_block. Never edit locked.
+5. Overlap (640ms): LAST_BOUNDARY_TAIL & RECENT_TRANSCRIPTS are ALREADY PROCESSED — never re-note; finish open_construct_target_id via update_block/append_lines (no "...").
 6. Bilingual: Match speech; keep English ("machine learning","code","debug","API") exact — NEVER phonetically transliterate; keep diacritics.${meetingRule}
 
 JSON ONLY: {"verbatim_heard":"...","no_lecture_content":true|false,"ops":[{"op":"append_block|update_block|append_lines|insert_after|retract_block","target_id":"b1","after_id":"b1","type":"h1|h2|h3|paragraph|bullet|numbered|callout|code|math|table","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt"}]}${hint}`;
@@ -274,20 +282,20 @@ export function buildConsolidationSystemPrompt(
     ? `\n6. MEETING: ${MEETING_HEDGE_RULE} Keep the three headings as plain "h2" blocks without "##".`
     : '';
 
-  return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and strict idempotency.
+  return `Consolidate live notes into publication-grade Notion notes with Zero-Omission & idempotency.
 ${styleBlock}${meetingLocalization}${languageBlock}${discussionBlock}
-SCOPE: Edit ONLY draft_blocks (never edit section_context, following_read_only, locked anchors, or "<visual preserved ...>"). Never invent facts absent from transcript_window/draft_blocks. Keep 100% of spoken facts, numbers, inequalities (<= vs <), formulas, Big-O, code, Q&A, decisions, action items (owners/deadlines).
+SCOPE: Edit ONLY draft_blocks (never section_context, following_read_only, locked, or "<visual preserved ...>"). Never invent facts. Keep 100% of substantive facts, numbers, inequalities (<= vs <), formulas, Big-O, code, Q&A, decisions, action items — EXCEPT drop/retract housekeeping/meta-chatter (YouTube like/subscribe/comment outros, greetings, mic/screen checks, breaks).
 
 RULES:
-0. IDEMPOTENCY: If draft_blocks are already clean, non-redundant, accurate, and well-structured, return {"ops":[]} — NEVER rewrite or re-insert clean blocks.
-1. DEDUP & ATOMIC REPLACE: Merge overlapping blocks (bullets vs numbered vs table vs repeated tips) into ONE block via "replace_blocks" (target_ids:[...]) or "update_block" + "retract_block" on EVERY duplicate. NEVER insert a rewrite/table/summary without retracting all originals.
+0. IDEMPOTENCY: If draft_blocks are clean, scannable (1 h1, cohesive h2, <=5 flat bullets, zero housekeeping), non-redundant & accurate, return {"ops":[]}.
+1. DEDUP & ATOMIC REPLACE: Merge overlapping/paraphrased blocks into ONE via "replace_blocks" (target_ids:[...]) or "update_block"+"retract_block" on EVERY duplicate. NEVER insert a rewrite/table without retracting originals.
 2. CHRONOLOGY & SCOPE: Preserve chronological "ts" order — NEVER move later content onto an earlier anchor. Never duplicate section_context or following_read_only.
-3. SCOPED ZERO-OMISSION & SELF-HEAL: Fix phonetic guesses or "..." fragments via "update_block"; recover a fact from transcript_window/potentially_missed_facts ONLY if absent from ALL draft_blocks and section_context. Prefer update_block over insert_after.
-4. ATOMIC BLOCKS, VISUALS (GROUNDED ONLY — NEVER FABRICATE DATA) & LANGUAGE:
-   - Single-line h1/h2/h3 ONLY (no ### in body, no body in headings, no bold pseudo-headings); 2-space sub-bullets ("  - detail"); native callout (definition|warning|exam_tip|note — never raw > [!...] or {exam_tip}); standalone GFM pipe tables (| col | + | --- |, type:"paragraph"|"table"); ==highlight== or ==[amber|blue|green|rose|purple]text== sparingly; ~~strike~~; <u>underline</u>.
+3. SCOPED ZERO-OMISSION & SELF-HEAL: Fix phonetic guesses or "..." fragments via "update_block"; recover a substantive fact from transcript_window/potentially_missed_facts ONLY if absent from draft_blocks & section_context. Prefer update_block over insert_after.
+4. NOTION HIERARCHY, VISUALS (GROUNDED ONLY) & LANGUAGE:
+   - Enforce 1 singleton h1; 3-5 cohesive h2 (merge 1-bullet orphan h2 into h3, **Key Concept** + "  - detail" trees, or GFM pipe table for >=3 parallel items/phases); break >=6 flat bullets; single-line h1/h2/h3 ONLY (no ### in body/bold pseudo-headings); group numbered steps; native callouts (definition|warning|exam_tip|note, no > [!...]/{exam_tip}) for key rules; ==highlight==; ~~strike~~; <u>u</u>.
    - SVG ("type":"code","code_lang":"svg"): Standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
    - Charts ("type":"code","code_lang":"chart"): Spoken numbers only. JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}]).
-   - Keep lecture language (never translate Vietnamese notes to English); keep English terms ("machine learning","code","API") exact — NEVER phonetically transliterate.
+   - Keep lecture language; keep English terms ("machine learning","code","API") exact — NEVER phonetically transliterate.
 5. Promote cleaned blocks to "target_status":"stable". Opt "suggested_questions":<=2 plain-text follow-ups in lecture language (<=85ch).${meetingRule}
 
 JSON ONLY: {"ops":[{"op":"replace_blocks|update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id>","target_ids":["<id>"],"after_id":"<id>","before_id":"<id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"markdown","target_status":"stable"}],"suggested_questions":["q1"]}${hint}`;
@@ -299,7 +307,7 @@ export function buildMasterReviewSystemPrompt(
 ): string {
   return `${buildConsolidationSystemPrompt(glossaryHint, prefs)}
 FULL-SESSION MASTER REVIEW DIRECTIVE:
-Recording ended. Use global_session_overview and transcript_window to harmonize terms, h1/h2/h3 hierarchy, nested lists, and ==highlight== end-to-end, pruning duplicates and "..." fragments. If already clean, return {"ops":[]}. Add a grounded GFM table, chart ("code_lang":"chart"), or SVG ("code_lang":"svg") only if warranted; keep accurate visuals.`;
+Recording ended. Use global_session_overview (has_h1 + outline with block counts) & transcript_window for ONE Notion doc: 1 singleton h1 (never emit h1 if has_h1=true); merge 1-bullet orphan/repeated h2 into 3-5 cohesive h2 via h3, **Key Concept** + "  - detail", & GFM tables (>=3 parallel items); break >5 flat bullets; retract YouTube/housekeeping; merge dupes keeping 100% distinct facts. Add chart/SVG only if warranted; if clean, return {"ops":[]}.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +661,9 @@ function formatCompactBlockContent(block: NoteBlock, isOpenTarget: boolean): str
   }
 
   if (md.length > 440) {
-    return `${md.slice(0, 400).trimEnd()}...`;
+    const head = md.slice(0, 170).trimEnd();
+    const tail = md.slice(-230).trimStart();
+    return `${head}\n...\n${tail}`;
   }
   return md;
 }
@@ -694,8 +704,15 @@ export function buildLiveUserContext(
       break;
     }
   }
-  const blocksSinceHeading =
-    lastHeadingIdx >= 0 ? active.length - 1 - lastHeadingIdx : active.length;
+  let blocksSinceHeading = 0;
+  for (let i = lastHeadingIdx + 1; i < active.length; i += 1) {
+    const b = active[i]!;
+    if (b.type === 'bullet' || b.type === 'numbered') {
+      blocksSinceHeading += Math.max(1, parseTopLevelListItems(b.contentMd).length);
+    } else {
+      blocksSinceHeading += 1;
+    }
+  }
 
   // 2. Bounded active window with compact b1..b8 aliases
   const recentBlocks = selectRecentBlocks(active, openConstructTargetId);
@@ -1485,6 +1502,346 @@ function isProtectedOrImmutableBlock(
   return false;
 }
 
+function countLeadingIndentSpaces(line: string): number {
+  let count = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') count += 1;
+    else if (ch === '\t') count += 2;
+    else break;
+  }
+  return count;
+}
+
+function measureMinLineIndent(md: string): number {
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of md.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
+    if (!line.trim()) continue;
+    const indent = countLeadingIndentSpaces(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  return Number.isFinite(minIndent) ? minIndent : 0;
+}
+
+function splitLeadingChildLines(
+  rawLines: string,
+  targetBaseIndent: number,
+): { leadingChildLines: string[]; remainingMd: string } {
+  const allLines = rawLines.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  const leadingChildLines: string[] = [];
+  let idx = 0;
+  while (idx < allLines.length && !allLines[idx]!.trim()) idx += 1;
+  while (idx < allLines.length) {
+    const line = allLines[idx]!;
+    if (!line.trim()) {
+      idx += 1;
+      continue;
+    }
+    if (countLeadingIndentSpaces(line) <= targetBaseIndent) break;
+    leadingChildLines.push(line.trimEnd());
+    idx += 1;
+  }
+  return { leadingChildLines, remainingMd: allLines.slice(idx).join('\n') };
+}
+
+function filterDuplicateChildLines(
+  targetContentMd: string,
+  childLines: readonly string[],
+): string[] {
+  const existingItems = parseTopLevelListItems(targetContentMd);
+  const lastItem = existingItems[existingItems.length - 1] ?? '';
+  const existingSet = new Set(
+    lastItem
+      .split('\n')
+      .map((l) => l.trim().normalize('NFC').toLowerCase())
+      .filter(Boolean),
+  );
+  const outChildren: string[] = [];
+  for (const child of childLines) {
+    const norm = child.trim().normalize('NFC').toLowerCase();
+    if (!norm || existingSet.has(norm)) continue;
+    existingSet.add(norm);
+    outChildren.push(child);
+  }
+  return outChildren;
+}
+
+function dedupIncomingListItems(
+  listType: 'bullet' | 'numbered',
+  existingItems: string[],
+  incomingItems: readonly string[],
+): { uniqueNewItems: string[]; targetUpgraded: boolean } {
+  const uniqueNewItems: string[] = [];
+  let targetUpgraded = false;
+
+  for (const incomingItem of incomingItems) {
+    const existingIdx = existingItems.findIndex((item) => listItemsMatch(item, incomingItem));
+    if (existingIdx >= 0) {
+      const oldSig = extractBlockSignature(listType, existingItems[existingIdx]!);
+      const newSig = extractBlockSignature(listType, incomingItem);
+      if (newSig.richnessScore > oldSig.richnessScore) {
+        existingItems[existingIdx] = mergeMatchedListItemWithChildren(
+          existingItems[existingIdx]!,
+          incomingItem,
+        );
+        targetUpgraded = true;
+      }
+      continue;
+    }
+    const intraIdx = uniqueNewItems.findIndex((item) => listItemsMatch(item, incomingItem));
+    if (intraIdx >= 0) {
+      const oldSig = extractBlockSignature(listType, uniqueNewItems[intraIdx]!);
+      const newSig = extractBlockSignature(listType, incomingItem);
+      if (newSig.richnessScore > oldSig.richnessScore) {
+        uniqueNewItems[intraIdx] = mergeMatchedListItemWithChildren(
+          uniqueNewItems[intraIdx]!,
+          incomingItem,
+        );
+      }
+      continue;
+    }
+    uniqueNewItems.push(incomingItem);
+  }
+  return { uniqueNewItems, targetUpgraded };
+}
+
+function chunkOverflowListItems(
+  listType: 'bullet' | 'numbered',
+  overflowItems: readonly string[],
+  startOrdinal: number,
+): NormalizedAtomicBlock[] {
+  const overflowBlocks: NormalizedAtomicBlock[] = [];
+  let nextOrdinal = startOrdinal;
+  for (let bIdx = 0; bIdx < overflowItems.length; bIdx += MAX_LIST_APPEND_TOP_ITEMS) {
+    const batch = overflowItems.slice(bIdx, bIdx + MAX_LIST_APPEND_TOP_ITEMS);
+    overflowBlocks.push({
+      type: listType,
+      contentMd: renumberListItems(batch, listType, nextOrdinal),
+      codeLang: null,
+      calloutKind: null,
+    });
+    nextOrdinal += batch.length;
+  }
+  return overflowBlocks;
+}
+
+function expandReplacementsWithSingletonH1(
+  replacements: readonly ParsedAiReplacement[],
+  outsideH1Pool: readonly LiveCandidateBlock[],
+): Array<{ block: NormalizedAtomicBlock; status: BlockStatus; tempId?: string }> {
+  const expandedAll: Array<{ block: NormalizedAtomicBlock; status: BlockStatus; tempId?: string }> = [];
+  let replacementEmittedH1 = false;
+  for (const rep of replacements) {
+    const parts = normalizeOpContentToAtomicBlocks({
+      type: rep.type,
+      contentMd: rep.contentMd,
+      codeLang: rep.codeLang ?? null,
+      calloutKind: rep.calloutKind ?? null,
+    });
+    parts.forEach((p, idx) => {
+      let adjusted = p;
+      if (adjusted.type === 'h1') {
+        if (replacementEmittedH1) {
+          adjusted = { ...adjusted, type: 'h2' };
+        } else {
+          const h1Decision = resolveSingletonH1Action(adjusted.contentMd, outsideH1Pool);
+          if (h1Decision.action === 'drop') return;
+          if (h1Decision.action === 'demote_h2') adjusted = { ...adjusted, type: 'h2' };
+          else replacementEmittedH1 = true;
+        }
+      }
+      expandedAll.push({
+        block: adjusted,
+        status: rep.targetStatus ?? 'stable',
+        tempId: idx === 0 ? rep.tempId : undefined,
+      });
+    });
+  }
+  return expandedAll;
+}
+
+function buildCompactOutlineWithBlockCounts(activeBlocks: readonly NoteBlock[]): string[] {
+  const outline: string[] = [];
+  for (let idx = 0; idx < activeBlocks.length && outline.length < 24; idx += 1) {
+    const b = activeBlocks[idx]!;
+    if (b.type !== 'h1' && b.type !== 'h2' && b.type !== 'h3') continue;
+    const title = b.contentMd.replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (b.type === 'h1') {
+      outline.push(`h1: ${title}`);
+      continue;
+    }
+    let bodyCount = 0;
+    for (let j = idx + 1; j < activeBlocks.length; j += 1) {
+      const next = activeBlocks[j]!;
+      if (next.type === 'h1' || next.type === 'h2' || (b.type === 'h3' && next.type === 'h3')) {
+        break;
+      }
+      bodyCount += 1;
+    }
+    outline.push(`${b.type}: ${title} (${bodyCount} ${bodyCount === 1 ? 'blk' : 'blks'})`);
+  }
+  return outline;
+}
+
+interface ListAppendLinesContext {
+  target: NoteBlock;
+  lines: string;
+  targetStatus?: BlockStatus;
+  chunkStartMs: number;
+  chunkEndMs: number;
+  useAnchorTimestamps: boolean;
+  strictAnchors: boolean;
+  out: SanitizedPcOp[];
+  simulatedActive: LiveCandidateBlock[];
+  byId: Map<string, NoteBlock>;
+  emitOverflow: (
+    anchorId: string,
+    blocks: readonly NormalizedAtomicBlock[],
+    startMs: number,
+    endMs: number,
+    status: BlockStatus,
+  ) => void;
+  appendTailBatch: (block: NormalizedAtomicBlock, status: BlockStatus) => void;
+}
+
+function appendLinesToListTarget(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  appendedMd: string,
+): NoteBlock {
+  const nextEndMs = Math.max(currentTarget.audioEndMs, ctx.chunkEndMs);
+  ctx.out.push({
+    kind: 'append_lines',
+    targetBlockId: currentTarget.id,
+    appendedMd,
+    audioEndMs: nextEndMs,
+  });
+  const updatedMd = `${currentTarget.contentMd}\n${appendedMd}`;
+  const simEntry = ctx.simulatedActive.find((b) => b.id === currentTarget.id);
+  if (simEntry) simEntry.contentMd = updatedMd;
+  const nextTarget: NoteBlock = { ...currentTarget, contentMd: updatedMd, audioEndMs: nextEndMs };
+  ctx.byId.set(currentTarget.id, nextTarget);
+  return nextTarget;
+}
+
+function updateUpgradedListTarget(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  listType: 'bullet' | 'numbered',
+  existingItems: readonly string[],
+): NoteBlock {
+  const upgradedMd = renumberListItems(existingItems, listType);
+  ctx.out.push({
+    kind: 'update',
+    targetBlockId: currentTarget.id,
+    type: listType,
+    contentMd: upgradedMd,
+    codeLang: null,
+    calloutKind: null,
+    status: ctx.targetStatus ?? currentTarget.status,
+  });
+  const simEntry = ctx.simulatedActive.find((b) => b.id === currentTarget.id);
+  if (simEntry) simEntry.contentMd = upgradedMd;
+  const nextTarget: NoteBlock = {
+    ...currentTarget,
+    contentMd: upgradedMd,
+    audioEndMs: Math.max(currentTarget.audioEndMs, ctx.chunkEndMs),
+  };
+  ctx.byId.set(currentTarget.id, nextTarget);
+  return nextTarget;
+}
+
+function emitOverflowListBatches(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  listType: 'bullet' | 'numbered',
+  overflowItems: readonly string[],
+  startOrdinal: number,
+): void {
+  const overflowBlocks = chunkOverflowListItems(listType, overflowItems, startOrdinal);
+  const isTailBlock =
+    ctx.simulatedActive.length > 0 &&
+    ctx.simulatedActive[ctx.simulatedActive.length - 1]!.id === currentTarget.id;
+  if (isTailBlock && !ctx.strictAnchors) {
+    for (const batchBlock of overflowBlocks) {
+      ctx.appendTailBatch(batchBlock, ctx.targetStatus ?? 'draft');
+    }
+    return;
+  }
+  ctx.emitOverflow(
+    currentTarget.id,
+    overflowBlocks,
+    ctx.useAnchorTimestamps ? currentTarget.audioStartMs : ctx.chunkStartMs,
+    Math.max(currentTarget.audioEndMs, ctx.chunkEndMs),
+    ctx.targetStatus ?? currentTarget.status,
+  );
+}
+
+function applyCappedListAppendLines(ctx: ListAppendLinesContext): void {
+  const listType = ctx.target.type as 'bullet' | 'numbered';
+  if (containsStructuralBreakInList(ctx.lines)) {
+    const expanded = normalizeOpContentToAtomicBlocks({
+      type: listType,
+      contentMd: ctx.lines,
+      codeLang: null,
+      calloutKind: null,
+    });
+    ctx.emitOverflow(
+      ctx.target.id,
+      expanded,
+      ctx.useAnchorTimestamps ? ctx.target.audioStartMs : ctx.chunkStartMs,
+      Math.max(ctx.target.audioEndMs, ctx.chunkEndMs),
+      ctx.targetStatus ?? 'draft',
+    );
+    return;
+  }
+
+  let currentTarget = ctx.target;
+  const { leadingChildLines, remainingMd } = splitLeadingChildLines(
+    ctx.lines,
+    measureMinLineIndent(currentTarget.contentMd),
+  );
+  const uniqueChildren = filterDuplicateChildLines(currentTarget.contentMd, leadingChildLines);
+  if (uniqueChildren.length > 0) {
+    currentTarget = appendLinesToListTarget(ctx, currentTarget, uniqueChildren.join('\n'));
+  }
+
+  if (!remainingMd.trim()) return;
+  const existingItems = parseTopLevelListItems(currentTarget.contentMd);
+  const { uniqueNewItems, targetUpgraded } = dedupIncomingListItems(
+    listType,
+    existingItems,
+    parseTopLevelListItems(remainingMd),
+  );
+  if (targetUpgraded) {
+    currentTarget = updateUpgradedListTarget(ctx, currentTarget, listType, existingItems);
+  }
+
+  const spanExceeded =
+    !ctx.useAnchorTimestamps &&
+    ctx.chunkStartMs > currentTarget.audioStartMs &&
+    ctx.chunkStartMs - currentTarget.audioStartMs > MAX_LIST_APPEND_SPAN_MS;
+  const remainingSlots = spanExceeded
+    ? 0
+    : Math.max(0, MAX_LIST_APPEND_TOP_ITEMS - existingItems.length);
+  const fitInTarget = uniqueNewItems.slice(0, remainingSlots);
+  const overflowItems = uniqueNewItems.slice(remainingSlots);
+
+  if (fitInTarget.length > 0) {
+    const fitMd = renumberListItems(fitInTarget, listType, existingItems.length + 1);
+    currentTarget = appendLinesToListTarget(ctx, currentTarget, fitMd);
+  }
+  if (overflowItems.length > 0) {
+    emitOverflowListBatches(
+      ctx,
+      currentTarget,
+      listType,
+      overflowItems,
+      existingItems.length + fitInTarget.length + 1,
+    );
+  }
+}
+
 export function sanitizeAiOps(
   ops: ParsedAiOp[],
   existingBlocks: NoteBlock[],
@@ -1682,6 +2039,20 @@ export function sanitizeAiOps(
     return true;
   };
 
+  const enforceSingletonH1 = (
+    part: NormalizedAtomicBlock,
+    excludeIds?: ReadonlySet<string>,
+  ): NormalizedAtomicBlock | null => {
+    if (part.type !== 'h1') return part;
+    const pool = excludeIds
+      ? simulatedActive.filter((b) => !excludeIds.has(b.id))
+      : simulatedActive;
+    const decision = resolveSingletonH1Action(part.contentMd, pool);
+    if (decision.action === 'drop') return null;
+    if (decision.action === 'demote_h2') return { ...part, type: 'h2' };
+    return part;
+  };
+
   const emitChainedOverflowAfter = (
     initialAnchorId: string,
     overflowBlocks: readonly NormalizedAtomicBlock[],
@@ -1691,7 +2062,9 @@ export function sanitizeAiOps(
     dedupOverflow: boolean,
   ): void => {
     let prevAnchor = initialAnchorId;
-    for (const part of overflowBlocks) {
+    for (const rawPart of overflowBlocks) {
+      const part = enforceSingletonH1(rawPart);
+      if (!part) continue;
       if (dedupOverflow) {
         const dedup = resolveLiveCandidateDedup(
           {
@@ -1881,7 +2254,10 @@ export function sanitizeAiOps(
         tailCodeId = null;
         return;
       }
-      if (!isExplicitRestart) {
+      const canCoalesceWithinCap =
+        tailTree.items.length < MAX_LIST_APPEND_TOP_ITEMS &&
+        chunkStartMs - lastTail.audioStartMs <= MAX_LIST_APPEND_SPAN_MS;
+      if (!isExplicitRestart && canCoalesceWithinCap) {
         out.push({
           kind: 'append_lines',
           targetBlockId: lastTail.id,
@@ -1896,8 +2272,18 @@ export function sanitizeAiOps(
       }
     }
 
+    const singletonChecked = enforceSingletonH1({
+      type,
+      contentMd,
+      codeLang: normLang,
+      calloutKind: part.calloutKind,
+    });
+    if (!singletonChecked) {
+      return;
+    }
+    const finalType = singletonChecked.type;
     const safeAppendTempId = claimTempId(rawTempId);
-    const dup = findDuplicateNeighborHeading(simulatedActive.length, type, contentMd);
+    const dup = findDuplicateNeighborHeading(simulatedActive.length, finalType, contentMd);
     if (dup) {
       if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dup.id);
       return;
@@ -1906,7 +2292,7 @@ export function sanitizeAiOps(
     // Layer 3 Deterministic Dedup & Structural Superseder
     const dedupRes = resolveLiveCandidateDedup(
       {
-        type,
+        type: finalType,
         contentMd,
         codeLang: normLang,
         calloutKind: part.calloutKind,
@@ -1941,7 +2327,7 @@ export function sanitizeAiOps(
     out.push({
       kind: 'append',
       tempId: safeAppendTempId,
-      type,
+      type: finalType,
       contentMd,
       codeLang: normLang,
       calloutKind: part.calloutKind,
@@ -1953,7 +2339,7 @@ export function sanitizeAiOps(
     simIdToOutIdx.set(simId, outIdx);
     simulatedActive.push({
       id: simId,
-      type,
+      type: finalType,
       contentMd,
       codeLang: normLang,
       calloutKind: part.calloutKind,
@@ -2140,6 +2526,30 @@ export function sanitizeAiOps(
         continue;
       }
 
+      // Capped, deduped & indent-safe list append_lines (<=5 top items & <=60s span)
+      if (target.type === 'bullet' || target.type === 'numbered') {
+        applyCappedListAppendLines({
+          target,
+          lines,
+          targetStatus: op.targetStatus,
+          chunkStartMs,
+          chunkEndMs,
+          useAnchorTimestamps,
+          strictAnchors,
+          out,
+          simulatedActive,
+          byId,
+          emitOverflow: (anchorId, blocks, startMs, endMs, status) =>
+            emitChainedOverflowAfter(anchorId, blocks, startMs, endMs, status, true),
+          appendTailBatch: (batchBlock, status) => {
+            lastTail = null;
+            processLiveAppendPart(batchBlock, undefined, status);
+          },
+        });
+        if (pendingOpenId === target.id) pendingOpenId = null;
+        continue;
+      }
+
       out.push({
         kind: 'append_lines',
         targetBlockId: target.id,
@@ -2185,22 +2595,11 @@ export function sanitizeAiOps(
         if (t.audioEndMs > maxEndMs) maxEndMs = t.audioEndMs;
       }
 
-      const expandedAll: Array<{ block: NormalizedAtomicBlock; status: BlockStatus; tempId?: string }> = [];
-      for (const rep of op.replacements ?? []) {
-        const parts = normalizeOpContentToAtomicBlocks({
-          type: rep.type,
-          contentMd: rep.contentMd,
-          codeLang: rep.codeLang ?? null,
-          calloutKind: rep.calloutKind ?? null,
-        });
-        parts.forEach((p, idx) => {
-          expandedAll.push({
-            block: p,
-            status: rep.targetStatus ?? 'stable',
-            tempId: idx === 0 ? rep.tempId : undefined,
-          });
-        });
-      }
+      const replacedTargetIdSet = new Set(resolvedTargets.map((t) => t.id));
+      const expandedAll = expandReplacementsWithSingletonH1(
+        op.replacements ?? [],
+        simulatedActive.filter((b) => !replacedTargetIdSet.has(b.id)),
+      );
 
       if (expandedAll.length === 0) {
         for (const t of resolvedTargets) {
@@ -3950,19 +4349,20 @@ export class LiveNoteSynthesisEngine {
         w * MASTER_REVIEW_WINDOW_SIZE,
         (w + 1) * MASTER_REVIEW_WINDOW_SIZE,
       );
-      const currentHeadings = input
+      const activeForOverview = input
         .getCurrentBlocks()
-        .filter(
-          (b) =>
-            b.status !== 'retracted' &&
-            !input.protectedBlockIds?.has(b.id) &&
-            (b.type === 'h1' || b.type === 'h2' || b.type === 'h3'),
-        )
+        .filter((b) => b.status !== 'retracted' && !input.protectedBlockIds?.has(b.id));
+      const hasH1 = activeForOverview.some((b) => b.type === 'h1');
+      const currentHeadings = activeForOverview
+        .filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3')
         .map((b) => b.contentMd.slice(0, 140))
         .slice(0, 20);
+      const outline = buildCompactOutlineWithBlockCounts(activeForOverview);
       const globalOverview = {
         lecture_title: input.lectureTitle,
+        has_h1: hasH1,
         headings: currentHeadings,
+        outline,
         salient_session_entities: salientSessionEntities,
       };
       if (
@@ -3991,7 +4391,7 @@ export class LiveNoteSynthesisEngine {
         input.getCurrentBlocks,
         input.commitOps,
         input.protectedBlockIds,
-        1,
+        2,
       )
     ) {
       appliedWindows += 1;

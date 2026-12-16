@@ -2820,7 +2820,7 @@ function WorkspaceShellInner() {
       <QuickMarkBar
         onMark={handleQuickMark}
         placement="bottom"
-        align="start"
+        align="end"
         floating={false}
       />
     ) : undefined;

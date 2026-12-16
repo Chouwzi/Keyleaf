@@ -2034,4 +2034,115 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-custom-vertex:generateContent',
     );
   });
+
+  test('Notion-grade hosted prompt parity across auto/study/concise, item-weighted blocksSinceHeading, and nested list indentation preservation', async () => {
+    const capturedSystems: Record<string, string> = {};
+    const observedCtx: { context: Record<string, unknown> | null } = { context: null };
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+          contents: Array<{ parts: Array<{ text?: string }> }>;
+        };
+        const sys = body.system_instruction.parts[0]?.text ?? '';
+        const ctx = JSON.parse(body.contents[0]?.parts[0]?.text ?? '{}') as Record<string, unknown>;
+        const styleMatch = /Style:\s*(\w+)\./.exec(sys);
+        if (styleMatch?.[1]) capturedSystems[styleMatch[1]] = sys;
+        observedCtx.context = ctx;
+
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Heap and Stack nested notes.',
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const singleFiveBulletList: SynthesisContextBlock[] = [
+      { id: 'h-1', sortKey: '0001V', type: 'h2', contentMd: 'Lộ trình DSA', status: 'stable' },
+      {
+        id: 'b-1',
+        sortKey: '0002V',
+        type: 'bullet',
+        contentMd: [
+          '- **Mục 1**: Easy',
+          '  - **Chi tiết**: Khôi phục tư duy',
+          '- **Mục 2**: Medium',
+          '- **Mục 3**: HashMap',
+          '- **Mục 4**: Binary Search',
+          '- **Mục 5**: Daily Challenge',
+        ].join('\n'),
+        status: 'draft',
+      },
+    ];
+
+    for (const style of ['auto', 'study', 'concise'] as const) {
+      await module.synthesize({
+        action: style === 'concise' ? 'polish' : 'chunk_synthesis',
+        lectureId: 'lec-parity',
+        provider: 'gemini',
+        preferences: { summaryStyle: style },
+        existingBlocks: singleFiveBulletList,
+      });
+    }
+
+    for (const style of ['auto', 'study', 'concise'] as const) {
+      const prompt = capturedSystems[style] ?? '';
+      expect(prompt).toContain('singleton h1');
+      expect(prompt).toContain('**Key Concept**');
+      expect(prompt).toContain('  - detail');
+      expect(prompt).toContain('GFM tables');
+      expect(prompt).toContain('YouTube like/share/subscribe/comment');
+    }
+    // Single 5-top-item bullet block must weight blocksSinceHeading === 5 (not 1!)
+    expect(observedCtx.context?.['blocksSinceHeading']).toBe(5);
+
+    // Indented nested bullets split around an embedded heading preserve 2- and 3-level relative indentation
+    const splitRes = sanitizeAiMutations(
+      [
+        {
+          type: 'insert',
+          afterBlockId: null,
+          block: {
+            id: 'b-nested',
+            type: 'bullet',
+            contentMd: [
+              '  - **Heap & Stack**: Cấu trúc ưu tiên',
+              '    - **Heap**: Chọn cực trị $O(\\log n)$',
+              '      - **Ứng dụng**: Top-K',
+              '### Phần tiếp theo',
+              '  - **Trie**: Cây tiền tố',
+              '    - **Ứng dụng**: Autocomplete',
+            ].join('\n'),
+            status: 'draft',
+          },
+        },
+      ],
+      new Set(),
+    );
+    expect(splitRes.mutations).toHaveLength(3);
+    expect(splitRes.mutations[0]?.type === 'insert' && splitRes.mutations[0].block.contentMd).toBe(
+      '- **Heap & Stack**: Cấu trúc ưu tiên\n  - **Heap**: Chọn cực trị $O(\\log n)$\n    - **Ứng dụng**: Top-K',
+    );
+    expect(splitRes.mutations[1]?.type === 'insert' && splitRes.mutations[1].block.type).toBe('h3');
+    expect(splitRes.mutations[2]?.type === 'insert' && splitRes.mutations[2].block.contentMd).toBe(
+      '- **Trie**: Cây tiền tố\n  - **Ứng dụng**: Autocomplete',
+    );
+  });
 });
