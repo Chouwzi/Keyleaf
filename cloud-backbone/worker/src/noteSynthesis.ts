@@ -277,10 +277,61 @@ const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
 const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
 const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
-const ATX_HEADING_LINE_RE = /^[ \t]{0,3}(#{1,6})[ \t]+(.+)$/;
-const ADMONITION_HEADER_RE = /^[ \t]*>[ \t]*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|DEFINITION|EXAM[_\s-]?TIP)\][ \t]*(.*)$/i;
-const BRACE_CALLOUT_TAG_RE = /^[ \t]*\{(exam_tip|definition|warning|note)\}[ \t]*:?[ \t]*(.*)$/i;
+const WORKER_ADMONITION_TAGS = new Set([
+  'NOTE',
+  'TIP',
+  'IMPORTANT',
+  'WARNING',
+  'CAUTION',
+  'DEFINITION',
+  'EXAM_TIP',
+  'EXAM-TIP',
+  'EXAM TIP',
+  'EXAMTIP',
+]);
+const WORKER_BRACE_TAGS = new Set(['exam_tip', 'definition', 'warning', 'note']);
 const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
+
+function workerParseAtxHeadingLine(line: string): { level: number; rawTitle: string } | null {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let hashes = 0;
+  while (i + hashes < line.length && hashes < 6 && line[i + hashes] === '#') hashes += 1;
+  if (hashes === 0) return null;
+  const sep = line[i + hashes];
+  if (sep !== ' ' && sep !== '\t') return null;
+  const rawTitle = line.slice(i + hashes + 1).trim();
+  return rawTitle ? { level: hashes, rawTitle } : null;
+}
+
+function workerParseAdmonitionLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('>')) return null;
+  const afterGt = trimmed.slice(1).trimStart();
+  if (!afterGt.startsWith('[!')) return null;
+  const closeIdx = afterGt.indexOf(']');
+  if (closeIdx <= 2) return null;
+  const tag = afterGt.slice(2, closeIdx).trim().toUpperCase();
+  const normalizedTag = tag.replaceAll(/[\s-]+/g, '_');
+  if (!WORKER_ADMONITION_TAGS.has(tag) && normalizedTag !== 'EXAM_TIP') return null;
+  return { tag: normalizedTag, remainder: afterGt.slice(closeIdx + 1).trim() };
+}
+
+function workerParseBraceCalloutLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+  const closeIdx = trimmed.indexOf('}');
+  if (closeIdx <= 1 || closeIdx >= 20) return null;
+  const key = trimmed.slice(1, closeIdx).trim().toLowerCase();
+  if (!WORKER_BRACE_TAGS.has(key)) return null;
+  let rest = trimmed.slice(closeIdx + 1).trimStart();
+  if (rest.startsWith(':')) rest = rest.slice(1).trimStart();
+  return { tag: key, remainder: rest };
+}
+
+function workerIsAdmonitionOrBraceLine(line: string): boolean {
+  return workerParseAdmonitionLine(line) !== null || workerParseBraceCalloutLine(line) !== null;
+}
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
@@ -613,20 +664,18 @@ function workerParseFirstCalloutHeader(
   rawLine: string,
   rawMd: string,
 ): { kind: CalloutKind; remainder: string | null } | null {
-  const adm = ADMONITION_HEADER_RE.exec(rawLine);
+  const adm = workerParseAdmonitionLine(rawLine);
   if (adm) {
-    const rest = (adm[2] ?? '').trim();
     return {
-      kind: workerMapAdmonitionKind(adm[1]!, `${rest} ${rawMd}`),
-      remainder: rest && !/^exam\s*tip$/i.test(rest) ? rest : null,
+      kind: workerMapAdmonitionKind(adm.tag, `${adm.remainder} ${rawMd}`),
+      remainder: adm.remainder && !/^exam\s*tip$/i.test(adm.remainder) ? adm.remainder : null,
     };
   }
-  const brace = BRACE_CALLOUT_TAG_RE.exec(rawLine);
+  const brace = workerParseBraceCalloutLine(rawLine);
   if (brace) {
-    const rest = (brace[2] ?? '').trim();
     return {
-      kind: workerMapAdmonitionKind(brace[1]!, rawMd),
-      remainder: rest || null,
+      kind: workerMapAdmonitionKind(brace.tag, rawMd),
+      remainder: brace.remainder || null,
     };
   }
   return null;
@@ -697,13 +746,13 @@ function workerHasEmbeddedStructure(md: string): boolean {
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
-    if (ADMONITION_HEADER_RE.test(line) || BRACE_CALLOUT_TAG_RE.test(line) || workerStartsTableAt(lines, i)) {
+    if (workerIsAdmonitionOrBraceLine(line) || workerStartsTableAt(lines, i)) {
       return true;
     }
-    const hMatch = ATX_HEADING_LINE_RE.exec(line);
-    if (hMatch?.[1]) {
+    const hMatch = workerParseAtxHeadingLine(line);
+    if (hMatch) {
       headingCount += 1;
-      if (hMatch[1].length >= 3) hasSubheadingH3Plus = true;
+      if (hMatch.level >= 3) hasSubheadingH3Plus = true;
     } else if (!line.trim() || /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S)/.test(line)) {
       hasListOrBlank = true;
     }
@@ -791,17 +840,17 @@ function workerTryConsumeEmbeddedPart(
   idx: number,
 ): { part: WorkerAtomicPart | null; nextIdx: number } | null {
   const line = lines[idx]!;
-  const headingMatch = ATX_HEADING_LINE_RE.exec(line);
-  if (headingMatch?.[1] && headingMatch[2]) {
-    const title = workerCleanHeadingLine(headingMatch[2]);
+  const headingMatch = workerParseAtxHeadingLine(line);
+  if (headingMatch) {
+    const title = workerCleanHeadingLine(headingMatch.rawTitle);
     return {
       part: title
-        ? { type: workerHeadingTypeForLevel(headingMatch[1].length), contentMd: title, codeLang: null, calloutKind: null }
+        ? { type: workerHeadingTypeForLevel(headingMatch.level), contentMd: title, codeLang: null, calloutKind: null }
         : null,
       nextIdx: idx + 1,
     };
   }
-  if (ADMONITION_HEADER_RE.test(line) || BRACE_CALLOUT_TAG_RE.test(line)) {
+  if (workerIsAdmonitionOrBraceLine(line)) {
     return workerConsumeAdmonitionAt(lines, idx);
   }
   if (workerStartsTableAt(lines, idx)) {

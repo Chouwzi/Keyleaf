@@ -1072,8 +1072,12 @@ describe('Layer 4: Atomic CAS, Monotonic Gate, 5x Final Review Idempotency & pcA
     expect(sentBodies[2]!.reasoning_effort).toBe('low');
     expect(sentBodies[2]!).not.toHaveProperty('extra_body');
 
-    // 4. Prompt ceilings verified
-    expect(buildLiveSystemPrompt('').length).toBeLessThanOrEqual(2180);
+    // 4. Prompt ceilings & explicit "op" schema verified (#204 P0 #1)
+    const livePrompt = buildLiveSystemPrompt('');
+    expect(livePrompt.length).toBeLessThanOrEqual(2300);
+    expect(livePrompt).toContain(
+      '"op":"append_block|update_block|append_lines|insert_after|retract_block"',
+    );
     expect(buildConsolidationSystemPrompt('').length).toBeLessThanOrEqual(3420);
     expect(buildMasterReviewSystemPrompt('').length).toBeLessThanOrEqual(3900);
 
@@ -1096,5 +1100,76 @@ describe('Layer 4: Atomic CAS, Monotonic Gate, 5x Final Review Idempotency & pcA
     expect(deduped.removedCount).toBe(1);
     expect(deduped.table.rows).toHaveLength(1);
     expect(deduped.table.rows[0]![1]).toBe('Giá trị của phương án tốt nhất bị bỏ qua');
+  });
+
+  it('17. #204 P0 regressions: rescues op placed in type, ignores ==/<u>/-> in criticalFacts.math, and drops highlighted table->list regression', () => {
+    // P0 #1 defensive parser rescue when a model writes {"type":"append_block","content_md":"..."}
+    const parsedMalformed = parseAiPatchJson(
+      JSON.stringify({
+        verbatim_heard: 'Kinh tế học nghiên cứu nguồn lực khan hiếm.',
+        no_lecture_content: false,
+        ops: [
+          {
+            type: 'append_block',
+            content_md: '# Tổng quan về Kinh tế học\n- Nguồn lực có hạn nhưng nhu cầu vô hạn.',
+          },
+        ],
+      }),
+    );
+    expect(parsedMalformed.ops).toHaveLength(1);
+    expect(parsedMalformed.ops[0]!.op).toBe('append_block');
+    expect(parsedMalformed.ops[0]!.type).toBeUndefined();
+
+    const sanitizedMalformed = sanitizeAiOps(parsedMalformed.ops, [], 'lec-1', 0, 12_000);
+    expect(sanitizedMalformed.map((op) => (op.kind === 'append' ? op.type : op.kind))).toEqual([
+      'h1',
+      'bullet',
+    ]);
+
+    // P0 #2: ==highlight==, ==[color]text==, <u>u</u>, and -> / => arrows never pollute criticalFacts.math
+    const sigHighlight = extractBlockSignature(
+      'numbered',
+      '1. ==Kinh tế vi mô==: nghiên cứu hành vi cá nhân và doanh nghiệp.\n2. ==[amber]Kinh tế vĩ mô==: <u>tổng thể</u> nền kinh tế -> lạm phát => tăng trưởng.',
+    );
+    expect(sigHighlight.criticalFacts.math.size).toBe(0);
+
+    // True algebraic inequalities still stay distinct ($x < 5$ vs $x <= 5$, and bare x < 5 vs x <= 5)
+    expect(
+      canSafelyConsolidate(
+        extractBlockSignature('paragraph', 'Điều kiện biên là $x < 5$ trong miền nghiệm.'),
+        extractBlockSignature('paragraph', 'Điều kiện biên là $x <= 5$ trong miền nghiệm.'),
+      ),
+    ).toBe('distinct');
+    expect(
+      canSafelyConsolidate(
+        extractBlockSignature('paragraph', 'Giới hạn trên x < 5 cho vòng lặp.'),
+        extractBlockSignature('paragraph', 'Giới hạn trên x <= 5 cho vòng lặp.'),
+      ),
+    ).toBe('distinct');
+
+    // Exact Stress D tp_table_to_list_regression with ==highlighted== list vs **bold** table
+    const existingTable = makeBlock({
+      id: 'b_tbl_econ',
+      type: 'paragraph',
+      contentMd:
+        '| Phân ngành | Phạm vi nghiên cứu |\n| --- | --- |\n| **Kinh tế vi mô** | Nghiên cứu hành vi cá nhân, hộ gia đình và doanh nghiệp |\n| **Kinh tế vĩ mô** | Nghiên cứu tổng thể nền kinh tế như lạm phát và thất nghiệp |',
+      audioStartMs: 25_000,
+      audioEndMs: 55_000,
+    });
+    const highlightedListRegression = resolveLiveCandidateDedup(
+      {
+        type: 'numbered',
+        contentMd:
+          '1. ==Kinh tế vi mô==: nghiên cứu hành vi cá nhân, hộ gia đình và doanh nghiệp.\n2. ==Kinh tế vĩ mô==: nghiên cứu tổng thể nền kinh tế như lạm phát và thất nghiệp.',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 62_000,
+      },
+      [existingTable],
+    );
+    expect(highlightedListRegression.action).toBe('drop');
+    if (highlightedListRegression.action === 'drop') {
+      expect(highlightedListRegression.reason).toBe('table_regression_drop');
+    }
   });
 });

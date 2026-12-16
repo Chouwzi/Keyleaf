@@ -254,8 +254,7 @@ RULES:
 5. Overlap (640ms): LAST_BOUNDARY_TAIL & RECENT_TRANSCRIPTS are ALREADY PROCESSED — never re-note; finish open_construct_target_id via update_block/append_lines without "...".
 6. Bilingual: Match speech; keep English ("machine learning","code","debug","API") exact — NEVER phonetically transliterate; keep diacritics.${meetingRule}
 
-JSON: {"verbatim_heard":"...","no_lecture_content":true|false,"ops":[...]}
-OPS: append_block{type,content_md}|update_block{target_id,type,content_md}|append_lines{target_id,content_md}|insert_after{after_id,type,content_md}|retract_block{target_id} (opt: code_lang,callout_kind,reason).${hint}`;
+JSON ONLY: {"verbatim_heard":"...","no_lecture_content":true|false,"ops":[{"op":"append_block|update_block|append_lines|insert_after|retract_block","target_id":"b1","after_id":"b1","type":"h1|h2|h3|paragraph|bullet|numbered|callout|code|math|table","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt"}]}${hint}`;
 }
 
 export function buildConsolidationSystemPrompt(
@@ -1234,9 +1233,12 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
   for (const item of rawOps) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
-    const rawOpName = String(obj.op ?? obj.action ?? '').trim().toLowerCase();
+    const explicitOpName = String(obj.op ?? obj.action ?? '').trim().toLowerCase();
+    const fallbackTypeOpName = explicitOpName ? '' : String(obj.type ?? '').trim().toLowerCase();
+    const rawOpName = explicitOpName || fallbackTypeOpName;
     const op = mapRawAiOpName(rawOpName);
     if (!op) continue;
+    const rawBlockType = explicitOpName ? (obj.type ?? obj.block_type) : obj.block_type;
 
     const contentMd = String(obj.content_md ?? obj.md ?? obj.content ?? obj.text ?? '');
     const repObj =
@@ -1305,10 +1307,10 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
       targetIds,
       afterId,
       beforeId,
-      type: normalizeBlockType(obj.type ?? obj.block_type),
+      type: normalizeBlockType(rawBlockType),
       contentMd,
       appendedMd: String(obj.appended_md ?? contentMd),
-      codeLang: resolveVisualCodeLang(obj.type ?? obj.block_type, rawLang, contentMd),
+      codeLang: resolveVisualCodeLang(rawBlockType, rawLang, contentMd),
       calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
       targetStatus: obj.target_status === 'stable' ? 'stable' : 'draft',
       reason: typeof obj.reason === 'string' ? obj.reason : undefined,

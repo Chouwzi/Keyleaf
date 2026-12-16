@@ -282,6 +282,21 @@ function extractInlineDelimitedSpans(text: string, delim: string): string[] {
   return out;
 }
 
+function extractAlgebraicInequalities(normalized: string): string[] {
+  const sanitized = normalized
+    .replaceAll(/==\[[a-z]{1,12}\]/gi, '')
+    .replaceAll('==', '')
+    .replaceAll(/<\/?u>/gi, '')
+    .replaceAll(/<=>|<->|=>|->/g, ' ');
+  const out: string[] = [];
+  for (const match of sanitized.matchAll(
+    /[a-zA-Z0-9_)]\s{0,2}(<=|>=|!=|==|<|>)\s{0,2}[a-zA-Z0-9_(-]/g,
+  )) {
+    if (match[1]) out.push(match[1]);
+  }
+  return out;
+}
+
 function extractCriticalFacts(rawText: string): CriticalFacts {
   const normalized = rawText.replaceAll('\r\n', '\n').replaceAll('\r', '\n').normalize('NFC');
   const numbers = new Set<string>();
@@ -315,8 +330,7 @@ function extractCriticalFacts(rawText: string): CriticalFacts {
   for (const m of bigOMatches) {
     math.add(m.toLowerCase().replaceAll(/\s+/g, ''));
   }
-  const ineqMatches = normalized.match(/(?:<=|>=|!=|==|<|>)/g) ?? [];
-  for (const op of ineqMatches) {
+  for (const op of extractAlgebraicInequalities(normalized)) {
     math.add(op);
   }
 
