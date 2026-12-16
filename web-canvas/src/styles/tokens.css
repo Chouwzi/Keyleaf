@@ -538,6 +538,36 @@ button,
   animation: kl-ask-inspector-in 240ms var(--ease-apple-spring) both;
 }
 
+@keyframes kl-chat-history-in {
+  from {
+    opacity: 0;
+    transform: translate3d(-16px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.kl-chat-history-enter {
+  animation: kl-chat-history-in 220ms var(--ease-apple-spring) both;
+}
+
+@keyframes kl-chat-bubble-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.kl-chat-bubble-enter {
+  animation: kl-chat-bubble-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 /* Apple HIG Segmented Control & 44px Hit-Target Wrappers: zero protruding focus halo */
 .kl-segment-btn:focus,
 .kl-segment-btn:focus-visible,
@@ -871,7 +901,9 @@ button,
   .kl-rec-pulse,
   .kl-nav-enter-forward,
   .kl-nav-enter-back,
-  .kl-ask-inspector-enter {
+  .kl-ask-inspector-enter,
+  .kl-chat-history-enter,
+  .kl-chat-bubble-enter {
     animation: none !important;
     transform: none !important;
   }

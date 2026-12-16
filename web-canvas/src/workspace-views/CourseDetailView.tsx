@@ -30,6 +30,7 @@ export type CourseDetailViewProps = Readonly<{
   askInspectorOpen?: boolean;
   onBackHome: () => void;
   onOpenStarred?: () => void;
+  onOpenAiChat?: () => void;
   onSelectCourse?: (courseId: string) => void;
   onNewCourse?: () => void;
   onSelectLecture: (lectureId: string) => void;
@@ -120,6 +121,7 @@ export function CourseDetailView({
   askInspectorOpen = false,
   onBackHome,
   onOpenStarred,
+  onOpenAiChat,
   onSelectCourse,
   onNewCourse,
   onSelectLecture,
@@ -511,6 +513,7 @@ export function CourseDetailView({
             selection={{ kind: 'course', courseId: course.id }}
             onSelectAll={onBackHome}
             onSelectStarred={onOpenStarred}
+            onSelectAiChat={onOpenAiChat}
             onSelectCourse={onSelectCourse}
             onNewCourse={onNewCourse}
           />

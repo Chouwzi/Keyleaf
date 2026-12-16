@@ -316,21 +316,124 @@ function QaListTree({ tree, depth = 0 }: { tree: ParsedListTree; depth?: number 
   );
 }
 
+function QaCodeBlock({
+  code,
+  language,
+  showCopy,
+}: {
+  code: string;
+  language: string;
+  showCopy: boolean;
+}) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const handleCopy = () => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    void navigator.clipboard
+      .writeText(code)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          setCopied(false);
+          timerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {});
+  };
+
+  if (!showCopy) {
+    return (
+      <pre
+        className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.45]"
+        style={{
+          backgroundColor: 'var(--bg-subtle)',
+          color: 'var(--text-primary)',
+          border: '1px solid var(--border-hairline)',
+        }}
+      >
+        <code>{code}</code>
+      </pre>
+    );
+  }
+
+  return (
+    <div
+      className="overflow-hidden rounded-[12px]"
+      style={{
+        backgroundColor: 'var(--bg-subtle)',
+        border: '1px solid var(--border-hairline)',
+      }}
+    >
+      <div
+        className="flex h-[36px] items-center justify-between gap-2 px-3"
+        style={{ borderBottom: '1px solid var(--border-hairline)' }}
+      >
+        <span
+          className="truncate font-mono text-[11.5px] font-medium"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {language.trim() || 'code'}
+        </span>
+        <button
+          type="button"
+          data-testid="ai-chat-code-copy"
+          aria-label={copied ? t('aiChat.copied') : t('aiChat.copyCode')}
+          onClick={handleCopy}
+          className="kl-hit-target-btn group -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent px-2"
+          style={{ touchAction: 'manipulation' }}
+        >
+          <span
+            className="inline-flex h-[26px] items-center gap-1 rounded-[7px] px-2 text-[11.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+            style={{ color: copied ? 'var(--success-text)' : 'var(--text-secondary)' }}
+          >
+            <Icon name={copied ? 'check' : 'copy'} size={12} />
+            <span>{copied ? t('aiChat.copied') : t('aiChat.copyCode')}</span>
+          </span>
+        </button>
+      </div>
+      <pre
+        className="m-0 overflow-x-auto p-3 font-mono text-[13px] leading-[1.5]"
+        style={{ color: 'var(--text-primary)' }}
+      >
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
 export function FormattedAnswerBody({
   answerMd,
   scopePrefix,
   theme,
+  editorial = false,
+  showCodeCopy = false,
 }: {
   answerMd: string;
   scopePrefix: string;
   theme: AppTheme;
+  editorial?: boolean;
+  showCodeCopy?: boolean;
 }) {
   const segments = useMemo(() => parseFormattedAnswerSegments(answerMd), [answerMd]);
 
   return (
     <div
       data-lecture-content="true"
-      className="flex flex-col gap-2 text-[13.5px] leading-[1.55] [&_code]:rounded [&_code]:bg-[var(--bg-subtle)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_pre_code]:bg-transparent [&_pre_code]:p-0"
+      className={
+        editorial
+          ? 'flex flex-col gap-3 text-[15px] leading-[1.65] [&_code]:rounded [&_code]:bg-[var(--bg-subtle)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[13px] [&_pre_code]:bg-transparent [&_pre_code]:p-0'
+          : 'flex flex-col gap-2 text-[13.5px] leading-[1.55] [&_code]:rounded [&_code]:bg-[var(--bg-subtle)] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[12px] [&_pre_code]:bg-transparent [&_pre_code]:p-0'
+      }
     >
       {segments.map((seg, idx) => {
         switch (seg.kind) {
@@ -339,7 +442,11 @@ export function FormattedAnswerBody({
             return seg.level === 2 ? (
               <h3
                 key={idx}
-                className="m-0 pt-1 text-[14px] font-semibold leading-[1.35]"
+                className={
+                  editorial
+                    ? 'm-0 pt-2 text-[17px] font-semibold leading-[1.35] tracking-[-0.012em]'
+                    : 'm-0 pt-1 text-[14px] font-semibold leading-[1.35]'
+                }
                 style={{ color: 'var(--text-primary)' }}
               >
                 <RichInlineText text={text} />
@@ -347,7 +454,11 @@ export function FormattedAnswerBody({
             ) : (
               <h4
                 key={idx}
-                className="m-0 pt-0.5 text-[13.5px] font-semibold leading-[1.35]"
+                className={
+                  editorial
+                    ? 'm-0 pt-1 text-[15.5px] font-semibold leading-[1.38] tracking-[-0.008em]'
+                    : 'm-0 pt-0.5 text-[13.5px] font-semibold leading-[1.35]'
+                }
                 style={{ color: 'var(--text-primary)' }}
               >
                 <RichInlineText text={text} />
@@ -398,17 +509,12 @@ export function FormattedAnswerBody({
             );
           case 'code':
             return (
-              <pre
+              <QaCodeBlock
                 key={idx}
-                className="m-0 overflow-x-auto rounded-lg p-2.5 font-mono text-[12px] leading-[1.45]"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <code>{seg.code}</code>
-              </pre>
+                code={seg.code}
+                language={seg.language}
+                showCopy={showCodeCopy}
+              />
             );
           case 'math': {
             const rendered = renderKatexSafe(seg.tex, true);

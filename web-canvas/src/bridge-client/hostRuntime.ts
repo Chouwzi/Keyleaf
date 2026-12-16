@@ -10,6 +10,7 @@ import {
 } from 'react';
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
+import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
@@ -95,6 +96,7 @@ export interface HostRuntime {
   readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
+  readonly aiChat?: AiChatBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -151,6 +153,7 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
+  readonly aiChat?: AiChatBridge;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -208,6 +211,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.observeCloudAuthUnauthorized) {
       this.observeCloudAuthUnauthorized = link.observeCloudAuthUnauthorized.bind(link);
+    }
+    if (link.aiChat) {
+      this.aiChat = link.aiChat;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

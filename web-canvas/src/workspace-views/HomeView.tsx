@@ -41,6 +41,7 @@ export type HomeViewProps = Readonly<{
   askInspectorOpen?: boolean;
   onSelectLecture: (lectureId: string) => void;
   onOpenCourseDetail: (courseId: string) => void;
+  onOpenAiChat?: () => void;
   onNewCourse: () => void;
   onStartNewLecture: (courseId: string) => void;
   onImportAudioFile: (courseId: string, file: File) => void;
@@ -126,6 +127,7 @@ export function HomeView({
   askInspectorOpen = false,
   onSelectLecture,
   onOpenCourseDetail,
+  onOpenAiChat,
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
@@ -415,6 +417,20 @@ export function HomeView({
             </div>
           ) : null}
 
+          {isCompact && onOpenAiChat ? (
+            <Tooltip content={t('library.askAi')} placement="bottom">
+              <CustomButton
+                variant="icon"
+                visualSize="md"
+                data-testid="home-mobile-ask-ai"
+                aria-label={t('library.askAi')}
+                onClick={onOpenAiChat}
+              >
+                <Icon name="sparkles" size={18} />
+              </CustomButton>
+            </Tooltip>
+          ) : null}
+
           <Tooltip
             content={
               theme === 'light'
@@ -475,6 +491,7 @@ export function HomeView({
             selection={sidebarSelection}
             onSelectAll={() => setLibraryTab('all')}
             onSelectStarred={() => setLibraryTab('starred')}
+            onSelectAiChat={onOpenAiChat}
             onSelectCourse={onOpenCourseDetail}
             onNewCourse={onNewCourse}
           />
@@ -1092,6 +1109,7 @@ export function HomeView({
           selection={sidebarSelection}
           onSelectAll={() => setLibraryTab('all')}
           onSelectStarred={() => setLibraryTab('starred')}
+          onSelectAiChat={onOpenAiChat}
           onSelectCourse={onOpenCourseDetail}
           onNewCourse={onNewCourse}
         />

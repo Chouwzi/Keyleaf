@@ -52,6 +52,7 @@ export interface CourseAskSheetProps {
   onInitialQuestionConsumed?: () => void;
   onClose: () => void;
   onSelectCitation: (citation: CourseQaCitation) => void;
+  onExpandToFullChat?: (turns: readonly CourseQaTurn[]) => void;
 }
 
 const DISMISS_SWIPE_THRESHOLD_PX = 76;
@@ -77,6 +78,7 @@ export function CourseAskSheet({
   onInitialQuestionConsumed,
   onClose,
   onSelectCitation,
+  onExpandToFullChat,
 }: CourseAskSheetProps) {
   const { t } = useI18n();
   const titleId = useId();
@@ -454,6 +456,19 @@ export function CourseAskSheet({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
+            {onExpandToFullChat ? (
+              <Tooltip content={t('aiChat.expandFull')} placement="bottom">
+                <CustomButton
+                  variant="icon"
+                  visualSize="sm"
+                  data-testid="course-ask-expand-full"
+                  aria-label={t('aiChat.expandFull')}
+                  onClick={() => onExpandToFullChat(turns)}
+                >
+                  <Icon name="maximize" size={14} />
+                </CustomButton>
+              </Tooltip>
+            ) : null}
             {turns.length > 0 ? (
               <CustomButton
                 variant="ghost"

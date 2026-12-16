@@ -6,6 +6,7 @@ import { CustomButton, CustomDialog, Icon, Tooltip } from '../ui-primitives';
 export type LibraryNavSelection =
   | { kind: 'all' }
   | { kind: 'starred' }
+  | { kind: 'ai-chat' }
   | { kind: 'course'; courseId: string };
 
 export interface LibraryCourseSidebarProps {
@@ -15,6 +16,7 @@ export interface LibraryCourseSidebarProps {
   selection: LibraryNavSelection;
   onSelectAll: () => void;
   onSelectStarred?: () => void;
+  onSelectAiChat?: () => void;
   onSelectCourse: (courseId: string) => void;
   onNewCourse?: () => void;
 }
@@ -68,6 +70,7 @@ function LibraryCourseListContent({
   selection,
   onSelectAll,
   onSelectStarred,
+  onSelectAiChat,
   onSelectCourse,
   onNewCourse,
   inDialog = false,
@@ -179,6 +182,40 @@ function LibraryCourseListContent({
                 }}
               >
                 {starredCount}
+              </span>
+            </span>
+          </button>
+        ) : null}
+
+        {onSelectAiChat ? (
+          <button
+            type="button"
+            aria-current={selection.kind === 'ai-chat' ? 'page' : undefined}
+            data-library-nav="ai-chat"
+            onClick={onSelectAiChat}
+            className="kl-hit-target-btn group -my-0.5 flex min-h-[44px] w-full cursor-pointer items-center border-0 bg-transparent p-0 text-left"
+            style={{ touchAction: 'manipulation' }}
+          >
+            <span
+              className="flex h-[36px] w-full items-center justify-between gap-2 rounded-[9px] px-2.5 text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-[var(--accent-text)]"
+              style={
+                selection.kind === 'ai-chat'
+                  ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                  : { color: 'var(--text-primary)' }
+              }
+            >
+              <span className="flex min-w-0 items-center gap-2.5">
+                <Icon
+                  name="sparkles"
+                  size={15}
+                  style={{
+                    color:
+                      selection.kind === 'ai-chat'
+                        ? 'var(--accent-text)'
+                        : 'var(--text-secondary)',
+                  }}
+                />
+                <span className="truncate">{t('library.askAi')}</span>
               </span>
             </span>
           </button>
@@ -371,6 +408,14 @@ export function MobileCoursesSheet({
           props.onSelectStarred
             ? () => {
                 props.onSelectStarred?.();
+                onClose();
+              }
+            : undefined
+        }
+        onSelectAiChat={
+          props.onSelectAiChat
+            ? () => {
+                props.onSelectAiChat?.();
                 onClose();
               }
             : undefined

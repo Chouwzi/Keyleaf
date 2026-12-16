@@ -1,4 +1,18 @@
 export * from './types';
+export type {
+  AiChatBridge,
+  AiChatCreateThreadInput,
+  AiChatGroundedSource,
+  AiChatNoteBlockDraft,
+  AiChatScope,
+  AiChatSendMessageOptions,
+  AiChatSendMessageResult,
+  AiChatStreamState,
+  AiChatThinkingPreset,
+  AiChatThread,
+  AiChatTurn,
+  AiChatUpdateThreadPatch,
+} from './aiChatTypes';
 export {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
@@ -402,4 +416,7 @@ export type {
   RefinementStatus,
 } from './transport';
 
+export {
+  parseAiAnswerToNoteBlocks,
+} from './live-browser/pcAiChatEngine';
 export { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
