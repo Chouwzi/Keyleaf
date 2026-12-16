@@ -1245,10 +1245,13 @@ function useStudioRailResize(enabled: boolean) {
   }, []);
 
   useEffect(() => {
-    if (!enabled && (isResizing || dragRef.current !== null)) {
-      finishDrag();
+    if (!enabled) {
+      cancelResetAnim();
+      if (isResizing || dragRef.current !== null) {
+        finishDrag();
+      }
     }
-  }, [enabled, finishDrag, isResizing]);
+  }, [cancelResetAnim, enabled, finishDrag, isResizing]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1271,14 +1274,15 @@ function useStudioRailResize(enabled: boolean) {
 
   useEffect(() => {
     if (!isResizing || typeof window === 'undefined') return;
-    const handleGlobalEnd = () => finishDrag();
-    window.addEventListener('blur', handleGlobalEnd);
-    window.addEventListener('pointerup', handleGlobalEnd);
-    window.addEventListener('pointercancel', handleGlobalEnd);
+    const handleWindowBlur = () => finishDrag();
+    const handleGlobalPointerEnd = (event: PointerEvent) => finishDrag(event.pointerId);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('pointerup', handleGlobalPointerEnd);
+    window.addEventListener('pointercancel', handleGlobalPointerEnd);
     return () => {
-      window.removeEventListener('blur', handleGlobalEnd);
-      window.removeEventListener('pointerup', handleGlobalEnd);
-      window.removeEventListener('pointercancel', handleGlobalEnd);
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('pointerup', handleGlobalPointerEnd);
+      window.removeEventListener('pointercancel', handleGlobalPointerEnd);
     };
   }, [finishDrag, isResizing]);
 
@@ -1346,7 +1350,11 @@ function useStudioRailResize(enabled: boolean) {
       event.preventDefault();
       cancelResetAnim();
       event.currentTarget.focus({ preventScroll: true });
-      event.currentTarget.setPointerCapture?.(event.pointerId);
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore synthetic or non-capturable pointer events
+      }
       dragRef.current = {
         pointerId: event.pointerId,
         startX: event.clientX,
@@ -1397,11 +1405,13 @@ function useStudioRailResize(enabled: boolean) {
       const step = event.shiftKey ? 48 : 20;
       if (event.key === 'ArrowLeft') {
         event.preventDefault();
+        cancelResetAnim();
         const next = clampStudioRailWidth(width + step, viewportWidth);
         setCustomWidth(next);
         writeStoredStudioRailWidth(next);
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
+        cancelResetAnim();
         const next = clampStudioRailWidth(width - step, viewportWidth);
         setCustomWidth(next);
         writeStoredStudioRailWidth(next);
@@ -1413,7 +1423,7 @@ function useStudioRailResize(enabled: boolean) {
         animateWidthTo(maxWidth, false);
       }
     },
-    [animateWidthTo, defaultWidth, maxWidth, viewportWidth, width],
+    [animateWidthTo, cancelResetAnim, defaultWidth, maxWidth, viewportWidth, width],
   );
 
   return {

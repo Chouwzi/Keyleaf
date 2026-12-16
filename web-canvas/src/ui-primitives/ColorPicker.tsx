@@ -102,6 +102,7 @@ export function ColorPicker({
   const wheelRef = useRef<HTMLDivElement | null>(null);
   const discRef = useRef<HTMLDivElement | null>(null);
   const alphaRef = useRef<HTMLDivElement | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
   const lastEmittedRef = useRef<string>(value.toLowerCase());
 
   useEffect(() => {
@@ -181,47 +182,93 @@ export function ColorPicker({
     [commitHsva, hsva],
   );
 
+  const tryCapturePointer = (target: HTMLDivElement, pointerId: number) => {
+    try {
+      target.setPointerCapture?.(pointerId);
+    } catch {
+      // Ignore synthetic or non-capturable pointer events
+    }
+  };
+
   const handleWheelPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    event.currentTarget.focus({ preventScroll: true });
+    tryCapturePointer(event.currentTarget, event.pointerId);
+    activePointerIdRef.current = event.pointerId;
     setDraggingPart('hue');
     updateHueFromPoint(event.clientX, event.clientY);
   };
 
   const handleWheelPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (draggingPart !== 'hue') return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     updateHueFromPoint(event.clientX, event.clientY);
   };
 
   const handleDiscPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     event.stopPropagation();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    event.currentTarget.focus({ preventScroll: true });
+    tryCapturePointer(event.currentTarget, event.pointerId);
+    activePointerIdRef.current = event.pointerId;
     setDraggingPart('sv');
     updateSvFromPoint(event.clientX, event.clientY);
   };
 
   const handleDiscPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (draggingPart !== 'sv') return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     event.stopPropagation();
     updateSvFromPoint(event.clientX, event.clientY);
   };
 
   const handleAlphaPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    event.currentTarget.focus({ preventScroll: true });
+    tryCapturePointer(event.currentTarget, event.pointerId);
+    activePointerIdRef.current = event.pointerId;
     setDraggingPart('alpha');
     updateAlphaFromPoint(event.clientX);
   };
 
   const handleAlphaPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (draggingPart !== 'alpha') return;
+    if (activePointerIdRef.current !== null && event.pointerId !== activePointerIdRef.current) return;
     updateAlphaFromPoint(event.clientX);
   };
 
-  const endDrag = () => {
+  const finishPointerDrag = useCallback((pointerId?: number) => {
+    if (
+      pointerId !== undefined &&
+      activePointerIdRef.current !== null &&
+      activePointerIdRef.current !== pointerId
+    ) {
+      return;
+    }
+    activePointerIdRef.current = null;
     setDraggingPart(null);
-  };
+  }, []);
+
+  const endDrag = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      finishPointerDrag(event.pointerId);
+    },
+    [finishPointerDrag],
+  );
+
+  useEffect(() => {
+    if (!draggingPart || typeof window === 'undefined') return;
+    const handleWindowBlur = () => finishPointerDrag();
+    const handleWindowPointerEnd = (event: PointerEvent) => finishPointerDrag(event.pointerId);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('pointerup', handleWindowPointerEnd);
+    window.addEventListener('pointercancel', handleWindowPointerEnd);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('pointerup', handleWindowPointerEnd);
+      window.removeEventListener('pointercancel', handleWindowPointerEnd);
+    };
+  }, [draggingPart, finishPointerDrag]);
 
   const handleAlphaKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 0.1 : 0.05;
@@ -328,6 +375,7 @@ export function ColorPicker({
             onPointerMove={handleWheelPointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
+            onLostPointerCapture={endDrag}
             onKeyDown={(event) => {
               if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
                 event.preventDefault();
@@ -380,6 +428,7 @@ export function ColorPicker({
             onPointerMove={handleDiscPointerMove}
             onPointerUp={endDrag}
             onPointerCancel={endDrag}
+            onLostPointerCapture={endDrag}
             onKeyDown={(event) => {
               const step = event.shiftKey ? 10 : 4;
               if (event.key === 'ArrowRight') {
@@ -446,6 +495,7 @@ export function ColorPicker({
           onPointerMove={handleAlphaPointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
           onKeyDown={handleAlphaKeyDown}
           className="-my-3.5 flex min-h-[44px] w-full cursor-pointer items-center touch-none"
         >
@@ -476,8 +526,8 @@ export function ColorPicker({
       ) : null}
 
       {/* HEX + R / G / B Inputs + Optional Eyedropper */}
-      <div className="flex items-start gap-1.5">
-        <label className="flex min-w-0 flex-[2.1] flex-col items-center gap-1">
+      <div className="flex flex-wrap items-start gap-2 min-[960px]:flex-nowrap min-[960px]:gap-1.5">
+        <label className="flex w-full min-w-0 flex-col items-center gap-1 min-[960px]:w-auto min-[960px]:flex-[2.1]">
           <input
             type="text"
             aria-label="Hex color"
@@ -485,7 +535,7 @@ export function ColorPicker({
             onChange={(event) => handleHexChange(event.target.value)}
             onBlur={() => setHexDraft(rgbaToHex({ ...rgb, a: 1 }, { includeAlpha: false }))}
             spellCheck={false}
-            className="min-h-[44px] w-full rounded-[7px] border border-transparent px-1.5 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] md:min-h-[36px] md:text-[12px]"
+            className="min-h-[44px] w-full min-w-[96px] rounded-[7px] border border-transparent px-2 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] min-[960px]:min-h-[36px] min-[960px]:min-w-0 min-[960px]:px-1.5 min-[960px]:text-[12px]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
@@ -499,52 +549,54 @@ export function ColorPicker({
           </span>
         </label>
 
-        {(
-          [
-            ['r', 'Red', rgb.r, 'R'],
-            ['g', 'Green', rgb.g, 'G'],
-            ['b', 'Blue', rgb.b, 'B'],
-          ] as const
-        ).map(([channel, ariaLabel, channelValue, shortLabel]) => (
-          <label key={channel} className="flex min-w-0 flex-1 flex-col items-center gap-1">
-            <input
-              type="text"
-              inputMode="numeric"
-              aria-label={ariaLabel}
-              value={String(channelValue)}
-              onChange={(event) => handleRgbChannelChange(channel, event.target.value)}
-              className="min-h-[44px] w-full rounded-[7px] border border-transparent px-1 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] md:min-h-[36px] md:text-[12px]"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            />
-            <span
-              className="text-[11px] font-medium leading-none"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {shortLabel}
-            </span>
-          </label>
-        ))}
-
-        {supportsEyeDropper ? (
-          <Tooltip content="Pick color from screen" placement="top">
-            <button
-              type="button"
-              aria-label="Pick color from screen"
-              onClick={() => void handleEyeDropper()}
-              className="-my-1.5 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent transition-transform duration-150 hover:scale-105 active:scale-95"
-              style={{ color: 'var(--text-secondary)' }}
-            >
+        <div className="flex w-full min-w-0 items-start gap-1.5 min-[960px]:contents">
+          {(
+            [
+              ['r', 'Red', rgb.r, 'R'],
+              ['g', 'Green', rgb.g, 'G'],
+              ['b', 'Blue', rgb.b, 'B'],
+            ] as const
+          ).map(([channel, ariaLabel, channelValue, shortLabel]) => (
+            <label key={channel} className="flex min-w-0 flex-1 flex-col items-center gap-1">
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label={ariaLabel}
+                value={String(channelValue)}
+                onChange={(event) => handleRgbChannelChange(channel, event.target.value)}
+                className="min-h-[44px] min-w-[44px] w-full rounded-[7px] border border-transparent px-1.5 text-center font-mono text-[16px] font-medium tabular-nums transition-colors duration-150 focus:border-[var(--accent)] min-[960px]:min-h-[36px] min-[960px]:min-w-0 min-[960px]:px-1 min-[960px]:text-[12px]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-primary)',
+                }}
+              />
               <span
-                className="inline-flex size-8 items-center justify-center rounded-[7px] transition-colors duration-150 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                className="text-[11px] font-medium leading-none"
+                style={{ color: 'var(--text-secondary)' }}
               >
-                <Icon name="pipette" size={15} />
+                {shortLabel}
               </span>
-            </button>
-          </Tooltip>
-        ) : null}
+            </label>
+          ))}
+
+          {supportsEyeDropper ? (
+            <Tooltip content="Pick color from screen" placement="top">
+              <button
+                type="button"
+                aria-label="Pick color from screen"
+                onClick={() => void handleEyeDropper()}
+                className="inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent transition-transform duration-150 hover:scale-105 active:scale-95 min-[960px]:-my-1.5"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <span
+                  className="inline-flex size-8 items-center justify-center rounded-[7px] transition-colors duration-150 hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                >
+                  <Icon name="pipette" size={15} />
+                </span>
+              </button>
+            </Tooltip>
+          ) : null}
+        </div>
       </div>
     </div>
   );

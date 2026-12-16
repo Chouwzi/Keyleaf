@@ -16,10 +16,14 @@ import {
   type NoteBlock,
   type SearchHit,
 } from '../bridge-client';
-import { ColorPicker, CustomSelect } from '../ui-primitives';
+import { ColorPicker, CustomSelect, ToastProvider } from '../ui-primitives';
+import { CourseDialog } from './CourseDialog';
+import { DesktopStudioRail } from './DesktopStudioRail';
 import { MobileFloatingDock, sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
+import { NotePrivacyControls } from './NotePrivacyControls';
 import { TaskOverview } from './TaskOverview';
 import { TranscriptStrip } from './TranscriptStrip';
+import { WelcomeSignInView } from './WelcomeSignInView';
 import {
   ANCHOR_STORAGE_KEY,
   LEGACY_ANCHOR_STORAGE_KEY,
@@ -2625,80 +2629,364 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(document.documentElement.dataset.railResizing).toBeUndefined();
 
-    // Keyboard ArrowLeft, End, and Home
-    act(() => {
-      resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+    // Keyboard ArrowLeft, End, and Home (reduced-motion ensures deterministic immediate jump)
+    const matchMediaSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+      });
+      const widened = Number(resizer?.getAttribute('aria-valuenow'));
+      expect(widened).toBeGreaterThan(initialWidth);
+      expect(rail?.style.width).toBe(`${widened}px`);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(widened));
+
+      const maxWidth = Number(resizer?.getAttribute('aria-valuemax'));
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      });
+      expect(Number(resizer?.getAttribute('aria-valuenow'))).toBe(maxWidth);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(maxWidth));
+
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      });
+      expect(Number(resizer?.getAttribute('aria-valuenow'))).toBe(initialWidth);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBeNull();
+    } finally {
+      matchMediaSpy.mockRestore();
+      localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    }
+
+    // ArrowRight cancels an in-flight End rAF animation so keyboard width & localStorage win
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
     });
-    const widened = Number(resizer?.getAttribute('aria-valuenow'));
-    expect(widened).toBeGreaterThan(initialWidth);
-    expect(rail?.style.width).toBe(`${widened}px`);
-    expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(widened));
-    localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      rafQueue.delete(id);
+    });
+    const noReduceSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      });
+      expect(rafQueue.size).toBeGreaterThan(0);
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      expect(cancelRafSpy).toHaveBeenCalled();
+      expect(rafQueue.size).toBe(0);
+      const narrowed = Number(resizer?.getAttribute('aria-valuenow'));
+      expect(narrowed).toBe(initialWidth - 20);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(narrowed));
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+      noReduceSpy.mockRestore();
+      localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    }
   });
 
-  it('covers TaskOverview collapsible/rail focus restoration, ColorPicker sibling sliders, CustomSelect helperText, and MobileFloatingDock pill transcript', () => {
+  it('cleans up DesktopStudioRail drag state if rail hides mid-drag, handles TaskOverview collapsible edge cases, and wires CourseDialog ColorPicker keyboard focus', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const localRoot = createRoot(host);
     const onColorChange = vi.fn();
     const onSelectChange = vi.fn();
+    const taskBlock: NoteBlock = {
+      id: 'blk_task_1',
+      lectureId: 'lec-1',
+      sortKey: 'a0',
+      type: 'bullet',
+      contentMd: '- [ ] Review AVL rotations',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    };
 
+    const renderTaskSuite = (props: {
+      lectureId: string;
+      blocks: NoteBlock[];
+      railVisible: boolean;
+      courseDialogOpen: boolean;
+    }) => {
+      act(() => {
+        localRoot.render(
+          <div>
+            <DesktopStudioRail
+              theme="light"
+              activeLecture={
+                props.railVisible
+                  ? {
+                      id: 'l1',
+                      courseId: 'c1',
+                      title: 'L1',
+                      startedAt: 1,
+                      endedAt: null,
+                      durationMs: 0,
+                      audioPath: '',
+                      status: 'COMPLETED',
+                    }
+                  : null
+              }
+              blocks={[]}
+              audioStatus={{
+                lectureId: 'l1',
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              }}
+              playback={{ lectureId: null, isPlaying: false, positionMs: 0, durationMs: 0, speed: 1 }}
+              liveTranscript=""
+              highlightedBlockId={null}
+              onStartLecture={vi.fn()}
+              onPauseLecture={vi.fn()}
+              onResumeLecture={vi.fn()}
+              onRequestStopLecture={vi.fn()}
+              onSelectHeading={vi.fn()}
+            />
+            <button type="button" data-testid="outside-focus-target">
+              Outside
+            </button>
+            <TaskOverview
+              variant="collapsible"
+              blocks={props.blocks}
+              allNoteSearch={{ status: 'idle' }}
+              activeLectureId={props.lectureId}
+              hasOtherLectures
+              onLoadAllNotes={vi.fn()}
+              onCancelAllNotes={vi.fn()}
+              onToggle={() => {
+                renderTaskSuite({
+                  ...props,
+                  blocks: [{ ...taskBlock, contentMd: '- [x] Review AVL rotations' }],
+                });
+              }}
+              onToggleRemote={vi.fn()}
+            />
+            <ColorPicker value="#2563eb" onChange={onColorChange} />
+            <CustomSelect
+              id="helper-select"
+              label="Mode"
+              helperText="Applies to live notes"
+              value="a"
+              options={[{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }]}
+              onChange={onSelectChange}
+            />
+            <MobileFloatingDock
+              activeCourse={{ id: 'c1', title: 'CS', colorHex: '#2563eb', glossaryHint: '', createdAt: 1, updatedAt: 1 }}
+              activeLecture={{ id: 'l1', courseId: 'c1', title: 'L1', startedAt: 1, endedAt: null, durationMs: 0, audioPath: '', status: 'RECORDING' }}
+              audioStatus={{ lectureId: 'l1', captureState: 'RECORDING', elapsedMs: 1000, rmsDb: -30, pendingChunks: 0, isSilenced: false }}
+              exportResult={null}
+              supportsLectureQa
+              transcriptSlot={<TranscriptStrip visible variant="pill" text="Live test phrase" />}
+              onOpenOutline={vi.fn()}
+              onOpenAsk={vi.fn()}
+              onStartLecture={vi.fn()}
+              onPauseLecture={vi.fn()}
+              onResumeLecture={vi.fn()}
+              onRequestStopLecture={vi.fn()}
+              onExport={vi.fn()}
+            />
+            <CourseDialog
+              open={props.courseDialogOpen}
+              editingCourse={null}
+              onClose={vi.fn()}
+              onSave={vi.fn()}
+            />
+          </div>,
+        );
+      });
+    };
+
+    renderTaskSuite({ lectureId: 'lec-1', blocks: [taskBlock], railVisible: true, courseDialogOpen: false });
+
+    // DesktopStudioRail hides mid-drag -> clears data-rail-resizing cleanly
+    const standaloneResizer = host.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]')!;
     act(() => {
-      localRoot.render(
-        <div>
-          <TaskOverview
-            variant="collapsible"
-            blocks={[]}
-            allNoteSearch={{ status: 'idle' }}
-            activeLectureId="lec-1"
-            hasOtherLectures
-            onLoadAllNotes={vi.fn()}
-            onCancelAllNotes={vi.fn()}
-            onToggle={vi.fn()}
-            onToggleRemote={vi.fn()}
-          />
-          <ColorPicker value="#2563eb" onChange={onColorChange} />
-          <CustomSelect
-            id="helper-select"
-            label="Mode"
-            helperText="Applies to live notes"
-            value="a"
-            options={[{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }]}
-            onChange={onSelectChange}
-          />
-          <MobileFloatingDock
-            activeCourse={{ id: 'c1', title: 'CS', colorHex: '#2563eb', glossaryHint: '', createdAt: 1, updatedAt: 1 }}
-            activeLecture={{ id: 'l1', courseId: 'c1', title: 'L1', startedAt: 1, endedAt: null, durationMs: 0, audioPath: '', status: 'RECORDING' }}
-            audioStatus={{ lectureId: 'l1', captureState: 'RECORDING', elapsedMs: 1000, rmsDb: -30, pendingChunks: 0, isSilenced: false }}
-            exportResult={null}
-            supportsLectureQa
-            transcriptSlot={<TranscriptStrip visible variant="pill" text="Live test phrase" />}
-            onOpenOutline={vi.fn()}
-            onOpenAsk={vi.fn()}
-            onStartLecture={vi.fn()}
-            onPauseLecture={vi.fn()}
-            onResumeLecture={vi.fn()}
-            onRequestStopLecture={vi.fn()}
-            onExport={vi.fn()}
-          />
-        </div>,
-      );
+      standaloneResizer.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 7, clientX: 800, bubbles: true }));
     });
+    expect(document.documentElement.dataset.railResizing).toBe('true');
+    renderTaskSuite({ lectureId: 'lec-1', blocks: [taskBlock], railVisible: false, courseDialogOpen: false });
+    expect(document.documentElement.dataset.railResizing).toBeUndefined();
 
-    // TaskOverview collapsible: open -> focus inside -> Escape restores focus to toggle button
-    const taskToggle = host.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]');
-    expect(taskToggle?.getAttribute('aria-expanded')).toBe('false');
-    act(() => taskToggle!.click());
-    expect(taskToggle?.getAttribute('aria-expanded')).toBe('true');
-    const taskPanelId = taskToggle?.getAttribute('aria-controls');
-    const insideTaskBtn = document.getElementById(taskPanelId!)?.querySelector<HTMLButtonElement>('button');
-    expect(insideTaskBtn).not.toBeNull();
-    act(() => insideTaskBtn!.focus());
+    // TaskOverview collapsible: ignores Escape when a dialog is open, closes on outside focusin
+    const taskToggle = host.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!;
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    const taskPanelId = taskToggle.getAttribute('aria-controls')!;
+    const completeBtn = document.getElementById(taskPanelId)!.querySelector<HTMLButtonElement>('button[aria-label="Complete task"]')!;
+    act(() => completeBtn.focus());
+
+    const blockingDialog = document.createElement('div');
+    blockingDialog.setAttribute('role', 'dialog');
+    document.body.appendChild(blockingDialog);
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
-    expect(taskToggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    blockingDialog.remove();
+
+    // Completing the last open task retains focus inside TaskOverview so Escape restores focus to toggle button
+    act(() => completeBtn.click());
+    const taskSection = host.querySelector<HTMLElement>('section[aria-label="Open tasks"]')!;
+    expect(taskSection.contains(document.activeElement)).toBe(true);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
     expect(document.activeElement).toBe(taskToggle);
+
+    // Outside focusin closes TaskOverview collapsible overlay
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    const outsideBtn = host.querySelector<HTMLButtonElement>('[data-testid="outside-focus-target"]')!;
+    act(() => {
+      outsideBtn.focus();
+      outsideBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+
+    // Switching activeLectureId resets expanded state to false
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    renderTaskSuite({ lectureId: 'lec-2', blocks: [taskBlock], railVisible: false, courseDialogOpen: false });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+
+    // Empty/hidden TaskOverview resets expanded and releases global Escape handler
+    const emptyHost = document.createElement('div');
+    document.body.appendChild(emptyHost);
+    const emptyRoot = createRoot(emptyHost);
+    const renderHiddenReset = (opts: { lectureId: string | null; blocks: NoteBlock[]; hasOther: boolean }) => {
+      act(() => {
+        emptyRoot.render(
+          <ToastProvider>
+            <TaskOverview
+              variant="collapsible"
+              blocks={opts.blocks}
+              allNoteSearch={{ status: 'idle' }}
+              activeLectureId={opts.lectureId}
+              hasOtherLectures={opts.hasOther}
+              onLoadAllNotes={vi.fn()}
+              onCancelAllNotes={vi.fn()}
+              onToggle={vi.fn()}
+              onToggleRemote={vi.fn()}
+            />
+            <NotePrivacyControls lectureId={opts.lectureId} blocks={opts.blocks}>
+              <div>Canvas</div>
+            </NotePrivacyControls>
+          </ToastProvider>,
+        );
+      });
+    };
+    renderHiddenReset({ lectureId: 'lec-a', blocks: [taskBlock], hasOther: false });
+    const resetTaskBtn = emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!;
+    const resetPrivacyBtn = emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')!;
+    act(() => {
+      resetTaskBtn.click();
+      resetPrivacyBtn.click();
+    });
+    expect(resetTaskBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(resetPrivacyBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Switching lecture resets NotePrivacyControls expanded state
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [taskBlock], hasOther: false });
+    expect(emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+
+    // Re-open both then clear blocks -> both unmount and Escape is NOT intercepted
+    act(() => {
+      emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!.click();
+      emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')!.click();
+    });
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [], hasOther: false });
+    const escWhileHidden = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    act(() => {
+      window.dispatchEvent(escWhileHidden);
+    });
+    expect(escWhileHidden.defaultPrevented).toBe(false);
+    // Re-mounting blocks starts cleanly collapsed
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [taskBlock], hasOther: false });
+    expect(emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+    act(() => emptyRoot.unmount());
+    emptyHost.remove();
+
+    // WelcomeSignInView keyboard roving tabs + validation aria-invalid/aria-describedby/focus-first-error
+    const authHost = document.createElement('div');
+    document.body.appendChild(authHost);
+    const authRoot = createRoot(authHost);
+    act(() => {
+      authRoot.render(
+        <ToastProvider>
+          <WelcomeSignInView
+            isCompact={false}
+            theme="light"
+            currentProfile={{ name: 'Guest', email: '', initials: 'G', plan: 'Academic', provider: 'guest', signedInAt: 0 }}
+            onCompleteAuth={vi.fn()}
+            onContinueGuest={vi.fn()}
+            onToggleTheme={vi.fn()}
+          />
+        </ToastProvider>,
+      );
+    });
+    const authTabs = Array.from(authHost.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="Authentication mode"] [role="tab"]'));
+    expect(authTabs).toHaveLength(2);
+    expect(authTabs[0]?.tabIndex).toBe(0);
+    expect(authTabs[1]?.tabIndex).toBe(-1);
+    act(() => {
+      authTabs[0]!.focus();
+      authTabs[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(authTabs[1]);
+    expect(authTabs[1]?.getAttribute('aria-selected')).toBe('true');
+    expect(authTabs[1]?.tabIndex).toBe(0);
+    expect(authTabs[0]?.tabIndex).toBe(-1);
+    act(() => {
+      authTabs[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(authTabs[0]);
+    expect(authTabs[0]?.getAttribute('aria-selected')).toBe('true');
+    const authForm = authHost.querySelector<HTMLFormElement>('form')!;
+    act(() => {
+      authForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const emailInput = authHost.querySelector<HTMLInputElement>('#welcome-email-input')!;
+    expect(emailInput.getAttribute('aria-invalid')).toBe('true');
+    const errId = emailInput.getAttribute('aria-describedby');
+    expect(errId).toBeTruthy();
+    expect(document.getElementById(errId!)?.getAttribute('role')).toBe('alert');
+    expect(document.activeElement).toBe(emailInput);
+    act(() => authRoot.unmount());
+    authHost.remove();
 
     // ColorPicker: Hue and SV sliders are siblings (never nested) and SV responds to 2D arrow keys
     const hueSlider = host.querySelector<HTMLElement>('[role="slider"][aria-label="Hue"]');
@@ -2723,6 +3011,17 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     // MobileFloatingDock pill transcript rendered cleanly above nav
     expect(host.querySelector('[data-testid="live-transcript-text"]')?.textContent).toBe('Live test phrase');
     expect(host.querySelectorAll('.kl-floating-dock [data-testid="live-transcript-text"]')).toHaveLength(0);
+
+    // CourseDialog Custom course color popover links aria-controls, focuses Hue slider, and supports Tab trapping
+    renderTaskSuite({ lectureId: 'lec-2', blocks: [taskBlock], railVisible: false, courseDialogOpen: true });
+    const customColorBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Custom course color"]')!;
+    expect(customColorBtn.getAttribute('aria-controls')).toBeNull();
+    act(() => customColorBtn.click());
+    const colorPopoverId = customColorBtn.getAttribute('aria-controls');
+    expect(colorPopoverId).toBeTruthy();
+    const colorPopover = document.getElementById(colorPopoverId!)!;
+    expect(colorPopover).not.toBeNull();
+    expect(document.activeElement).toBe(colorPopover.querySelector('[role="slider"][aria-label="Hue"]'));
 
     act(() => localRoot.unmount());
     host.remove();

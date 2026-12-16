@@ -1,5 +1,6 @@
 import {
   cloneElement,
+  Fragment,
   isValidElement,
   useCallback,
   useEffect,
@@ -150,13 +151,12 @@ export function Tooltip({
     setCoords({ top, left });
   }, [isVisible, placement, trimmed]);
 
+  const canAttachToChild = isValidElement(children) && children.type !== Fragment;
   const describedChild = (() => {
-    if (!isValidElement<{ 'aria-describedby'?: string }>(children)) return children;
+    if (!isVisible || !canAttachToChild) return children;
     const child = children as ReactElement<{ 'aria-describedby'?: string }>;
     const existing = child.props['aria-describedby'];
-    const merged = isVisible
-      ? [existing, tooltipId].filter(Boolean).join(' ')
-      : existing;
+    const merged = [existing, tooltipId].filter(Boolean).join(' ');
     return cloneElement(child, { 'aria-describedby': merged || undefined });
   })();
 
@@ -165,7 +165,7 @@ export function Tooltip({
       <span
         ref={triggerRef}
         className={cn('inline-flex max-w-full items-center', wrapperClassName)}
-        aria-describedby={!isValidElement(children) && isVisible ? tooltipId : undefined}
+        aria-describedby={!canAttachToChild && isVisible ? tooltipId : undefined}
         onMouseEnter={isActive ? () => scheduleShow(false) : undefined}
         onMouseLeave={hide}
         onFocus={isActive ? () => scheduleShow(true) : undefined}

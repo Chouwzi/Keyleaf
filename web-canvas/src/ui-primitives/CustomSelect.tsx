@@ -138,8 +138,10 @@ export function CustomSelect({
 
   useEffect(() => {
     if (!open || !listboxRef.current) return;
-    const activeOption = listboxRef.current.querySelector<HTMLElement>(`#${CSS.escape(`${id}-opt-${activeIndex}`)}`);
-    activeOption?.scrollIntoView({ block: 'nearest' });
+    const activeOption = document.getElementById(`${id}-opt-${activeIndex}`);
+    if (activeOption && listboxRef.current.contains(activeOption)) {
+      activeOption.scrollIntoView({ block: 'nearest' });
+    }
   }, [activeIndex, id, open]);
 
   const handleTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {

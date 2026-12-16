@@ -53,6 +53,8 @@ export function TaskOverview({
   const [expanded, setExpanded] = useState(false);
   const containerRef = useRef<HTMLElement | null>(null);
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRestoreRef = useRef(false);
   const panelId = useId();
   const showAllNotes = hasOtherLectures && allNotesSelected;
   const [savingRemoteTask, setSavingRemoteTask] = useState(false);
@@ -60,12 +62,37 @@ export function TaskOverview({
     if (!hasOtherLectures) setAllNotesSelected(false);
   }, [hasOtherLectures]);
   useEffect(() => {
+    setExpanded(false);
+  }, [activeLectureId, variant]);
+  useEffect(() => {
     if (!showAllNotes) return;
     onLoadAllNotes(activeLectureId);
     return onCancelAllNotes;
   }, [activeLectureId, onCancelAllNotes, onLoadAllNotes, showAllNotes]);
+  const currentSearch = showAllNotes && allNoteSearch.status !== 'idle' &&
+    allNoteSearch.lectureId === activeLectureId ? allNoteSearch : null;
+  const allNotesLoading = showAllNotes && (!currentSearch || currentSearch.status === 'loading');
+  const allNotesLoadFailed = currentSearch?.status === 'error';
+  const { publicHits, activePrivateIds } = usePublicSearchHits(
+    currentSearch?.status === 'ready' ? currentSearch.hits : NO_SEARCH_HITS,
+    blocks,
+  );
+  const tasks = [
+    ...collectTasks(blocks.filter((block) =>
+      block.status !== 'retracted' && !activePrivateIds.has(block.id),
+    )),
+    ...collectRemoteTasks(publicHits, activeLectureId),
+  ];
+  const isHidden = variant !== 'rail' && tasks.length === 0 && !hasOtherLectures;
+  const openTasks = tasks.filter((task) => !task.done);
+  const visibleTasks = showCompleted ? tasks : openTasks;
   useEffect(() => {
-    if (variant !== 'collapsible' || !expanded) return;
+    if (isHidden) {
+      setExpanded(false);
+    }
+  }, [isHidden]);
+  useEffect(() => {
+    if (variant !== 'collapsible' || !expanded || isHidden) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && !containerRef.current?.contains(target)) {
@@ -100,24 +127,22 @@ export function TaskOverview({
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [expanded, variant]);
-  const currentSearch = showAllNotes && allNoteSearch.status !== 'idle' &&
-    allNoteSearch.lectureId === activeLectureId ? allNoteSearch : null;
-  const allNotesLoading = showAllNotes && (!currentSearch || currentSearch.status === 'loading');
-  const allNotesLoadFailed = currentSearch?.status === 'error';
-  const { publicHits, activePrivateIds } = usePublicSearchHits(
-    currentSearch?.status === 'ready' ? currentSearch.hits : NO_SEARCH_HITS,
-    blocks,
-  );
-  const tasks = [
-    ...collectTasks(blocks.filter((block) =>
-      block.status !== 'retracted' && !activePrivateIds.has(block.id),
-    )),
-    ...collectRemoteTasks(publicHits, activeLectureId),
-  ];
-  if (variant !== 'rail' && tasks.length === 0 && !hasOtherLectures) return null;
-  const openTasks = tasks.filter((task) => !task.done);
-  const visibleTasks = showCompleted ? tasks : openTasks;
+  }, [expanded, isHidden, variant]);
+  useEffect(() => {
+    if (!pendingFocusRestoreRef.current || savingRemoteTask) return;
+    pendingFocusRestoreRef.current = false;
+    if (variant !== 'collapsible' || !expanded || isHidden) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && containerRef.current?.contains(active)) {
+      return;
+    }
+    const fallback =
+      panelRef.current?.querySelector<HTMLElement>(
+        'ul button:not([disabled]), button:not([disabled])',
+      ) ?? toggleBtnRef.current;
+    fallback?.focus();
+  }, [expanded, isHidden, savingRemoteTask, variant, visibleTasks.length]);
+  if (isHidden) return null;
 
   const taskControls = (
     <div className="flex flex-wrap gap-1.5">
@@ -164,11 +189,15 @@ export function TaskOverview({
               className="min-w-[88px] shrink-0"
               disabled={Boolean(task.hit && savingRemoteTask)}
               onClick={async () => {
-                if (task.block) onToggle(task.block, task.lineIndex);
-                else if (task.hit) {
+                const mayUnmountButton = variant === 'collapsible' && !task.done && !showCompleted;
+                if (task.block) {
+                  if (mayUnmountButton) pendingFocusRestoreRef.current = true;
+                  onToggle(task.block, task.lineIndex);
+                } else if (task.hit) {
                   setSavingRemoteTask(true);
                   try {
                     await onToggleRemote(task.hit, task.lineIndex);
+                    if (mayUnmountButton) pendingFocusRestoreRef.current = true;
                   } finally {
                     setSavingRemoteTask(false);
                   }
@@ -231,7 +260,7 @@ export function TaskOverview({
   if (variant === 'collapsible') {
     return (
       <section ref={containerRef} aria-label="Open tasks" className="relative w-full shrink-0">
-        <div className="w-full overflow-hidden pt-2 pb-0.5 [scrollbar-gutter:stable_both-edges]">
+        <div className="w-full overflow-hidden pt-2 pb-1.5 [scrollbar-gutter:stable_both-edges]">
           <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
             <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)]">
               <button
@@ -257,6 +286,7 @@ export function TaskOverview({
           <div className="pointer-events-none absolute left-0 right-0 top-full z-[var(--z-popover)] overflow-hidden pt-1 pb-4 [scrollbar-gutter:stable_both-edges]">
             <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
               <div
+                ref={panelRef}
                 id={panelId}
                 data-placement="bottom"
                 className="kl-popover-enter kl-scroll-subtle pointer-events-auto flex max-h-[min(45dvh,280px)] flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-float)]"

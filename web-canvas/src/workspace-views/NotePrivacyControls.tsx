@@ -100,10 +100,21 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
   const [expanded, setExpanded] = useState(false);
   const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
+  const showControls = Boolean(lectureId && visibleBlocks.length);
   const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
 
   useEffect(() => {
-    if (!expanded) return;
+    setExpanded(false);
+  }, [lectureId]);
+
+  useEffect(() => {
+    if (!showControls) {
+      setExpanded(false);
+    }
+  }, [showControls]);
+
+  useEffect(() => {
+    if (!expanded || !showControls) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && !controlsRef.current?.contains(target)) {
@@ -138,7 +149,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [expanded]);
+  }, [expanded, showControls]);
 
   useEffect(() => {
     const root = host.current;
@@ -240,7 +251,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
             </div>
           </div>
           {expanded ? (
-            <div className="pointer-events-none absolute left-0 right-0 top-full z-[var(--z-popover)] overflow-hidden pb-4 [scrollbar-gutter:stable_both-edges]">
+            <div className="pointer-events-none absolute left-0 right-0 top-full z-[var(--z-popover)] overflow-hidden pt-1 pb-4 [scrollbar-gutter:stable_both-edges]">
               <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
                 <div
                   id={panelId}
