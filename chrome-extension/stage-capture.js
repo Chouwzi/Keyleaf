@@ -254,22 +254,22 @@
     return '';
   }
 
+  function parseLeadingMatrixValue(trimmed, prefix) {
+    if (!trimmed.toLowerCase().startsWith(prefix)) return Number.NaN;
+    const commaIdx = trimmed.indexOf(',', prefix.length);
+    if (commaIdx < 0) return Number.NaN;
+    return Number.parseFloat(trimmed.slice(prefix.length, commaIdx).trim());
+  }
+
   function isMirroredTransform(transformValue) {
     if (typeof transformValue !== 'string') return false;
     const trimmed = transformValue.trim();
     if (!trimmed || trimmed === 'none') return false;
     if (/scaleX\(\s*-[0-9.]+\s*\)/i.test(trimmed)) return true;
-    const m2d = trimmed.match(/^matrix\(\s*([^,]+),/i);
-    if (m2d) {
-      const a = Number.parseFloat(m2d[1]);
-      if (Number.isFinite(a) && a < 0) return true;
-    }
-    const m3d = trimmed.match(/^matrix3d\(\s*([^,]+),/i);
-    if (m3d) {
-      const m11 = Number.parseFloat(m3d[1]);
-      if (Number.isFinite(m11) && m11 < 0) return true;
-    }
-    return false;
+    const m2d = parseLeadingMatrixValue(trimmed, 'matrix(');
+    if (Number.isFinite(m2d) && m2d < 0) return true;
+    const m3d = parseLeadingMatrixValue(trimmed, 'matrix3d(');
+    return Number.isFinite(m3d) && m3d < 0;
   }
 
   function getComputedStyleSafe(el, win) {

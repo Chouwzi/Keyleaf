@@ -779,23 +779,24 @@ export class BrowserVideoFrameSampler {
     const locks = (navigator as unknown as { locks?: NavigatorLocksLike }).locks;
     if (!locks || typeof locks.request !== 'function') return;
 
+    const lockName = `keyleaf-meeting-capture-${this.lectureId}`;
+    let pending: Promise<unknown>;
     try {
-      const lockName = `keyleaf-meeting-capture-${this.lectureId}`;
-      void locks
-        .request(lockName, { ifAvailable: true }, async () => {
-          if (this.stopped) return;
-          this.lockHeld = true;
-          await new Promise<void>((resolve) => {
-            this.releaseSessionLock = resolve;
-          });
-          this.lockHeld = false;
-        })
-        .catch(() => {
-          this.lockHeld = false;
+      pending = locks.request(lockName, { ifAvailable: true }, async () => {
+        if (this.stopped) return;
+        this.lockHeld = true;
+        await new Promise<void>((resolve) => {
+          this.releaseSessionLock = resolve;
         });
+        this.lockHeld = false;
+      });
     } catch {
       this.lockHeld = false;
+      return;
     }
+    void Promise.resolve(pending).catch(() => {
+      this.lockHeld = false;
+    });
   }
 
   private triggerSurfacePrivacyPurge(
@@ -1109,6 +1110,7 @@ export class BrowserVideoFrameSampler {
   private setupFallbackVideoElement(): void {
     if (this.fallbackCaptureFrame) return;
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+    let playResult: unknown;
     try {
       const video = document.createElement('video');
       video.muted = true;
@@ -1117,13 +1119,12 @@ export class BrowserVideoFrameSampler {
         video.srcObject = new MediaStream([this.track]);
       }
       this.fallbackVideoEl = video;
-      const playPromise = video.play?.();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        void playPromise.catch(() => undefined);
-      }
+      playResult = video.play?.();
     } catch (err) {
       this.onError?.(err);
+      return;
     }
+    void Promise.resolve(playResult).catch(() => undefined);
   }
 
   start(): void {

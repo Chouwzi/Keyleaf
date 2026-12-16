@@ -45,10 +45,22 @@
     return value.replace(/\s+/g, ' ').trim();
   }
 
+  const WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+
   function normalizeWord(word) {
-    return String(word || '')
-      .toLowerCase()
-      .replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    const chars = Array.from(String(word || '').toLowerCase());
+    let start = 0;
+    let end = chars.length;
+    while (start < end && !WORD_CHAR_RE.test(chars[start])) start += 1;
+    while (end > start && !WORD_CHAR_RE.test(chars[end - 1])) end -= 1;
+    return chars.slice(start, end).join('');
+  }
+
+  function stripYouTubeTitleSuffix(title) {
+    if (!title.toLowerCase().endsWith('youtube')) return title;
+    const before = title.slice(0, title.length - 'youtube'.length).trimEnd();
+    if (!before.endsWith('-')) return title;
+    return before.slice(0, -1).trimEnd();
   }
 
   function parseYouTubeRoute(locationObj) {
@@ -142,9 +154,7 @@
     }
     const rawTitle = normalizeWhitespace(doc.title || '');
     if (!rawTitle) return '';
-    return rawTitle
-      .replace(/^\(\d+\)\s*/, '')
-      .replace(/\s*-\s*YouTube$/i, '')
+    return stripYouTubeTitleSuffix(rawTitle.replace(/^\(\d+\)\s*/, ''))
       .trim()
       .slice(0, 120);
   }
