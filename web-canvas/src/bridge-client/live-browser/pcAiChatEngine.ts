@@ -537,9 +537,11 @@ export class PcAiChatEngine implements AiChatBridge {
     courseId: string,
     deletedLectureIds: readonly string[] = [],
   ): Promise<void> {
+    const startGen = this.scopeGeneration;
     const courseSet = new Set([courseId]);
     const lectureSet = new Set(deletedLectureIds);
     const threads = await this.chatStore.listThreads();
+    if (this.scopeGeneration !== startGen) return;
     for (const thread of threads) {
       if (
         thread.scope.kind === 'library' ||
@@ -550,12 +552,15 @@ export class PcAiChatEngine implements AiChatBridge {
         this.abortThread(thread.id);
       }
     }
+    if (this.scopeGeneration !== startGen) return;
     await this.chatStore.healDeletedEntities(courseSet, lectureSet);
   }
 
   async handleLectureDeleted(lectureId: string): Promise<void> {
+    const startGen = this.scopeGeneration;
     const lectureSet = new Set([lectureId]);
     const threads = await this.chatStore.listThreads();
+    if (this.scopeGeneration !== startGen) return;
     for (const thread of threads) {
       if (
         thread.scope.kind === 'library' ||
@@ -565,6 +570,7 @@ export class PcAiChatEngine implements AiChatBridge {
         this.abortThread(thread.id);
       }
     }
+    if (this.scopeGeneration !== startGen) return;
     await this.chatStore.healDeletedEntities(new Set(), lectureSet);
   }
 
@@ -598,24 +604,28 @@ export class PcAiChatEngine implements AiChatBridge {
       await this.ensureSecretsHydrated();
     }
 
-    if (this.scopeGeneration !== startGen) {
+    const makeAbortedPlaceholder = (): AiChatThread => {
       const now = this.clock();
       return {
-        thread: {
-          id: options.threadId,
-          title: 'New chat',
-          scope: options.scope,
-          thinkingPreset: options.thinkingPreset ?? 'auto',
-          pinned: false,
-          createdAt: now,
-          updatedAt: now,
-          turns: [],
-        },
-        aborted: true,
+        id: options.threadId,
+        title: 'New chat',
+        scope: options.scope,
+        thinkingPreset: options.thinkingPreset ?? 'auto',
+        pinned: false,
+        createdAt: now,
+        updatedAt: now,
+        turns: [],
       };
+    };
+
+    if (this.scopeGeneration !== startGen) {
+      return { thread: makeAbortedPlaceholder(), aborted: true };
     }
 
     const existing = await this.chatStore.getThread(options.threadId);
+    if (this.scopeGeneration !== startGen) {
+      return { thread: existing ?? makeAbortedPlaceholder(), aborted: true };
+    }
     const { scope: effectiveScope, healed: sourceRemovedNotice } = this.resolveEffectiveScope(
       options.scope,
     );
@@ -628,6 +638,9 @@ export class PcAiChatEngine implements AiChatBridge {
         scope: effectiveScope,
         thinkingPreset,
       }));
+    if (this.scopeGeneration !== startGen) {
+      return { thread, aborted: true };
+    }
 
     let baseTurns = [...thread.turns];
     let effectiveQuestion = options.question.trim();
@@ -670,6 +683,10 @@ export class PcAiChatEngine implements AiChatBridge {
         ? deriveThreadTitleFromPrompt(effectiveQuestion)
         : thread.title;
 
+    if (this.scopeGeneration !== startGen) {
+      return { thread, aborted: true };
+    }
+
     // Persist optimistic user turn before streaming so history stays consistent
     thread = await this.chatStore.saveThread({
       ...thread,
@@ -679,6 +696,9 @@ export class PcAiChatEngine implements AiChatBridge {
       turns: [...baseTurns, userTurn],
       updatedAt: now,
     });
+    if (this.scopeGeneration !== startGen) {
+      return { thread, aborted: true };
+    }
 
     // Retrieve note context for grounded scopes (General AI skips note access completely!)
     let retrieval: AiChatRetrievalContext | null = null;
@@ -691,6 +711,9 @@ export class PcAiChatEngine implements AiChatBridge {
       });
 
       if (!retrieval || retrieval.lectures.length === 0) {
+        if (this.scopeGeneration !== startGen) {
+          return { thread, aborted: true };
+        }
         const endNow = this.clock();
         const emptyTurn: AiChatTurn = {
           id: makeTurnId('a', endNow + 1),
@@ -895,6 +918,9 @@ export class PcAiChatEngine implements AiChatBridge {
         ...(sourceRemovedNotice ? { sourceRemovedNotice: true } : {}),
       };
     } catch (err) {
+      if (this.scopeGeneration !== startGen) {
+        return { thread, aborted: true };
+      }
       if (controller.signal.aborted) {
         const partial = cleanTutorAnswer(streamedText);
         if (partial.length > 0) {

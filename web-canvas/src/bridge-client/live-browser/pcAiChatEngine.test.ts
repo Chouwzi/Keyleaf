@@ -607,5 +607,135 @@ describe('PcAiChatEngine, Thinking Overrides, AbortSignal Stop (C1), Hosted Clou
     const userBThreads = await engine.listThreads();
     expect(userBThreads).toHaveLength(0);
     expect(chatStore.getUserScope()).toBe('user_b');
+
+    // (a) In-flight stream REJECTING with AbortError after setUserScope must NOT write into User B
+    const rejectAbortStore = new PcAiChatStore({ forceMemory: true });
+    const rejectAbortEngine = new PcAiChatEngine({
+      store,
+      chatStore: rejectAbortStore,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn(async (_s, _m, onStream, signal) => {
+          onStream?.({ phase: 'content', text: 'User A partial before AbortError' });
+          await new Promise<void>((_, reject) => {
+            signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+          return { answerMd: '', latencyMs: 1 };
+        }),
+      },
+    });
+    rejectAbortEngine.setUserScope('user_a');
+    const abortThread = await rejectAbortEngine.createThread({ scope: { kind: 'general' } });
+    const abortPromise = rejectAbortEngine.sendMessage({
+      threadId: abortThread.id,
+      scope: { kind: 'general' },
+      question: 'User A abort rejection',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    rejectAbortEngine.setUserScope('user_b');
+    const abortRes = await abortPromise;
+    expect(abortRes.aborted).toBe(true);
+    expect(await rejectAbortEngine.listThreads()).toHaveLength(0);
+
+    // (b) In-flight stream REJECTING with non-abort 401 error after setUserScope must NOT rollback User A thread into User B
+    let rejectWith401 = (_err: Error) => {};
+    const reject401Store = new PcAiChatStore({ forceMemory: true });
+    const reject401Engine = new PcAiChatEngine({
+      store,
+      chatStore: reject401Store,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        askLectureQuestion: vi.fn(async () => {
+          await new Promise<void>((_, reject) => {
+            rejectWith401 = reject;
+          });
+          return { answerMd: '', latencyMs: 1 };
+        }),
+      },
+    });
+    reject401Engine.setUserScope('user_a');
+    const authThread = await reject401Engine.createThread({ scope: { kind: 'general' } });
+    const authPromise = reject401Engine.sendMessage({
+      threadId: authThread.id,
+      scope: { kind: 'general' },
+      question: 'User A 401 race',
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    reject401Engine.setUserScope('user_b');
+    rejectWith401(new Error('401 Unauthorized'));
+    const authRes = await authPromise;
+    expect(authRes.aborted).toBe(true);
+    expect(await reject401Engine.listThreads()).toHaveLength(0);
+
+    // (c) Queued PcAiChatStore.saveThread behind a slow writeChain racing with setUserScope must NOT execute after scope switch
+    let releaseFirstPut = () => {};
+    const putIdsAfterSwitch: string[] = [];
+    let switchedToB = false;
+    const savedByUser = new Map<string, AiChatThread[]>();
+    const slowAdapter: AiChatPersistenceAdapter = {
+      async getAll() {
+        const bucket = switchedToB ? 'user_b' : 'user_a';
+        return [...(savedByUser.get(bucket) ?? [])];
+      },
+      async get(id) {
+        const bucket = switchedToB ? 'user_b' : 'user_a';
+        return (savedByUser.get(bucket) ?? []).find((t) => t.id === id);
+      },
+      async put(thread) {
+        const targetBucket = switchedToB ? 'user_b' : 'user_a';
+        if (switchedToB) {
+          putIdsAfterSwitch.push(thread.id);
+        }
+        if (thread.id === 'chat_user_a_1') {
+          await new Promise<void>((resolve) => {
+            releaseFirstPut = resolve;
+          });
+        }
+        const list = savedByUser.get(targetBucket) ?? [];
+        list.push(thread);
+        savedByUser.set(targetBucket, list);
+      },
+      async delete() {},
+      async clear() {},
+    };
+    const raceStore = new PcAiChatStore({ adapter: slowAdapter });
+    raceStore.setUserScope('user_a');
+    const firstWrite = raceStore.saveThread({
+      id: 'chat_user_a_1',
+      title: 'User A First',
+      pinned: false,
+      scope: { kind: 'general' },
+      thinkingPreset: 'auto',
+      turns: [],
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    // Queue a second write behind the slow first write
+    const queuedWrite = raceStore.saveThread({
+      id: 'chat_user_a_queued',
+      title: 'User A Queued Secret',
+      pinned: false,
+      scope: { kind: 'general' },
+      thinkingPreset: 'auto',
+      turns: [],
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    // Switch account while first write is in-flight and second write is queued
+    switchedToB = true;
+    raceStore.setUserScope('user_b');
+    releaseFirstPut();
+    await Promise.all([firstWrite, queuedWrite]);
+    expect(putIdsAfterSwitch).toEqual([]);
+    expect(await raceStore.listThreads()).toHaveLength(0);
   });
 });

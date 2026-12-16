@@ -304,6 +304,7 @@ export class PcAiChatStore {
   private readonly maxThreads: number;
   private useMemoryOnly: boolean;
   private userScopeKey: string | null = null;
+  private scopeEpoch = 0;
   private writeChain: Promise<void> = Promise.resolve();
   private cachedThreads: Map<string, AiChatThread> | null = null;
   private readonly seedKeyToThreadId = new Map<string, string>();
@@ -335,7 +336,9 @@ export class PcAiChatStore {
    */
   setUserScope(userId: string | null): void {
     const nextScope = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
+    this.scopeEpoch += 1;
     this.userScopeKey = nextScope;
+    this.writeChain = Promise.resolve();
     this.cachedThreads = null;
     this.seedKeyToThreadId.clear();
     this.memoryFallback = createMemoryAdapter();
@@ -372,16 +375,17 @@ export class PcAiChatStore {
     };
   }
 
-  private emitThreads(): void {
-    if (!this.cachedThreads || this.threadListeners.size === 0) return;
+  private emitThreads(epoch: number): void {
+    if (this.scopeEpoch !== epoch || !this.cachedThreads || this.threadListeners.size === 0) return;
     const sorted = sortThreads([...this.cachedThreads.values()]).map(cloneThread);
     for (const listener of this.threadListeners) {
       listener(sorted);
     }
   }
 
-  private enqueue<T>(task: () => Promise<T>): Promise<T> {
-    const run = this.writeChain.then(task);
+  private enqueue<T>(task: (epoch: number) => Promise<T>): Promise<T> {
+    const epoch = this.scopeEpoch;
+    const run = this.writeChain.then(() => task(epoch));
     this.writeChain = run.then(
       () => undefined,
       () => undefined,
@@ -389,19 +393,25 @@ export class PcAiChatStore {
     return run;
   }
 
-  private async ensureCacheLoadedUnsafe(): Promise<Map<string, AiChatThread>> {
+  private async ensureCacheLoadedUnsafe(epoch: number): Promise<Map<string, AiChatThread> | null> {
+    if (this.scopeEpoch !== epoch) return null;
     if (this.cachedThreads) return this.cachedThreads;
+    const adapter = this.primaryAdapter;
+    const memory = this.memoryFallback;
+    const memoryOnly = this.useMemoryOnly;
     let rows: AiChatThread[];
-    if (!this.useMemoryOnly && this.primaryAdapter) {
+    if (!memoryOnly && adapter) {
       try {
-        rows = await this.primaryAdapter.getAll();
+        rows = await adapter.getAll();
       } catch {
+        if (this.scopeEpoch !== epoch) return null;
         this.useMemoryOnly = true;
-        rows = await this.memoryFallback.getAll();
+        rows = await memory.getAll();
       }
     } else {
-      rows = await this.memoryFallback.getAll();
+      rows = await memory.getAll();
     }
+    if (this.scopeEpoch !== epoch) return null;
     const map = new Map<string, AiChatThread>();
     for (const row of rows) {
       const normalized = cloneThread(row);
@@ -411,42 +421,55 @@ export class PcAiChatStore {
     return map;
   }
 
-  private async persistPutUnsafe(thread: AiChatThread): Promise<void> {
-    if (!this.useMemoryOnly && this.primaryAdapter) {
+  private async persistPutUnsafe(thread: AiChatThread, epoch: number): Promise<void> {
+    if (this.scopeEpoch !== epoch) return;
+    const adapter = this.primaryAdapter;
+    const memory = this.memoryFallback;
+    if (!this.useMemoryOnly && adapter) {
       try {
-        await this.primaryAdapter.put(thread);
+        await adapter.put(thread);
         return;
       } catch {
+        if (this.scopeEpoch !== epoch) return;
         this.useMemoryOnly = true;
-        await this.mirrorCacheToMemoryUnsafe();
+        await this.mirrorCacheToMemoryUnsafe(epoch);
       }
     }
-    await this.memoryFallback.put(thread);
+    if (this.scopeEpoch !== epoch) return;
+    await memory.put(thread);
   }
 
-  private async persistDeleteUnsafe(id: string): Promise<void> {
-    if (!this.useMemoryOnly && this.primaryAdapter) {
+  private async persistDeleteUnsafe(id: string, epoch: number): Promise<void> {
+    if (this.scopeEpoch !== epoch) return;
+    const adapter = this.primaryAdapter;
+    const memory = this.memoryFallback;
+    if (!this.useMemoryOnly && adapter) {
       try {
-        await this.primaryAdapter.delete(id);
+        await adapter.delete(id);
         return;
       } catch {
+        if (this.scopeEpoch !== epoch) return;
         this.useMemoryOnly = true;
-        await this.mirrorCacheToMemoryUnsafe();
+        await this.mirrorCacheToMemoryUnsafe(epoch);
       }
     }
-    await this.memoryFallback.delete(id);
+    if (this.scopeEpoch !== epoch) return;
+    await memory.delete(id);
   }
 
-  private async mirrorCacheToMemoryUnsafe(): Promise<void> {
-    await this.memoryFallback.clear();
-    if (!this.cachedThreads) return;
+  private async mirrorCacheToMemoryUnsafe(epoch: number): Promise<void> {
+    if (this.scopeEpoch !== epoch) return;
+    const memory = this.memoryFallback;
+    await memory.clear();
+    if (this.scopeEpoch !== epoch || !this.cachedThreads) return;
     for (const thread of this.cachedThreads.values()) {
-      await this.memoryFallback.put(thread);
+      if (this.scopeEpoch !== epoch) return;
+      await memory.put(thread);
     }
   }
 
-  private async enforceCapUnsafe(cache: Map<string, AiChatThread>): Promise<void> {
-    if (cache.size <= this.maxThreads) return;
+  private async enforceCapUnsafe(cache: Map<string, AiChatThread>, epoch: number): Promise<void> {
+    if (this.scopeEpoch !== epoch || cache.size <= this.maxThreads) return;
     const candidates = [...cache.values()].sort((a, b) => {
       // Evict unpinned oldest first; only evict pinned if every thread is pinned
       if (a.pinned !== b.pinned) return a.pinned ? 1 : -1;
@@ -455,9 +478,10 @@ export class PcAiChatStore {
     });
     const toRemove = cache.size - this.maxThreads;
     for (let i = 0; i < toRemove && i < candidates.length; i += 1) {
+      if (this.scopeEpoch !== epoch) return;
       const victim = candidates[i]!;
       cache.delete(victim.id);
-      await this.persistDeleteUnsafe(victim.id);
+      await this.persistDeleteUnsafe(victim.id, epoch);
     }
   }
 
@@ -467,21 +491,24 @@ export class PcAiChatStore {
   }
 
   async listThreads(): Promise<readonly AiChatThread[]> {
-    await this.writeChain;
-    const cache = await this.enqueue(() => this.ensureCacheLoadedUnsafe());
-    return sortThreads([...cache.values()]).map(cloneThread);
+    return this.enqueue(async (epoch) => {
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) return [];
+      return sortThreads([...cache.values()]).map(cloneThread);
+    });
   }
 
   async getThread(threadId: string): Promise<AiChatThread | null> {
-    await this.writeChain;
-    const cache = await this.enqueue(() => this.ensureCacheLoadedUnsafe());
-    const found = cache.get(threadId);
-    return found ? cloneThread(found) : null;
+    return this.enqueue(async (epoch) => {
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) return null;
+      const found = cache.get(threadId);
+      return found ? cloneThread(found) : null;
+    });
   }
 
   createThread(input: AiChatCreateThreadInput): Promise<AiChatThread> {
-    return this.enqueue(async () => {
-      const cache = await this.ensureCacheLoadedUnsafe();
+    return this.enqueue(async (epoch) => {
       const scope = normalizeScope(input.scope);
       const thinkingPreset = normalizeThinkingPreset(input.thinkingPreset);
       const seededTurns = input.seedTurns
@@ -493,6 +520,21 @@ export class PcAiChatStore {
         : firstUserPrompt
           ? deriveThreadTitleFromPrompt(firstUserPrompt)
           : 'New chat';
+
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) {
+        const now = this.clock();
+        return {
+          id: this.nextThreadId(),
+          title: resolvedTitle,
+          pinned: false,
+          scope,
+          thinkingPreset,
+          turns: seededTurns,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
 
       if (input.seedFromKey) {
         const existingId = this.seedKeyToThreadId.get(input.seedFromKey);
@@ -511,8 +553,8 @@ export class PcAiChatStore {
             updatedAt: now,
           };
           cache.set(updated.id, updated);
-          await this.persistPutUnsafe(updated);
-          this.emitThreads();
+          await this.persistPutUnsafe(updated, epoch);
+          this.emitThreads(epoch);
           return cloneThread(updated);
         }
       }
@@ -532,21 +574,22 @@ export class PcAiChatStore {
       if (input.seedFromKey) {
         this.seedKeyToThreadId.set(input.seedFromKey, thread.id);
       }
-      await this.persistPutUnsafe(thread);
-      await this.enforceCapUnsafe(cache);
-      this.emitThreads();
+      await this.persistPutUnsafe(thread, epoch);
+      await this.enforceCapUnsafe(cache, epoch);
+      this.emitThreads(epoch);
       return cloneThread(thread);
     });
   }
 
   saveThread(thread: AiChatThread): Promise<AiChatThread> {
-    return this.enqueue(async () => {
-      const cache = await this.ensureCacheLoadedUnsafe();
+    return this.enqueue(async (epoch) => {
       const normalized = cloneThread(thread);
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) return normalized;
       cache.set(normalized.id, normalized);
-      await this.persistPutUnsafe(normalized);
-      await this.enforceCapUnsafe(cache);
-      this.emitThreads();
+      await this.persistPutUnsafe(normalized, epoch);
+      await this.enforceCapUnsafe(cache, epoch);
+      this.emitThreads(epoch);
       return cloneThread(normalized);
     });
   }
@@ -555,8 +598,9 @@ export class PcAiChatStore {
     threadId: string,
     patch: AiChatUpdateThreadPatch,
   ): Promise<AiChatThread | null> {
-    return this.enqueue(async () => {
-      const cache = await this.ensureCacheLoadedUnsafe();
+    return this.enqueue(async (epoch) => {
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) return null;
       const existing = cache.get(threadId);
       if (!existing) return null;
       const updated: AiChatThread = {
@@ -570,15 +614,16 @@ export class PcAiChatStore {
         updatedAt: this.clock(),
       };
       cache.set(updated.id, updated);
-      await this.persistPutUnsafe(updated);
-      this.emitThreads();
+      await this.persistPutUnsafe(updated, epoch);
+      this.emitThreads(epoch);
       return cloneThread(updated);
     });
   }
 
   deleteThread(threadId: string): Promise<boolean> {
-    return this.enqueue(async () => {
-      const cache = await this.ensureCacheLoadedUnsafe();
+    return this.enqueue(async (epoch) => {
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) return false;
       if (!cache.has(threadId)) return false;
       cache.delete(threadId);
       for (const [seedKey, mappedId] of this.seedKeyToThreadId.entries()) {
@@ -586,8 +631,8 @@ export class PcAiChatStore {
           this.seedKeyToThreadId.delete(seedKey);
         }
       }
-      await this.persistDeleteUnsafe(threadId);
-      this.emitThreads();
+      await this.persistDeleteUnsafe(threadId, epoch);
+      this.emitThreads(epoch);
       return true;
     });
   }
@@ -618,15 +663,21 @@ export class PcAiChatStore {
     deletedCourseIds: ReadonlySet<string>,
     deletedLectureIds: ReadonlySet<string>,
   ): Promise<{ affectedThreadIds: string[] }> {
-    return this.enqueue(async () => {
+    return this.enqueue(async (epoch) => {
       if (deletedCourseIds.size === 0 && deletedLectureIds.size === 0) {
         return { affectedThreadIds: [] };
       }
-      const cache = await this.ensureCacheLoadedUnsafe();
+      const cache = await this.ensureCacheLoadedUnsafe(epoch);
+      if (!cache || this.scopeEpoch !== epoch) {
+        return { affectedThreadIds: [] };
+      }
       const affectedThreadIds: string[] = [];
       let anyChanged = false;
 
       for (const thread of cache.values()) {
+        if (this.scopeEpoch !== epoch) {
+          return { affectedThreadIds: [] };
+        }
         let scopeHealed = false;
         let nextScope = thread.scope;
         if (thread.scope.kind === 'course' && deletedCourseIds.has(thread.scope.courseId)) {
@@ -703,12 +754,12 @@ export class PcAiChatStore {
             turns: nextTurns,
           };
           cache.set(updated.id, updated);
-          await this.persistPutUnsafe(updated);
+          await this.persistPutUnsafe(updated, epoch);
         }
       }
 
       if (anyChanged) {
-        this.emitThreads();
+        this.emitThreads(epoch);
       }
       return { affectedThreadIds };
     });
