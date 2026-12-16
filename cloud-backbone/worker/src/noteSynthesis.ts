@@ -1,6 +1,7 @@
 import { isValidKey } from './fractionalIndex';
 import {
   classifyGeminiHttpError,
+  shouldRetryGeminiAlternateSurface,
   type GeminiErrorDiagnostic,
   type GeminiKeyPool,
 } from './geminiKeyPool';
@@ -1577,12 +1578,16 @@ export class NoteSynthesisModule {
       }
   > {
     if (params.overrideUrl) {
-      const built = params.buildRequest('ai_studio');
+      const overrideSurface: GeminiApiSurface =
+        params.overrideUrl.hostname.toLowerCase() === GEMINI_VERTEX_EXPRESS_HOST
+          ? 'vertex_express'
+          : 'ai_studio';
+      const built = params.buildRequest(overrideSurface);
       const res = await this.fetchFn(params.overrideUrl.toString(), built.init);
       if (res.ok) {
         return { ok: true, response: res };
       }
-      const classified = await classifyGeminiHttpError(res);
+      const classified = await classifyGeminiHttpError(res, overrideSurface);
       return {
         ok: false,
         status: classified.status,
@@ -1615,14 +1620,7 @@ export class NoteSynthesisModule {
       lastStatus = classified.status;
       lastRetryAfter = classified.retryAfterHeader;
       lastDiagnostic = classified.diagnostic;
-      const retryOnAlternate =
-        lastStatus === 401 ||
-        lastStatus === 403 ||
-        (lastStatus === 400 &&
-          (lastDiagnostic?.hint === 'auth_type_unsupported' ||
-            lastDiagnostic?.hint === 'surface_mismatch' ||
-            lastDiagnostic?.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED'));
-      if (retryOnAlternate && i + 1 < surfaces.length) {
+      if (shouldRetryGeminiAlternateSurface(lastStatus, lastDiagnostic) && i + 1 < surfaces.length) {
         continue;
       }
       break;
@@ -2575,12 +2573,13 @@ export class NoteSynthesisModule {
   private buildGeminiHealthProbe(
     apiKey: string,
     surface: GeminiApiSurface,
+    vertexProbeModel: string = this.defaultGeminiModel,
   ): { url: URL; init: RequestInit } {
     const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
     if (surface === 'vertex_express') {
       const hosts = [GEMINI_VERTEX_EXPRESS_HOST].filter((h) => configuredSet.has(h));
       const url = validateUpstreamUrl(
-        buildGeminiGenerateContentUrl(this.defaultGeminiModel, 'vertex_express', false),
+        buildGeminiGenerateContentUrl(vertexProbeModel, 'vertex_express', false),
         hosts,
       );
       return {
@@ -2621,13 +2620,14 @@ export class NoteSynthesisModule {
     const startedAt = this.clock();
     if (providerId === 'gemini') {
       if (this.geminiKeyPool) {
+        const vertexProbeModel = await this.geminiKeyPool.resolveVertexProbeModel();
         const rotated = await this.geminiKeyPool.executeWithRotation<number>(
           async (apiKey, meta) => {
             const attempt = await this.fetchGeminiAcrossSurfaces({
               apiKey,
               preferredSurface: meta.preferredSurface,
               onSurfaceWin: meta.setPreferredSurface,
-              buildRequest: (surface) => this.buildGeminiHealthProbe(apiKey, surface),
+              buildRequest: (surface) => this.buildGeminiHealthProbe(apiKey, surface, vertexProbeModel),
             });
             if (!attempt.ok) {
               return {

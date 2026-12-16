@@ -29,7 +29,7 @@ const MAX_BULK_KEYS = 50;
 
 const SECRET_KEY_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z\-_]{10,}/,
-  /\bAQ\.[0-9A-Za-z\-_]{16,}/,
+  /AQ\.[0-9A-Za-z\-_.]{16,}/,
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,

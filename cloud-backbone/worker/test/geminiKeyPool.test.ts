@@ -1243,5 +1243,83 @@ describe('GeminiKeyPool — Security Hardening Regressions (HIGH-01..04, MEDIUM-
     expect(observedCalls).toHaveLength(4);
     expect(observedCalls[3]?.method).toBe('GET');
     expect(observedCalls[3]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1');
+
+    // 4. MED-1: Underscore-prefixed AQ. labels cannot bypass secret-label guard
+    expect(containsSecretKeyPattern('key_AQ.Ab8RN6VertexExpressSecretKey1234')).toBe(true);
+    expect(() => validateKeyLabel('prod_AQ.Ab8RN6VertexExpressSecretKey1234')).toThrow(
+      CloudApiError,
+    );
+
+    // 5. HIGH-2: Blocked upstream hosts throw 400 UPSTREAM_HOST_BLOCKED instead of downgrading into cooldown
+    const blockedPool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-vertex-probe-secret-2026' },
+      clock: () => BASE_NOW,
+      allowedUpstreamHosts: ['api.openai.com'],
+      fetchFn: strictFetch,
+    });
+    await expect(blockedPool.probeKeyById(created[0]!.id)).rejects.toMatchObject({
+      status: 400,
+      code: 'UPSTREAM_HOST_BLOCKED',
+    });
+
+    // 6. MED-2 & MED-3: classifyGeminiHttpError extracts safe canonical diagnostics without leaking raw bodies/secrets
+    const geoRes = new Response(
+      JSON.stringify({
+        error: {
+          code: 400,
+          status: 'FAILED_PRECONDITION',
+          message: 'User location is not supported for the API use. echo=AQ.LeakedSecret9999888877776666',
+        },
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+    const geoClass = await classifyGeminiHttpError(geoRes, 'ai_studio');
+    expect(geoClass.status).toBe(400);
+    expect(geoClass.diagnostic).toEqual({
+      httpStatus: 400,
+      surface: 'ai_studio',
+      grpcStatus: 'FAILED_PRECONDITION',
+      hint: 'location_unsupported',
+    });
+    expect(JSON.stringify(geoClass)).not.toContain('AQ.LeakedSecret');
+
+    // 403 mentioning "publisher model" + disabled service MUST classify as service_disabled, NOT model_not_found
+    const disabledRes = new Response(
+      JSON.stringify({
+        error: {
+          code: 403,
+          status: 'PERMISSION_DENIED',
+          message: 'Vertex AI API has not been used in project 123 before or it is disabled for publisher model gemini-3.1-flash-lite.',
+          details: [{ reason: 'SERVICE_DISABLED' }],
+        },
+      }),
+      { status: 403, headers: { 'Content-Type': 'application/json' } },
+    );
+    const disabledClass = await classifyGeminiHttpError(disabledRes, 'vertex_express');
+    expect(disabledClass.status).toBe(403);
+    expect(disabledClass.diagnostic).toEqual({
+      httpStatus: 403,
+      surface: 'vertex_express',
+      grpcStatus: 'PERMISSION_DENIED',
+      errorReason: 'SERVICE_DISABLED',
+      hint: 'service_disabled',
+    });
+
+    // 400 ACCESS_TOKEN_TYPE_UNSUPPORTED maps to 401 for quarantine & alternate-surface retry
+    const unsupportedTokRes = new Response(
+      JSON.stringify({
+        error: {
+          code: 400,
+          status: 'INVALID_ARGUMENT',
+          message: 'Unsupported auth token format',
+          details: [{ reason: 'ACCESS_TOKEN_TYPE_UNSUPPORTED' }],
+        },
+      }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+    const unsupportedClass = await classifyGeminiHttpError(unsupportedTokRes, 'ai_studio');
+    expect(unsupportedClass.status).toBe(401);
+    expect(unsupportedClass.diagnostic?.hint).toBe('auth_type_unsupported');
   });
 });

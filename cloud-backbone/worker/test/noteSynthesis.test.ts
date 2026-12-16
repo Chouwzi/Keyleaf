@@ -1985,5 +1985,53 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
         existingBlocks: [],
       }),
     ).rejects.toMatchObject({ status: 400, code: 'UPSTREAM_HOST_BLOCKED' });
+
+    // 6. HIGH-1: Vertex-only allowlist with explicit Vertex overrideUrl succeeds without touching ai_studio host
+    const vertexOnlySynth = new NoteSynthesisModule({
+      allowedUpstreamHosts: ['aiplatform.googleapis.com'],
+      geminiApiKey: 'AQ.Ab8RN6VertexExpressKey001',
+      fetchFn: strictWorkerdFetch,
+    });
+    const beforeVertexOverride = observedCalls.length;
+    const vertexOverrideRes = await vertexOnlySynth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-vertex-override',
+      provider: 'gemini',
+      question: 'Explicit vertex override',
+      upstreamUrl:
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+      existingBlocks: [],
+    });
+    expect(vertexOverrideRes.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(observedCalls.length - beforeVertexOverride).toBe(1);
+    expect(observedCalls[beforeVertexOverride]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 7. MED-2: checkProviderHealth resolves dynamic Vertex probe model from catalog instead of stale default
+    await store.createModel({
+      id: 'gemini-custom-vertex',
+      displayName: 'Gemini Custom Vertex',
+      provider: 'gemini',
+      tier: 'fast',
+      roles: ['fast', 'deep'],
+      enabled: true,
+      supportsAudio: true,
+      supportsNativeOgg: true,
+      supportsStreaming: true,
+      priority: 1,
+      maxContextTokens: 1_048_576,
+      inputCostPer1mUsd: 0.25,
+      outputCostPer1mUsd: 1.5,
+      description: 'Custom default',
+      setAsDefaultFast: true,
+      setAsDefaultDeep: true,
+    });
+    const beforeDynHealth = observedCalls.length;
+    const dynHealth = await synth.checkProviderHealth('gemini');
+    expect(dynHealth.ok).toBe(true);
+    expect(observedCalls[beforeDynHealth]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-custom-vertex:generateContent',
+    );
   });
 });

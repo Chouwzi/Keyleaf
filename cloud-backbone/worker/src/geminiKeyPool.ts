@@ -49,7 +49,7 @@ const BACKOFF_429_SECONDS = [60, 120, 300] as const;
 
 const SECRET_LABEL_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z\-_]{10,}/,
-  /\bAQ\.[0-9A-Za-z\-_]{16,}/,
+  /AQ\.[0-9A-Za-z\-_.]{16,}/,
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
@@ -60,6 +60,7 @@ const SECRET_LABEL_PATTERNS: readonly RegExp[] = [
 const GEMINI_API_KEY_INVALID_REASONS: ReadonlySet<string> = new Set([
   'API_KEY_INVALID',
   'API_KEY_EXPIRED',
+  'ACCESS_TOKEN_TYPE_UNSUPPORTED',
 ]);
 
 const GEMINI_API_KEY_BLOCKED_REASONS: ReadonlySet<string> = new Set([
@@ -260,11 +261,19 @@ async function readBoundedErrorSnippet(res: Response, maxBytes: number): Promise
   return new TextDecoder('utf-8', { fatal: false }).decode(combined);
 }
 
-function classifyGemini400Text(snippet: string): number {
-  if (!snippet.trim()) {
-    return 400;
-  }
+interface ParsedGeminiRpcError {
+  grpcStatus?: string;
+  reasons: string[];
+  message?: string;
+}
 
+const SAFE_RPC_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function parseGeminiRpcError(snippet: string): ParsedGeminiRpcError {
+  const out: ParsedGeminiRpcError = { reasons: [] };
+  if (!snippet.trim()) {
+    return out;
+  }
   try {
     const parsed = JSON.parse(snippet) as {
       error?: {
@@ -275,32 +284,49 @@ function classifyGemini400Text(snippet: string): number {
     };
     const err = parsed?.error;
     if (err && typeof err === 'object') {
+      if (typeof err.status === 'string') {
+        const st = err.status.trim().toUpperCase();
+        if (st) out.grpcStatus = st;
+      }
       if (Array.isArray(err.details)) {
         for (const detail of err.details) {
-          const reason = typeof detail?.reason === 'string' ? detail.reason.trim().toUpperCase() : '';
-          if (GEMINI_API_KEY_INVALID_REASONS.has(reason)) {
-            return 401;
-          }
-          if (
-            GEMINI_API_KEY_BLOCKED_REASONS.has(reason) ||
-            /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(reason)
-          ) {
-            return 403;
+          if (typeof detail?.reason === 'string') {
+            const reason = detail.reason.trim().toUpperCase();
+            if (reason) out.reasons.push(reason);
           }
         }
       }
-      if (typeof err.status === 'string') {
-        const grpcStatus = err.status.trim().toUpperCase();
-        if (grpcStatus === 'UNAUTHENTICATED') return 401;
-        if (grpcStatus === 'PERMISSION_DENIED') return 403;
-      }
       if (typeof err.message === 'string') {
-        if (GEMINI_KEY_BLOCKED_400_RE.test(err.message)) return 403;
-        if (GEMINI_KEY_INVALID_400_RE.test(err.message)) return 401;
+        out.message = err.message;
       }
     }
   } catch {
-    // Non-JSON or truncated 400 error body; fall through to bounded pattern check.
+    // Non-JSON or truncated error body; callers fall through to bounded pattern checks.
+  }
+  return out;
+}
+
+function classifyGemini400Text(snippet: string, parsed: ParsedGeminiRpcError): number {
+  if (!snippet.trim()) {
+    return 400;
+  }
+
+  for (const reason of parsed.reasons) {
+    if (GEMINI_API_KEY_INVALID_REASONS.has(reason)) {
+      return 401;
+    }
+    if (
+      GEMINI_API_KEY_BLOCKED_REASONS.has(reason) ||
+      /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(reason)
+    ) {
+      return 403;
+    }
+  }
+  if (parsed.grpcStatus === 'UNAUTHENTICATED') return 401;
+  if (parsed.grpcStatus === 'PERMISSION_DENIED') return 403;
+  if (parsed.message) {
+    if (GEMINI_KEY_BLOCKED_400_RE.test(parsed.message)) return 403;
+    if (GEMINI_KEY_INVALID_400_RE.test(parsed.message)) return 401;
   }
 
   if (GEMINI_KEY_BLOCKED_400_RE.test(snippet)) {
@@ -320,76 +346,81 @@ export interface GeminiErrorDiagnostic {
   hint?: string;
 }
 
-const SAFE_RPC_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
-
 function extractSafeGeminiDiagnostic(
   httpStatus: number,
   snippet: string,
+  parsed: ParsedGeminiRpcError,
   surface?: GeminiApiSurface,
 ): GeminiErrorDiagnostic {
   const diag: GeminiErrorDiagnostic = { httpStatus };
   if (surface) {
     diag.surface = surface;
   }
-  let messageText = snippet;
-  if (snippet.trim()) {
-    try {
-      const parsed = JSON.parse(snippet) as {
-        error?: {
-          status?: unknown;
-          message?: unknown;
-          details?: Array<{ reason?: unknown }>;
-        };
-      };
-      const err = parsed?.error;
-      if (err && typeof err === 'object') {
-        if (typeof err.status === 'string') {
-          const st = err.status.trim().toUpperCase();
-          if (SAFE_RPC_CODE_RE.test(st)) {
-            diag.grpcStatus = st;
-          }
-        }
-        if (Array.isArray(err.details)) {
-          for (const detail of err.details) {
-            if (typeof detail?.reason === 'string') {
-              const reason = detail.reason.trim().toUpperCase();
-              if (SAFE_RPC_CODE_RE.test(reason)) {
-                diag.errorReason = reason;
-                break;
-              }
-            }
-          }
-        }
-        if (typeof err.message === 'string') {
-          messageText = err.message;
-        }
-      }
-    } catch {
-      // Non-JSON error body; fall through to safe pattern-based hint only.
+  if (parsed.grpcStatus && SAFE_RPC_CODE_RE.test(parsed.grpcStatus)) {
+    diag.grpcStatus = parsed.grpcStatus;
+  }
+  for (const reason of parsed.reasons) {
+    if (SAFE_RPC_CODE_RE.test(reason)) {
+      diag.errorReason = reason;
+      break;
     }
   }
+  const messageText = parsed.message ?? snippet;
 
   if (/user location is not supported/i.test(messageText)) {
     diag.hint = 'location_unsupported';
-  } else if (/not found|not supported for generatecontent|publisher model/i.test(messageText)) {
-    diag.hint = 'model_not_found';
-  } else if (/has not been used in project|is disabled|service_disabled|enable it by visiting/i.test(messageText)) {
+  } else if (
+    diag.errorReason === 'SERVICE_DISABLED' ||
+    /has not been used in project|is disabled|service_disabled|enable it by visiting/i.test(messageText)
+  ) {
     diag.hint = 'service_disabled';
   } else if (/billing|prepay|free tier is not available|quota_limit/i.test(messageText)) {
     diag.hint = 'billing_or_quota_precondition';
-  } else if (/api keys are not supported|access_token_type_unsupported|oauth|authentication credential/i.test(messageText)) {
+  } else if (
+    (diag.errorReason && (GEMINI_API_KEY_BLOCKED_REASONS.has(diag.errorReason) || /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(diag.errorReason))) ||
+    GEMINI_KEY_BLOCKED_400_RE.test(messageText)
+  ) {
+    diag.hint = 'key_blocked';
+  } else if (
+    diag.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED' ||
+    /api keys are not supported|access_token_type_unsupported|oauth|authentication credential/i.test(messageText)
+  ) {
     diag.hint = 'auth_type_unsupported';
+  } else if (
+    (diag.errorReason && GEMINI_API_KEY_INVALID_REASONS.has(diag.errorReason)) ||
+    GEMINI_KEY_INVALID_400_RE.test(messageText)
+  ) {
+    diag.hint = 'key_invalid';
   } else if (/vertex|express mode/i.test(messageText)) {
     diag.hint = 'surface_mismatch';
-  } else if (GEMINI_KEY_BLOCKED_400_RE.test(messageText)) {
-    diag.hint = 'key_blocked';
-  } else if (GEMINI_KEY_INVALID_400_RE.test(messageText)) {
-    diag.hint = 'key_invalid';
+  } else if (
+    httpStatus === 404 ||
+    /is not found|not supported for generatecontent/i.test(messageText)
+  ) {
+    diag.hint = 'model_not_found';
   } else if (/unknown name|cannot find field|invalid value at|invalid json/i.test(messageText)) {
     diag.hint = 'invalid_request_field';
   }
 
   return diag;
+}
+
+/**
+ * Shared predicate deciding whether a rejected `AQ.` key request should be retried once on
+ * the alternate Google API surface (Google AI Studio <-> Vertex AI Express Mode).
+ */
+export function shouldRetryGeminiAlternateSurface(
+  status: number,
+  diagnostic?: GeminiErrorDiagnostic,
+): boolean {
+  return (
+    status === 401 ||
+    status === 403 ||
+    (status === 400 &&
+      (diagnostic?.hint === 'auth_type_unsupported' ||
+        diagnostic?.hint === 'surface_mismatch' ||
+        diagnostic?.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED'))
+  );
 }
 
 /**
@@ -412,9 +443,10 @@ export async function classifyGeminiHttpError(
     return { status: res.status, retryAfterHeader };
   }
   const snippet = await readBoundedErrorSnippet(res, MAX_GEMINI_ERROR_BODY_BYTES);
-  const diagnostic = extractSafeGeminiDiagnostic(res.status, snippet, surface);
+  const parsed = parseGeminiRpcError(snippet);
+  const diagnostic = extractSafeGeminiDiagnostic(res.status, snippet, parsed, surface);
   return {
-    status: res.status === 400 ? classifyGemini400Text(snippet) : res.status,
+    status: res.status === 400 ? classifyGemini400Text(snippet, parsed) : res.status,
     retryAfterHeader,
     diagnostic,
   };
@@ -1692,7 +1724,7 @@ export class GeminiKeyPool {
     };
   }
 
-  private async resolveVertexProbeModel(): Promise<string> {
+  async resolveVertexProbeModel(): Promise<string> {
     if (this.store) {
       try {
         const models = await this.store.listModels({ includeUsageStats: false });
@@ -1732,6 +1764,7 @@ export class GeminiKeyPool {
       throw new CloudApiError(503, 'KEY_VAULT_UNAVAILABLE');
     }
 
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
     const candidateSurfaces = resolveGeminiCandidateSurfaces(
       rawKey,
       this.allowedHosts,
@@ -1764,7 +1797,7 @@ export class GeminiKeyPool {
           surface === 'vertex_express'
             ? buildGeminiGenerateContentUrl(probeModel!, 'vertex_express', false)
             : GEMINI_PROBE_URL,
-          [surfaceHost],
+          [surfaceHost].filter((h) => configuredSet.has(h)),
         );
 
         const requestInit: RequestInit =
@@ -1806,21 +1839,18 @@ export class GeminiKeyPool {
         lastDiagnostic = classified.diagnostic;
         ok = false;
 
-        // If an `AQ.` key was rejected on the first surface with 401/403 (or a 400 auth/surface mismatch),
-        // automatically probe the alternate Google surface (AI Studio <-> Vertex AI Express Mode) before failing.
-        const retryOnAlternateSurface =
-          statusCode === 401 ||
-          statusCode === 403 ||
-          (statusCode === 400 &&
-            (lastDiagnostic?.hint === 'auth_type_unsupported' ||
-              lastDiagnostic?.hint === 'surface_mismatch' ||
-              lastDiagnostic?.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED'));
-        if (retryOnAlternateSurface && i + 1 < candidateSurfaces.length) {
+        if (
+          shouldRetryGeminiAlternateSurface(statusCode, lastDiagnostic) &&
+          i + 1 < candidateSurfaces.length
+        ) {
           continue;
         }
         break;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof CloudApiError) {
+        throw err;
+      }
       statusCode = null;
       ok = false;
     } finally {

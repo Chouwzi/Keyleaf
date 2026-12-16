@@ -22,6 +22,7 @@ const EXPECTED_STUDIO_PREF_COLUMNS = [
 
 const SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: 'Google API key', regex: /AIza[0-9A-Za-z\-_]{35}/ },
+  { name: 'Google AQ API key', regex: /AQ\.[0-9A-Za-z\-_.]{24,}/ },
   { name: 'GitHub PAT', regex: /gh[pousr]_[A-Za-z0-9_]{30,}/ },
   { name: 'AWS Access Key', regex: /AKIA[0-9A-Z]{16}/ },
   { name: 'Private Key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
@@ -339,6 +340,9 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain("DELETE FROM ai_models");
     expect(sql).toContain("'gemini-3.1-flash-lite'");
     expect(sql).toContain("'aiplatform.googleapis.com'");
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(rawSql0005)).toBe(false);
+    }
 
     const { SqliteD1TestDatabase } = await import('./d1Harness');
     const db = new SqliteD1TestDatabase();
