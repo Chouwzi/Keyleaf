@@ -1463,7 +1463,7 @@ class WebBridgeTest {
         )
         bridge.startObserving()
 
-        val course = delegateRepo.saveCourse(null, "Algorithms", "#2563EB", "")
+        val course = delegateRepo.createCourse("Algorithms", "#2563EB", "")
         val lecture = delegateRepo.createLecture(course.id, "Original", "/tmp/lec.ogg")
 
         fun sendRename(intentId: String, lectureId: String, title: String) {
@@ -1514,7 +1514,7 @@ class WebBridgeTest {
         assertFalse(ioErrReply.ok)
         assertEquals(HostErrorCode.INTERNAL_ERROR, ioErrReply.error?.code)
 
-        bridge.dispose()
+        bridge.stopObserving()
     }
 
     private class InMemoryStorage : KeyValueStorage {

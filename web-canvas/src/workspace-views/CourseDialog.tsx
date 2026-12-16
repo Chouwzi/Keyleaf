@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { Course } from '../bridge-client/types';
 import {
   ColorPicker,
@@ -44,6 +44,7 @@ export function CourseDialog({
   const [customColorOpen, setCustomColorOpen] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const customColorBtnRef = useRef<HTMLButtonElement | null>(null);
+  const colorPickerId = useId();
 
   useEffect(() => {
     if (!open) {
@@ -167,6 +168,7 @@ export function CourseDialog({
                     aria-label="Custom course color"
                     aria-haspopup="dialog"
                     aria-expanded={customColorOpen}
+                    aria-controls={customColorOpen ? colorPickerId : undefined}
                     onClick={() => setCustomColorOpen((prev) => !prev)}
                     className="kl-swatch-trigger inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 focus:outline-none focus-visible:outline-none"
                   >
@@ -188,12 +190,14 @@ export function CourseDialog({
           </div>
 
           <Popover
+            id={colorPickerId}
             open={open && customColorOpen}
             onClose={() => setCustomColorOpen(false)}
             anchorRef={customColorBtnRef}
             ariaLabel="Course Color Picker"
             align="center"
             placement="top"
+            focusFirst
             showArrow
             floating
             className="w-auto p-3.5"

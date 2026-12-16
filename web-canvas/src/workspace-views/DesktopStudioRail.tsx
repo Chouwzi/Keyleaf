@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import {
   useOptionalHostRuntime,
   type AppTheme,
@@ -20,6 +29,7 @@ import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs } from '../living-editor';
 import { useI18n } from '../i18n';
+import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
   CustomSelect,
@@ -28,10 +38,11 @@ import {
   Icon,
   Popover,
   SegmentedControl,
+  Tooltip,
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
-import { usePrivateNotes } from './NotePrivacyControls';
+import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
 import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import {
@@ -49,7 +60,9 @@ const OUTLINE_INDENT_CLASS: Readonly<Record<1 | 2 | 3, string>> = {
 
 const WAVE_BAR_RATIOS = [0.55, 0.95, 0.7, 0.85] as const;
 
-export type StudioInspectorView = 'outline' | 'ask';
+export { extractCleanOutlineItems, type OutlineItem };
+
+export type StudioInspectorView = 'outline' | 'tasks' | 'ask';
 
 export type DesktopStudioRailProps = Readonly<{
   theme: AppTheme;
@@ -60,6 +73,9 @@ export type DesktopStudioRailProps = Readonly<{
   audioStatus: CaptureProjection | AudioStatusPayload;
   playback: PlaybackProjection | PlaybackProgress;
   liveTranscript?: string;
+  showInlineCaption?: boolean;
+  showRecordingNotice?: boolean;
+  taskOverviewSlot?: ReactNode;
   highlightedBlockId: string | null;
   emptyMode?: boolean;
   captureBusy?: boolean;
@@ -110,6 +126,7 @@ type StudioVoiceMonitorProps = Readonly<{
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   refinementStatus?: RefinementStatus;
   fallbackTranscript?: string;
+  showInlineCaption?: boolean;
   showSessionUtility: boolean;
   sessionBtnRef: RefObject<HTMLButtonElement | null>;
   onToggleSessionMenu: () => void;
@@ -223,6 +240,7 @@ function StudioVoiceMonitor({
   pendingCaptureSourceKind = null,
   refinementStatus,
   fallbackTranscript,
+  showInlineCaption = false,
   showSessionUtility,
   sessionBtnRef,
   onToggleSessionMenu,
@@ -401,7 +419,7 @@ function StudioVoiceMonitor({
         </div>
       </div>
 
-      {isCapturing && captionText.trim().length > 0 ? (
+      {showInlineCaption && isCapturing && captionText.trim().length > 0 ? (
         <p
           data-lecture-content="true"
           className="m-0 line-clamp-2 w-full rounded-lg px-2.5 py-1.5 text-[12.5px] leading-[1.45]"
@@ -1124,6 +1142,311 @@ function renderAskTabPanel(params: Readonly<{
   );
 }
 
+export const STUDIO_RAIL_WIDTH_STORAGE_KEY = 'keyleaf_studio_rail_width_v1';
+const STUDIO_RAIL_MIN_WIDTH = 300;
+const STUDIO_RAIL_MAX_WIDTH = 680;
+const STUDIO_RAIL_DEFAULT_COMPACT_WIDTH = 328;
+const STUDIO_RAIL_DEFAULT_WIDE_WIDTH = 356;
+
+function resolveStudioRailDefaultWidth(viewportWidth: number): number {
+  return viewportWidth >= 1280
+    ? STUDIO_RAIL_DEFAULT_WIDE_WIDTH
+    : STUDIO_RAIL_DEFAULT_COMPACT_WIDTH;
+}
+
+function resolveStudioRailMaxWidth(viewportWidth: number): number {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return STUDIO_RAIL_MAX_WIDTH;
+  return Math.min(STUDIO_RAIL_MAX_WIDTH, Math.max(360, Math.floor(viewportWidth * 0.52)));
+}
+
+function clampStudioRailWidth(width: number, viewportWidth: number): number {
+  const maxWidth = resolveStudioRailMaxWidth(viewportWidth);
+  return Math.round(Math.min(maxWidth, Math.max(STUDIO_RAIL_MIN_WIDTH, width)));
+}
+
+function readStoredStudioRailWidth(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(STUDIO_RAIL_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed >= STUDIO_RAIL_MIN_WIDTH ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredStudioRailWidth(width: number | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (width === null) {
+      window.localStorage.removeItem(STUDIO_RAIL_WIDTH_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(STUDIO_RAIL_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    }
+  } catch {
+    // Ignore storage quota / private browsing errors
+  }
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+function useStudioRailResize(enabled: boolean) {
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280,
+  );
+  const [customWidth, setCustomWidth] = useState<number | null>(readStoredStudioRailWidth);
+  const [isResizing, setIsResizing] = useState(false);
+
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+    latestWidth: number;
+    rafId: number | null;
+    target: HTMLDivElement | null;
+  } | null>(null);
+  const resetAnimRafRef = useRef<number | null>(null);
+
+  const defaultWidth = resolveStudioRailDefaultWidth(viewportWidth);
+  const maxWidth = resolveStudioRailMaxWidth(viewportWidth);
+  const width = clampStudioRailWidth(customWidth ?? defaultWidth, viewportWidth);
+
+  const cancelResetAnim = useCallback(() => {
+    if (resetAnimRafRef.current !== null) {
+      cancelAnimationFrame(resetAnimRafRef.current);
+      resetAnimRafRef.current = null;
+    }
+  }, []);
+
+  const finishDrag = useCallback((pointerId?: number) => {
+    const drag = dragRef.current;
+    if (!drag) {
+      setIsResizing(false);
+      return;
+    }
+    if (pointerId !== undefined && drag.pointerId !== pointerId) return;
+    if (drag.rafId !== null) {
+      cancelAnimationFrame(drag.rafId);
+    }
+    const finalWidth = drag.latestWidth;
+    const target = drag.target;
+    const capturedId = drag.pointerId;
+    dragRef.current = null;
+    if (target?.hasPointerCapture?.(capturedId)) {
+      try {
+        target.releasePointerCapture(capturedId);
+      } catch {
+        // Ignore if pointer capture was already lost
+      }
+    }
+    setCustomWidth(finalWidth);
+    writeStoredStudioRailWidth(finalWidth);
+    setIsResizing(false);
+  }, []);
+
+  useEffect(() => {
+    if (!enabled) {
+      cancelResetAnim();
+      if (isResizing || dragRef.current !== null) {
+        finishDrag();
+      }
+    }
+  }, [cancelResetAnim, enabled, finishDrag, isResizing]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleResize = () => setViewportWidth(window.innerWidth || 1280);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isResizing && enabled) {
+      document.documentElement.dataset.railResizing = 'true';
+    } else {
+      delete document.documentElement.dataset.railResizing;
+    }
+    return () => {
+      delete document.documentElement.dataset.railResizing;
+    };
+  }, [enabled, isResizing]);
+
+  useEffect(() => {
+    if (!isResizing || typeof window === 'undefined') return;
+    const handleWindowBlur = () => finishDrag();
+    const handleGlobalPointerEnd = (event: PointerEvent) => finishDrag(event.pointerId);
+    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('pointerup', handleGlobalPointerEnd);
+    window.addEventListener('pointercancel', handleGlobalPointerEnd);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('pointerup', handleGlobalPointerEnd);
+      window.removeEventListener('pointercancel', handleGlobalPointerEnd);
+    };
+  }, [finishDrag, isResizing]);
+
+  useEffect(() => {
+    return () => {
+      cancelResetAnim();
+      if (dragRef.current?.rafId != null) {
+        cancelAnimationFrame(dragRef.current.rafId);
+      }
+    };
+  }, [cancelResetAnim]);
+
+  const animateWidthTo = useCallback(
+    (targetWidth: number, clearStoredOnEnd = false) => {
+      cancelResetAnim();
+      const clampedTarget = clampStudioRailWidth(targetWidth, viewportWidth);
+      if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+        if (clearStoredOnEnd) {
+          setCustomWidth(null);
+          writeStoredStudioRailWidth(null);
+        } else {
+          setCustomWidth(clampedTarget);
+          writeStoredStudioRailWidth(clampedTarget);
+        }
+        return;
+      }
+
+      const startWidth = width;
+      const delta = clampedTarget - startWidth;
+      if (Math.abs(delta) < 1) {
+        if (clearStoredOnEnd) {
+          setCustomWidth(null);
+          writeStoredStudioRailWidth(null);
+        }
+        return;
+      }
+
+      const durationMs = 180;
+      const startTime = performance.now();
+      const step = (now: number) => {
+        const progress = Math.min(1, (now - startTime) / durationMs);
+        const eased = 1 - Math.pow(1 - progress, 3);
+        const current = Math.round(startWidth + delta * eased);
+        setCustomWidth(current);
+        if (progress < 1) {
+          resetAnimRafRef.current = requestAnimationFrame(step);
+        } else {
+          resetAnimRafRef.current = null;
+          if (clearStoredOnEnd) {
+            setCustomWidth(null);
+            writeStoredStudioRailWidth(null);
+          } else {
+            writeStoredStudioRailWidth(clampedTarget);
+          }
+        }
+      };
+      resetAnimRafRef.current = requestAnimationFrame(step);
+    },
+    [cancelResetAnim, viewportWidth, width],
+  );
+
+  const handlePointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 && event.pointerType === 'mouse') return;
+      event.preventDefault();
+      cancelResetAnim();
+      event.currentTarget.focus({ preventScroll: true });
+      try {
+        event.currentTarget.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Ignore synthetic or non-capturable pointer events
+      }
+      dragRef.current = {
+        pointerId: event.pointerId,
+        startX: event.clientX,
+        startWidth: width,
+        latestWidth: width,
+        rafId: null,
+        target: event.currentTarget,
+      };
+      setIsResizing(true);
+    },
+    [cancelResetAnim, width],
+  );
+
+  const handlePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== event.pointerId) return;
+      const nextWidth = clampStudioRailWidth(
+        drag.startWidth + (drag.startX - event.clientX),
+        viewportWidth,
+      );
+      drag.latestWidth = nextWidth;
+      if (drag.rafId === null) {
+        drag.rafId = requestAnimationFrame(() => {
+          const active = dragRef.current;
+          if (!active) return;
+          active.rafId = null;
+          setCustomWidth(active.latestWidth);
+        });
+      }
+    },
+    [viewportWidth],
+  );
+
+  const endPointerDrag = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      finishDrag(event.pointerId);
+    },
+    [finishDrag],
+  );
+
+  const handleDoubleClick = useCallback(() => {
+    animateWidthTo(defaultWidth, true);
+  }, [animateWidthTo, defaultWidth]);
+
+  const handleKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const step = event.shiftKey ? 48 : 20;
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        cancelResetAnim();
+        const next = clampStudioRailWidth(width + step, viewportWidth);
+        setCustomWidth(next);
+        writeStoredStudioRailWidth(next);
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        cancelResetAnim();
+        const next = clampStudioRailWidth(width - step, viewportWidth);
+        setCustomWidth(next);
+        writeStoredStudioRailWidth(next);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        animateWidthTo(defaultWidth, true);
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        animateWidthTo(maxWidth, false);
+      }
+    },
+    [animateWidthTo, cancelResetAnim, defaultWidth, maxWidth, viewportWidth, width],
+  );
+
+  return {
+    width,
+    minWidth: STUDIO_RAIL_MIN_WIDTH,
+    maxWidth,
+    isResizing,
+    handlePointerDown,
+    handlePointerMove,
+    endPointerDrag,
+    handleDoubleClick,
+    handleKeyDown,
+  };
+}
+
 export function DesktopStudioRail({
   theme,
   activeLecture,
@@ -1133,6 +1456,9 @@ export function DesktopStudioRail({
   audioStatus,
   playback,
   liveTranscript,
+  showInlineCaption = false,
+  showRecordingNotice = false,
+  taskOverviewSlot,
   highlightedBlockId,
   emptyMode = false,
   captureBusy = false,
@@ -1176,6 +1502,8 @@ export function DesktopStudioRail({
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const railVisible = activeLecture !== null || emptyMode;
+  const railResize = useStudioRailResize(railVisible && !fluid);
 
   useEffect(() => {
     if (!externalTab) return;
@@ -1198,8 +1526,41 @@ export function DesktopStudioRail({
     isAwaitingCaptureStart && pendingCaptureSourceKind === 'meeting';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
   const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
+  const openTaskCount = blocks
+    .filter((block) => block.status !== 'retracted' && !privateIds.has(block.id))
+    .reduce(
+      (count, block) =>
+        count + collectTaskLines(block.contentMd, block.type).filter((task) => !task.done).length,
+      0,
+    );
   const activeBlockCount = blocks.filter((b) => b.status !== 'retracted').length;
   const hasQaPanel = activeLecture !== null && Boolean(onAskQuestion && onClearQa);
+  const hasTasksTab = Boolean(taskOverviewSlot);
+  const resolvedStudioTab: StudioInspectorView =
+    studioTab === 'tasks' && !hasTasksTab ? 'outline' : studioTab;
+  const inspectorOptions = [
+    {
+      value: 'outline' as const,
+      label: t('desktopStudioRail.outline'),
+      ariaLabel: t('desktopStudioRail.outline'),
+      badge: outlineItems.length,
+    },
+    ...(hasTasksTab
+      ? [
+          {
+            value: 'tasks' as const,
+            label: t('desktopStudioRail.tasks'),
+            ariaLabel: t('desktopStudioRail.tasks'),
+            badge: openTaskCount > 0 ? openTaskCount : undefined,
+          },
+        ]
+      : []),
+    {
+      value: 'ask' as const,
+      label: t('desktopStudioRail.askAi'),
+      ariaLabel: t('desktopStudioRail.ask'),
+    },
+  ];
   const showEmptyInspector = emptyMode && activeLecture === null;
   const selectedSourceId = activeSourceId ?? captureSources[0]?.id ?? 'mic_default';
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
@@ -1213,18 +1574,61 @@ export function DesktopStudioRail({
   return (
     <aside
       aria-label={t('desktopStudioRail.lectureOverview')}
-      data-inspector-mode={studioTab}
+      data-inspector-mode={resolvedStudioTab}
       data-fluid={fluid ? 'true' : undefined}
-      className={
-        fluid
-          ? 'flex h-full w-full min-w-0 flex-col gap-3 overflow-y-auto p-3 pb-[max(12px,env(safe-area-inset-bottom))]'
-          : 'kl-scroll-subtle flex h-full w-[328px] shrink-0 flex-col gap-3 overflow-y-auto p-4 xl:w-[356px]'
-      }
+      data-rail-resizing={!fluid && railResize.isResizing ? 'true' : undefined}
+      className={fluid ? 'relative flex h-full w-full min-w-0' : 'relative flex h-full shrink-0'}
       style={{
+        width: fluid ? undefined : `${railResize.width}px`,
         backgroundColor: 'var(--bg-rail)',
         borderLeft: fluid ? undefined : '1px solid var(--border-hairline)',
       }}
     >
+      {!fluid ? (
+        <Tooltip
+          content="Drag to resize · Double-click to reset"
+          placement="left"
+          delayMs={260}
+          disabled={railResize.isResizing}
+          wrapperClassName="pointer-events-none absolute inset-y-0 left-[-11px] z-[var(--z-chrome)] w-[21px]"
+        >
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label="Resize lecture panel"
+            aria-valuemin={railResize.minWidth}
+            aria-valuemax={railResize.maxWidth}
+            aria-valuenow={railResize.width}
+            data-testid="studio-rail-resizer"
+            data-resizing={railResize.isResizing ? 'true' : 'false'}
+            onPointerDown={railResize.handlePointerDown}
+            onPointerMove={railResize.handlePointerMove}
+            onPointerUp={railResize.endPointerDrag}
+            onPointerCancel={railResize.endPointerDrag}
+            onLostPointerCapture={railResize.endPointerDrag}
+            onDoubleClick={railResize.handleDoubleClick}
+            onKeyDown={railResize.handleKeyDown}
+            className="kl-rail-resizer pointer-events-auto"
+          >
+            <span aria-hidden="true" className="kl-rail-resizer-line" />
+            <span aria-hidden="true" className="kl-rail-resizer-pill" />
+            {railResize.isResizing ? (
+              <span aria-hidden="true" className="kl-rail-width-badge">
+                {railResize.width}px
+              </span>
+            ) : null}
+          </div>
+        </Tooltip>
+      ) : null}
+
+      <div
+        className={
+          fluid
+            ? 'flex h-full w-full min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain p-3 pb-[max(12px,env(safe-area-inset-bottom))]'
+            : 'kl-scroll-subtle flex h-full w-full min-w-0 flex-col gap-3 overflow-y-auto overscroll-contain p-4'
+        }
+      >
       {/* Card 1: Unified Recording & Audio Source Card */}
       <section aria-label={t('desktopStudioRail.voiceRecording')} className="kl-inspector-card flex shrink-0 flex-col gap-3 p-3.5">
         <StudioVoiceMonitor
@@ -1236,6 +1640,7 @@ export function DesktopStudioRail({
           pendingCaptureSourceKind={pendingCaptureSourceKind}
           refinementStatus={refinementStatus}
           fallbackTranscript={liveTranscript}
+          showInlineCaption={showInlineCaption}
           showSessionUtility={showSessionUtility}
           sessionBtnRef={sessionBtnRef}
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
@@ -1285,10 +1690,16 @@ export function DesktopStudioRail({
             onResumeLecture,
             onRequestStopLecture,
           })}
+
+          {showRecordingNotice ? (
+            <div className="pt-0.5">
+              <RecordingNotice className="w-full justify-center" />
+            </div>
+          ) : null}
         </div>
       </section>
 
-      {/* Card 2: Unified Growing 2-Tab Outline / Ask AI Card */}
+      {/* Card 2: Unified Growing Outline / Tasks / Ask AI Card */}
       <section
         aria-label={t('desktopStudioRail.outlineAndAiAssistant')}
         className="kl-inspector-card flex min-h-[260px] flex-1 flex-col p-3.5"
@@ -1297,38 +1708,35 @@ export function DesktopStudioRail({
           ariaLabel={t('desktopStudioRail.studioView')}
           fullWidth
           size="sm"
-          value={studioTab}
+          value={resolvedStudioTab}
           onChange={setStudioTab}
           className="mb-3 shrink-0"
-          options={[
-            {
-              value: 'outline',
-              label: t('desktopStudioRail.outline'),
-              ariaLabel: t('desktopStudioRail.outline'),
-              badge: outlineItems.length,
-            },
-            {
-              value: 'ask',
-              label: t('desktopStudioRail.askAi'),
-              ariaLabel: t('desktopStudioRail.ask'),
-            },
-          ]}
+          options={inspectorOptions}
         />
 
-        {studioTab === 'outline' ? (
+        {resolvedStudioTab === 'outline' ? (
           <div
             id="inspector-panel-outline"
-            role="tabpanel"
-            aria-labelledby="inspector-tab-outline"
-            className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto"
+            role="region"
+            aria-label="Section outline"
+            className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
           >
             {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
+          </div>
+        ) : resolvedStudioTab === 'tasks' && taskOverviewSlot ? (
+          <div
+            id="inspector-panel-tasks"
+            role="region"
+            aria-label="Open tasks"
+            className="flex min-h-0 flex-1 flex-col"
+          >
+            {taskOverviewSlot}
           </div>
         ) : (
           <div
             id="inspector-panel-ask"
-            role="tabpanel"
-            aria-labelledby="inspector-tab-ask"
+            role="region"
+            aria-label="Ask AI"
             className="flex min-h-0 flex-1 flex-col"
           >
             {renderAskTabPanel({
@@ -1375,6 +1783,7 @@ export function DesktopStudioRail({
           onSetRefiningKind={setRefiningKind}
         />
       ) : null}
+      </div>
     </aside>
   );
 }

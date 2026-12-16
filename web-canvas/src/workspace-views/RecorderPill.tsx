@@ -1,7 +1,7 @@
 import { useState, type ReactNode, type Ref } from 'react';
 import type { AudioStatusPayload } from '../bridge-client/types';
 import { useI18n, type TranslationKey } from '../i18n';
-import { FluidDropletOrb } from '../ui-primitives';
+import { FluidDropletOrb, Tooltip } from '../ui-primitives';
 
 export type RecorderPillProps = Readonly<{
   audioStatus: AudioStatusPayload;
@@ -16,6 +16,7 @@ export type RecorderPillProps = Readonly<{
   onRequestStop: (lectureId: string, requiresConfirm: boolean) => void;
   onToggleEdit: () => void;
   shellRef?: Ref<HTMLDivElement>;
+  transcriptSlot?: ReactNode;
   defaultOpen?: boolean;
   /** Controlled open state (optional). */
   open?: boolean;
@@ -80,7 +81,7 @@ const CloseGlyph = () => (
   </Svg>
 );
 
-/* ---------- Button with CSS tooltip ---------- */
+/* ---------- Button with accessible Tooltip ---------- */
 
 type PillBtnProps = Readonly<{
   label: string;
@@ -90,12 +91,22 @@ type PillBtnProps = Readonly<{
   tone?: 'default' | 'accent' | 'danger';
   /** Renders the oversized droplet-orb button (record) instead of a plain icon button. */
   orb?: boolean;
+  placement: 'top' | 'left';
   children: ReactNode;
 }>;
 
-function PillBtn({ label, onClick, disabled, pressed, tone = 'default', orb = false, children }: PillBtnProps) {
+function PillBtn({
+  label,
+  onClick,
+  disabled,
+  pressed,
+  tone = 'default',
+  orb = false,
+  placement,
+  children,
+}: PillBtnProps) {
   return (
-    <span className="kl-pill-tipwrap">
+    <Tooltip content={label} placement={placement}>
       <button
         type="button"
         aria-label={label}
@@ -107,10 +118,7 @@ function PillBtn({ label, onClick, disabled, pressed, tone = 'default', orb = fa
       >
         {children}
       </button>
-      <span role="tooltip" className="kl-pill-tip">
-        {label}
-      </span>
-    </span>
+    </Tooltip>
   );
 }
 
@@ -125,6 +133,7 @@ export function RecorderPill({
   onRequestStop,
   onToggleEdit,
   shellRef,
+  transcriptSlot,
   defaultOpen = true,
   open: openProp,
   onOpenChange,
@@ -139,6 +148,7 @@ export function RecorderPill({
     onOpenChange?.(next);
   };
   const vertical = orientation === 'vertical';
+  const tipPlacement = vertical ? 'left' : 'top';
 
   const lectureId = audioStatus.lectureId;
   const isRecording = audioStatus.captureState === 'RECORDING';
@@ -159,6 +169,7 @@ export function RecorderPill({
         <PillBtn
           label={label(open ? 'recorderPill.collapse' : 'recorderPill.expand')}
           pressed={open}
+          placement={tipPlacement}
           onClick={() => setOpen(!open)}
         >
           <span className="kl-pill-toggle-icon" data-open={open ? 'true' : 'false'}>
@@ -172,6 +183,7 @@ export function RecorderPill({
           <div className="kl-pill-tools-inner">
             <PillBtn
               label={label(isPaused ? 'recorderPill.resume' : 'recorderPill.pause')}
+              placement={tipPlacement}
               disabled={!isCapturing || !lectureId}
               onClick={() => {
                 if (!lectureId) return;
@@ -185,6 +197,7 @@ export function RecorderPill({
               label={label('recorderPill.record')}
               tone="accent"
               orb
+              placement={tipPlacement}
               disabled={isCapturing || courseId === null}
               onClick={() => courseId && onStart(courseId)}
             >
@@ -202,6 +215,7 @@ export function RecorderPill({
             <PillBtn
               label={label('recorderPill.end')}
               tone="danger"
+              placement={tipPlacement}
               disabled={!isCapturing || !lectureId}
               onClick={() => lectureId && onRequestStop(lectureId, isRecording)}
             >
@@ -211,6 +225,7 @@ export function RecorderPill({
             <PillBtn
               label={label(isEditing ? 'recorderPill.closeTools' : 'recorderPill.openTools')}
               pressed={isEditing}
+              placement={tipPlacement}
               disabled={!canEdit || isCapturing}
               onClick={onToggleEdit}
             >
@@ -224,6 +239,7 @@ export function RecorderPill({
   if (vertical) return pill;
   return (
     <div ref={shellRef} className="kl-pill-shell pointer-events-none">
+      {transcriptSlot ? <div className="pointer-events-auto max-w-full">{transcriptSlot}</div> : null}
       {pill}
     </div>
   );

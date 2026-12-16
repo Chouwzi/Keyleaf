@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { AppTheme } from '../bridge-client/types';
 import {
   CustomButton,
@@ -116,6 +116,18 @@ export function WelcomeSignInView({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorField, setErrorField] = useState<'name' | 'email' | 'password' | null>(null);
+
+  const authBaseId = useId();
+  const signinTabId = `${authBaseId}-tab-signin`;
+  const signupTabId = `${authBaseId}-tab-signup`;
+  const authPanelId = `${authBaseId}-panel`;
+  const errorMessageId = `${authBaseId}-error`;
+  const signinTabRef = useRef<HTMLButtonElement | null>(null);
+  const signupTabRef = useRef<HTMLButtonElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
   const isSignUp = mode === 'signup';
   const inputFontClass = isCompact ? 'text-[16px]' : 'text-[14px]';
@@ -123,6 +135,23 @@ export function WelcomeSignInView({
   const handleModeChange = (nextMode: AuthMode) => {
     setMode(nextMode);
     setErrorMessage(null);
+    setErrorField(null);
+  };
+
+  const handleAuthTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextMode: AuthMode | null = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      nextMode = isSignUp ? 'signin' : 'signup';
+    } else if (event.key === 'Home') {
+      nextMode = 'signin';
+    } else if (event.key === 'End') {
+      nextMode = 'signup';
+    }
+    if (nextMode !== null) {
+      event.preventDefault();
+      handleModeChange(nextMode);
+      (nextMode === 'signin' ? signinTabRef.current : signupTabRef.current)?.focus();
+    }
   };
 
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
@@ -186,18 +215,25 @@ export function WelcomeSignInView({
 
     if (isSignUp && trimmedName.length > 0 && trimmedName.length < 2) {
       setErrorMessage('Enter at least 2 characters for your name.');
+      setErrorField('name');
+      nameInputRef.current?.focus();
       return;
     }
     if (!isValidEmailAddress(trimmedEmail)) {
       setErrorMessage('Enter a valid email address to continue.');
+      setErrorField('email');
+      emailInputRef.current?.focus();
       return;
     }
     if (password.length < 6) {
       setErrorMessage('Password must be at least 6 characters.');
+      setErrorField('password');
+      passwordInputRef.current?.focus();
       return;
     }
 
     setErrorMessage(null);
+    setErrorField(null);
     setPassword('');
     const resolvedName =
       isSignUp && trimmedName.length > 0
@@ -255,10 +291,15 @@ export function WelcomeSignInView({
         style={{ backgroundColor: 'var(--bg-subtle)' }}
       >
         <button
+          ref={signinTabRef}
+          id={signinTabId}
           type="button"
           role="tab"
+          tabIndex={!isSignUp ? 0 : -1}
           aria-selected={!isSignUp}
+          aria-controls={!isSignUp ? authPanelId : undefined}
           onClick={() => handleModeChange('signin')}
+          onKeyDown={handleAuthTabKeyDown}
           className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
             isCompact ? '-my-[3px]' : '-my-[5px]'
           }`}
@@ -278,10 +319,15 @@ export function WelcomeSignInView({
         </button>
 
         <button
+          ref={signupTabRef}
+          id={signupTabId}
           type="button"
           role="tab"
+          tabIndex={isSignUp ? 0 : -1}
           aria-selected={isSignUp}
+          aria-controls={isSignUp ? authPanelId : undefined}
           onClick={() => handleModeChange('signup')}
+          onKeyDown={handleAuthTabKeyDown}
           className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
             isCompact ? '-my-[3px]' : '-my-[5px]'
           }`}
@@ -300,6 +346,8 @@ export function WelcomeSignInView({
           </span>
         </button>
       </div>
+
+      <div id={authPanelId} role="tabpanel" aria-labelledby={isSignUp ? signupTabId : signinTabId}>
 
       {!isCompact ? (
         <>
@@ -393,11 +441,20 @@ export function WelcomeSignInView({
               }}
             >
               <input
+                ref={nameInputRef}
                 id="welcome-name-input"
                 type="text"
                 value={fullName}
                 maxLength={MAX_NAME_LENGTH}
-                onChange={(event) => setFullName(event.target.value)}
+                aria-invalid={errorField === 'name' ? 'true' : undefined}
+                aria-describedby={errorField === 'name' ? errorMessageId : undefined}
+                onChange={(event) => {
+                  setFullName(event.target.value);
+                  if (errorField === 'name') {
+                    setErrorMessage(null);
+                    setErrorField(null);
+                  }
+                }}
                 placeholder="Your full name"
                 autoComplete="name"
                 className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
@@ -425,13 +482,19 @@ export function WelcomeSignInView({
             }}
           >
             <input
+              ref={emailInputRef}
               id="welcome-email-input"
               type="email"
               value={email}
               maxLength={MAX_EMAIL_LENGTH}
+              aria-invalid={errorField === 'email' ? 'true' : undefined}
+              aria-describedby={errorField === 'email' ? errorMessageId : undefined}
               onChange={(event) => {
                 setEmail(event.target.value);
-                if (errorMessage) setErrorMessage(null);
+                if (errorMessage) {
+                  setErrorMessage(null);
+                  setErrorField(null);
+                }
               }}
               placeholder="you@university.edu"
               autoComplete="email"
@@ -473,13 +536,19 @@ export function WelcomeSignInView({
             }}
           >
             <input
+              ref={passwordInputRef}
               id="welcome-password-input"
               type={showPassword ? 'text' : 'password'}
               value={password}
               maxLength={MAX_PASSWORD_LENGTH}
+              aria-invalid={errorField === 'password' ? 'true' : undefined}
+              aria-describedby={errorField === 'password' ? errorMessageId : undefined}
               onChange={(event) => {
                 setPassword(event.target.value);
-                if (errorMessage) setErrorMessage(null);
+                if (errorMessage) {
+                  setErrorMessage(null);
+                  setErrorField(null);
+                }
               }}
               placeholder="Enter password"
               autoComplete={isSignUp ? 'new-password' : 'current-password'}
@@ -505,6 +574,7 @@ export function WelcomeSignInView({
 
         {errorMessage ? (
           <div
+            id={errorMessageId}
             role="alert"
             className="rounded-[9px] px-3 py-2.5 text-[13px] font-medium"
             style={{
@@ -535,6 +605,7 @@ export function WelcomeSignInView({
           {isCompact ? <Icon name="arrow-right" size={16} /> : null}
         </CustomButton>
       </form>
+      </div>
 
       {/* Subtle Zero-Friction Offline / Guest Entry */}
       <div className="mt-2 flex flex-col items-center gap-1">

@@ -4,6 +4,7 @@ import {
   parseMarkdownListTree,
   sanitizeCustomInstruction,
   stripHeadingMarkdown,
+  STUDY_RECAP_SECTION_TITLES,
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
@@ -158,10 +159,10 @@ export const MEETING_DISCUSSION_TEMPLATE = [
  * exact headings back out of the finished note, so they must stay in sync with
  * noteFormatting's parseStudyRecapFromBlocks.
  */
-export const STUDY_RECAP_HEADING = 'Ôn tập sau giờ giảng';
-export const STUDY_RECAP_MISSED_HEADING = 'Chưa hiểu — cần giải thích';
-export const STUDY_RECAP_EXAM_HEADING = 'Ý dễ ra thi';
-export const STUDY_RECAP_QUESTIONS_HEADING = 'Câu hỏi cho giảng viên';
+export const STUDY_RECAP_HEADING = STUDY_RECAP_SECTION_TITLES.root;
+export const STUDY_RECAP_MISSED_HEADING = STUDY_RECAP_SECTION_TITLES.missed;
+export const STUDY_RECAP_EXAM_HEADING = STUDY_RECAP_SECTION_TITLES.exam;
+export const STUDY_RECAP_QUESTIONS_HEADING = STUDY_RECAP_SECTION_TITLES.questions;
 
 /**
  * The directive that turns a normal tutor turn into a post-lecture recap

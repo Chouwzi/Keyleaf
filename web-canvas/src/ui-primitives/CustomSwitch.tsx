@@ -23,12 +23,24 @@ export function CustomSwitch({
   className,
 }: CustomSwitchProps) {
   const autoId = useId();
-  const labelId = `${id ?? autoId}-label`;
+  const switchId = id ?? autoId;
+  const labelId = `${switchId}-label`;
+  const descId = description ? `${switchId}-desc` : undefined;
   const isMd = size === 'md';
+
+  const handleToggle = () => {
+    if (!disabled) onCheckedChange(!checked);
+  };
 
   return (
     <div className={cn('flex items-center justify-between gap-3', className)}>
-      <div className="flex min-w-0 flex-col">
+      <label
+        htmlFor={switchId}
+        className={cn(
+          'flex min-w-0 flex-1 flex-col select-none',
+          disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
+        )}
+      >
         <span
           id={labelId}
           className="text-[13.5px] font-medium leading-[1.35]"
@@ -38,22 +50,24 @@ export function CustomSwitch({
         </span>
         {description ? (
           <span
+            id={descId}
             className="mt-0.5 text-[12px] leading-[1.35]"
             style={{ color: 'var(--text-secondary)' }}
           >
             {description}
           </span>
         ) : null}
-      </div>
+      </label>
 
       <button
-        id={id}
+        id={switchId}
         type="button"
         role="switch"
         aria-checked={checked}
         aria-labelledby={labelId}
+        aria-describedby={descId}
         disabled={disabled}
-        onClick={() => onCheckedChange(!checked)}
+        onClick={handleToggle}
         className="-my-2.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent disabled:opacity-45 disabled:cursor-not-allowed"
       >
         <span

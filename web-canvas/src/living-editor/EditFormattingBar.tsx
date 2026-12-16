@@ -239,7 +239,8 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
       className="vn-edit-toolbar select-none"
       style={{ caretColor: 'transparent' }}
     >
-      <div className="vn-edit-toolbar-group">
+      <div className="vn-edit-toolbar-shell">
+        <div className="vn-edit-toolbar-group">
         <Tooltip content="Heading 2" placement="bottom">
           <CustomButton
             variant="icon"
@@ -563,9 +564,9 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
         </Tooltip>
 
         <ToolbarExtras editor={editor} />
-
+        </div>
         {onFinishEditing ? (
-          <>
+          <div className="vn-edit-toolbar-done">
             <span
               aria-hidden="true"
               className="mx-1 h-5 w-px shrink-0"
@@ -591,7 +592,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
                 <span>Done</span>
               </span>
             </button>
-          </>
+          </div>
         ) : null}
       </div>
 

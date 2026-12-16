@@ -2,7 +2,7 @@ import type { Editor } from '@tiptap/core';
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { useI18n, type TranslationKey } from '../i18n';
 import { toSafeHttpHref } from '../shared/markdownText';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { CustomButton, Icon, Popover, Tooltip } from '../ui-primitives';
 import {
   FONT_COLORS,
   FONT_COLOR_CSS,
@@ -30,18 +30,6 @@ const COLOR_LABEL_KEYS: Readonly<Record<(typeof FONT_COLORS)[number], Translatio
   gray: 'toolbar.color.gray',
 };
 
-export function Tip({ name, text, children }: { name: string; text: string; children: ReactNode }) {
-  return (
-    <span className="vn-tip">
-      {children}
-      <span role="tooltip" className="vn-tip-bubble">
-        <strong>{name}</strong>
-        <span>{text}</span>
-      </span>
-    </span>
-  );
-}
-
 interface ToolProps {
   name: string;
   tip: string;
@@ -53,7 +41,7 @@ interface ToolProps {
 
 function Tool({ name, tip, onClick, children, active, disabled }: ToolProps) {
   return (
-    <Tip name={name} text={tip}>
+    <Tooltip content={`${name} — ${tip}`} placement="bottom">
       <CustomButton
         variant="icon"
         aria-label={name}
@@ -66,7 +54,7 @@ function Tool({ name, tip, onClick, children, active, disabled }: ToolProps) {
       >
         {children}
       </CustomButton>
-    </Tip>
+    </Tooltip>
   );
 }
 

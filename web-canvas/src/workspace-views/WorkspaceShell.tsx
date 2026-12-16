@@ -43,7 +43,7 @@ import {
   formatTimestampMs,
   type EditorMode,
 } from '../living-editor';
-import { toSafeExportFilename } from '../shared/noteFormatting';
+import { STUDY_RECAP_PROMPT, toSafeExportFilename } from '../shared/noteFormatting';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
@@ -69,12 +69,11 @@ import {
 } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
-import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
+import { NotePrivacyControls } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
-import { STUDY_RECAP_PROMPT } from './studyRecapPrompt';
 import { LectureHeader } from './LectureHeader';
 import { RecorderPill } from './RecorderPill';
 import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
@@ -624,6 +623,18 @@ function WorkspaceShellInner() {
     }
     return activeCourse ?? doc.state.courses[0] ?? null;
   }, [viewingCourseId, doc.state.courses, activeCourse]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const themeColor = vault.state.theme === 'dark' ? '#0b0d12' : '#ffffff';
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'theme-color';
+      document.head.appendChild(meta);
+    }
+    meta.content = themeColor;
+  }, [vault.state.theme]);
 
   // Fall back safely if the viewed course is deleted while on Course Detail
   useEffect(() => {
@@ -1964,6 +1975,33 @@ function WorkspaceShellInner() {
       blocks={doc.state.blocks}
       audioStatus={capture.state}
       playback={playback.state}
+      showRecordingNotice={showRecordingNotice}
+      taskOverviewSlot={
+        activeLecture ? (
+          <TaskOverview
+            variant="rail"
+            blocks={doc.state.blocks}
+            allNoteSearch={allNoteSearch}
+            activeLectureId={doc.state.activeLectureId}
+            hasOtherLectures={doc.state.lectures.some(
+              (lecture) => lecture.id !== doc.state.activeLectureId,
+            )}
+            onLoadAllNotes={refreshAllNoteTaskHits}
+            onCancelAllNotes={cancelAllNoteTasks}
+            onToggle={(block, lineIndex) => {
+              const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+              if (contentMd !== null) {
+                void doc.editBlock({
+                  lectureId: block.lectureId,
+                  blockId: block.id,
+                  contentMd,
+                });
+              }
+            }}
+            onToggleRemote={handleRemoteTaskToggle}
+          />
+        ) : null
+      }
       highlightedBlockId={highlightedBlockId}
       emptyMode={activeLecture === null}
       captureBusy={captureBusy}
@@ -2143,12 +2181,14 @@ function WorkspaceShellInner() {
           {!isCapturing && activeLecture.status === 'COMPLETED' ? (
             <button
               type="button"
-              aria-label="Export"
+              aria-label={exportResult?.ok ? exportResult.message : 'Export'}
               onClick={() => setExportModalOpen(true)}
               className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center bg-transparent p-0"
-              style={{ color: 'var(--text-secondary)' }}
+              style={{
+                color: exportResult?.ok ? 'var(--success-text)' : 'var(--text-secondary)',
+              }}
             >
-              <Icon name="export" size={16} />
+              <Icon name={exportResult?.ok ? 'check' : 'export'} size={16} />
             </button>
           ) : null}
         </div>
@@ -2171,6 +2211,11 @@ function WorkspaceShellInner() {
         paddingRight: 'env(safe-area-inset-right)',
       }}
     >
+      {activeView === 'lecture' ? (
+        <a href="#main-content" className="kl-skip-link">
+          Skip to notes
+        </a>
+      ) : null}
       {activeView === 'welcome' ? (
         <WelcomeSignInView
           isCompact={isCompact}
@@ -2498,10 +2543,7 @@ function WorkspaceShellInner() {
                   onInsertNote={runtime.addLectureVisualNote}
                 />
               )}
-              <main className="flex min-h-0 flex-1 flex-col">
-                {isCompact && showRecordingNotice && (
-                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
-                )}
+              <main id="main-content" tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -2558,23 +2600,26 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
-                      <TaskOverview
-                        blocks={doc.state.blocks}
-                        allNoteSearch={allNoteSearch}
-                        activeLectureId={doc.state.activeLectureId}
-                        hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
-                        onLoadAllNotes={refreshAllNoteTaskHits}
-                        onCancelAllNotes={cancelAllNoteTasks}
-                        onToggle={(block, lineIndex) => {
-                          const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
-                          if (contentMd !== null) void doc.editBlock({
-                            lectureId: block.lectureId,
-                            blockId: block.id,
-                            contentMd,
-                          });
-                        }}
-                        onToggleRemote={handleRemoteTaskToggle}
-                      />
+                      {!showDesktopInspector ? (
+                        <TaskOverview
+                          variant="collapsible"
+                          blocks={doc.state.blocks}
+                          allNoteSearch={allNoteSearch}
+                          activeLectureId={doc.state.activeLectureId}
+                          hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
+                          onLoadAllNotes={refreshAllNoteTaskHits}
+                          onCancelAllNotes={cancelAllNoteTasks}
+                          onToggle={(block, lineIndex) => {
+                            const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                            if (contentMd !== null) void doc.editBlock({
+                              lectureId: block.lectureId,
+                              blockId: block.id,
+                              contentMd,
+                            });
+                          }}
+                          onToggleRemote={handleRemoteTaskToggle}
+                        />
+                      ) : null}
                       <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
@@ -2621,15 +2666,14 @@ function WorkspaceShellInner() {
                 )}
               </main>
 
-              {!isCompact && showRecordingNotice && (
-                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
-              )}
-              <TranscriptStrip
-                visible={isCapturing && !showPlayer}
-                lectureId={doc.state.activeLectureId}
-                active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
-                theme={vault.state.theme}
-              />
+              {(!isCompact || (activeLecture === null && activeCourse === null)) ? (
+                <TranscriptStrip
+                  visible={isCapturing && !showPlayer}
+                  lectureId={doc.state.activeLectureId}
+                  active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
+                  theme={vault.state.theme}
+                />
+              ) : null}
 
               {showPlayer ? (
                 <AudioPlayerBar
@@ -2645,9 +2689,20 @@ function WorkspaceShellInner() {
                 />
               ) : null}
 
-              {isCompact && (activeLecture !== null || activeCourse !== null) ? (
+              {isCompact && !showPlayer && (activeLecture !== null || activeCourse !== null) ? (
                 <RecorderPill
                   shellRef={mobileDockRef}
+                  transcriptSlot={
+                    isCapturing ? (
+                      <TranscriptStrip
+                        visible
+                        variant="pill"
+                        lectureId={doc.state.activeLectureId}
+                        active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
+                        theme={vault.state.theme}
+                      />
+                    ) : null
+                  }
                   theme={vault.state.theme}
                   audioStatus={dockAudioStatus}
                   courseId={activeCourse?.id ?? null}
@@ -2725,6 +2780,7 @@ function WorkspaceShellInner() {
         activeCourse={activeCourse}
         activeLecture={activeLecture}
         isCapturing={isCapturing}
+        showRecordingNotice={showRecordingNotice}
         canEditNotes={canEditActiveLectureNotes}
         editorMode={editorMode}
         isStarred={activeLecture ? isStarred(activeLecture.id) : false}

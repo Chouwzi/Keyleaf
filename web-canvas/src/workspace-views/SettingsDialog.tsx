@@ -3,7 +3,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from 'react';
 import {
   resolveEffectiveServiceMode,
@@ -25,7 +24,6 @@ import {
   CustomSlider,
   CustomSwitch,
   CustomTextarea,
-  Icon,
   KeyleafLogo,
   SegmentedControl,
   useToast,
@@ -334,7 +332,7 @@ export function SettingsDialog({
     pushToast({
       kind: 'success',
       icon: 'check',
-      title: 'Settings saved',
+      title: t('settings.saved'),
     });
     onClose();
   };
@@ -342,18 +340,6 @@ export function SettingsDialog({
   const handleThemeSelect = (nextTheme: AppTheme) => {
     setSettingsForm((prev) => ({ ...prev, theme: nextTheme }));
     onSetTheme(nextTheme);
-  };
-
-  const handleThemeKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    if (
-      event.key === 'ArrowLeft' ||
-      event.key === 'ArrowRight' ||
-      event.key === 'ArrowUp' ||
-      event.key === 'ArrowDown'
-    ) {
-      event.preventDefault();
-      handleThemeSelect(theme === 'light' ? 'dark' : 'light');
-    }
   };
 
   const handleAccountAction = () => {
@@ -407,8 +393,8 @@ export function SettingsDialog({
         {/* Audio & Microphone Sensitivity */}
         <section className="flex flex-col gap-2.5">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.audio')}
           </h3>
@@ -465,8 +451,8 @@ export function SettingsDialog({
         {/* Meeting Recording Preferences */}
         <section className="flex flex-col gap-2.5">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.meetingRecording')}
           </h3>
@@ -499,14 +485,14 @@ export function SettingsDialog({
         {/* Appearance */}
         <section className="flex flex-col gap-2.5">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.appearance')}
           </h3>
 
           <div className="flex items-center justify-between gap-3">
-            <div className="flex flex-col">
+            <div className="flex min-w-0 flex-1 flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
                 {t('settings.displayTheme')}
               </span>
@@ -514,54 +500,18 @@ export function SettingsDialog({
                 {t('settings.displayThemeDesc')}
               </span>
             </div>
-            <div
-              role="radiogroup"
-              aria-label={t('settings.displayTheme')}
-              className="grid w-[160px] shrink-0 grid-cols-2 gap-1 rounded-[9px] p-[3px]"
-              style={{ backgroundColor: 'var(--bg-subtle)' }}
-            >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={theme === 'light'}
-                onClick={() => handleThemeSelect('light')}
-                onKeyDown={handleThemeKeyDown}
-                className="-my-[7px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0"
-              >
-                <span
-                  className="inline-flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[12.5px] font-medium transition-colors duration-150"
-                  style={{
-                    backgroundColor: theme === 'light' ? 'var(--bg-card)' : 'transparent',
-                    color: theme === 'light' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    boxShadow:
-                      theme === 'light' ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
-                  }}
-                >
-                  <Icon name="sun" size={14} />
-                  <span>{t('settings.light')}</span>
-                </span>
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={theme === 'dark'}
-                onClick={() => handleThemeSelect('dark')}
-                onKeyDown={handleThemeKeyDown}
-                className="-my-[7px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0"
-              >
-                <span
-                  className="inline-flex h-[30px] w-full items-center justify-center gap-1.5 rounded-[7px] px-2.5 text-[12.5px] font-medium transition-colors duration-150"
-                  style={{
-                    backgroundColor: theme === 'dark' ? 'var(--bg-card)' : 'transparent',
-                    color: theme === 'dark' ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    boxShadow:
-                      theme === 'dark' ? '0 1px 2px rgba(15, 23, 42, 0.08)' : 'none',
-                  }}
-                >
-                  <Icon name="moon" size={14} />
-                  <span>{t('settings.dark')}</span>
-                </span>
-              </button>
+            <div className="w-[152px] shrink-0">
+              <SegmentedControl<AppTheme>
+                ariaLabel={t('settings.displayTheme')}
+                size="sm"
+                fullWidth
+                value={theme}
+                onChange={handleThemeSelect}
+                options={[
+                  { value: 'light', label: t('settings.light') },
+                  { value: 'dark', label: t('settings.dark') },
+                ]}
+              />
             </div>
           </div>
         </section>
@@ -604,8 +554,8 @@ export function SettingsDialog({
         {/* Account Management */}
         <section className="flex flex-col gap-2.5">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.account')}
           </h3>
@@ -716,8 +666,8 @@ export function SettingsDialog({
         {/* Note Summary & Capture Preferences */}
         <section className="flex flex-col gap-3">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.noteSummary')}
           </h3>

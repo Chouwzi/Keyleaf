@@ -17,6 +17,7 @@ export interface SelectOption {
 export interface CustomSelectProps {
   id: string;
   label?: string;
+  helperText?: string;
   ariaLabel?: string;
   value: string;
   options: ReadonlyArray<SelectOption>;
@@ -30,6 +31,7 @@ export interface CustomSelectProps {
 export function CustomSelect({
   id,
   label,
+  helperText,
   ariaLabel,
   value,
   options,
@@ -59,6 +61,7 @@ export function CustomSelect({
   const listboxRef = useRef<HTMLDivElement | null>(null);
   const listboxId = `${id}-listbox`;
   const labelId = label ? `${id}-label` : undefined;
+  const helperId = helperText ? `${id}-helper` : undefined;
 
   const selectedOption = options.find((o) => o.value === value);
 
@@ -133,6 +136,14 @@ export function CustomSelect({
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !listboxRef.current) return;
+    const activeOption = document.getElementById(`${id}-opt-${activeIndex}`);
+    if (activeOption && listboxRef.current.contains(activeOption)) {
+      activeOption.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, id, open]);
+
   const handleTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
     if (event.key === 'ArrowDown' || event.key === 'Enter' || event.key === ' ') {
@@ -204,8 +215,9 @@ export function CustomSelect({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listboxId}
+        aria-controls={open ? listboxId : undefined}
         aria-labelledby={labelId}
+        aria-describedby={helperId}
         aria-label={label ? undefined : ariaLabel}
         onClick={() => (open ? closeMenu(true) : openMenu())}
         onKeyDown={handleTriggerKeyDown}
@@ -250,7 +262,7 @@ export function CustomSelect({
               aria-label={label ? undefined : ariaLabel}
               aria-activedescendant={`${id}-opt-${activeIndex}`}
               onKeyDown={handleListboxKeyDown}
-              className="kl-scroll-subtle fixed max-h-[260px] overflow-y-auto rounded-lg p-1 outline-none"
+              className="kl-scroll-subtle fixed max-h-[260px] overflow-y-auto overscroll-contain rounded-lg p-1 outline-none"
               style={{
                 top: `${position.top}px`,
                 left: `${position.left}px`,
@@ -270,6 +282,7 @@ export function CustomSelect({
                     id={`${id}-opt-${idx}`}
                     type="button"
                     role="option"
+                    tabIndex={-1}
                     aria-selected={isSelected}
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => commitIndex(idx)}
@@ -292,6 +305,15 @@ export function CustomSelect({
             document.body,
           )
         : null}
+      {helperText ? (
+        <span
+          id={helperId}
+          className="text-[12px] leading-[1.4]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {helperText}
+        </span>
+      ) : null}
     </div>
   );
 }

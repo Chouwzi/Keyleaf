@@ -16,7 +16,11 @@ import {
   type ParsedListTree,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
-import { hasStudyRecapContent, parseStudyRecapFromBlocks } from '../shared/noteFormatting';
+import {
+  hasStudyRecapContent,
+  isStudyRecapPrompt,
+  parseStudyRecapFromBlocks,
+} from '../shared/noteFormatting';
 import {
   parsePrivateNoteSettings,
   privateBlockIds,
@@ -25,7 +29,6 @@ import {
 import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
 import { usePrivateNotes } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
-import { isStudyRecapPrompt } from './studyRecapPrompt';
 
 const STARTER_QUESTIONS: ReadonlyArray<{ label: TranslationKey; questionValue: TranslationKey }> = [
   {

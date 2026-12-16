@@ -2590,7 +2590,17 @@ export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): stri
 // 12. Post-lecture study recap: three fixed parts read out of a finished note
 // ---------------------------------------------------------------------------
 
-/** Headings the study recap is written under (kept in sync with pcAiPipeline). */
+/**
+ * Internal trigger token sent when the student clicks "Build study recap".
+ * Never surfaced to users; shared across workspace-views and bridge-client.
+ */
+export const STUDY_RECAP_PROMPT = '[STUDY_RECAP]';
+
+export function isStudyRecapPrompt(question: string): boolean {
+  return question.trim() === STUDY_RECAP_PROMPT;
+}
+
+/** Headings the study recap is written under (single source of truth across prompts and parsers). */
 export const STUDY_RECAP_SECTION_TITLES = {
   root: 'Ôn tập sau giờ giảng',
   missed: 'Chưa hiểu — cần giải thích',

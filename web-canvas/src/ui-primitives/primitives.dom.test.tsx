@@ -816,5 +816,115 @@ describe('ui-primitives', () => {
     expect(opacitySlider.getAttribute('aria-valuenow')).toBe('95');
     const lastEmitted = onChange.mock.calls.at(-1)?.[0] as string;
     expect(lastEmitted).toMatch(/^#10B981[0-9A-F]{2}$/);
+
+    // Pointer down focuses Hue, SV disc, and Opacity sliders and clears drag on lostpointercapture/blur
+    const hueSlider = el.querySelector('[role="slider"][aria-label="Hue"]') as HTMLElement;
+    const svSlider = el.querySelector('[data-testid="color-picker-sv-disc"]') as HTMLElement;
+    act(() => {
+      hueSlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: 50, clientY: 10, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(hueSlider);
+    act(() => {
+      hueSlider.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 1, bubbles: true }));
+    });
+    act(() => {
+      svSlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, clientX: 40, clientY: 40, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(svSlider);
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    act(() => {
+      opacitySlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, clientX: 20, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(opacitySlider);
+    act(() => {
+      opacitySlider.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 3, bubbles: true }));
+    });
+
+    // Inputs keep >=44px touch targets and spacious compact widths below 960px (mobile & portrait tablet safe)
+    expect(hexInput.className).toContain('min-h-[44px]');
+    expect(hexInput.className).toContain('min-w-[96px]');
+    expect(hexInput.className).toContain('min-[960px]:min-h-[36px]');
+    expect(redInput.className).toContain('min-h-[44px]');
+    expect(redInput.className).toContain('min-w-[44px]');
+    expect(redInput.className).toContain('min-[960px]:min-h-[36px]');
+  });
+
+  it('CustomDialog yields Tab focus trapping to an open floating Popover (e.g. ColorPicker) and Escape closes only the Popover', () => {
+    function ModalColorPickerHarness() {
+      const [dialogOpen, setDialogOpen] = useState(true);
+      const [pickerOpen, setPickerOpen] = useState(false);
+      const [color, setColor] = useState('#2563EB');
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <CustomDialog open={dialogOpen} onClose={() => setDialogOpen(false)} title="New Course">
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-label="Custom course color"
+            onClick={() => setPickerOpen((prev) => !prev)}
+          >
+            Custom color
+          </button>
+          <Popover
+            open={dialogOpen && pickerOpen}
+            onClose={() => setPickerOpen(false)}
+            anchorRef={triggerRef}
+            ariaLabel="Course Color Picker"
+            focusFirst
+            floating
+          >
+            <ColorPicker value={color} onChange={setColor} showAlpha={false} />
+          </Popover>
+        </CustomDialog>
+      );
+    }
+
+    mount(<ModalColorPickerHarness />);
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[aria-label="Custom course color"]')!;
+    act(() => {
+      trigger.click();
+    });
+
+    const pickerDialog = document.body.querySelector<HTMLElement>('[data-vn-floating="true"][role="dialog"]')!;
+    expect(pickerDialog).not.toBeNull();
+    const hueSlider = pickerDialog.querySelector<HTMLElement>('[role="slider"][aria-label="Hue"]')!;
+    const blueInput = pickerDialog.querySelector<HTMLInputElement>('input[aria-label="Blue"]')!;
+
+    // focusFirst lands on the Hue slider inside the floating popover
+    expect(document.activeElement).toBe(hueSlider);
+
+    // Shift+Tab from first control in floating popover wraps to last control inside the popover (not CustomDialog)
+    act(() => {
+      const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      hueSlider.dispatchEvent(shiftTab);
+    });
+    expect(pickerDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(blueInput);
+
+    // Tab from last control in floating popover wraps back to Hue slider
+    act(() => {
+      const tabFromLast = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      blueInput.dispatchEvent(tabFromLast);
+    });
+    expect(document.activeElement).toBe(hueSlider);
+
+    // Tab from Hue slider does NOT preventDefault (lets browser advance to SV disc inside the popover)
+    let tabCancelled = false;
+    act(() => {
+      const tabFromFirst = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      hueSlider.dispatchEvent(tabFromFirst);
+      tabCancelled = tabFromFirst.defaultPrevented;
+    });
+    expect(tabCancelled).toBe(false);
+
+    // Escape closes only the floating popover and returns focus to trigger while keeping CustomDialog open
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-vn-floating="true"][role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 });

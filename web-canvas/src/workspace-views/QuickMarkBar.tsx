@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { useId, useRef, useState } from 'react';
+import { CustomButton, Icon, Popover, Tooltip } from '../ui-primitives';
 
 export type QuickMarkKind = 'key-point' | 'need-review' | 'exam-hint' | 'follow-up';
 const MARKS: ReadonlyArray<{ kind: QuickMarkKind; label: string; shortcut: number; icon: 'sparkles' | 'search' | 'bookmark' | 'check' }> = [
@@ -45,25 +45,44 @@ export function QuickMarkBar({
 }) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverId = useId();
 
   return (
     <>
-      <button
-        ref={triggerRef}
-        type="button"
-        aria-label="Add quick mark"
-        aria-expanded={open}
-        onClick={() => setOpen((wasOpen) => !wasOpen)}
-        className={`inline-flex size-11 min-h-[44px] min-w-[44px] items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] ${floating ? 'bg-[var(--bg-dock)] backdrop-blur-lg' : 'bg-transparent'}`}
-        style={{
-          borderColor: 'var(--border-hairline)',
-          boxShadow: floating ? 'var(--shadow-float)' : undefined,
-          color: 'var(--text-secondary)',
-        }}
+      <Tooltip
+        content="Add quick mark (Alt+1..4)"
+        placement={placement === 'top' ? 'top' : 'bottom'}
+        disabled={open}
       >
-        <Icon name="plus" size={17} />
-      </button>
-      <Popover open={open} onClose={() => setOpen(false)} anchorRef={triggerRef} ariaLabel="Quick marks" placement={placement} align={align} focusFirst className="w-[220px]">
+        <button
+          ref={triggerRef}
+          type="button"
+          aria-label="Add quick mark"
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-controls={open ? popoverId : undefined}
+          onClick={() => setOpen((wasOpen) => !wasOpen)}
+          className={`inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] ${floating ? 'bg-[var(--bg-dock)] backdrop-blur-lg' : 'bg-transparent'}`}
+          style={{
+            borderColor: 'var(--border-hairline)',
+            boxShadow: floating ? 'var(--shadow-float)' : undefined,
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <Icon name="bookmark" size={16} />
+        </button>
+      </Tooltip>
+      <Popover
+        id={popoverId}
+        open={open}
+        onClose={() => setOpen(false)}
+        anchorRef={triggerRef}
+        ariaLabel="Quick marks"
+        placement={placement}
+        align={align}
+        focusFirst
+        className="w-[220px]"
+      >
         <div className="flex flex-col gap-1">
           {MARKS.map((mark) => (
             <CustomButton

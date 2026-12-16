@@ -14,6 +14,7 @@ export interface TranscriptStripProps {
   active?: boolean;
   rmsDb?: number;
   theme?: AppTheme;
+  variant?: 'bar' | 'pill';
 }
 
 function formatCaptionDisplay(caption: CaptionTelemetryPayload | null): string {
@@ -33,6 +34,7 @@ export function TranscriptStrip({
   active = true,
   rmsDb,
   theme = 'light',
+  variant = 'bar',
 }: TranscriptStripProps) {
   const runtime = useOptionalHostRuntime();
   const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
@@ -75,6 +77,30 @@ export function TranscriptStrip({
   const liveText = text !== undefined ? text : formatCaptionDisplay(captionTel);
   const display = liveText.trim().length > 0 ? liveText.trim() : 'Listening quietly...';
   const liveRmsDb = rmsDb !== undefined ? rmsDb : (captureTel?.rmsDb ?? -48);
+
+  if (variant === 'pill') {
+    return (
+      <div
+        aria-label="Live audio text"
+        aria-live="polite"
+        className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full border px-3 backdrop-blur-lg"
+        style={{
+          backgroundColor: 'var(--bg-dock)',
+          borderColor: 'var(--border-hairline)',
+          boxShadow: 'var(--shadow-float)',
+          color: 'var(--text-secondary)',
+        }}
+      >
+        <FluidSoundVisualizer active={active} rmsDb={liveRmsDb} theme={theme} variant="inline" />
+        <span
+          data-testid="live-transcript-text"
+          className="min-w-0 flex-1 truncate text-[12.5px] leading-none"
+        >
+          {display}
+        </span>
+      </div>
+    );
+  }
 
   return (
     <div

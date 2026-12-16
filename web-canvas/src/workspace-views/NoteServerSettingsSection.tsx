@@ -364,8 +364,8 @@ export function NoteServerSettingsSection({
   return (
     <section className="flex flex-col gap-3.5">
       <h3
-        className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-        style={{ color: 'var(--text-secondary)' }}
+        className="m-0 text-[13px] font-semibold"
+        style={{ color: 'var(--text-primary)' }}
       >
         Note Server
       </h3>
@@ -458,47 +458,39 @@ export function NoteServerSettingsSection({
             </div>
           ) : null}
 
-          <div className="flex flex-col gap-1.5">
-            <CustomSelect
-              id="settings-fast-mode"
-              label="Fast Note Mode"
-              value={settingsForm.liveModel.trim() || catalog?.defaultFastModel || DEFAULT_LIVE_MODEL}
-              options={hostedFastOptions}
-              disabled={catalogLoading && !catalog}
-              onChange={(val) =>
-                onChangeSettings((prev) => ({
-                  ...prev,
-                  liveModel: val,
-                }))
-              }
-            />
-            <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              Used for real-time notes during class
-            </span>
-          </div>
+          <CustomSelect
+            id="settings-fast-mode"
+            label="Fast Note Mode"
+            helperText="Used for real-time notes during class"
+            value={settingsForm.liveModel.trim() || catalog?.defaultFastModel || DEFAULT_LIVE_MODEL}
+            options={hostedFastOptions}
+            disabled={catalogLoading && !catalog}
+            onChange={(val) =>
+              onChangeSettings((prev) => ({
+                ...prev,
+                liveModel: val,
+              }))
+            }
+          />
 
-          <div className="flex flex-col gap-1.5">
-            <CustomSelect
-              id="settings-deep-mode"
-              label="Deep Summary Mode"
-              value={
-                settingsForm.consolidatorModel.trim() ||
-                catalog?.defaultDeepModel ||
-                DEFAULT_CONSOLIDATOR_MODEL
-              }
-              options={hostedDeepOptions}
-              disabled={catalogLoading && !catalog}
-              onChange={(val) =>
-                onChangeSettings((prev) => ({
-                  ...prev,
-                  consolidatorModel: val,
-                }))
-              }
-            />
-            <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-              Used to clean up notes during pauses
-            </span>
-          </div>
+          <CustomSelect
+            id="settings-deep-mode"
+            label="Deep Summary Mode"
+            helperText="Used to clean up notes during pauses"
+            value={
+              settingsForm.consolidatorModel.trim() ||
+              catalog?.defaultDeepModel ||
+              DEFAULT_CONSOLIDATOR_MODEL
+            }
+            options={hostedDeepOptions}
+            disabled={catalogLoading && !catalog}
+            onChange={(val) =>
+              onChangeSettings((prev) => ({
+                ...prev,
+                consolidatorModel: val,
+              }))
+            }
+          />
         </div>
       ) : (
         <div className="flex flex-col gap-3.5" data-testid="note-server-personal-panel">
@@ -532,6 +524,7 @@ export function NoteServerSettingsSection({
             label="Server Address"
             placeholder="http://127.0.0.1:8045/v1"
             monospace
+            spellCheck={false}
             value={settingsForm.baseUrl}
             onChange={(e) =>
               onChangeSettings((prev) => ({ ...prev, baseUrl: e.target.value }))
@@ -545,6 +538,7 @@ export function NoteServerSettingsSection({
               type="password"
               revealToggle
               monospace
+              spellCheck={false}
               placeholder={
                 hasSavedApiKey && !clearApiKey ? 'Saved securely on this device' : undefined
               }
@@ -616,6 +610,7 @@ export function NoteServerSettingsSection({
               <CustomSelect
                 id={fastSelectedInPersonal ? 'settings-fast-mode' : 'settings-fast-mode-picker'}
                 label="Fast Note Mode"
+                helperText={fastSelectedInPersonal ? 'Used for real-time notes during class' : undefined}
                 value={
                   fastSelectedInPersonal
                     ? settingsForm.liveModel.trim()
@@ -635,17 +630,16 @@ export function NoteServerSettingsSection({
                 <CustomInput
                   id="settings-fast-mode"
                   label="Custom fast mode name"
+                  helperText="Used for real-time notes during class"
                   placeholder="Enter a custom mode name"
                   monospace
+                  spellCheck={false}
                   value={settingsForm.liveModel}
                   onChange={(e) =>
                     onChangeSettings((prev) => ({ ...prev, liveModel: e.target.value }))
                   }
                 />
               ) : null}
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Used for real-time notes during class
-              </span>
             </div>
           ) : (
             <CustomInput
@@ -653,6 +647,7 @@ export function NoteServerSettingsSection({
               label="Fast Note Mode"
               helperText="Used for real-time notes during class"
               monospace
+              spellCheck={false}
               value={settingsForm.liveModel}
               onChange={(e) =>
                 onChangeSettings((prev) => ({ ...prev, liveModel: e.target.value }))
@@ -665,6 +660,7 @@ export function NoteServerSettingsSection({
               <CustomSelect
                 id={deepSelectedInPersonal ? 'settings-deep-mode' : 'settings-deep-mode-picker'}
                 label="Deep Summary Mode"
+                helperText={deepSelectedInPersonal ? 'Used to clean up notes during pauses' : undefined}
                 value={
                   deepSelectedInPersonal
                     ? settingsForm.consolidatorModel.trim()
@@ -684,8 +680,10 @@ export function NoteServerSettingsSection({
                 <CustomInput
                   id="settings-deep-mode"
                   label="Custom deep mode name"
+                  helperText="Used to clean up notes during pauses"
                   placeholder="Enter a custom mode name"
                   monospace
+                  spellCheck={false}
                   value={settingsForm.consolidatorModel}
                   onChange={(e) =>
                     onChangeSettings((prev) => ({
@@ -695,9 +693,6 @@ export function NoteServerSettingsSection({
                   }
                 />
               ) : null}
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Used to clean up notes during pauses
-              </span>
             </div>
           ) : (
             <CustomInput
@@ -705,6 +700,7 @@ export function NoteServerSettingsSection({
               label="Deep Summary Mode"
               helperText="Used to clean up notes during pauses"
               monospace
+              spellCheck={false}
               value={settingsForm.consolidatorModel}
               onChange={(e) =>
                 onChangeSettings((prev) => ({ ...prev, consolidatorModel: e.target.value }))
@@ -753,7 +749,7 @@ export function NoteServerSettingsSection({
             <button
               type="button"
               aria-expanded={privateOpen}
-              aria-controls="settings-private-access-panel"
+              aria-controls={privateOpen ? 'settings-private-access-panel' : undefined}
               onClick={() => setPrivateOpen((prev) => !prev)}
               className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 text-left text-[13.5px] font-medium"
               style={{ color: 'var(--text-primary)' }}
@@ -771,6 +767,7 @@ export function NoteServerSettingsSection({
                   id="settings-service-id"
                   label="Service ID"
                   monospace
+                  spellCheck={false}
                   value={settingsForm.cfAccessClientId}
                   onChange={(e) =>
                     onChangeSettings((prev) => ({
@@ -786,6 +783,7 @@ export function NoteServerSettingsSection({
                     type="password"
                     revealToggle
                     monospace
+                    spellCheck={false}
                     placeholder={
                       hasSavedCfSecret && !clearCfAccessSecret
                         ? 'Saved securely on this device'

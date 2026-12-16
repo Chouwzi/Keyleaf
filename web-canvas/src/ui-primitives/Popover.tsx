@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { cn } from './cn';
 
 export interface PopoverProps {
+  id?: string;
   open: boolean;
   onClose: () => void;
   onEscapeDismiss?: () => void;
@@ -19,6 +20,7 @@ export interface PopoverProps {
 }
 
 export function Popover({
+  id,
   open,
   onClose,
   onEscapeDismiss,
@@ -134,12 +136,13 @@ export function Popover({
   return createPortal(
     <div
       ref={panelRef}
+      id={id}
       role="dialog"
       aria-label={ariaLabel}
       tabIndex={-1}
       data-vn-floating={floating ? 'true' : undefined}
       data-placement={coords.resolvedPlacement}
-      className={cn('kl-popover-enter fixed rounded-xl p-3', className)}
+      className={cn('kl-popover-enter kl-scroll-subtle fixed overscroll-contain rounded-xl p-3', className)}
       style={{
         top: `${coords.top}px`,
         left: `${coords.left}px`,

@@ -1,12 +1,14 @@
 import {
   extractVisualTitle,
   getVisualBlockKind,
+  isStudyRecapPrompt,
   isValidVisualContent,
   isVisualBlock,
   parseFormattedAnswerSegments,
   parseFormattedInlines,
   parseStudyRecapFromBlocks,
   stripInlineFormatting,
+  STUDY_RECAP_PROMPT,
   STUDY_RECAP_SECTION_TITLES,
   type FormattedAnswerSegment,
   type FormattedInline,
@@ -165,11 +167,9 @@ export function isVisualEditRequest(question: string): boolean {
  * recap". It is a stable token so the tutor can swap in the recap directive
  * instead of answering it as an ordinary question. Never surfaced to users.
  */
-export const STUDY_RECAP_QUESTION = '[STUDY_RECAP]';
+export const STUDY_RECAP_QUESTION = STUDY_RECAP_PROMPT;
 
-export function isStudyRecapRequest(question: string): boolean {
-  return question.trim() === STUDY_RECAP_QUESTION;
-}
+export const isStudyRecapRequest = isStudyRecapPrompt;
 
 const STUDY_RECAP_USER_INSTRUCTION = [
   'Tạo khung ôn tập sau giờ giảng cho buổi học này và chèn vào CUỐI bài ghi chú, đúng 3 mục theo hướng dẫn hệ thống:',

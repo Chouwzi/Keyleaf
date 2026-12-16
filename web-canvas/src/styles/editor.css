@@ -4,6 +4,7 @@
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: auto;
+  scrollbar-gutter: stable both-edges;
   -webkit-overflow-scrolling: touch;
 }
 
@@ -510,28 +511,47 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 6px 12px;
+  padding: 6px 8px;
   background-color: var(--bg-canvas);
   border-bottom: 1px solid var(--border-hairline);
 }
 
-.vn-edit-toolbar-group {
+.vn-edit-toolbar-shell {
   display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
   max-width: 100%;
-  gap: 2px;
-  padding: 2px 4px;
+  padding: 2px;
   border-radius: 10px;
   background-color: var(--bg-elevated);
   border: 1px solid var(--border-hairline);
 }
 
+.vn-edit-toolbar-group {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  gap: 0;
+}
+
+.vn-edit-toolbar-group::-webkit-scrollbar {
+  display: none;
+}
+
+.vn-edit-toolbar-done {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+
 .vn-edit-toolbar-sep {
   width: 1px;
   height: 22px;
-  margin: 0 4px;
+  margin: 0 2px;
+  flex-shrink: 0;
   background-color: var(--border-hairline);
 }
 
@@ -886,8 +906,14 @@
   inset-inline: 0;
   bottom: 0;
   z-index: var(--z-chrome);
-  padding: 0 16px max(16px, env(safe-area-inset-bottom));
+  padding: 0 12px max(14px, env(safe-area-inset-bottom));
   background-color: transparent;
+}
+
+@media (min-width: 420px) {
+  .kl-floating-dock-shell {
+    padding: 0 16px max(16px, env(safe-area-inset-bottom));
+  }
 }
 
 .kl-floating-dock {
@@ -955,6 +981,7 @@
 
   .vn-canvas-scroll {
     overflow: visible !important;
+    scrollbar-gutter: auto !important;
   }
 
   .vn-editor-prose {
@@ -1036,7 +1063,9 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   bottom: 0;
   z-index: var(--z-chrome);
   display: flex;
-  justify-content: center;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   padding: 0 16px max(16px, env(safe-area-inset-bottom));
 }
 
@@ -1147,8 +1176,6 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 }
 /* Let the oversized orb overflow the pill while the tools are open. */
 .kl-pill[data-open='true'] .kl-pill-tools-inner { overflow: visible; }
-.kl-pill-tipwrap:has(.kl-pill-orbbtn:focus-visible) .kl-pill-tip { opacity: 1; transform: translate(-50%, 0); transition-delay: 250ms; }
-.kl-pill[data-orient='vertical'] .kl-pill-tipwrap:has(.kl-pill-orbbtn:focus-visible) .kl-pill-tip { transform: translate(0, -50%); }
 
 .kl-pill-toggle-icon { display: inline-flex; animation: kl-pill-swap 240ms ease both; }
 @keyframes kl-pill-swap {
@@ -1166,51 +1193,23 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   background-color: var(--record-dot);
 }
 
-/* Tooltip */
-.kl-pill-tipwrap { position: relative; display: inline-flex; }
-.kl-pill-tip {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  left: 50%;
-  transform: translate(-50%, 4px);
-  padding: 5px 9px;
-  border-radius: 8px;
-  background-color: var(--text-primary);
-  color: var(--bg-canvas);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.2;
-  white-space: nowrap;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms ease, transform 120ms ease;
-  z-index: 1;
-}
-.kl-pill-tipwrap:hover .kl-pill-tip,
-.kl-pill-tipwrap:has(.kl-pill-btn:focus-visible) .kl-pill-tip {
-  opacity: 1;
-  transform: translate(-50%, 0);
-  transition-delay: 250ms;
-}
-.kl-pill-tipwrap:has(.kl-pill-btn:disabled):hover .kl-pill-tip { opacity: 1; }
-
 @media (prefers-reduced-motion: reduce) {
-  .kl-pill, .kl-pill-tools, .kl-pill-toggle-icon, .kl-pill-tip { animation: none !important; transition: none !important; }
+  .kl-pill, .kl-pill-tools, .kl-pill-toggle-icon { animation: none !important; transition: none !important; }
 }
 @media print { .kl-pill-shell { display: none !important; } }
 
 /* ---------- Right-edge dock: vertical pill + collapsible studio panel ---------- */
 .kl-rail-panel {
-  overflow: hidden;
-  width: 328px;
+  overflow: visible;
+  width: auto;
   opacity: 1;
   transform-origin: right center;
   transition:
     opacity 220ms ease,
     transform 340ms cubic-bezier(0.34, 1.2, 0.64, 1);
 }
-@media (min-width: 1280px) { .kl-rail-panel { width: 356px; } }
 .kl-rail-panel[data-open='false'] {
+  overflow: hidden;
   width: 0;
   opacity: 0;
   transform: scaleX(0.9);
@@ -1219,8 +1218,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   transition-property: opacity, transform, visibility;
   transition-delay: 0s, 0s, 340ms;
 }
-.kl-rail-panel-inner { width: 328px; height: 100%; }
-@media (min-width: 1280px) { .kl-rail-panel-inner { width: 356px; } }
+.kl-rail-panel-inner { height: 100%; }
 
 .kl-rail-dock {
   position: relative;
@@ -1268,17 +1266,6 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   padding-top: 2px;
 }
 .kl-pill[data-orient='vertical'] .kl-pill-sep { width: 20px; height: 1px; margin: 4px 0; }
-.kl-pill[data-orient='vertical'] .kl-pill-tip {
-  bottom: auto;
-  left: auto;
-  right: calc(100% + 10px);
-  top: 50%;
-  transform: translate(4px, -50%);
-}
-.kl-pill[data-orient='vertical'] .kl-pill-tipwrap:hover .kl-pill-tip,
-.kl-pill[data-orient='vertical'] .kl-pill-tipwrap:has(.kl-pill-btn:focus-visible) .kl-pill-tip {
-  transform: translate(0, -50%);
-}
 @media (prefers-reduced-motion: reduce) {
   .kl-rail-panel { transition: none !important; }
 }

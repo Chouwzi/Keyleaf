@@ -31,10 +31,13 @@ describe('i18n translations', () => {
     }
   });
 
-  it('translates and interpolates params', () => {
+  it('translates and interpolates params without leaking prototype properties', () => {
     expect(translate('vi', 'settings.title')).toBe('Cài đặt');
     expect(translate('en', 'settings.title')).toBe('Settings');
     expect(translate('vi', 'settings.connected', { seconds: '1.2' })).toBe('Đã kết nối (1.2s)');
+    expect(translate('en', 'settings.connected', { seconds: '1.2' })).toBe('Connected (1.2s)');
+    // Prototype keys like toString/constructor must never substitute into placeholders
+    expect(translate('en', 'settings.connected', {} as Record<string, string>)).toBe('Connected ({seconds}s)');
   });
 
   it('persists the chosen language and ignores invalid stored values', () => {
