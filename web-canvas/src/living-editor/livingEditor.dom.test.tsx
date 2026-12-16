@@ -10,9 +10,9 @@ import { parseMarkdownTable } from '../shared/noteFormatting';
 import {
   LivingEditor,
   commitSlashMenuInsertion,
-  createLivingEditor,
   resolveSlashMenuContext,
 } from './LivingEditor';
+import { createLivingEditor } from './createLivingEditor';
 import { BlockEditSyncController } from './sync/useBlockEditSync';
 import { insertBlockIntoEditor } from './sync/blockMapper';
 import {
@@ -28,6 +28,19 @@ import {
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
+
+/**
+ * The "Jump to live" chip stays mounted for its slide-in animation; while the
+ * editor is pinned it must be inert (hidden from AT, unfocusable, non-clickable).
+ */
+function expectJumpToLiveHidden(host: HTMLElement): void {
+  const jumpBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+    b.textContent?.includes('Jump to live'),
+  );
+  expect(jumpBtn).toBeDefined();
+  expect(jumpBtn!.tabIndex).toBe(-1);
+  expect(jumpBtn!.closest('[aria-hidden="true"]')).not.toBeNull();
+}
 
 function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
   return {
@@ -1776,17 +1789,13 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       vi.advanceTimersByTime(100);
     });
 
-    // 3. Switch edit -> live: Jump to live MUST NOT be visible and subsequent live insert MUST auto-scroll
+    // 3. Switch edit -> live: Jump to live MUST NOT be offered and subsequent live insert MUST auto-scroll
     scrollToSpy.mockClear();
     await act(async () => {
       setHarnessState!('lec_e2', 2, [lec2Block], 'live', null);
       await Promise.resolve();
     });
-    expect(
-      Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('Jump to live'),
-      ),
-    ).toBeUndefined();
+    expectJumpToLiveHidden(container);
 
     scrollToSpy.mockClear();
     await act(async () => {
@@ -1913,11 +1922,7 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
     });
 
     expect(fakeScrollTop).toBe(2021 - 687);
-    expect(
-      Array.from(container.querySelectorAll('button')).find((b) =>
-        b.textContent?.includes('Jump to live'),
-      ),
-    ).toBeUndefined();
+    expectJumpToLiveHidden(container);
 
     // 3. When user IS scrolled up (!pinned), ResizeObserver MUST do nothing (0.0px jump)
     await act(async () => {

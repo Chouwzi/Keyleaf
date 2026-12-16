@@ -360,7 +360,7 @@ class SerializationContractTest {
         val expectedKotlinTypes = registries.getValue("kotlinMessageTypes").jsonArray.map { it.jsonPrimitive.content }
         val expectedWebTypes = registries.getValue("webMessageTypes").jsonArray.map { it.jsonPrimitive.content }
         assertEquals(8, expectedKotlinTypes.size)
-        assertEquals(23, expectedWebTypes.size)
+        assertEquals(24, expectedWebTypes.size)
         assertEquals((expectedKotlinTypes + expectedWebTypes).toSet(), ktConstValues)
 
         // 2. Verify all enum wire names match canonical registries

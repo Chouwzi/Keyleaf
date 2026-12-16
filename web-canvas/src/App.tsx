@@ -4,6 +4,7 @@ import {
   HostRuntimeProvider,
   type HostRuntime,
 } from './bridge-client';
+import { I18nProvider } from './i18n';
 import { ToastProvider } from './ui-primitives';
 import { WorkspaceShell } from './workspace-views';
 
@@ -24,9 +25,11 @@ export function App() {
 
   return (
     <HostRuntimeProvider runtime={runtime}>
-      <ToastProvider>
-        <WorkspaceShell />
-      </ToastProvider>
+      <I18nProvider>
+        <ToastProvider>
+          <WorkspaceShell />
+        </ToastProvider>
+      </I18nProvider>
     </HostRuntimeProvider>
   );
 }

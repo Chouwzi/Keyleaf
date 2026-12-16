@@ -301,7 +301,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(onRequestStopLecture).toHaveBeenCalledTimes(1);
       expect(onRequestStopLecture).toHaveBeenCalledWith(INTERRUPTED_LECTURE.id, false);
 
-      // Idle PAUSED lecture can be deleted from Lecture options menu
+      // Idle PAUSED lecture cannot be deleted (only COMPLETED sessions are deletable)
       const menuBtn = el.querySelector(
         `button[aria-label="Lecture options for ${INTERRUPTED_LECTURE.title}"]`,
       ) as HTMLButtonElement | null;
@@ -311,12 +311,11 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       });
       const deleteBtn = findButtonByText(document.body, 'Delete');
       expect(deleteBtn).toBeDefined();
-      expect(deleteBtn!.disabled).toBe(false);
+      expect(deleteBtn!.disabled).toBe(true);
       act(() => {
         deleteBtn!.click();
       });
-      expect(onDeleteLecture).toHaveBeenCalledTimes(1);
-      expect(onDeleteLecture).toHaveBeenCalledWith(INTERRUPTED_LECTURE);
+      expect(onDeleteLecture).not.toHaveBeenCalled();
 
       // captureBusy disables capture action buttons
       act(() => {
@@ -341,6 +340,44 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       expect(findButtonByText(recordingCard, 'Continue Recording')!.disabled).toBe(true);
       expect(findButtonByText(recordingCard, 'Finish')!.disabled).toBe(true);
       expect(findButtonByText(recordingCard, 'Start Lecture')!.disabled).toBe(true);
+    });
+
+    it('allows deleting a COMPLETED lecture from Lecture options menu', () => {
+      const onDeleteLecture = vi.fn();
+
+      const el = mount(
+        <DesktopStudioRail
+          theme="light"
+          activeCourse={SAMPLE_COURSE}
+          activeLecture={COMPLETED_LECTURE}
+          courseLectures={[COMPLETED_LECTURE]}
+          blocks={[]}
+          audioStatus={IDLE_AUDIO}
+          playback={IDLE_PLAYBACK}
+          highlightedBlockId={null}
+          onStartLecture={vi.fn()}
+          onResumeLecture={vi.fn()}
+          onRequestStopLecture={vi.fn()}
+          onDeleteLecture={onDeleteLecture}
+          onSelectHeading={vi.fn()}
+        />,
+      );
+
+      const menuBtn = el.querySelector(
+        `button[aria-label="Lecture options for ${COMPLETED_LECTURE.title}"]`,
+      ) as HTMLButtonElement | null;
+      expect(menuBtn).not.toBeNull();
+      act(() => {
+        menuBtn!.click();
+      });
+      const deleteBtn = findButtonByText(document.body, 'Delete');
+      expect(deleteBtn).toBeDefined();
+      expect(deleteBtn!.disabled).toBe(false);
+      act(() => {
+        deleteBtn!.click();
+      });
+      expect(onDeleteLecture).toHaveBeenCalledTimes(1);
+      expect(onDeleteLecture).toHaveBeenCalledWith(COMPLETED_LECTURE);
     });
   });
 
@@ -1328,7 +1365,7 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       ).toBe('COMPLETED');
     });
 
-    it('renders Continue + Record on compact mobile (<960px) with max-w-[420px], unlocks mobile Edit toggle for idle PAUSED, and dispatches capture.resume', async () => {
+    it('renders the compact recorder pill with record/resume controls, unlocks the mobile Edit toggle for an idle PAUSED lecture, and dispatches capture.resume', async () => {
       const { el, sent } = mountWorkspaceShell({
         viewport: 'mobile',
         lecture: INTERRUPTED_LECTURE,
@@ -1345,27 +1382,43 @@ describe('Resumable & interrupted-recovery recording UI', () => {
         },
       });
 
-      const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement | null;
-      expect(dock).not.toBeNull();
-      expect(dock!.className).toContain('max-w-[420px]');
+      // The floating bottom dock was replaced by the recorder pill.
+      expect(el.querySelector('nav[aria-label="Lecture quick actions"]')).toBeNull();
+      const pill = el.querySelector(
+        '[role="toolbar"][aria-label="Recorder controls"]',
+      ) as HTMLElement | null;
+      expect(pill).not.toBeNull();
 
-      // Mobile inline Edit toggle is available for idle PAUSED lecture
+      // Mobile inline Edit toggle is available for an idle PAUSED lecture.
       const mobileEditToggle = el.querySelector(
         '[data-testid="mobile-edit-toggle"]',
       ) as HTMLButtonElement | null;
       expect(mobileEditToggle).not.toBeNull();
 
-      const continueBtn = dock!.querySelector(
-        'button[aria-label="Continue Recording"]',
+      const pauseBtn = pill!.querySelector(
+        'button[aria-label="Pause"]',
       ) as HTMLButtonElement | null;
-      const recordBtn = dock!.querySelector(
+      const recordBtn = pill!.querySelector(
         'button[aria-label="Start Lecture"]',
       ) as HTMLButtonElement | null;
-      expect(continueBtn).not.toBeNull();
+      // No live capture in idle PAUSED, so the pill's pause/resume is disabled
+      // while the record button stays available.
+      expect(pauseBtn).not.toBeNull();
+      expect(pauseBtn!.disabled).toBe(true);
       expect(recordBtn).not.toBeNull();
 
+      // The interrupted-recovery banner owns the resume action.
+      const banner = Array.from(el.querySelectorAll<HTMLElement>('[role="status"]')).find((node) =>
+        node.textContent?.includes('Recording paused unexpectedly'),
+      );
+      expect(banner).toBeDefined();
+      const continueAction = Array.from(banner!.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('Continue Recording'),
+      ) as HTMLButtonElement;
+      expect(continueAction).toBeDefined();
+
       await act(async () => {
-        continueBtn!.click();
+        continueAction.click();
         await Promise.resolve();
       });
       const resumeFrames = sent.filter((f) => f.op === 'capture.resume');

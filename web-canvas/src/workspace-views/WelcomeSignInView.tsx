@@ -12,6 +12,7 @@ import {
   type ProfileProvider,
   type UserProfile,
 } from './useWorkspaceStorage';
+import { isValidEmailAddress, MAX_EMAIL_LENGTH } from './emailValidation';
 
 export type WelcomeSignInViewProps = Readonly<{
   isCompact: boolean;
@@ -25,15 +26,7 @@ export type WelcomeSignInViewProps = Readonly<{
 type AuthMode = 'signin' | 'signup';
 
 const MAX_NAME_LENGTH = 80;
-const MAX_EMAIL_LENGTH = 254;
 const MAX_PASSWORD_LENGTH = 128;
-const EMAIL_PATTERN = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
-
-export function isValidEmailAddress(value: string): boolean {
-  const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length <= MAX_EMAIL_LENGTH && EMAIL_PATTERN.test(trimmed);
-}
-
 const FEATURE_HIGHLIGHTS = [
   'Live audio transcription synced to every note block',
   'Instant math equations, code blocks, and exam callouts',

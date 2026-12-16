@@ -1713,6 +1713,13 @@ pub struct LectureIdPayload {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RenameLecturePayload {
+    pub lecture_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EditBlockPayload {
     pub lecture_id: String,
     pub block_id: String,
@@ -1887,6 +1894,7 @@ pub enum IntentOp {
     NotebookDeleteCourse(CourseIdPayload),
     NotebookSelectLecture(LectureIdPayload),
     NotebookDeleteLecture(LectureIdPayload),
+    NotebookRenameLecture(RenameLecturePayload),
     NotebookEditBlock(EditBlockPayload),
     NotebookCreateBlock(CreateBlockPayload),
     NotebookDeleteBlock(DeleteBlockPayload),
@@ -1923,6 +1931,7 @@ impl IntentOp {
             | Self::NotebookDeleteCourse(_)
             | Self::NotebookSelectLecture(_)
             | Self::NotebookDeleteLecture(_)
+            | Self::NotebookRenameLecture(_)
             | Self::NotebookEditBlock(_)
             | Self::NotebookCreateBlock(_)
             | Self::NotebookDeleteBlock(_)
@@ -1956,6 +1965,7 @@ impl IntentOp {
             Self::NotebookDeleteCourse(_) => "notebook.deleteCourse",
             Self::NotebookSelectLecture(_) => "notebook.selectLecture",
             Self::NotebookDeleteLecture(_) => "notebook.deleteLecture",
+            Self::NotebookRenameLecture(_) => "notebook.renameLecture",
             Self::NotebookEditBlock(_) => "notebook.editBlock",
             Self::NotebookCreateBlock(_) => "notebook.createBlock",
             Self::NotebookDeleteBlock(_) => "notebook.deleteBlock",
@@ -2002,6 +2012,10 @@ impl IntentOp {
             | Self::CapturePause(p)
             | Self::CaptureResume(p)
             | Self::CaptureStop(p) => ensure_non_blank("payload.lectureId", &p.lecture_id),
+            Self::NotebookRenameLecture(p) => {
+                ensure_non_blank("payload.lectureId", &p.lecture_id)?;
+                ensure_non_blank("payload.title", &p.title)
+            }
             Self::NotebookEditBlock(p) => {
                 ensure_non_blank("payload.lectureId", &p.lecture_id)?;
                 ensure_non_blank("payload.blockId", &p.block_id)
@@ -2050,6 +2064,7 @@ impl IntentOp {
             | Self::CapturePause(p)
             | Self::CaptureResume(p)
             | Self::CaptureStop(p) => serde_json::to_value(p),
+            Self::NotebookRenameLecture(p) => serde_json::to_value(p),
             Self::NotebookEditBlock(p) => serde_json::to_value(p),
             Self::NotebookCreateBlock(p) => serde_json::to_value(p),
             Self::NotebookDeleteBlock(p) => serde_json::to_value(p),
@@ -2174,6 +2189,9 @@ impl<'de> Deserialize<'de> for IntentRequest {
                 serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
             ),
             (HostDomain::Notebook, "notebook.deleteLecture") => IntentOp::NotebookDeleteLecture(
+                serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
+            ),
+            (HostDomain::Notebook, "notebook.renameLecture") => IntentOp::NotebookRenameLecture(
                 serde_json::from_value(raw.payload).map_err(serde::de::Error::custom)?,
             ),
             (HostDomain::Notebook, "notebook.editBlock") => IntentOp::NotebookEditBlock(

@@ -11,7 +11,7 @@ import {
   type HighlightColor,
   type PresetHighlightColor,
 } from './colorUtils';
-import { decodeMarkdownText } from './markdownText';
+import { decodeMarkdownText, stripEditorOnlyTags } from './markdownText';
 import { filterPrivateNotesForExport } from './notePrivacy';
 
 // ---------------------------------------------------------------------------
@@ -1172,7 +1172,7 @@ const COLORED_HIGHLIGHT_EXPORT_RE =
   /==\[(amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\](?!\((?:https?:\/\/|mailto:|\/|\.{1,2}\/|#)(?:[^)=\s\n]|=(?!=))+\))([^=\n](?:[^=\n]|=(?!=))*)==/g;
 
 function normalizeHighlightsForExport(text: string): string {
-  return text.replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
+  return stripEditorOnlyTags(text).replace(COLORED_HIGHLIGHT_EXPORT_RE, '==$2==');
 }
 
 function stripLeadingHeadingHashes(text: string): string {
@@ -1227,7 +1227,11 @@ const INLINE_HIGHLIGHT_PREFIX_RE =
 const FORMATTED_INLINE_TOKEN_RE =
   /(\*\*\*`[^`\n]+`\*\*\*|\*\*`[^`\n]+`\*\*|\*`[^`\n]+`\*|\*\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*\*))+(?<!\s)\*\*\*|\*\*(?!\*|\s)(?:[^*\n]|\*(?!\*))+(?<!\s)\*\*|\*(?!\*|\s)[^*\n]+(?<!\s)\*|`[^`\n]+`|\$\$(?:[^$\n]|\$(?!\$))+\$\$|(?<!\\)(?<!\$)(?<!\d)\$(?!\$|\s)(?:\\.|[^$\\\n])+?(?<![\s(\[{])\$(?!\$|\d)|\\\((?:[^\\\n]|\\(?![()]))+\\\)|==(?:\[(?:amber|blue|green|rose|purple|#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?)\])?[^=\n](?:[^=\n]|=(?!=))*==|<mark>[^<\n]+<\/mark>|~~[^~\n](?:[^~\n]|~(?!~))*~~|<u>[^<\n]+<\/u>)/g;
 
-export function parseFormattedInlines(input: string): FormattedInline[] {
+export { stripEditorOnlyTags };
+
+export function parseFormattedInlines(source: string): FormattedInline[] {
+  // Size, color and drawings are editor-only styling; hide their tags elsewhere.
+  const input = stripEditorOnlyTags(source);
   const out: FormattedInline[] = [];
   let lastIndex = 0;
 
@@ -1701,7 +1705,7 @@ function resolveCalloutLabel(kind: NoteBlock['calloutKind']): string {
   return CALLOUT_LABELS[kind] ?? 'Note';
 }
 
-function stripInlineFormatting(text: string): string {
+export function stripInlineFormatting(text: string): string {
   const plain = normalizeHighlightsForExport(text)
     .replace(MARKDOWN_LINK_SAFE_RE, '$1 ($2)')
     .replace(/\*\*\*(?!\*|\s)((?:[^*\n]|\*(?!\*\*))+)(?<!\s)\*\*\*/g, '$1')
@@ -2439,10 +2443,11 @@ export function buildMeetingDigest(
     // to back, which ran the same scan over every text block.
     const table = parseMarkdownTable(block.contentMd);
     if (table) {
-      for (const row of table.rows) discussionRows.push(row.map((cell) => cell.trim()));
+      for (const row of table.rows) {
+        discussionRows.push(row.map((cell) => stripEditorOnlyTags(cell).trim()));
+      }
       continue;
     }
-
     if (current === 'closed') continue;
 
     const heading: MeetingDigestHeading = current ?? 'Cần làm rõ thêm';
@@ -2579,4 +2584,185 @@ export function formatMeetingDiscussionTable(blocks: readonly NoteBlock[]): stri
     rows,
   };
   return tableToMarkdown(table);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Post-lecture study recap: three fixed parts read out of a finished note
+// ---------------------------------------------------------------------------
+
+/**
+ * Internal trigger token sent when the student clicks "Build study recap".
+ * Never surfaced to users; shared across workspace-views and bridge-client.
+ */
+export const STUDY_RECAP_PROMPT = '[STUDY_RECAP]';
+
+export function isStudyRecapPrompt(question: string): boolean {
+  return question.trim() === STUDY_RECAP_PROMPT;
+}
+
+/** Headings the study recap is written under (single source of truth across prompts and parsers). */
+export const STUDY_RECAP_SECTION_TITLES = {
+  root: 'Ôn tập sau giờ giảng',
+  missed: 'Chưa hiểu — cần giải thích',
+  exam: 'Ý dễ ra thi',
+  questions: 'Câu hỏi cho giảng viên',
+} as const;
+
+export type StudyRecapPart = keyof typeof STUDY_RECAP_SECTION_TITLES;
+
+/**
+ * A "Chưa hiểu" / "Need Review" mark dropped during the lecture, used as a
+ * hint for which segments the recap should explain. Marks are ordinary
+ * `audio_bookmark` notes, so they always carry their recording moment.
+ */
+export interface StudyRecapBookmark {
+  blockId: string;
+  label: string;
+  /** True when the mark reads as "I did not understand this part". */
+  needsReview: boolean;
+  audioStartMs: number;
+}
+
+export interface StudyRecapLine {
+  text: string;
+  startMs: number | null;
+}
+
+export interface StudyRecap {
+  /** Present once the model has written the recap into the note. */
+  found: boolean;
+  missed: StudyRecapLine[];
+  exam: StudyRecapLine[];
+  questions: StudyRecapLine[];
+  /** Marks the student tapped during the lecture, oldest first. */
+  bookmarks: StudyRecapBookmark[];
+  /** Marks that explicitly asked for a review of the missed segment. */
+  needsReviewMarks: StudyRecapBookmark[];
+}
+
+const NEED_REVIEW_MARK_RE =
+  /(?:chưa\s+hiểu|need\s+review|missed|không\s+hiểu|chưa\s+rõ)/iu;
+
+function normalizeHeadingText(text: string): string {
+  return stripInlineFormatting(text)
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .normalize('NFC')
+    .toLowerCase();
+}
+
+function recapHeadingKey(text: string): StudyRecapPart | null {
+  const normalized = normalizeHeadingText(text);
+  for (const [key, title] of Object.entries(STUDY_RECAP_SECTION_TITLES) as Array<[StudyRecapPart, string]>) {
+    if (normalized === title.toLowerCase() || normalized.startsWith(title.toLowerCase())) return key;
+  }
+  return null;
+}
+
+function recapLine(text: string, startMs: number | null): StudyRecapLine {
+  return { text, startMs };
+}
+
+function splitRecapLine(raw: string): { text: string; startMs: number | null } {
+  const cleaned = stripInlineFormatting(raw);
+  // Take only the first [MM:SS] as the listen-back anchor for this line.
+  const tsMatch = cleaned.match(/\[(\d{1,2}:\d{2}(?::\d{2})?)\]/);
+  const startMs = tsMatch ? digestTimestampMs(tsMatch[1]!) : null;
+  const text = cleaned
+    .replace(/^#{1,6}\s*/, '')
+    .replace(LIST_MARKER_RE, '')
+    .replace(/\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, '')
+    .trim();
+  return { text, startMs };
+}
+
+/** Labels that read as "study this again later" rather than a plain bookmark. */
+function bookmarkNeedsReview(note: string): boolean {
+  return NEED_REVIEW_MARK_RE.test(note);
+}
+
+/** A recap is only worth rendering when at least one of its parts has content. */
+export function hasStudyRecapContent(recap: StudyRecap): boolean {
+  return recap.found && (recap.missed.length > 0 || recap.exam.length > 0 || recap.questions.length > 0);
+}
+
+/**
+ * Reads the three-part study recap out of a finished lecture note, together
+ * with the quick marks the student left while listening. The recap heading is
+ * the anchor; everything above it is treated as the note proper and ignored.
+ */
+export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRecap {
+  const bookmarks: StudyRecapBookmark[] = [];
+  // A rebuild retracts the old recap and writes a fresh one, so a second root
+  // heading starts over rather than accumulating stale parts from the first.
+  let missed: StudyRecapLine[] = [];
+  let exam: StudyRecapLine[] = [];
+  let questions: StudyRecapLine[] = [];
+
+  let currentPart: StudyRecapPart | null = null;
+  let insideRecap = false;
+  let found = false;
+
+  for (const block of blocks) {
+    if (block.status === 'retracted') continue;
+
+    if (block.type === 'audio_bookmark') {
+      const label = stripInlineFormatting(block.contentMd).trim();
+      if (label) {
+        bookmarks.push({
+          blockId: block.id,
+          label,
+          needsReview: bookmarkNeedsReview(label),
+          audioStartMs: block.audioStartMs,
+        });
+      }
+      continue;
+    }
+
+    if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
+      const key = recapHeadingKey(block.contentMd);
+      if (key === 'root') {
+        if (insideRecap) {
+          missed = [];
+          exam = [];
+          questions = [];
+        }
+        insideRecap = true;
+        found = true;
+        currentPart = null;
+        continue;
+      }
+      if (!insideRecap) continue;
+      if (key !== null) {
+        currentPart = key;
+        continue;
+      }
+      // A top-level heading after the recap starts a new chapter of the note, so
+      // the recap is over. Sub-headings inside it are just structure to skip.
+      if (block.type === 'h1' || block.type === 'h2') {
+        insideRecap = false;
+        currentPart = null;
+      }
+      continue;
+    }
+
+    if (!insideRecap || currentPart === null) continue;
+    for (const line of stripInlineFormatting(block.contentMd).split('\n')) {
+      if (!line.trim()) continue;
+      const parsed = splitRecapLine(line);
+      if (!parsed.text) continue;
+      const target = currentPart === 'missed' ? missed : currentPart === 'exam' ? exam : questions;
+      target.push(recapLine(parsed.text, parsed.startMs));
+    }
+  }
+
+  return {
+    found,
+    missed,
+    exam,
+    questions,
+    bookmarks,
+    needsReviewMarks: bookmarks.filter((mark) => mark.needsReview),
+  };
 }

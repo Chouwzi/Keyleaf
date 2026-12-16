@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type {
   AppTheme,
   Course,
@@ -7,13 +7,16 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
+import { useI18n } from '../i18n';
 import { formatTimestampMs } from '../living-editor';
-import { stripMarkdownForPreview } from '../shared/markdownText';
 import { CustomButton, Icon, KeyleafLogo, Popover, Tooltip } from '../ui-primitives';
+import { formatLectureShortMeta, renderHighlightedSnippet } from './lectureDisplay';
 import { buildSortedCourseEntries } from './LibraryCourseSidebar';
 import { usePublicSearchHits } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 import type { UserProfile } from './useWorkspaceStorage';
+
+export { formatLectureShortMeta, renderHighlightedSnippet };
 
 export type TopCourseStripProps = Readonly<{
   courses: readonly Course[];
@@ -48,39 +51,6 @@ export type TopCourseStripProps = Readonly<{
   onSelectSearchHit: (hit: SearchHit) => void;
 }>;
 
-export function formatLectureShortMeta(lecture: Lecture): string {
-  const dateLabel = new Intl.DateTimeFormat('en-US', {
-    month: 'short',
-    day: 'numeric',
-  }).format(new Date(lecture.startedAt));
-  const mins = Math.max(1, Math.round(lecture.durationMs / 60_000));
-  return `${dateLabel} · ${mins}m`;
-}
-
-export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
-  const displayed = stripMarkdownForPreview(snippet);
-  const trimmed = query.trim();
-  if (!trimmed) return displayed;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(${escaped})`, 'ig');
-  const parts = displayed.split(regex);
-  if (parts.length <= 1) return displayed;
-
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <mark
-        key={idx}
-        className="rounded px-0.5"
-        style={{ backgroundColor: 'var(--highlight-bg)', color: 'var(--text-primary)' }}
-      >
-        {part}
-      </mark>
-    ) : (
-      <span key={idx}>{part}</span>
-    ),
-  );
-}
-
 export function TopCourseStrip({
   courses,
   activeCourseId,
@@ -113,6 +83,7 @@ export function TopCourseStrip({
   onSearchChange,
   onSelectSearchHit,
 }: TopCourseStripProps) {
+  const { t } = useI18n();
   const [localSearch, setLocalSearch] = useState(searchQuery);
   const { publicHits } = usePublicSearchHits(searchHits, blocks);
   const [courseMenuOpen, setCourseMenuOpen] = useState(false);
@@ -218,7 +189,7 @@ export function TopCourseStrip({
             ? 'Could not copy notes.'
             : 'Could not save note file. Please try again.',
         )
-    : 'Export';
+    : t('topCourseStrip.export');
 
   return (
     <aside
@@ -242,7 +213,7 @@ export function TopCourseStrip({
               className="mx-1 h-4 w-px shrink-0"
               style={{ backgroundColor: 'var(--border-hairline)' }}
             />
-            <Tooltip content="Back to Home" placement="bottom">
+            <Tooltip content={t('topCourseStrip.backToHome')} placement="bottom">
               <button
                 type="button"
                 aria-label="Keyleaf home"
@@ -257,7 +228,7 @@ export function TopCourseStrip({
                   }}
                 >
                   <Icon name="arrow-left" size={13} />
-                  <span>Home</span>
+                  <span>{t('topCourseStrip.home')}</span>
                 </span>
               </button>
             </Tooltip>
@@ -366,7 +337,7 @@ export function TopCourseStrip({
             className="ml-1"
           >
             <Icon name="plus" size={14} />
-            <span>New Course</span>
+            <span>{t('topCourseStrip.newCourse')}</span>
           </CustomButton>
         )}
       </nav>
@@ -376,7 +347,7 @@ export function TopCourseStrip({
         {courses.length > 0 ? (
           <>
             <label htmlFor="sidebar-search" className="sr-only">
-              Search notes
+              {t('topCourseStrip.searchNotes')}
             </label>
             <div
               className="kl-focus-ring flex h-[32px] w-[156px] lg:w-[176px] xl:w-[216px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
@@ -405,7 +376,7 @@ export function TopCourseStrip({
             ref={searchInputRef}
             id="sidebar-search"
             type="text"
-            placeholder="Search notes..."
+            placeholder={t('topCourseStrip.searchPlaceholder')}
             value={localSearch}
             onChange={(e) => handleSearchInput(e.target.value)}
             onKeyDown={(e) => {
@@ -418,11 +389,11 @@ export function TopCourseStrip({
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
-            <Tooltip content="Clear search" placement="bottom">
+            <Tooltip content={t('topCourseStrip.clearSearch')} placement="bottom">
               <CustomButton
                 variant="icon"
                 visualSize="xs"
-                aria-label="Clear search"
+                aria-label={t('topCourseStrip.clearSearch')}
                 className="-mr-2"
                 onClick={handleClearSearch}
               >
@@ -434,7 +405,7 @@ export function TopCourseStrip({
 
             {onOpenExport ? (
               <Tooltip
-                content={exportDisabled ? 'Add notes or audio to enable export' : 'Export notes'}
+                content={exportDisabled ? t('topCourseStrip.exportDisabled') : t('topCourseStrip.exportNotes')}
                 placement="bottom"
               >
                 <CustomButton
@@ -461,13 +432,13 @@ export function TopCourseStrip({
         ) : null}
 
         <Tooltip
-          content={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+          content={theme === 'light' ? t('topCourseStrip.switchToDark') : t('topCourseStrip.switchToLight')}
           placement="bottom"
         >
           <CustomButton
             variant="secondary"
             visualSize="sm"
-            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            aria-label={theme === 'light' ? t('topCourseStrip.switchToDark') : t('topCourseStrip.switchToLight')}
             onClick={onToggleTheme}
             style={{
               backgroundColor: 'var(--bg-subtle)',
@@ -475,15 +446,15 @@ export function TopCourseStrip({
             }}
           >
             <Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />
-            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+            <span>{theme === 'light' ? t('settings.dark') : t('settings.light')}</span>
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Settings" placement="bottom">
+        <Tooltip content={t('settings.title')} placement="bottom">
           <CustomButton
             variant="icon"
             visualSize="sm"
-            aria-label="Settings"
+            aria-label={t('settings.title')}
             onClick={onOpenSettings}
           >
             <Icon name="settings" size={16} />

@@ -72,6 +72,9 @@ function mountPanel(props: Partial<Parameters<typeof LectureAssistantPanel>[0]> 
         onSelectCitation={props.onSelectCitation}
         lecture={props.lecture}
         blocks={props.blocks}
+        studyRecapEnabled={props.studyRecapEnabled}
+        onBuildStudyRecap={props.onBuildStudyRecap}
+        studyRecapBuilding={props.studyRecapBuilding}
       />,
     );
   });
@@ -314,7 +317,9 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
 
     expect(onAskQuestion).toHaveBeenCalledTimes(1);
     expect(onAskQuestion.mock.calls[0]?.[0]).toBe('lec_vis');
-    expect(onAskQuestion.mock.calls[0]?.[1]).toMatch(/sơ đồ SVG|bảng so sánh/i);
+    // Without an I18nProvider the panel falls back to English, so the starter
+    // prompt comes from `starter.visualPrompt` (en) — matching the English label above.
+    expect(onAskQuestion.mock.calls[0]?.[1]).toMatch(/comparison table|SVG diagram/i);
   });
 
   it('renders highlights, italic, strike, underline, tables with math, sanitized scoped SVGs, chart SVGs, and safe malformed fallback', async () => {
@@ -543,12 +548,10 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
       expect(button.getAttribute('aria-label')).toMatch(/^Copy /);
     }
   });
-
   it('hides the meeting copies when a session has no notes yet', () => {
     const el = mountPanel({ lecture: null, blocks: [] });
     expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
   });
-
   it('keeps private blocks and private headings out of every one-tap copy', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
@@ -640,6 +643,79 @@ describe('LectureAssistantPanel — rich visuals, tables, inline formatting & st
       blocks,
     });
     expect(el.querySelector('[data-testid="meeting-quick-copies"]')).toBeNull();
+  });
+});
+
+describe('LectureAssistantPanel — post-lecture study recap (issue #53)', () => {
+  const completedLecture = {
+    id: 'lec_vis',
+    courseId: 'c1',
+    title: 'Toán rời rạc',
+    startedAt: 1,
+    endedAt: 2,
+    durationMs: 1000,
+    audioPath: '',
+    status: 'COMPLETED' as const,
+  };
+
+  const blocks = [makeBlock({ id: 'b1', type: 'paragraph', contentMd: 'nội dung' })];
+  const trigger = (el: HTMLElement) => el.querySelector<HTMLButtonElement>('button[aria-label="More actions"]');
+
+  it('hides the actions button while the session is still recording', () => {
+    const el = mountPanel({
+      lecture: { ...completedLecture, status: 'RECORDING' },
+      blocks,
+      studyRecapEnabled: true,
+      onBuildStudyRecap: vi.fn(),
+    });
+    expect(trigger(el)).toBeNull();
+  });
+
+  it('builds the recap from the actions menu next to the input with a >=44px touch target', async () => {
+    const buildFn = vi.fn().mockResolvedValue([]);
+    const el = mountPanel({ lecture: completedLecture, blocks, studyRecapEnabled: true, onBuildStudyRecap: buildFn });
+    await act(async () => {
+      trigger(el)!.click();
+    });
+    const item = Array.from(document.body.querySelectorAll('button')).find((btn) =>
+      btn.textContent?.includes('Build study recap'),
+    );
+    expect(item?.className).toContain('min-h-[44px]');
+    await act(async () => {
+      item!.click();
+    });
+    expect(buildFn).toHaveBeenCalledWith('lec_vis');
+  });
+
+  it('re-checks private notes at copy time and falls back to lectureId when lecture metadata is null', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+
+    const meetingBlocks: NoteBlock[] = [
+      makeBlock({ id: 'h1', type: 'h2', contentMd: '## Đã chốt' }),
+      makeBlock({ id: 'pub1', type: 'bullet', contentMd: '- Chốt phương án công khai' }),
+      makeBlock({ id: 'priv1', type: 'bullet', contentMd: '- Ghi chú riêng chưa re-render' }),
+    ];
+
+    const el = mountPanel({ lecture: null, blocks: meetingBlocks });
+    const copyChat = el.querySelector<HTMLButtonElement>(
+      '[data-testid="meeting-quick-copies"] button[aria-label="Copy recap for chat"]',
+    );
+    expect(copyChat).not.toBeNull();
+
+    // Mutate localStorage directly right before clicking (simulating same-tick privacy toggle before React re-renders)
+    window.localStorage.setItem(
+      privateNoteKey('lec_vis'),
+      JSON.stringify({ marked: ['priv1'], publicIds: [] }),
+    );
+    await act(async () => {
+      copyChat!.click();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    const copied = writeText.mock.calls[0]?.[0] as string;
+    expect(copied).toContain('Chốt phương án công khai');
+    expect(copied).not.toContain('Ghi chú riêng');
   });
 });
 

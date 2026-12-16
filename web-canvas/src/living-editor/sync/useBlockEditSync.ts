@@ -339,7 +339,9 @@ export class BlockEditSyncController {
   handleUpdate(ed: Editor, transaction: Transaction): void {
     const targetLectureId = this.deps.getLectureId();
     if (this.deps.getMode() !== 'edit' || !targetLectureId) return;
-    if (transaction.getMeta('addToHistory') === false) return;
+    // Undo/redo run with addToHistory=false but are real user edits that must reach the database.
+    const isHistoryStep = transaction.getMeta('history$') !== undefined;
+    if (!isHistoryStep && transaction.getMeta('addToHistory') === false) return;
 
     const blockIds = resolveModifiedBlockIds(
       ed.state.doc,

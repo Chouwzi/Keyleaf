@@ -1,9 +1,9 @@
+export { LivingEditor } from './LivingEditor';
 export {
-  LivingEditor,
   createLivingEditor,
   buildLivingEditorExtensions,
   type CreateLivingEditorOptions,
-} from './LivingEditor';
+} from './createLivingEditor';
 export { EditFormattingBar, type EditFormattingBarProps } from './EditFormattingBar';
 export {
   HighlightMark,

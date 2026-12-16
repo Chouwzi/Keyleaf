@@ -313,6 +313,7 @@ export interface WebPayloadMap {
   DeleteCourse: { courseId: string };
   SelectLecture: { lectureId: string };
   DeleteLecture: { lectureId: string };
+  RenameLecture: { lectureId: string; title: string };
   StartLecture: { courseId: string; title?: string | null };
   PauseLecture: { lectureId: string };
   ResumeLecture: { lectureId: string };
@@ -371,6 +372,7 @@ export const WEB_MESSAGE_TYPES = [
   'DeleteCourse',
   'SelectLecture',
   'DeleteLecture',
+  'RenameLecture',
   'StartLecture',
   'PauseLecture',
   'ResumeLecture',

@@ -99,7 +99,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(studioHeader).not.toBeNull();
     expect(studioHeader.textContent).toContain('Data Structures & Algorithms');
     expect(studioHeader.textContent).toContain('Saved');
-    expect(studioHeader.querySelector('[data-testid="edit-notes-toggle"]')?.textContent).toContain(
+    expect(studioHeader.querySelector('[data-testid="edit-notes-toggle"]')?.getAttribute('aria-label')).toBe(
       'Edit notes',
     );
     expect(studioHeader.querySelector('[role="radiogroup"][aria-label="Audio source"]')).toBeNull();
@@ -167,15 +167,18 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(metaRow.querySelector('button[aria-label="Open course Data Structures & Algorithms"]')).not.toBeNull();
     expect(metaRow.querySelector('[data-testid="mobile-edit-toggle"]')).not.toBeNull();
 
-    // 3. Sleek floating bottom action dock
-    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
-    expect(dock).not.toBeNull();
-    expect(dock.querySelector('button[aria-label="Lecture outline"]')).not.toBeNull();
-    expect(dock.textContent).toContain('Ask');
-    const recordBtn = dock.querySelector('button[aria-label="Start Lecture"]') as HTMLButtonElement;
-    expect(recordBtn).not.toBeNull();
-    expect(recordBtn.textContent).toContain('Record');
-    expect(dock.querySelector('button[aria-label="Export"]')).not.toBeNull();
+    // 3. The floating bottom dock is replaced by the recorder pill + studio rail sheet
+    const pill = el.querySelector(
+      '[role="toolbar"][aria-label="Recorder controls"]',
+    ) as HTMLElement | null;
+    expect(pill).not.toBeNull();
+    expect(pill!.querySelector('button[aria-label="Start Lecture"]')).not.toBeNull();
+    expect(pill!.querySelector('button[aria-label="Open editing toolbar"]')).not.toBeNull();
+
+    // Ask and the outline now live in the studio rail sheet opened from the header
+    expect(mobileHeader.querySelector('[data-testid="mobile-open-studio-rail"]')).not.toBeNull();
+    // Export moved into the inline metadata row
+    expect(metaRow.querySelector('button[aria-label="Export"]')).not.toBeNull();
 
     // 4. Opening Studio controls sheet exposes Audio source, Note mode, and Appearance
     act(() => {
@@ -190,15 +193,15 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       sheetDialog.querySelector('[role="radiogroup"][aria-label="Audio source"]'),
     ).not.toBeNull();
 
-    // Close Studio controls and open Floating Left Drawer via dock outline button
+    // Close Studio controls and open the Floating Left Drawer from the header menu button
     act(() => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
-    const outlineBtn = dock.querySelector(
-      'button[aria-label="Lecture outline"]',
+    const menuBtn = mobileHeader.querySelector(
+      'button[aria-label="Show sidebar"]',
     ) as HTMLButtonElement;
     act(() => {
-      outlineBtn.click();
+      menuBtn.click();
     });
     const drawer = el.querySelector(
       '[role="dialog"][aria-label="Keyleaf"]',

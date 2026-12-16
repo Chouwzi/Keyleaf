@@ -10,6 +10,7 @@ public enum HostLinkMessages: Sendable {
     public static let enterCourseName = "Enter a course name."
     public static let courseNotFound = "That course could not be found."
     public static let sessionNotFound = "That session could not be found."
+    public static let sessionNameRequired = "Enter a session name."
     public static let blockNotFound = "That note block could not be found."
     public static let stopBeforeDeleteCourse = "Stop recording before deleting this course."
     public static let stopBeforeDeleteSession = "Stop recording before deleting this session."
@@ -44,6 +45,7 @@ public enum HostLinkMessages: Sendable {
         enterCourseName,
         courseNotFound,
         sessionNotFound,
+        sessionNameRequired,
         blockNotFound,
         stopBeforeDeleteCourse,
         stopBeforeDeleteSession,
@@ -472,6 +474,8 @@ public actor HostLinkRouter {
             return handleNotebookSelectLecture(intentId, lectureId: p.lectureId)
         case .notebookDeleteLecture(let p):
             return handleNotebookDeleteLecture(intentId, lectureId: p.lectureId)
+        case .notebookRenameLecture(let p):
+            return handleNotebookRenameLecture(intentId, lectureId: p.lectureId, title: p.title)
         case .notebookEditBlock(let p):
             return handleNotebookEditBlock(intentId, payload: p)
         case .notebookCreateBlock(let p):
@@ -973,6 +977,46 @@ public actor HostLinkRouter {
                 []
             )
         }
+    }
+
+    private func handleNotebookRenameLecture(_ intentId: String, lectureId: String, title: String) -> (IntentReply, [StatePatch]) {
+        if (try? storage.hasOutboxOp(intentId)) == true {
+            return (IntentReply.ok(intentId), [])
+        }
+        let collapsed = title
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+        let trimmed = String(collapsed.prefix(120))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (
+                IntentReply.error(intentId, code: .validationError, userMessage: HostLinkMessages.sessionNameRequired),
+                [makeNotebookReset()]
+            )
+        }
+        let now = clock()
+        do {
+            guard try storage.renameLecture(lectureId, title: trimmed) else {
+                return (
+                    IntentReply.error(intentId, code: .notFound, userMessage: HostLinkMessages.sessionNotFound),
+                    [makeNotebookReset()]
+                )
+            }
+        } catch {
+            return (
+                IntentReply.error(intentId, code: .internalError, userMessage: HostLinkMessages.saveNoteFailed),
+                []
+            )
+        }
+        let opPayload = (try? HostLinkCodec.encodeValue(["lectureId": lectureId, "title": trimmed])) ?? "{}"
+        _ = try? storage.recordOutboxOp(
+            clientOpId: intentId,
+            domain: .notebook,
+            op: "notebook.renameLecture",
+            payloadJSON: opPayload,
+            createdAt: now
+        )
+        return (IntentReply.ok(intentId), [makeNotebookReset()])
     }
 
     private func handleNotebookEditBlock(_ intentId: String, payload: EditBlockPayload) -> (IntentReply, [StatePatch]) {

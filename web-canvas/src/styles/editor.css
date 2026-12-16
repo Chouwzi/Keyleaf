@@ -997,3 +997,279 @@
     transition: none !important;
   }
 }
+
+/* Formatting toolbar extras */
+.vn-color-dot { display: block; width: 20px; height: 20px; border-radius: 50%; }
+button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent-text); }
+.vn-drawing, .vn-drawing-pad {
+  fill: none;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.vn-drawing { display: inline-block; width: min(320px, 100%); height: auto; vertical-align: middle; }
+.vn-drawing-pad {
+  width: min(320px, 100%);
+  aspect-ratio: 2 / 1;
+  border: 1px dashed var(--border-hairline);
+  border-radius: 8px;
+  cursor: crosshair;
+  touch-action: none;
+}
+.vn-link-input {
+  padding: 4px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  min-height: 44px;
+}
+
+.vn-edit-toolbar { flex: none; }
+
+/* ---------- Recorder pill ---------- */
+.kl-pill-shell {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  z-index: var(--z-chrome);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px max(16px, env(safe-area-inset-bottom));
+}
+
+.kl-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 56px;
+  padding: 4px;
+  border-radius: 9999px;
+  background-color: var(--bg-dock);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-float);
+  transform-origin: left center;
+  animation: kl-pill-grow 360ms cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
+
+@keyframes kl-pill-grow {
+  /* No scale: the pill's entrance must never shrink the 44x44 touch targets
+     inside it (the UX-6 audit measures real bounding boxes mid-animation). */
+  from { transform: translateY(6px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+.kl-pill-tools {
+  display: grid;
+  grid-template-columns: 1fr;
+  opacity: 1;
+  transform: scale(1);
+  transform-origin: left center;
+  transition:
+    grid-template-columns 320ms cubic-bezier(0.34, 1.4, 0.64, 1),
+    opacity 220ms ease,
+    transform 320ms cubic-bezier(0.34, 1.4, 0.64, 1);
+}
+.kl-pill[data-open='false'] .kl-pill-tools {
+  grid-template-columns: 0fr;
+  opacity: 0;
+  transform: translateX(-6px);
+  pointer-events: none;
+  visibility: hidden;
+  transition-property: grid-template-columns, opacity, transform, visibility;
+  transition-delay: 0s, 0s, 0s, 320ms;
+}
+.kl-pill-tools-inner {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow: hidden;
+  padding-left: 2px;
+}
+.kl-pill[data-open='false'] .kl-pill-tools-inner { padding-left: 0; }
+
+.kl-pill-sep {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background-color: var(--border-hairline);
+}
+
+.kl-pill-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* UX-6: 44x44 touch target (was 40x40). */
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  color: var(--text-secondary);
+  transition: background-color 150ms ease, color 150ms ease, transform 150ms ease;
+}
+.kl-pill-btn:hover:not(:disabled) { background-color: var(--bg-hover); color: var(--text-primary); }
+.kl-pill-btn:active:not(:disabled) { transform: scale(0.92); }
+.kl-pill-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.kl-pill-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.kl-pill-btn[data-tone='accent']:not(:disabled) { color: var(--record-dot); }
+.kl-pill-btn[data-tone='danger']:not(:disabled) { color: var(--danger); }
+.kl-pill-btn[aria-pressed='true'][data-tone='default'] {
+  background-color: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.kl-pill-orbbtn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* UX-6: the record button is the primary action, so its hit box is 44x44. */
+  width: 44px;
+  height: 44px;
+  border-radius: 9999px;
+  transition: transform 150ms ease;
+}
+.kl-pill-orbbtn:active:not(:disabled) { transform: scale(0.94); }
+.kl-pill-orbbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kl-pill-orbbtn:disabled { cursor: not-allowed; }
+/* Bigger than the other buttons so the droplet pokes slightly past the pill border. */
+.kl-pill-orb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform: scale(1.3);
+  pointer-events: none;
+}
+/* Let the oversized orb overflow the pill while the tools are open. */
+.kl-pill[data-open='true'] .kl-pill-tools-inner { overflow: visible; }
+
+.kl-pill-toggle-icon { display: inline-flex; animation: kl-pill-swap 240ms ease both; }
+@keyframes kl-pill-swap {
+  from { transform: rotate(-45deg) scale(0.6); opacity: 0; }
+  to { transform: rotate(0) scale(1); opacity: 1; }
+}
+
+.kl-pill-live-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  background-color: var(--record-dot);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kl-pill, .kl-pill-tools, .kl-pill-toggle-icon { animation: none !important; transition: none !important; }
+}
+@media print { .kl-pill-shell { display: none !important; } }
+
+/* ---------- Right-edge dock: vertical pill + collapsible studio panel ---------- */
+.kl-rail-panel {
+  overflow: visible;
+  width: auto;
+  opacity: 1;
+  transform-origin: right center;
+  transition:
+    opacity 220ms ease,
+    transform 340ms cubic-bezier(0.34, 1.2, 0.64, 1);
+}
+.kl-rail-panel[data-open='false'] {
+  overflow: hidden;
+  width: 0;
+  opacity: 0;
+  transform: scaleX(0.9);
+  pointer-events: none;
+  visibility: hidden;
+  transition-property: opacity, transform, visibility;
+  transition-delay: 0s, 0s, 340ms;
+}
+.kl-rail-panel-inner { height: 100%; }
+
+.kl-rail-dock {
+  position: relative;
+  /* Above the chat/editor column so the expanded pill can float over it. */
+  z-index: var(--z-drawer);
+}
+
+.kl-rail-pillcol {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 16px 8px;
+  background-color: var(--bg-rail);
+  border-left: 1px solid var(--border-hairline);
+}
+/* Panel closed: the expanded pill floats over the chat form instead of reserving a column. */
+.kl-rail-pillcol[data-floating='true'] {
+  position: absolute;
+  top: 56px; /* lowered so the pill clears the top toolbar/buttons */
+  right: 0;
+  background-color: transparent;
+  border-left: 0;
+  pointer-events: none;
+}
+.kl-rail-pillcol[data-floating='true'] .kl-pill { pointer-events: auto; }
+
+.kl-pill[data-orient='vertical'] {
+  flex-direction: column;
+  height: auto;
+  width: 56px;
+  transform-origin: top center;
+}
+.kl-pill[data-orient='vertical'] .kl-pill-tools {
+  grid-template-columns: none;
+  grid-template-rows: 1fr;
+  transform-origin: top center;
+  transition-property: grid-template-rows, opacity, transform, visibility;
+}
+.kl-pill[data-orient='vertical'][data-open='false'] .kl-pill-tools {
+  grid-template-rows: 0fr;
+}
+.kl-pill[data-orient='vertical'] .kl-pill-tools-inner {
+  flex-direction: column;
+  padding-left: 0;
+  padding-top: 2px;
+}
+.kl-pill[data-orient='vertical'] .kl-pill-sep { width: 20px; height: 1px; margin: 4px 0; }
+@media (prefers-reduced-motion: reduce) {
+  .kl-rail-panel { transition: none !important; }
+}
+
+/* ---------- Compact (mobile) formatting toolbar: one slim, swipeable row ---------- */
+@media (max-width: 959px) {
+  .vn-edit-toolbar {
+    justify-content: flex-start;
+    padding: 4px 8px;
+    min-width: 0;
+  }
+  .vn-edit-toolbar .vn-edit-toolbar-group {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    min-width: 0;
+    max-width: 100%;
+    padding: 1px 3px;
+    gap: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .vn-edit-toolbar .vn-edit-toolbar-group::-webkit-scrollbar { display: none; }
+  .vn-edit-toolbar .vn-edit-toolbar-group > * { flex: none; }
+  .vn-edit-toolbar .vn-edit-toolbar-sep { margin: 0 2px; height: 18px; }
+  .vn-edit-toolbar .vn-edit-toolbar-btn,
+  .vn-edit-toolbar .vn-edit-toolbar-group button {
+    /* UX-6: keep the 44x44 touch target on mobile too (was 36px). */
+    min-width: 44px;
+    min-height: 44px;
+    padding-inline: 6px;
+  }
+}

@@ -4,23 +4,12 @@ import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
-import { isPlainObject, type AppTheme, type BlockDelta, type BlockType, type NoteBlock } from '../bridge-client/types';
+import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
 import { CustomButton, Icon } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
-import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
-import { BlockSchemaExtension } from './extensions/blockSchema';
-import { CalloutNode } from './extensions/CalloutNode';
-import { CodeBlockNode } from './extensions/CodeBlockNode';
-import { HighlightMark } from './extensions/HighlightMark';
-import { InlineMathNode } from './extensions/InlineMathNode';
-import { MathBlockNode } from './extensions/MathBlockNode';
-import { createStarterExtension } from './extensions/starterConfig';
-import { TableBlockNode } from './extensions/TableBlockNode';
-import { TelexGuardExtension } from './extensions/telexGuard';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorThemeContext } from './extensions/useEditorTheme';
-import { VisualBlockNode } from './extensions/VisualBlockNode';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -39,6 +28,7 @@ import {
   type DeferredInsertEntry,
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
+import { buildLivingEditorExtensions } from './createLivingEditor';
 import type { LivingEditorProps } from './types';
 import {
   measureSlashMenuNaturalHeight,
@@ -48,7 +38,6 @@ import {
   type SlashMenuPlacement,
 } from './slashMenuPlacement';
 
-const TIMESTAMP_LEAD_IN_MS = 2_000;
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
 
@@ -307,84 +296,6 @@ function mergeBlocksPreservingLocked(
       };
     }
     return block;
-  });
-}
-
-export interface CreateLivingEditorOptions {
-  element?: HTMLElement;
-  blocks: NoteBlock[];
-  editable: boolean;
-  theme?: AppTheme;
-  onSeekAudio: (audioStartMs: number) => void;
-  onEditBlock?: (input: {
-    blockId: string;
-    type?: BlockType | null;
-    contentMd: string;
-    codeLang?: string | null;
-  }) => void;
-  onSlashPopoverDismiss?: (blockId: string) => void;
-}
-
-export function buildLivingEditorExtensions(options: {
-  onSeekAudio: (audioStartMs: number) => void;
-  getTheme: () => AppTheme;
-  onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
-  onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
-}) {
-  const onSeekTimestamp = (timestampMs: number) =>
-    options.onSeekAudio(Math.max(0, timestampMs - TIMESTAMP_LEAD_IN_MS));
-
-  return [
-    createStarterExtension(),
-    HighlightMark,
-    BlockSchemaExtension.configure({
-      onSeekAudio: onSeekTimestamp,
-    }),
-    TelexGuardExtension,
-    InlineMathNode,
-    MathBlockNode.configure({
-      onSeekAudio: onSeekTimestamp,
-      onEditBlock: options.onEditBlock,
-      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
-    }),
-    CodeBlockNode.configure({
-      onSeekAudio: onSeekTimestamp,
-      getTheme: options.getTheme,
-      onEditBlock: options.onEditBlock,
-      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
-    }),
-    CalloutNode.configure({
-      onSeekAudio: onSeekTimestamp,
-    }),
-    AudioBookmarkNode.configure({
-      onSeekAudio: options.onSeekAudio,
-      onSeekTimestamp,
-    }),
-    TableBlockNode.configure({
-      onSeekAudio: onSeekTimestamp,
-      onEditBlock: options.onEditBlock,
-      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
-    }),
-    VisualBlockNode.configure({
-      onSeekAudio: onSeekTimestamp,
-      getTheme: options.getTheme,
-      onEditBlock: options.onEditBlock,
-      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
-    }),
-  ];
-}
-
-export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
-  return new Editor({
-    element: options.element,
-    editable: options.editable,
-    content: noteBlocksToDoc(options.blocks),
-    extensions: buildLivingEditorExtensions({
-      onSeekAudio: options.onSeekAudio,
-      getTheme: () => options.theme ?? 'light',
-      onEditBlock: options.onEditBlock,
-      onSlashPopoverDismiss: options.onSlashPopoverDismiss,
-    }),
   });
 }
 
@@ -1661,6 +1572,7 @@ export function LivingEditor({
 
   return (
     <div ref={editorFrameRef} className="relative flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {slashMenuOpen && editor?.isEditable ? (
         <div
           ref={slashMenuRef}
@@ -1794,15 +1706,27 @@ export function LivingEditor({
         </div>
       </div>
 
-      {!isPinned && mode === 'live' && canShowJumpToLive ? (
+      {mode === 'live' && canShowJumpToLive ? (
         <div
           className="pointer-events-none absolute inset-x-0 bottom-4 flex justify-center"
           style={{ zIndex: 'var(--z-chrome)' }}
         >
-          <div className="pointer-events-auto">
+          <div
+            aria-hidden={isPinned}
+            className="motion-reduce:!transition-none"
+            style={{
+              pointerEvents: isPinned ? 'none' : 'auto',
+              opacity: isPinned ? 0 : 1,
+              transform: isPinned ? 'translateY(24px)' : 'translateY(0)',
+              transition:
+                'opacity 220ms cubic-bezier(0.32, 0.72, 0, 1), transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
+              willChange: 'transform, opacity',
+            }}
+          >
             <CustomButton
               variant="secondary"
               size="sm"
+              tabIndex={isPinned ? -1 : 0}
               onClick={() => scrollAnchorRef.current?.scrollToBottom('smooth')}
               style={{ boxShadow: 'var(--shadow-popover)' }}
             >
@@ -1812,6 +1736,7 @@ export function LivingEditor({
           </div>
         </div>
       ) : null}
+      </div>
     </div>
   );
 }

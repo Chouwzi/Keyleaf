@@ -625,6 +625,14 @@ impl StorageSyncEngine {
         Ok(changed > 0)
     }
 
+    pub fn rename_lecture(&mut self, lecture_id: &str, title: &str) -> Result<bool, StorageError> {
+        let changed = self.conn.execute(
+            "UPDATE lectures SET title = ?2 WHERE id = ?1",
+            params![lecture_id, title],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn save_anchor(
         &mut self,
         lecture_id: &str,

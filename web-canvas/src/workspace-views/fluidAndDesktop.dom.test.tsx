@@ -13,8 +13,10 @@ import type { KotlinToWebMessage, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe } from '../living-editor';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { stripHeadingMarkdown } from '../shared/noteFormatting';
-import { DesktopStudioRail, extractCleanOutlineItems } from './DesktopStudioRail';
-import { computeOrganicDropletRadii, FluidSoundVisualizer } from './FluidSoundVisualizer';
+import { DesktopStudioRail } from './DesktopStudioRail';
+import { extractCleanOutlineItems } from './studioOutline';
+import { computeOrganicDropletRadii } from './dropletKinematics';
+import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

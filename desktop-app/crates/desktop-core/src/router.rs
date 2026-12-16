@@ -427,6 +427,9 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             IntentOp::NotebookDeleteLecture(p) => {
                 self.handle_notebook_delete_lecture(intent_id, &p.lecture_id)
             }
+            IntentOp::NotebookRenameLecture(p) => {
+                self.handle_notebook_rename_lecture(intent_id, &p.lecture_id, &p.title)
+            }
             IntentOp::NotebookEditBlock(p) => self.handle_notebook_edit_block(intent_id, p),
             IntentOp::NotebookCreateBlock(p) => self.handle_notebook_create_block(intent_id, p),
             IntentOp::NotebookDeleteBlock(p) => self.handle_notebook_delete_block(intent_id, p),
@@ -974,6 +977,60 @@ impl<S: SecretStore, P: PcmInputPort> HostLinkRouter<S, P> {
             patches.push(self.make_playback_reset());
         }
         (IntentReply::ok(intent_id, None), patches)
+    }
+
+    fn handle_notebook_rename_lecture(
+        &mut self,
+        intent_id: String,
+        lecture_id: &str,
+        title: &str,
+    ) -> (IntentReply, Vec<StatePatch>) {
+        if self.storage.has_outbox_op(&intent_id).unwrap_or(false) {
+            return (IntentReply::ok(intent_id, None), Vec::new());
+        }
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if title.is_empty() {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::ValidationError, MSG_INVALID_REQUEST),
+                Vec::new(),
+            );
+        }
+        let title: String = title.chars().take(120).collect();
+        let title = title.trim_end().to_string();
+        if title.is_empty() {
+            return (
+                IntentReply::err(intent_id, HostErrorCode::ValidationError, MSG_INVALID_REQUEST),
+                Vec::new(),
+            );
+        }
+        match self.storage.rename_lecture(lecture_id, &title) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    IntentReply::err(intent_id, HostErrorCode::NotFound, MSG_SESSION_NOT_FOUND),
+                    Vec::new(),
+                )
+            }
+            Err(_) => {
+                return (
+                    IntentReply::err(
+                        intent_id,
+                        HostErrorCode::InternalError,
+                        MSG_SAVE_NOTE_FAILED,
+                    ),
+                    Vec::new(),
+                )
+            }
+        }
+        let now = self.now_ms();
+        let _ = self.storage.record_outbox_op(
+            &intent_id,
+            HostDomain::Notebook,
+            "notebook.renameLecture",
+            &json!({ "lectureId": lecture_id, "title": title }).to_string(),
+            now,
+        );
+        (IntentReply::ok(intent_id, None), vec![self.make_notebook_reset()])
     }
 
     fn handle_notebook_create_block(
@@ -1933,7 +1990,7 @@ mod tests {
         AppTheme, BlockType, CaptureSelectSourcePayload, CaptureSourceKind, CaptureSourceOption,
         CaptureStartPayload, CreateBlockPayload, EditBlockPayload, EndpointConfigPatch,
         ExportMarkdownPayload, LectureIdPayload, NotebookReadyPayload, PlaybackSeekPayload,
-        PlaybackSetSpeedPayload, RunAssistantPayload, SaveCoursePayload, SearchPayload, SearchTasksPayload,
+        PlaybackSetSpeedPayload, RenameLecturePayload, RunAssistantPayload, SaveCoursePayload, SearchPayload, SearchTasksPayload,
         SecretPatch, StatePatchKind, StudioPreferencesPatch, VaultResetPayload,
         VaultSetThemePayload, VaultUpdateEndpointPayload, WriteOnlySecrets,
     };
@@ -2042,6 +2099,79 @@ mod tests {
         let err = ask_reply.error().expect("structured error");
         assert_eq!(err.code, HostErrorCode::UnsupportedCapability);
         assert_eq!(err.user_message, MSG_UNSUPPORTED_ASSISTANT);
+    }
+
+    #[test]
+    fn notebook_rename_lecture_trims_caps_and_reports_not_found() {
+        let mut router = make_test_router();
+        let _ = router.handle_intent(IntentRequest::new(
+            "op_ready",
+            IntentOp::NotebookReady(NotebookReadyPayload::default()),
+        ));
+        let (course_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_course_1",
+            IntentOp::NotebookSaveCourse(SaveCoursePayload {
+                id: None,
+                title: "Algorithms".to_string(),
+                color_hex: "#2563EB".to_string(),
+                glossary_hint: None,
+            }),
+        ));
+        let course_id = course_reply.data().unwrap()["courseId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (start_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_cap_start",
+            IntentOp::CaptureStart(CaptureStartPayload {
+                course_id,
+                title: Some(Some("Lecture 1".to_string())),
+                source_id: None,
+            }),
+        ));
+        let lecture_id = start_reply.data().unwrap()["lectureId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Whitespace is collapsed and long titles are capped at 120 chars.
+        let long_title = format!("  {}  ", "x".repeat(200));
+        let (reply, patches) = router.handle_intent(IntentRequest::new(
+            "op_rename_1",
+            IntentOp::NotebookRenameLecture(RenameLecturePayload {
+                lecture_id: lecture_id.clone(),
+                title: long_title,
+            }),
+        ));
+        assert!(reply.is_ok());
+        assert_eq!(patches.len(), 1);
+        let (lecture, _) = router.storage().get_lecture(&lecture_id).unwrap().unwrap();
+        assert_eq!(lecture.title.chars().count(), 120);
+        assert!(!lecture.title.starts_with(' '));
+
+        // A blank title is rejected as a validation error.
+        let (empty_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_rename_2",
+            IntentOp::NotebookRenameLecture(RenameLecturePayload {
+                lecture_id: lecture_id.clone(),
+                title: "   ".to_string(),
+            }),
+        ));
+        assert!(!empty_reply.is_ok());
+
+        // Unknown lecture ids report NOT_FOUND rather than a silent success.
+        let (missing_reply, _) = router.handle_intent(IntentRequest::new(
+            "op_rename_3",
+            IntentOp::NotebookRenameLecture(RenameLecturePayload {
+                lecture_id: "l_missing".to_string(),
+                title: "Renamed".to_string(),
+            }),
+        ));
+        assert!(!missing_reply.is_ok());
+        assert_eq!(
+            missing_reply.error().unwrap().code,
+            HostErrorCode::NotFound
+        );
     }
 
     #[test]

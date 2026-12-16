@@ -54,13 +54,14 @@ object BridgeMessageType {
     const val TEST_CONNECTION_RESULT = "TestConnectionResult"
     const val EXPORT_RESULT = "ExportResult"
 
-    // WebView -> Kotlin (23)
+    // WebView -> Kotlin (24)
     const val READY = "Ready"
     const val SELECT_COURSE = "SelectCourse"
     const val SAVE_COURSE = "SaveCourse"
     const val DELETE_COURSE = "DeleteCourse"
     const val SELECT_LECTURE = "SelectLecture"
     const val DELETE_LECTURE = "DeleteLecture"
+    const val RENAME_LECTURE = "RenameLecture"
     const val START_LECTURE = "StartLecture"
     const val PAUSE_LECTURE = "PauseLecture"
     const val RESUME_LECTURE = "ResumeLecture"

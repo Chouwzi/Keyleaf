@@ -1427,6 +1427,96 @@ class WebBridgeTest {
         }
     }
 
+    @Test
+    fun handlesNotebookRenameLectureParityAndErrors() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val delegateRepo = InMemoryNotebookRepository()
+        var failRenameWithIoError = false
+        val repo = object : NotebookRepository by delegateRepo {
+            override suspend fun renameLecture(lectureId: String, title: String): Boolean {
+                if (failRenameWithIoError) throw IllegalStateException("Simulated SQLite I/O error")
+                return delegateRepo.renameLecture(lectureId, title)
+            }
+        }
+        val settingsRepo = FakeSettingsRepository(AppSettings())
+        val aiPort = FakeAiCompletionPort()
+        val player = FakeLecturePlayer()
+        val capture = FakeCaptureController(delegateRepo)
+        val stateStore = SessionStateStore(InMemoryStorage())
+        val platform = FakePlatformActions()
+        val outbound = mutableListOf<HostLinkFrame>()
+        val pipelineEvents = MutableSharedFlow<PipelineEvent>(extraBufferCapacity = 16)
+
+        val workScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val bridge = WebBridge(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = aiPort,
+            player = player,
+            captureController = capture,
+            sessionStateStore = stateStore,
+            platformActions = platform,
+            transport = BridgeTransport { raw -> outbound.add(HostLinkCodec.decodeAndValidate(raw)) },
+            pipelineEvents = pipelineEvents,
+            scope = workScope,
+            ioDispatcher = dispatcher,
+        )
+        bridge.startObserving()
+
+        val course = delegateRepo.createCourse("Algorithms", "#2563EB", "")
+        val lecture = delegateRepo.createLecture(course.id, "Original", "/tmp/lec.ogg")
+
+        fun sendRename(intentId: String, lectureId: String, title: String) {
+            bridge.onRawMessage(
+                encodeIntent(
+                    intentId,
+                    HostDomain.NOTEBOOK,
+                    HostIntentOp.NOTEBOOK_RENAME_LECTURE,
+                    buildJsonObject {
+                        put("lectureId", lectureId)
+                        put("title", title)
+                    },
+                ),
+            )
+        }
+
+        // 1. Valid rename: collapses whitespace, caps at 120 chars, trims trailing space after cap
+        val longTitle = "  ${"a".repeat(119)}   trailing words  "
+        sendRename("op_rename_ok", lecture.id, longTitle)
+        advanceUntilIdle()
+        val okReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_rename_ok" }
+        assertTrue(okReply.ok)
+        val resetPatch = outbound.filterIsInstance<StatePatchFrame>().last {
+            it.domain == HostDomain.NOTEBOOK && it.kind == StatePatchKind.RESET
+        }
+        val doc = strictJson.decodeFromJsonElement<DocumentProjection>(resetPatch.patch)
+        assertEquals("a".repeat(119), doc.lectures.single { it.id == lecture.id }.title)
+
+        // 2. Blank title -> VALIDATION_ERROR
+        sendRename("op_rename_blank", lecture.id, "   \t\n  ")
+        advanceUntilIdle()
+        val blankReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_rename_blank" }
+        assertFalse(blankReply.ok)
+        assertEquals(HostErrorCode.VALIDATION_ERROR, blankReply.error?.code)
+
+        // 3. Unknown lectureId -> NOT_FOUND
+        sendRename("op_rename_missing", "l_nonexistent", "Valid Title")
+        advanceUntilIdle()
+        val missingReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_rename_missing" }
+        assertFalse(missingReply.ok)
+        assertEquals(HostErrorCode.NOT_FOUND, missingReply.error?.code)
+
+        // 4. Repository DB/IO exception -> INTERNAL_ERROR (never masked as NOT_FOUND)
+        failRenameWithIoError = true
+        sendRename("op_rename_io_err", lecture.id, "New Title")
+        advanceUntilIdle()
+        val ioErrReply = outbound.filterIsInstance<IntentReplyFrame>().last { it.intentId == "op_rename_io_err" }
+        assertFalse(ioErrReply.ok)
+        assertEquals(HostErrorCode.INTERNAL_ERROR, ioErrReply.error?.code)
+
+        bridge.stopObserving()
+    }
+
     private class InMemoryStorage : KeyValueStorage {
         private val map = linkedMapOf<String, String>()
         override fun getString(key: String): String? = map[key]

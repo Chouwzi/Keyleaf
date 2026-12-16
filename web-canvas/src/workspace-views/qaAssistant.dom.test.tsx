@@ -351,7 +351,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(rail).not.toBeNull();
     expect(rail.textContent).toContain('Outline');
-
+    expect(rail.textContent).toContain('Outline');
     // Audio source selector is visible in DesktopStudioRail Card 1 with Microphone | Meeting (aria-label="Online meeting")
     const audioSourceGroup = el.querySelector('[role="radiogroup"][aria-label="Audio source"]') as HTMLElement;
     expect(audioSourceGroup).not.toBeNull();
@@ -490,7 +490,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     expect(input.value).toBe('Explain conservation of momentum');
   });
 
-  it('opens Ask CustomDialog from MobileFloatingDock on compact (<960px) and submits custom question', async () => {
+  it('opens the studio rail Ask tab from the compact header (<960px) and submits a custom question', async () => {
     mockViewportWidth(768);
     const link = new InMemoryHostLink({
       targetWindow: window,
@@ -500,35 +500,46 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     const runtime = createHostRuntime(link);
     const el = mountWithRuntime(runtime);
 
-    // Desktop rail is hidden < 960px, Ask button is visible in MobileFloatingDock
+    // Desktop rail is hidden < 960px; Ask lives in the mobile studio rail sheet.
     expect(el.querySelector('aside[aria-label="Lecture overview"]')).toBeNull();
-    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
-    expect(dock).not.toBeNull();
-    const askDockBtn = Array.from(dock.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
-    expect(askDockBtn).toBeDefined();
+    const openRailBtn = el.querySelector(
+      '[data-testid="mobile-open-studio-rail"]',
+    ) as HTMLButtonElement | null;
+    expect(openRailBtn).not.toBeNull();
 
     act(() => {
-      askDockBtn!.click();
+      openRailBtn!.click();
     });
 
-    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
-    expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain('Ask about this session');
+    const sheet = document.body.querySelector(
+      '[data-testid="mobile-studio-rail-sheet"]',
+    ) as HTMLElement | null;
+    expect(sheet).not.toBeNull();
 
-    const input = dialog.querySelector(
+    const askTab = sheet!.querySelector(
+      '[role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement | null;
+    expect(askTab).not.toBeNull();
+
+    act(() => {
+      askTab!.click();
+    });
+
+    const panel = sheet!.querySelector('#inspector-panel-ask') as HTMLElement | null;
+    expect(panel).not.toBeNull();
+
+    const input = panel!.querySelector(
       'input[placeholder="Ask a question about this session..."]',
-    ) as HTMLInputElement;
+    ) as HTMLInputElement | null;
     expect(input).not.toBeNull();
 
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
       setter?.call(input, 'How do AVL rotations fix height imbalance?');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const sendBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
+    const sendBtn = Array.from(panel!.querySelectorAll<HTMLButtonElement>('button')).find(
       (btn) => btn.textContent?.trim() === 'Send',
     );
     expect(sendBtn).toBeDefined();
@@ -539,8 +550,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     });
 
     await vi.waitFor(() => {
-      expect(dialog.querySelector('.katex')).not.toBeNull();
+      expect(panel!.querySelector('.katex')).not.toBeNull();
     });
-    expect(dialog.textContent).toContain('How do AVL rotations fix height imbalance?');
+    expect(panel!.textContent).toContain('How do AVL rotations fix height imbalance?');
   });
 });

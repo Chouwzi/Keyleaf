@@ -19,6 +19,7 @@
       "DeleteCourse",
       "SelectLecture",
       "DeleteLecture",
+      "RenameLecture",
       "StartLecture",
       "PauseLecture",
       "ResumeLecture",

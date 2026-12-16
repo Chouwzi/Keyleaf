@@ -17,6 +17,7 @@ import com.keyleaf.core.model.NotebookDeltaPatch
 import com.keyleaf.core.model.NotebookEditBlockPayload
 import com.keyleaf.core.model.NotebookExportMarkdownPayload
 import com.keyleaf.core.model.NotebookReadyPayload
+import com.keyleaf.core.model.NotebookRenameLecturePayload
 import com.keyleaf.core.model.NotebookSaveAnchorPayload
 import com.keyleaf.core.model.NotebookSearchPayload
 import com.keyleaf.core.model.NotebookSearchTasksPayload
@@ -53,8 +54,19 @@ internal class NotebookHostHandler(
     private val ioDispatcher: CoroutineDispatcher,
     private val clock: () -> Long,
 ) {
+
     private val json = HostLinkCodec.strictJson
     private val pendingFileExportIntentId = AtomicReference<String?>(null)
+
+    /** Runs `block` on the IO dispatcher, collapsing non-cancellation failures to `null`. */
+    private suspend fun <T> withIOResultOrNull(block: suspend () -> T): T? =
+        try {
+            withContext(ioDispatcher) { block() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
 
     suspend fun handle(request: IntentRequestFrame) {
         when (request.op) {
@@ -64,6 +76,7 @@ internal class NotebookHostHandler(
             HostIntentOp.NOTEBOOK_DELETE_COURSE -> handleDeleteCourse(request)
             HostIntentOp.NOTEBOOK_SELECT_LECTURE -> handleSelectLecture(request)
             HostIntentOp.NOTEBOOK_DELETE_LECTURE -> handleDeleteLecture(request)
+            HostIntentOp.NOTEBOOK_RENAME_LECTURE -> handleRenameLecture(request)
             HostIntentOp.NOTEBOOK_EDIT_BLOCK -> handleEditBlock(request)
             HostIntentOp.NOTEBOOK_CREATE_BLOCK -> handleCreateBlock(request)
             HostIntentOp.NOTEBOOK_DELETE_BLOCK -> handleDeleteBlock(request)
@@ -101,9 +114,9 @@ internal class NotebookHostHandler(
         sessionStateStore.activeLectureId = activeLectureId
 
         val snapshot = if (activeLectureId != null) {
-            runCatching {
+            withIOResultOrNull {
                 repository.getLectureSnapshot(activeLectureId, includeReplacementHistory = true)
-            }.getOrNull()
+            }
         } else {
             null
         }
@@ -265,9 +278,7 @@ internal class NotebookHostHandler(
 
     private suspend fun handleSelectLecture(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<LectureIdPayload>(request.payload)
-        val snapshot = withContext(ioDispatcher) {
-            runCatching { repository.getLectureSnapshot(payload.lectureId) }.getOrNull()
-        }
+        val snapshot = withIOResultOrNull { repository.getLectureSnapshot(payload.lectureId) }
         if (snapshot == null) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
@@ -305,7 +316,13 @@ internal class NotebookHostHandler(
             stoppedPlayback = true
         }
         withContext(ioDispatcher) {
-            val snapshot = runCatching { repository.getLectureSnapshot(lectureId) }.getOrNull()
+            val snapshot = try {
+                repository.getLectureSnapshot(lectureId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            }
             repository.deleteLecture(lectureId)
             sessionStateStore.clearAnchorIfMatches(lectureId)
             if (snapshot != null) {
@@ -320,6 +337,52 @@ internal class NotebookHostHandler(
         if (stoppedPlayback) {
             emitter.emitPlaybackReset()
         }
+        emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private suspend fun handleRenameLecture(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<NotebookRenameLecturePayload>(request.payload)
+        val title = payload.title.replace(Regex("\\s+"), " ").trim().take(120).trimEnd()
+        if (title.isEmpty()) {
+            emitter.emitNotebookReset()
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.VALIDATION_ERROR,
+                    "Enter a session name.",
+                ),
+            )
+            return
+        }
+        val renamed = try {
+            withContext(ioDispatcher) {
+                repository.renameLecture(payload.lectureId, title)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emitter.emitNotebookReset()
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.INTERNAL_ERROR,
+                    "Could not rename this session.",
+                ),
+            )
+            return
+        }
+        if (!renamed) {
+            emitter.emitNotebookReset()
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.NOT_FOUND,
+                    "Session could not be found.",
+                ),
+            )
+            return
+        }
+        emitter.emitNotebookReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 

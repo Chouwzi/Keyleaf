@@ -505,6 +505,18 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
     }
 
     @discardableResult
+    public func renameLecture(_ lectureId: String, title: String) throws -> Bool {
+        try withDB { db in
+            let stmt = try prepare(db, sql: "UPDATE lectures SET title = ?2 WHERE id = ?1;")
+            defer { sqlite3_finalize(stmt) }
+            try bindText(db, stmt, index: 1, value: lectureId)
+            try bindText(db, stmt, index: 2, value: title)
+            try stepDone(db, stmt)
+            return sqlite3_changes(db) > 0
+        }
+    }
+
+    @discardableResult
     public func deleteLecture(_ lectureId: String) throws -> Bool {
         try withDB { db in
             try inTransaction(db) {

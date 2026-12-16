@@ -3,6 +3,7 @@ import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { LANGUAGE_STORAGE_KEY } from './i18n';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -11,6 +12,8 @@ let root: Root | null = null;
 
 describe('App under React.StrictMode', () => {
   beforeEach(() => {
+    // Pin the interface language to English so the suite stays deterministic across storage state.
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'en');
     window.history.replaceState({}, '', '/?demo=1');
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
@@ -40,6 +43,7 @@ describe('App under React.StrictMode', () => {
     }
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
     delete (window as unknown as Record<string, unknown>).__keyleafMock;
     vi.restoreAllMocks();
   });

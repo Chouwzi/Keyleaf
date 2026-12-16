@@ -4,6 +4,7 @@ import {
   parseMarkdownListTree,
   sanitizeCustomInstruction,
   stripHeadingMarkdown,
+  STUDY_RECAP_SECTION_TITLES,
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
@@ -152,6 +153,33 @@ export const MEETING_DISCUSSION_TEMPLATE = [
   '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
 ].join('\n');
 
+/**
+ * The heading a post-lecture study recap is anchored to, followed by the three
+ * sub-sections a student needs the moment a class ends. The app parses these
+ * exact headings back out of the finished note, so they must stay in sync with
+ * noteFormatting's parseStudyRecapFromBlocks.
+ */
+export const STUDY_RECAP_HEADING = STUDY_RECAP_SECTION_TITLES.root;
+export const STUDY_RECAP_MISSED_HEADING = STUDY_RECAP_SECTION_TITLES.missed;
+export const STUDY_RECAP_EXAM_HEADING = STUDY_RECAP_SECTION_TITLES.exam;
+export const STUDY_RECAP_QUESTIONS_HEADING = STUDY_RECAP_SECTION_TITLES.questions;
+
+/**
+ * The directive that turns a normal tutor turn into a post-lecture recap
+ * generation. The model appends a compact three-part framework, reusing the
+ * "Chưa hiểu" / "Exam Hint" marks the student dropped during the lecture (see
+ * issue #49) whenever they exist, and keeping the recording moment next to
+ * every explanation so the student can tap back to the exact spot.
+ */
+export const STUDY_RECAP_DIRECTIVE = [
+  `You are asked to build the post-lecture study recap. Append a concise framework at the end of the notes and nothing else (no answer prose outside the JSON):`,
+  `  1. Heading h2: "${STUDY_RECAP_HEADING}".`,
+  `  2. Under it, h3 "${STUDY_RECAP_MISSED_HEADING}": one bullet per segment the student may have missed — segments marked "Need Review"/"Chưa hiểu" (also "Missed"), plus any concept that was rushed or left unexplained. For each bullet: "[MM:SS] short restatement — explanation in 2-3 Vietnamese sentences". Reuse the bookmark's [MM:SS] when it exists, otherwise the closest note timestamp.`,
+  `  3. h3 "${STUDY_RECAP_EXAM_HEADING}": one bullet per point the lecturer repeated or stressed (exam_tip callouts, ==highlight==, repeated phrases) that is likely to appear in an exam; separate these from off-topic chatter, and give each a [MM:SS].`,
+  `  4. h3 "${STUDY_RECAP_QUESTIONS_HEADING}": exactly 2-3 numbered questions the student can ask the lecturer or TA, each grounded in this session, no timestamps needed.`,
+  `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
+  `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
+].join('\n');
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
@@ -1636,6 +1664,11 @@ export function applySanitizedOpsToBlocks(
   const initialIds = new Set<string>(existingBlocks.map((b) => b.id));
   const now = Date.now();
   const mutations: BlockDelta[] = [];
+  // Several insert_after ops can share one anchor (a recap is a run of blocks
+  // anchored to the last note). Each insert must land after the previous one,
+  // otherwise the run comes out reversed and a parser reading it top-down sees
+  // the sections in the wrong order.
+  const insertCursor = new Map<string, string>();
   const tempIdToRealId = new Map<string, string>();
   const bindTempId = (tempId: string | undefined, realId: string): void => {
     if (tempId && !initialIds.has(tempId) && !tempIdToRealId.has(tempId)) {
@@ -1700,8 +1733,12 @@ export function applySanitizedOpsToBlocks(
     if (op.kind === 'append') {
       appendCreatedBlock(op, op.tempId);
     } else if (op.kind === 'insert_after') {
+      // The first op after a given anchor lands right behind it; a repeat insert
+      // for that same anchor is chained behind the block it just created, so a
+      // run of blocks keeps the order the model wrote them in.
       const resolvedAfterId = resolveRefId(op.afterBlockId);
-      const idx = blocks.findIndex((b) => b.id === resolvedAfterId);
+      const effectiveAfterId = insertCursor.get(resolvedAfterId) ?? resolvedAfterId;
+      const idx = blocks.findIndex((b) => b.id === effectiveAfterId);
       const afterBlock = idx >= 0 ? blocks[idx]! : null;
       let nextStrictlyGreaterIdx = -1;
       if (afterBlock) {
@@ -1722,6 +1759,7 @@ export function applySanitizedOpsToBlocks(
         afterBlock && nextStrictlyGreaterIdx >= 0 ? nextStrictlyGreaterIdx : blocks.length;
       const deltaAfterActive = findLastActiveBefore(splicePos);
       blocks.splice(splicePos, 0, created);
+      insertCursor.set(resolveRefId(op.afterBlockId), created.id);
       mutations.push({
         type: 'insert',
         block: created,

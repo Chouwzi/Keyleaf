@@ -28,12 +28,12 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
+import { useI18n, type Language } from '../i18n';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
   type FinalReviewDepth,
-  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -92,6 +92,7 @@ export function SettingsDialog({
   probePersonalModels,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
+  const { t, language, setLanguage } = useI18n();
   const cloudSyncAvailable = capabilities?.cloudSync === true;
   const savedHasPersonalCredentials =
     settings.baseUrl.trim().length > 0 &&
@@ -331,7 +332,7 @@ export function SettingsDialog({
     pushToast({
       kind: 'success',
       icon: 'check',
-      title: 'Settings saved',
+      title: t('settings.saved'),
     });
     onClose();
   };
@@ -347,8 +348,8 @@ export function SettingsDialog({
     } else {
       pushToast({
         kind: 'info',
-        title: 'Local workspace active',
-        description: 'Your notes and audio stay saved on this device.',
+        title: t('settings.localWorkspaceTitle'),
+        description: t('settings.localWorkspaceDesc'),
       });
     }
   };
@@ -357,25 +358,33 @@ export function SettingsDialog({
     onSignOut?.();
     pushToast({
       kind: 'info',
-      title: 'Signed out',
-      description: 'Switched back to local workspace mode.',
+      title: t('settings.signedOutTitle'),
+      description: t('settings.signedOutDesc'),
     });
   };
+
+  const noteStyleOptions = [
+    { value: 'auto', label: t('settings.noteStyleAuto') },
+    { value: 'study', label: t('settings.noteStyleStudy') },
+    { value: 'meeting', label: t('settings.noteStyleMeeting') },
+    { value: 'concise', label: t('settings.noteStyleConcise') },
+    { value: 'custom', label: t('settings.noteStyleCustom') },
+  ];
 
   return (
     <CustomDialog
       open={open}
       onClose={handleCancel}
-      title="Settings"
+      title={t('settings.title')}
       maxWidthClass="max-w-[440px]"
       maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
       footer={
         <>
           <CustomButton variant="ghost" visualSize="sm" onClick={handleCancel}>
-            Cancel
+            {t('common.cancel')}
           </CustomButton>
           <CustomButton variant="primary" visualSize="sm" onClick={handleSave}>
-            Save
+            {t('common.save')}
           </CustomButton>
         </>
       }
@@ -387,13 +396,13 @@ export function SettingsDialog({
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            Audio
+            {t('settings.audio')}
           </h3>
 
           <div className="flex flex-col gap-1">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Microphone sensitivity
+                {t('settings.micSensitivity')}
               </span>
               <span
                 className="font-mono text-[12px] font-medium tabular-nums"
@@ -408,8 +417,8 @@ export function SettingsDialog({
               max={100}
               stepMs={5}
               largeStepMs={15}
-              ariaLabel="Microphone sensitivity"
-              ariaValueText={`${prefsForm.micSensitivity} percent`}
+              ariaLabel={t('settings.micSensitivity')}
+              ariaValueText={t('settings.micSensitivityValue', { value: prefsForm.micSensitivity })}
               className="-my-2.5"
               onChange={(val) =>
                 setPrefsForm((prev) => ({ ...prev, micSensitivity: val }))
@@ -419,17 +428,17 @@ export function SettingsDialog({
               className="flex items-center justify-between text-[11px]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              <span>Low</span>
-              <span>Auto</span>
-              <span>High</span>
+              <span>{t('settings.low')}</span>
+              <span>{t('settings.auto')}</span>
+              <span>{t('settings.high')}</span>
             </div>
           </div>
 
           <CustomSwitch
             id="settings-noise-suppression"
             size="sm"
-            label="Noise suppression"
-            description="Filter classroom ambient noise"
+            label={t('settings.noiseSuppression')}
+            description={t('settings.noiseSuppressionDesc')}
             checked={prefsForm.noiseSuppression}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, noiseSuppression: checked }))
@@ -445,14 +454,14 @@ export function SettingsDialog({
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            Meeting Recording
+            {t('settings.meetingRecording')}
           </h3>
 
           <CustomSwitch
             id="settings-auto-record-meetings"
             size="sm"
-            label="Offer to record online meetings"
-            description="Show a Record button when you join a call"
+            label={t('settings.offerRecord')}
+            description={t('settings.offerRecordDesc')}
             checked={prefsForm.autoRecordMeetings}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, autoRecordMeetings: checked }))
@@ -462,8 +471,8 @@ export function SettingsDialog({
           <CustomSwitch
             id="settings-save-local-backup"
             size="sm"
-            label="Save local audio backup"
-            description="Keep new recordings on this device after processing"
+            label={t('settings.localBackup')}
+            description={t('settings.localBackupDesc')}
             checked={prefsForm.saveLocalAudioBackup}
             onCheckedChange={(checked) =>
               setPrefsForm((prev) => ({ ...prev, saveLocalAudioBackup: checked }))
@@ -479,31 +488,64 @@ export function SettingsDialog({
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            Appearance
+            {t('settings.appearance')}
           </h3>
 
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 flex-1 flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Display theme
+                {t('settings.displayTheme')}
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Switch studio surface mode
+                {t('settings.displayThemeDesc')}
               </span>
             </div>
             <div className="w-[152px] shrink-0">
               <SegmentedControl<AppTheme>
-                ariaLabel="Display theme"
+                ariaLabel={t('settings.displayTheme')}
                 size="sm"
                 fullWidth
                 value={theme}
                 onChange={handleThemeSelect}
                 options={[
-                  { value: 'light', label: 'Light' },
-                  { value: 'dark', label: 'Dark' },
+                  { value: 'light', label: t('settings.light') },
+                  { value: 'dark', label: t('settings.dark') },
                 ]}
               />
             </div>
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
+        {/* Language */}
+        <section className="flex flex-col gap-2.5" data-testid="settings-language-section">
+          <h3
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {t('settings.language')}
+          </h3>
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col">
+              <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
+                {t('settings.language')}
+              </span>
+              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                {t('settings.languageDesc')}
+              </span>
+            </div>
+            <SegmentedControl<Language>
+              ariaLabel={t('settings.language')}
+              size="sm"
+              value={language}
+              onChange={setLanguage}
+              options={[
+                { value: 'vi', label: t('settings.languageVi') },
+                { value: 'en', label: t('settings.languageEn') },
+              ]}
+            />
           </div>
         </section>
 
@@ -515,7 +557,7 @@ export function SettingsDialog({
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            Account
+            {t('settings.account')}
           </h3>
 
           <div
@@ -552,7 +594,7 @@ export function SettingsDialog({
                       color: 'var(--accent-text)',
                     }}
                   >
-                    {isGuestProfile ? 'Guest' : userProfile.plan}
+                    {isGuestProfile ? t('common.guest') : userProfile.plan}
                   </span>
                 </div>
                 <div
@@ -567,16 +609,16 @@ export function SettingsDialog({
             <div className="flex shrink-0 items-center gap-1">
               {isGuestProfile ? (
                 <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                  Sign in
+                  {t('common.signIn')}
                 </CustomButton>
               ) : (
                 <>
                   <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                    Manage
+                    {t('settings.manage')}
                   </CustomButton>
                   {onSignOut ? (
                     <CustomButton variant="ghost" visualSize="xs" onClick={handleSignOutAction}>
-                      Sign out
+                      {t('common.signOut')}
                     </CustomButton>
                   ) : null}
                 </>
@@ -627,14 +669,14 @@ export function SettingsDialog({
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            Note Summary
+            {t('settings.noteSummary')}
           </h3>
 
           <CustomSelect
             id="settings-note-style"
-            label="Note style"
+            label={t('settings.noteStyle')}
             value={prefsForm.summaryStyle}
-            options={NOTE_STYLE_OPTIONS}
+            options={noteStyleOptions}
             onChange={(val) =>
               setPrefsForm((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
             }
@@ -643,10 +685,10 @@ export function SettingsDialog({
           {prefsForm.summaryStyle === 'custom' ? (
             <CustomTextarea
               id="settings-custom-instructions"
-              label="Your instructions"
+              label={t('settings.yourInstructions')}
               rows={3}
-              helperText="Optional instructions in Vietnamese or English applied to live notes and final review"
-              placeholder="Example: Keep questions, verified answers, and short explanations only..."
+              helperText={t('settings.instructionsHelper')}
+              placeholder={t('settings.instructionsPlaceholder')}
               value={prefsForm.customSummaryPrompt}
               onChange={(e) =>
                 setPrefsForm((prev) => ({ ...prev, customSummaryPrompt: e.target.value }))
@@ -657,23 +699,23 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Final note review
+                {t('settings.finalReview')}
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Review full session when recording ends
+                {t('settings.finalReviewDesc')}
               </span>
             </div>
             <SegmentedControl<FinalReviewDepth>
-              ariaLabel="Final note review"
+              ariaLabel={t('settings.finalReview')}
               size="sm"
               value={prefsForm.finalReviewDepth}
               onChange={(depth) =>
                 setPrefsForm((prev) => ({ ...prev, finalReviewDepth: depth }))
               }
               options={[
-                { value: 'thorough', label: 'Thorough' },
-                { value: 'standard', label: 'Standard' },
-                { value: 'off', label: 'Off' },
+                { value: 'thorough', label: t('settings.thorough') },
+                { value: 'standard', label: t('settings.standard') },
+                { value: 'off', label: t('settings.off') },
               ]}
             />
           </div>
@@ -681,22 +723,22 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Capture pace
+                {t('settings.capturePace')}
               </span>
               <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Balanced reduces redundant updates during long talks
+                {t('settings.capturePaceDesc')}
               </span>
             </div>
             <SegmentedControl<CapturePace>
-              ariaLabel="Capture pace"
+              ariaLabel={t('settings.capturePace')}
               size="sm"
               value={prefsForm.capturePace ?? 'balanced'}
               onChange={(pace) =>
                 setPrefsForm((prev) => ({ ...prev, capturePace: pace }))
               }
               options={[
-                { value: 'balanced', label: 'Balanced' },
-                { value: 'fast', label: 'Fast' },
+                { value: 'balanced', label: t('settings.balanced') },
+                { value: 'fast', label: t('settings.fast') },
               ]}
             />
           </div>
@@ -704,7 +746,7 @@ export function SettingsDialog({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-col">
               <span className="text-[13.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                Background Recording
+                {t('settings.backgroundRecording')}
               </span>
               <span
                 className="text-[12px]"
@@ -714,7 +756,7 @@ export function SettingsDialog({
                     : 'var(--text-secondary)',
                 }}
               >
-                {permissions.batteryUnrestricted ? 'Allowed' : 'Needs permission'}
+                {permissions.batteryUnrestricted ? t('settings.allowed') : t('settings.needsPermission')}
               </span>
             </div>
             {!permissions.batteryUnrestricted ? (
@@ -723,7 +765,7 @@ export function SettingsDialog({
                 visualSize="sm"
                 onClick={() => onRequestPermission('battery')}
               >
-                Open Battery Settings
+                {t('settings.openBatterySettings')}
               </CustomButton>
             ) : null}
           </div>
@@ -734,7 +776,7 @@ export function SettingsDialog({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <KeyleafLogo size={18} />
           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            Spoken flow, living clarity.
+            {t('settings.tagline')}
           </span>
         </div>
       </div>

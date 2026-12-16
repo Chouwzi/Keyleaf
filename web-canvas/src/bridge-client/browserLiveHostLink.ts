@@ -581,6 +581,21 @@ export class BrowserLiveHostLink implements HostLink {
         this.replyOk(frame.intentId);
         return;
 
+      case 'notebook.renameLecture': {
+        const title = frame.payload.title.replace(/\s+/g, ' ').trim().slice(0, 120).trimEnd();
+        if (title.length === 0) {
+          this.replyError(frame.intentId, 'VALIDATION_ERROR', 'Enter a session name.');
+          return;
+        }
+        if (!this.store.updateLecture(frame.payload.lectureId, { title })) {
+          this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
+          return;
+        }
+        this.emitNotebookReset();
+        this.replyOk(frame.intentId);
+        return;
+      }
+
       case 'notebook.editBlock':
         this.emitBlockMutationResult(
           frame.intentId,

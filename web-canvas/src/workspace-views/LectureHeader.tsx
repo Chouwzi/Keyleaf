@@ -14,6 +14,7 @@ import {
   type RefinementStatus,
 } from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
+import { useI18n } from '../i18n';
 import { CustomButton, Icon, KeyleafLogo, Tooltip } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
@@ -49,6 +50,8 @@ export type LectureHeaderProps = Readonly<{
   hideEditDoneAction?: boolean;
   onOpenSidebar: () => void;
   onOpenStudioControls?: () => void;
+  /** Mobile only: opens the full studio rail (recorder, outline, Ask AI) as a sheet. */
+  onOpenStudioRail?: () => void;
   onOpenCourseDetail?: (courseId: string) => void;
   onOpenExportModal?: () => void;
   onToggleStarred?: (lectureId: string) => void;
@@ -395,6 +398,8 @@ type DesktopHeaderRightParams = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   fallbackElapsedMs?: number;
+  editNotesLabel: string;
+  doneEditingLabel: string;
   onChangeEditorMode: (mode: EditorMode) => void;
 }>;
 
@@ -406,6 +411,8 @@ function renderDesktopHeaderRight({
   activeCourse,
   activeLecture,
   fallbackElapsedMs,
+  editNotesLabel,
+  doneEditingLabel,
   onChangeEditorMode,
 }: DesktopHeaderRightParams): ReactNode {
   return (
@@ -414,6 +421,7 @@ function renderDesktopHeaderRight({
       <button
         type="button"
         data-testid="edit-notes-toggle"
+        aria-label={isEditing ? doneEditingLabel : editNotesLabel}
         aria-pressed={isEditing}
         onClick={() => onChangeEditorMode(isEditing ? 'live' : 'edit')}
         className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center bg-transparent py-1.5"
@@ -426,7 +434,7 @@ function renderDesktopHeaderRight({
           }}
         >
           <Icon name={isEditing ? 'check' : 'pencil'} size={13} />
-          <span>{isEditing ? 'Done editing' : 'Edit notes'}</span>
+          <span>{isEditing ? doneEditingLabel : editNotesLabel}</span>
         </span>
       </button>
       ) : null}
@@ -458,12 +466,14 @@ export function LectureHeader({
   hideEditDoneAction = false,
   onOpenSidebar,
   onOpenStudioControls,
+  onOpenStudioRail,
   onOpenCourseDetail,
   onToggleStarred,
   onChangeEditorMode,
   onClearExportResult,
   onQuickMark,
 }: LectureHeaderProps) {
+  const { t } = useI18n();
   useEffect(() => {
     if (exportResult === null) return;
     const timer = setTimeout(() => {
@@ -550,17 +560,29 @@ export function LectureHeader({
           </span>
         </div>
 
-        {onOpenStudioControls ? (
-          <CustomButton
-            variant="icon"
-            aria-label="Studio controls"
-            onClick={onOpenStudioControls}
-          >
-            <Icon name="sliders" size={19} />
-          </CustomButton>
-        ) : (
-          <span aria-hidden="true" className="size-11 shrink-0" />
-        )}
+        <div className="flex shrink-0 items-center">
+          {onOpenStudioRail ? (
+            <CustomButton
+              variant="icon"
+              data-testid="mobile-open-studio-rail"
+              aria-label="Outline and Ask AI"
+              onClick={onOpenStudioRail}
+            >
+              <Icon name="list" size={19} />
+            </CustomButton>
+          ) : null}
+          {onOpenStudioControls ? (
+            <CustomButton
+              variant="icon"
+              aria-label="Studio controls"
+              onClick={onOpenStudioControls}
+            >
+              <Icon name="sliders" size={19} />
+            </CustomButton>
+          ) : (
+            <span aria-hidden="true" className="size-11 shrink-0" />
+          )}
+        </div>
 
         <div
           aria-hidden="true"
@@ -605,6 +627,8 @@ export function LectureHeader({
             activeCourse,
             activeLecture,
             fallbackElapsedMs: audioStatus.elapsedMs,
+            editNotesLabel: t('lectureHeader.editNotes'),
+            doneEditingLabel: t('lectureHeader.doneEditing'),
             onChangeEditorMode,
           })}
           {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (

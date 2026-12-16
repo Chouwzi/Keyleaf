@@ -19,6 +19,7 @@ import {
   convertTopLevelBlockType,
   getTopLevelBlockConversionState,
 } from './sync/blockTypeConvert';
+import { ToolbarExtras } from './ToolbarExtras';
 
 export interface EditFormattingBarProps {
   editor: Editor | null;
@@ -562,6 +563,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
+        <ToolbarExtras editor={editor} />
         </div>
         {onFinishEditing ? (
           <div className="vn-edit-toolbar-done">

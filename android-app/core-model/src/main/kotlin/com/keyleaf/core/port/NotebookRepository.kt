@@ -20,6 +20,8 @@ interface NotebookRepository {
 
     suspend fun createLecture(courseId: String, title: String, audioPath: String): Lecture
     suspend fun updateLectureStatus(lectureId: String, status: LectureStatus, durationMs: Long)
+    /** Returns false when no session with that id exists. */
+    suspend fun renameLecture(lectureId: String, title: String): Boolean
     suspend fun deleteLecture(lectureId: String)
     suspend fun listLectures(courseId: String): List<Lecture>
     suspend fun getLectureSnapshot(lectureId: String, includeReplacementHistory: Boolean = false): LectureSnapshot

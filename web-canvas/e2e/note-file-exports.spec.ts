@@ -234,7 +234,7 @@ test('keeps meeting capture idle with clear guidance until screen selection comp
   await expect(page.getByText('Listening for speech...')).toHaveCount(0);
   await expect(page.getByText('Capturing audio')).toHaveCount(0);
   await expect(page.getByText('Allow microphone to start recording')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Pause', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Pause', exact: true, disabled: false })).toHaveCount(0);
 
   // User clicks "Not now" / cancels screen selection -> stays idle with clear alert and retry CTA
   await page.evaluate(() => {

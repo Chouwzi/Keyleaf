@@ -1,3 +1,4 @@
+import { useI18n, type TranslationKey } from '../i18n';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
@@ -15,37 +16,47 @@ import {
   type ParsedListTree,
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
-import { cn, CustomButton, CustomInput, Icon } from '../ui-primitives';
+import {
+  hasStudyRecapContent,
+  isStudyRecapPrompt,
+  parseStudyRecapFromBlocks,
+} from '../shared/noteFormatting';
+import {
+  parsePrivateNoteSettings,
+  privateBlockIds,
+  readPrivateNoteSnapshot,
+} from '../shared/notePrivacy';
+import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
 import { usePrivateNotes } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 
-const STARTER_QUESTIONS: ReadonlyArray<{ label: string; questionValue: string }> = [
+const STARTER_QUESTIONS: ReadonlyArray<{ label: TranslationKey; questionValue: TranslationKey }> = [
   {
-    label: 'Explain key points',
-    questionValue: 'Explain the key points covered in this session so far.',
+    label: 'lectureAssistantPanel.explainKeyPoints',
+    questionValue: 'lectureAssistantPanel.explainTheKeyPoints',
   },
   {
-    label: 'Check formulas',
-    questionValue: 'List and explain the key formulas or definitions from this session.',
+    label: 'lectureAssistantPanel.checkFormulas',
+    questionValue: 'lectureAssistantPanel.listAndExplainThe',
   },
   {
-    label: 'Practice questions',
-    questionValue: 'Create 3 short practice questions with answers based on this session.',
+    label: 'lectureAssistantPanel.practiceQuestions',
+    questionValue: 'lectureAssistantPanel.create3ShortPractice',
   },
   {
-    label: 'Create visual summary',
+    label: 'lectureAssistantPanel.createVisualSummary',
     questionValue:
-      'Tạo bảng so sánh hoặc sơ đồ SVG minh họa các ý chính và mối liên hệ trong buổi này rồi chèn vào cuối ghi chú.',
+      'starter.visualPrompt',
   },
   {
-    label: 'Translate to Vietnamese',
+    label: 'starter.translate',
     questionValue:
-      'Dịch toàn bộ bài ghi chú sang tiếng Việt tự nhiên, giữ nguyên công thức và thuật ngữ chuyên ngành.',
+      'starter.translatePrompt',
   },
   {
-    label: 'Make notes concise',
+    label: 'starter.concise',
     questionValue:
-      'Rewrite the session notes to be tighter and clearer while keeping every key fact and formula.',
+      'starter.concisePrompt',
   },
 ];
 
@@ -57,6 +68,10 @@ export interface LectureAssistantPanelProps {
   onUndoEdit?: (lectureId: string, actionId: string) => boolean;
   onClearChat: (lectureId: string) => void;
   onSelectCitation?: (citation: QaCitation) => void;
+  /** When true, the panel exposes the post-lecture study recap (issue #53). */
+  studyRecapEnabled?: boolean;
+  onBuildStudyRecap?: (lectureId: string) => Promise<QaTurn[]>;
+  studyRecapBuilding?: boolean;
   streamState?: QaStreamState | null;
   queuedQuestion?: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
@@ -448,21 +463,25 @@ function FormattedAnswerBody({
  * digest actually finding meeting content.
  */
 function MeetingQuickCopies({
+  lectureId,
   lecture,
   blocks,
 }: {
+  lectureId: string;
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
 }) {
+  const { t } = useI18n();
   const [copiedKind, setCopiedKind] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyGenerationRef = useRef(0);
+  const effectiveLectureId = lecture?.id ?? lectureId;
   // Private Notes arrive from a separate store, so these copies must re-run the
   // same check `ExportShareModal` uses before anything reaches the clipboard.
   // `unavailable` means the privacy store could not be read: fail closed and
   // refuse to copy rather than risk handing out a note the reader locked.
   const { ids: privateIds, unavailable: privacyUnavailable } = usePrivateNotes(
-    lecture?.id ?? null,
+    effectiveLectureId,
     blocks,
   );
 
@@ -485,7 +504,7 @@ function MeetingQuickCopies({
     return () => {
       copyGenerationRef.current += 1;
     };
-  }, [lecture?.id]);
+  }, [effectiveLectureId]);
 
   // The digest drives both the copy buttons and this gate, so it is computed
   // from the private-filtered blocks: a note whose only meeting content is
@@ -499,30 +518,45 @@ function MeetingQuickCopies({
     () => [
       {
         kind: 'chat',
-        short: 'Chat',
-        label: 'Copy recap for chat',
-        build: () => formatMeetingChatRecap(lecture ?? undefined, blocks, privateIds),
+        short: t('meetingCopies.chatShort'),
+        label: t('meetingCopies.chatLabel'),
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingChatRecap(lecture ?? undefined, blocks, excluded),
       },
       {
         kind: 'email',
-        short: 'Email',
-        label: 'Copy client email',
-        build: () => formatMeetingClientEmail(lecture ?? undefined, blocks, privateIds),
+        short: t('meetingCopies.emailShort'),
+        label: t('meetingCopies.emailLabel'),
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingClientEmail(lecture ?? undefined, blocks, excluded),
       },
       {
         kind: 'tasks',
-        short: 'Tasks',
-        label: 'Copy task list',
-        build: () => formatMeetingTaskList(lecture ?? undefined, blocks, privateIds),
+        short: t('meetingCopies.tasksShort'),
+        label: t('meetingCopies.tasksLabel'),
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingTaskList(lecture ?? undefined, blocks, excluded),
       },
     ],
-    [lecture, blocks, privateIds],
+    [lecture, blocks, t],
   );
 
-  const handleCopy = (kind: string, build: () => string) => {
+  const handleCopy = (kind: string, build: (excluded: ReadonlySet<string>) => string) => {
     if (privacyUnavailable) return;
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
-    const text = build();
+    // Re-read private note state right at press time so a same-tick privacy
+    // change before React re-renders can never leak into the clipboard.
+    let freshPrivateIds: ReadonlySet<string>;
+    try {
+      const { marked, publicIds } = parsePrivateNoteSettings(
+        readPrivateNoteSnapshot(effectiveLectureId),
+      );
+      freshPrivateIds = privateBlockIds(blocks, marked, publicIds);
+    } catch {
+      return;
+    }
+    if (!buildMeetingDigest(blocks, freshPrivateIds).isMeeting) return;
+    const text = build(freshPrivateIds);
     const generation = copyGenerationRef.current;
     void navigator.clipboard
       .writeText(text)
@@ -555,14 +589,14 @@ function MeetingQuickCopies({
       data-testid="meeting-quick-copies"
     >
       <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-        Copy the session
+        {t('meetingCopies.title')}
       </span>
       <span role="status" aria-live="polite" className="sr-only">
-        {copiedKind ? `Copied ${copiedKind}` : ''}
+        {copiedKind ? t('meetingCopies.copiedStatus', { kind: copiedKind }) : ''}
       </span>
       {privacyUnavailable ? (
         <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-          Copies are off until private notes can be checked on this device.
+          {t('meetingCopies.privacyUnavailable')}
         </span>
       ) : null}
       {/* One row, not a column: three stacked buttons took 162px away from the
@@ -574,12 +608,18 @@ function MeetingQuickCopies({
             variant="ghost"
             visualSize="sm"
             disabled={privacyUnavailable}
-            aria-label={copiedKind === copy.kind ? `${copy.label} — Copied` : copy.label}
+            aria-label={
+              copiedKind === copy.kind
+                ? `${copy.label} — ${t('meetingCopies.copied')}`
+                : copy.label
+            }
             onClick={() => handleCopy(copy.kind, copy.build)}
             pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
           >
             <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
-            <span className="truncate">{copiedKind === copy.kind ? 'Copied' : copy.short}</span>
+            <span className="truncate">
+              {copiedKind === copy.kind ? t('meetingCopies.copied') : copy.short}
+            </span>
           </CustomButton>
         ))}
       </div>
@@ -600,13 +640,19 @@ export function LectureAssistantPanel({
   onQueuedQuestionConsumed,
   lecture = null,
   blocks = [],
+  studyRecapEnabled = false,
+  onBuildStudyRecap,
+  studyRecapBuilding = false,
   className,
 }: LectureAssistantPanelProps) {
+  const { t } = useI18n();
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastConsumedQueuedIdRef = useRef<number | null>(null);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const actionsRef = useRef<HTMLSpanElement | null>(null);
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -636,12 +682,20 @@ export function LectureAssistantPanel({
         : null
       : liveStreamState;
 
+  // The recap token is an internal trigger; hide it from the visible chat so the
+  // student only sees the recap itself, never a machine string. Every count and
+  // scroll decision below reads from this list, not the raw one.
+  const visibleTurns = useMemo(
+    () => turns.filter((turn) => !(turn.role === 'user' && isStudyRecapPrompt(turn.contentMd))),
+    [turns],
+  );
+
   useEffect(() => {
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = turns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
+      el.scrollTop = visibleTurns.length > 0 || pendingQuestion !== null ? el.scrollHeight : 0;
     }
-  }, [turns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
+  }, [visibleTurns.length, pendingQuestion, activeStream?.phase, activeStream?.text.length]);
 
   const submitQuestion = async (rawQuestion: string) => {
     const trimmed = rawQuestion.trim();
@@ -677,17 +731,17 @@ export function LectureAssistantPanel({
     void submitQuestion(questionInput);
   };
 
-  const hasMessages = turns.length > 0 || pendingQuestion !== null;
+  const hasMessages = visibleTurns.length > 0 || pendingQuestion !== null;
 
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col', className)}>
-      {turns.length > 0 ? (
+      {visibleTurns.length > 0 ? (
         <div className="mb-2 flex items-center justify-between gap-2">
           <span
             className="text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {turns.length} {turns.length === 1 ? 'message' : 'messages'}
+            {visibleTurns.length} {visibleTurns.length === 1 ? 'message' : 'messages'}
           </span>
           <CustomButton
             variant="ghost"
@@ -708,7 +762,7 @@ export function LectureAssistantPanel({
                 className="m-0 text-[14px] font-semibold leading-[1.35]"
                 style={{ color: 'var(--text-primary)' }}
               >
-                Ask anything about this session
+                {t('lectureAssistantPanel.askAnythingAboutThis')}
               </h3>
               <p
                 className="m-0 mt-1 text-[13px] leading-[1.48]"
@@ -716,7 +770,7 @@ export function LectureAssistantPanel({
               >
                 {isCapturing
                   ? 'Recording continues uninterrupted while you ask.'
-                  : 'Ask questions, translate, rewrite, or edit your notes directly.'}
+                  : t('lectureAssistantPanel.askQuestionsTranslateRewrite')}
               </p>
             </div>
 
@@ -729,17 +783,17 @@ export function LectureAssistantPanel({
                   className="-my-0.5 w-full"
                   pillClassName="w-full justify-start text-left"
                   onClick={() => {
-                    void submitQuestion(starter.questionValue);
+                    void submitQuestion(t(starter.questionValue));
                   }}
                 >
-                  <span>{starter.label}</span>
+                  <span>{t(starter.label)}</span>
                 </CustomButton>
               ))}
             </div>
           </div>
         ) : (
           <>
-            {turns.map((turn) =>
+            {visibleTurns.map((turn) =>
               turn.role === 'user' ? (
                 <div
                   key={turn.id}
@@ -876,7 +930,7 @@ export function LectureAssistantPanel({
 
       {/* Outside the scroll area: the copies stay reachable after the reader
           has scrolled through the whole transcript. */}
-      <MeetingQuickCopies lecture={lecture} blocks={blocks} />
+      <MeetingQuickCopies lectureId={lectureId} lecture={lecture} blocks={blocks} />
 
       {errorText ? (
         <p
@@ -893,12 +947,55 @@ export function LectureAssistantPanel({
         className="mt-3 flex items-end gap-1 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
+        {studyRecapEnabled && lecture?.status === 'COMPLETED' && onBuildStudyRecap ? (
+          <>
+            <span ref={actionsRef} className="inline-flex shrink-0">
+              <button
+                type="button"
+                aria-label={t('assistantActions.open')}
+                aria-haspopup="dialog"
+                aria-expanded={actionsOpen}
+                aria-busy={studyRecapBuilding ? 'true' : undefined}
+                disabled={studyRecapBuilding}
+                onClick={() => setActionsOpen((open) => !open)}
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Icon name="plus" size={16} />
+              </button>
+            </span>
+            <Popover
+              open={actionsOpen}
+              onClose={() => setActionsOpen(false)}
+              anchorRef={actionsRef}
+              ariaLabel={t('assistantActions.open')}
+              align="start"
+              placement="top"
+              className="p-1.5"
+            >
+              <button
+                type="button"
+                className="inline-flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-3 text-left text-[13px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                onClick={() => {
+                  setActionsOpen(false);
+                  void onBuildStudyRecap(lecture.id).catch(() => undefined);
+                }}
+              >
+                <Icon name="sparkles" size={14} />
+                <span>
+                  {hasStudyRecapContent(parseStudyRecapFromBlocks(blocks))
+                    ? t('assistantActions.rebuildRecap')
+                    : t('assistantActions.buildRecap')}
+                </span>
+              </button>
+            </Popover>
+          </>
+        ) : null}
         <div className="min-w-0 flex-1">
           <CustomInput
             id={inputId}
-            label="Ask a question"
+            label={t('lectureAssistantPanel.askAQuestion')}
             hideLabelVisually
-            placeholder="Ask a question about this session..."
+            placeholder={t('lectureAssistantPanel.askAQuestionAbout')}
             className="px-2 text-[11.5px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
@@ -912,9 +1009,9 @@ export function LectureAssistantPanel({
           pillClassName="px-2.5 text-[12px]"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
-          aria-label="Send question"
+          aria-label={t('lectureAssistantPanel.sendQuestion')}
         >
-          <span>Send</span>
+          <span>{t('lectureAssistantPanel.send')}</span>
         </CustomButton>
       </form>
     </div>

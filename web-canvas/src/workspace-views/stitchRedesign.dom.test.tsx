@@ -521,10 +521,10 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
   it('supports compact mobile (<960px) Export bottom sheet, drawer -> Home -> Course Detail navigation, and compact Toast viewport', () => {
     const { el } = mountIntegratedShell({ seedDemo: true, widthPx: 390 });
 
-    // Mobile Floating Dock Export opens Export & Share mobile bottom sheet
-    const dock = el.querySelector('nav[aria-label="Lecture quick actions"]') as HTMLElement;
-    expect(dock).not.toBeNull();
-    const exportBtn = dock.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
+    // Mobile metadata row Export opens the Export & Share mobile bottom sheet
+    const metaRow = el.querySelector('[data-testid="mobile-lecture-meta"]') as HTMLElement;
+    expect(metaRow).not.toBeNull();
+    const exportBtn = metaRow.querySelector('button[aria-label="Export"]') as HTMLButtonElement;
     expect(exportBtn).not.toBeNull();
 
     act(() => {
@@ -541,11 +541,10 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     });
     expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
 
-    const outlineBtn = dock.querySelector(
-      'button[aria-label="Lecture outline"]',
-    ) as HTMLButtonElement;
+    const menuBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(menuBtn).not.toBeNull();
     act(() => {
-      outlineBtn.click();
+      menuBtn.click();
     });
 
     const drawer = el.querySelector('[role="dialog"][aria-label="Keyleaf"]') as HTMLElement;
