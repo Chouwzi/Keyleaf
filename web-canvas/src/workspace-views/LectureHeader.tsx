@@ -655,11 +655,11 @@ export function LectureHeader({
   return (
     <>
       <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 pb-3">
-        <div className="flex min-w-[min(100%,340px)] flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {renderDesktopHeaderLeft({
             activeCourse,
             activeLecture,
-            shortMeta,
+            shortMeta: isCapturing ? null : shortMeta,
             syncLabel,
             isRecording,
             isSilenced: audioStatus.isSilenced,
