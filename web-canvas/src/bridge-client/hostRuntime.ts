@@ -587,7 +587,19 @@ export function useCaptureFacet(): CaptureFacet {
         );
       },
       pause: (lectureId: string) => runtime.submit('capture.pause', { lectureId }),
-      resume: (lectureId: string) => runtime.submit('capture.resume', { lectureId }),
+      resume: (lectureId: string) => {
+        const captureSnap = runtime.read().capture;
+        const sourceKind = captureSnap.captureSources.find(
+          (s) => s.id === captureSnap.activeSourceId,
+        )?.kind;
+        return runtime.submit(
+          'capture.resume',
+          { lectureId },
+          captureSnap.captureState === 'IDLE' && sourceKind === 'meeting'
+            ? { timeoutMs: 0 }
+            : undefined,
+        );
+      },
       stop: (lectureId: string) => runtime.submit('capture.stop', { lectureId }),
       selectSource: (sourceId: string) => runtime.submit('capture.selectSource', { sourceId }),
       requestPermissions: (kind: PermissionKind) =>

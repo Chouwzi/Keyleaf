@@ -1,3 +1,9 @@
+import {
+  CHROMIUM_TAB_AUDIO_MISSING_MESSAGE,
+  detectBrowserTabAudioSupport,
+  DISPLAY_AUDIO_UNAVAILABLE_MESSAGE,
+  SCREEN_SELECTION_CANCELLED_MESSAGE,
+} from '../../shared/browserCaptureSupport';
 import type { CapturePace } from '../../shared/noteFormatting';
 import type { PlaybackProgress } from '../types';
 import { setActiveAcousticAnalyser } from './acousticFeed';
@@ -409,7 +415,9 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
       return micSource;
     }
 
-    const tabAudioTracks = displayStream.getAudioTracks();
+    const tabAudioTracks = displayStream
+      .getAudioTracks()
+      .filter((track) => track.readyState !== 'ended');
     let tabAudioOnlyStream: MediaStream = displayStream;
     if (typeof MediaStream !== 'undefined') {
       try {
@@ -543,7 +551,7 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
 
       if (mode === 'meeting') {
         if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
-          callbacks.onMicError('Screen and tab audio sharing is not available in this browser.');
+          callbacks.onMicError(DISPLAY_AUDIO_UNAVAILABLE_MESSAGE);
           throw new Error('getDisplayMedia unavailable');
         }
         try {
@@ -555,14 +563,25 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
               autoGainControl: false,
             },
           });
-        } catch {
-          callbacks.onMicError(
-            'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.',
-          );
+        } catch (err) {
+          const errName =
+            typeof err === 'object' && err !== null && 'name' in err
+              ? String((err as { name: unknown }).name)
+              : '';
+          if (errName === 'NotSupportedError' || errName === 'TypeError') {
+            const tabAudioSupport = detectBrowserTabAudioSupport();
+            callbacks.onMicError(
+              tabAudioSupport.unsupportedMessage ?? DISPLAY_AUDIO_UNAVAILABLE_MESSAGE,
+            );
+          } else {
+            callbacks.onMicError(SCREEN_SELECTION_CANCELLED_MESSAGE);
+          }
           throw new Error('Display capture permission denied');
         }
 
-        const tabAudioTracks = displayStream.getAudioTracks();
+        const tabAudioTracks = displayStream
+          .getAudioTracks()
+          .filter((track) => track.readyState !== 'ended');
         if (tabAudioTracks.length === 0) {
           for (const track of displayStream.getTracks()) {
             try {
@@ -571,7 +590,10 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
               // Ignore
             }
           }
-          callbacks.onMicError('Share a browser tab with audio enabled to capture your meeting.');
+          const tabAudioSupport = detectBrowserTabAudioSupport();
+          callbacks.onMicError(
+            tabAudioSupport.unsupportedMessage ?? CHROMIUM_TAB_AUDIO_MISSING_MESSAGE,
+          );
           throw new Error('Shared display stream has no audio track');
         }
         managedStreams.push(displayStream);
