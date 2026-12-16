@@ -12,6 +12,7 @@ import { cn } from './cn';
 import { Icon, type IconName } from './Icon';
 
 export interface SegmentedOption<T extends string> {
+  id?: string;
   value: T;
   label: string;
   ariaLabel?: string;
@@ -28,6 +29,7 @@ export type SegmentedControlSize = 'sm' | 'md' | 'lg';
 
 export type SegmentedControlProps<T extends string> = Readonly<{
   ariaLabel: string;
+  groupRole?: 'radiogroup' | 'tablist';
   value: T;
   options: ReadonlyArray<SegmentedOption<T>>;
   onChange: (value: T) => void;
@@ -74,7 +76,7 @@ const TRACK_SIZE_CLASS: Record<SegmentedControlSize, string> = {
 };
 
 const PILL_SIZE_CLASS: Record<SegmentedControlSize, string> = {
-  sm: 'h-[28px] rounded-[7px] px-2.5 text-[12.5px]',
+  sm: 'h-[28px] rounded-[7px] px-1.5 text-[12px] sm:px-2.5 sm:text-[12.5px]',
   md: 'h-[34px] rounded-[7px] px-3 text-[13px]',
   lg: 'h-[38px] rounded-[8px] px-3 text-[13.5px]',
 };
@@ -177,6 +179,7 @@ function assignOptionRef<T extends string>(
 
 export function SegmentedControl<T extends string>({
   ariaLabel,
+  groupRole = 'radiogroup',
   value,
   options,
   onChange,
@@ -185,6 +188,7 @@ export function SegmentedControl<T extends string>({
   size = 'sm',
   className,
 }: SegmentedControlProps<T>) {
+  const isTablist = groupRole === 'tablist';
   const isFullWidth = fullWidth || Boolean(className?.includes('w-full'));
   const innerRef = useRef<HTMLDivElement | null>(null);
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -273,7 +277,7 @@ export function SegmentedControl<T extends string>({
       }
 
       const targetBtn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>(
-        'button[role="radio"]',
+        'button[role="radio"], button[role="tab"]',
       );
       let pressedIndex = targetBtn ? buttonRefs.current.indexOf(targetBtn) : -1;
       if (pressedIndex < 0 && measured.metrics.length > 0) {
@@ -493,7 +497,7 @@ export function SegmentedControl<T extends string>({
 
   return (
     <div
-      role="radiogroup"
+      role={groupRole}
       aria-label={ariaLabel}
       aria-disabled={disabled ? 'true' : undefined}
       className={cn(
@@ -547,12 +551,14 @@ export function SegmentedControl<T extends string>({
           return (
             <button
               key={opt.value}
+              id={opt.id}
               ref={(node) => assignOptionRef(opt, buttonRefs, idx, node)}
               type="button"
-              role="radio"
+              role={isTablist ? 'tab' : 'radio'}
               disabled={disabled}
               tabIndex={buttonTabIndex}
-              aria-checked={committedActive}
+              aria-checked={isTablist ? undefined : committedActive}
+              aria-selected={isTablist ? committedActive : undefined}
               aria-label={opt.ariaLabel}
               aria-haspopup={opt.ariaHasPopup}
               aria-expanded={opt.ariaExpanded}

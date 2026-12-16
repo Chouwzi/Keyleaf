@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, useRef, useState } from 'react';
+import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SegmentedControl } from '../ui-primitives';
@@ -65,6 +65,13 @@ import { matchBlocksByQuery, normalizeFindText } from './SessionFindBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
 import { WorkspaceShell } from './WorkspaceShell';
+import {
+  ASK_SIDEBAR_WIDTH_STORAGE_KEY,
+  CourseAskSheet,
+} from './CourseAskSheet';
+import { ExportShareModal } from './ExportShareModal';
+import { NewLectureModeDialog } from './NewLectureModeDialog';
+import { setPrivateNote } from '../shared/notePrivacy';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -2203,5 +2210,273 @@ describe('Apple HIG Studio Redesign — Group 13: Sticky Rail Edit/Scrollspy (#1
     });
     expect(bad.invalidRegex).toBe(true);
     expect(bad.ranges).toHaveLength(0);
+  });
+
+  it('#170/#171 NoteLanguageSelector More popover inside NewLectureModeDialog floats above modal and Escape closes only the popover', () => {
+    const onCancel = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <NewLectureModeDialog
+            open
+            courses={[
+              {
+                id: 'c1',
+                title: 'Algorithms',
+                colorHex: '#2563eb',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ]}
+            initialCourseId="c1"
+            allowCourseChange={false}
+            captureSources={[{ id: 'mic_default', kind: 'mic', label: 'Microphone' }]}
+            activeSourceId="mic_default"
+            noteLanguage="auto"
+            onChangeNoteLanguage={vi.fn()}
+            tabAudioSupport={{
+              supported: true,
+              reason: 'supported',
+              browser: 'chromium',
+              browserLabel: 'Chrome',
+              unsupportedMessage: '',
+              shortHint: '',
+            }}
+            onConfirmStart={vi.fn()}
+            onClose={onCancel}
+          />
+        </I18nProvider>,
+      );
+    });
+
+    const moreBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-language-more"]',
+    )!;
+    expect(moreBtn).not.toBeNull();
+
+    act(() => {
+      moreBtn.click();
+    });
+
+    const moreMenu = document.body.querySelector('[data-testid="new-lecture-language-more-menu"]');
+    expect(moreMenu).not.toBeNull();
+    const popoverSurface = moreMenu!.closest<HTMLElement>('[role="dialog"]')!;
+    expect(popoverSurface.getAttribute('data-vn-floating')).toBe('true');
+    expect(popoverSurface.style.zIndex).toContain('var(--z-modal)');
+
+    // Escape closes ONLY the More popover, NOT NewLectureModeDialog
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-testid="new-lecture-language-more-menu"]')).toBeNull();
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('#176 CourseAskSheet under StrictMode shows pending HomeAskPill question immediately, scrolls without shrinking cards, and supports drag/keyboard resize', async () => {
+    window.localStorage.removeItem(ASK_SIDEBAR_WIDTH_STORAGE_KEY);
+    let resolveAsk:
+      | ((res: {
+          turns: Array<{
+            id: string;
+            courseId: string;
+            role: 'user' | 'assistant';
+            contentMd: string;
+            createdAt: number;
+          }>;
+        }) => void)
+      | null = null;
+    const askCourseQuestion = vi.fn(
+      () =>
+        new Promise<{
+          turns: Array<{
+            id: string;
+            courseId: string;
+            role: 'user' | 'assistant';
+            contentMd: string;
+            createdAt: number;
+          }>;
+        }>((resolve) => {
+          resolveAsk = resolve;
+        }),
+    );
+    const onConsumed = vi.fn();
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <StrictMode>
+          <I18nProvider>
+            <ToastProvider>
+              <CourseAskSheet
+                open
+                isCompact={false}
+                theme="light"
+                course={{
+                  id: '__library__',
+                  title: 'All courses',
+                  colorHex: '#2563eb',
+                  glossaryHint: '',
+                  createdAt: 0,
+                  updatedAt: 0,
+                }}
+                lectureCount={4}
+                courseQa={{
+                  getCourseQaTurns: () => [],
+                  clearCourseQa: vi.fn(),
+                  askCourseQuestion,
+                }}
+                initialQuestion={{ id: 1, text: 'Tổng hợp toàn bộ các môn' }}
+                onInitialQuestionConsumed={onConsumed}
+                onClose={vi.fn()}
+                onSelectCitation={vi.fn()}
+              />
+            </ToastProvider>
+          </I18nProvider>
+        </StrictMode>,
+      );
+    });
+
+    // Under React StrictMode double-effect invocation, question is sent ONCE and pending bubble stays visible
+    expect(askCourseQuestion).toHaveBeenCalledTimes(1);
+    expect(askCourseQuestion).toHaveBeenCalledWith('__library__', 'Tổng hợp toàn bộ các môn');
+    const pendingBubble = container.querySelector('[data-testid="course-ask-pending-bubble"]');
+    expect(pendingBubble?.textContent).toContain('Tổng hợp toàn bộ các môn');
+    expect(pendingBubble?.className).toContain('shrink-0');
+
+    // Scroll container is bounded for desktop scrolling
+    const scroller = container.querySelector('[data-testid="course-ask-messages-pane"]')!;
+    expect(scroller.className).toContain('min-h-0');
+    expect(scroller.className).toContain('overflow-y-auto');
+
+    // Resolve AI response and verify it is NOT orphaned by StrictMode requestSeqRef
+    await act(async () => {
+      resolveAsk!({
+        turns: [
+          {
+            id: 'u1',
+            courseId: '__library__',
+            role: 'user',
+            contentMd: 'Tổng hợp toàn bộ các môn',
+            createdAt: 1,
+          },
+          {
+            id: 'a1',
+            courseId: '__library__',
+            role: 'assistant',
+            contentMd: '4. Lập trình hướng đối tượng (OOP)',
+            createdAt: 2,
+          },
+        ],
+      });
+    });
+    expect(scroller.textContent).toContain('Lập trình hướng đối tượng (OOP)');
+    const cards = Array.from(scroller.children).filter((el) => el.tagName === 'DIV');
+    expect(cards.every((card) => card.className.includes('shrink-0'))).toBe(true);
+
+    // Drag-resize separator supports keyboard ArrowLeft widening + persistence
+    const resizer = container.querySelector<HTMLDivElement>('[data-testid="course-ask-resizer"]')!;
+    const aside = container.querySelector<HTMLElement>('[data-testid="course-ask-sheet"]')!;
+    expect(resizer.getAttribute('role')).toBe('separator');
+    expect(aside.style.width).toBe('392px');
+
+    act(() => {
+      resizer.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(aside.style.width).toBe('412px');
+    expect(window.localStorage.getItem(ASK_SIDEBAR_WIDTH_STORAGE_KEY)).toBe('412');
+    window.localStorage.removeItem(ASK_SIDEBAR_WIDTH_STORAGE_KEY);
+  });
+
+  it('#170/#174 ExportShareModal renders Vietnamese UI, Liquid Glass tablist thumb, and private note excluded notice', async () => {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'vi');
+    await setPrivateNote('lec-vi-export', 'b-priv', true);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <ToastProvider>
+            <ExportShareModal
+              open
+              isCompact={false}
+              course={{
+                id: 'c-vi',
+                title: 'Kinh tế chính trị Mác-Lênin',
+                colorHex: '#2563eb',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              }}
+              lecture={{
+                id: 'lec-vi-export',
+                courseId: 'c-vi',
+                title: 'Buổi 4',
+                startedAt: 1,
+                endedAt: 2,
+                durationMs: 0,
+                audioPath: '',
+                status: 'COMPLETED',
+              }}
+              blocks={[
+                {
+                  id: 'b-priv',
+                  lectureId: 'lec-vi-export',
+                  type: 'paragraph',
+                  sortKey: 'a0',
+                  status: 'stable',
+                  contentMd: 'Ghi chú cá nhân',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 0,
+                  audioEndMs: 0,
+                  supersededBy: null,
+                  revision: 1,
+                  updatedAt: 1,
+                },
+                {
+                  id: 'b-pub',
+                  lectureId: 'lec-vi-export',
+                  type: 'paragraph',
+                  sortKey: 'a1',
+                  status: 'stable',
+                  contentMd: 'Nội dung công khai',
+                  codeLang: null,
+                  calloutKind: null,
+                  audioStartMs: 0,
+                  audioEndMs: 0,
+                  supersededBy: null,
+                  revision: 1,
+                  updatedAt: 1,
+                },
+              ]}
+              hasSavedAudio={false}
+              onClose={vi.fn()}
+              onExportBridge={vi.fn()}
+            />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('Xuất & Chia sẻ buổi học');
+    expect(dialog.textContent).toContain('Xuất tệp');
+    expect(dialog.textContent).toContain('Chia sẻ liên kết');
+    expect(dialog.textContent).toContain('1 ghi chú riêng tư đã được loại trừ.');
+    expect(dialog.querySelector('[role="tablist"] [data-testid="segmented-thumb"]')).not.toBeNull();
+
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    window.localStorage.removeItem('keyleaf:private-notes:v1:lec-vi-export');
   });
 });

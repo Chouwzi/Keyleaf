@@ -3,8 +3,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from 'react';
@@ -47,6 +45,7 @@ import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
 import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
+import { useRightPaneResize } from './useRightPaneResize';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   NOTE_STYLE_OPTIONS,
@@ -1350,41 +1349,6 @@ function resolveStudioRailDefaultWidth(viewportWidth: number): number {
     : STUDIO_RAIL_DEFAULT_COMPACT_WIDTH;
 }
 
-function resolveStudioRailMaxWidth(viewportWidth: number): number {
-  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return STUDIO_RAIL_MAX_WIDTH;
-  return Math.min(STUDIO_RAIL_MAX_WIDTH, Math.max(360, Math.floor(viewportWidth * 0.52)));
-}
-
-function clampStudioRailWidth(width: number, viewportWidth: number): number {
-  const maxWidth = resolveStudioRailMaxWidth(viewportWidth);
-  return Math.round(Math.min(maxWidth, Math.max(STUDIO_RAIL_MIN_WIDTH, width)));
-}
-
-function readStoredStudioRailWidth(): number | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(STUDIO_RAIL_WIDTH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed >= STUDIO_RAIL_MIN_WIDTH ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredStudioRailWidth(width: number | null): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (width === null) {
-      window.localStorage.removeItem(STUDIO_RAIL_WIDTH_STORAGE_KEY);
-    } else {
-      window.localStorage.setItem(STUDIO_RAIL_WIDTH_STORAGE_KEY, String(Math.round(width)));
-    }
-  } catch {
-    // Ignore storage quota / private browsing errors
-  }
-}
-
 function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   try {
@@ -1395,252 +1359,13 @@ function prefersReducedMotion(): boolean {
 }
 
 function useStudioRailResize(enabled: boolean) {
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280,
-  );
-  const [customWidth, setCustomWidth] = useState<number | null>(readStoredStudioRailWidth);
-  const [isResizing, setIsResizing] = useState(false);
-
-  const dragRef = useRef<{
-    pointerId: number;
-    startX: number;
-    startWidth: number;
-    latestWidth: number;
-    rafId: number | null;
-    target: HTMLDivElement | null;
-  } | null>(null);
-  const resetAnimRafRef = useRef<number | null>(null);
-
-  const defaultWidth = resolveStudioRailDefaultWidth(viewportWidth);
-  const maxWidth = resolveStudioRailMaxWidth(viewportWidth);
-  const width = clampStudioRailWidth(customWidth ?? defaultWidth, viewportWidth);
-
-  const cancelResetAnim = useCallback(() => {
-    if (resetAnimRafRef.current !== null) {
-      cancelAnimationFrame(resetAnimRafRef.current);
-      resetAnimRafRef.current = null;
-    }
-  }, []);
-
-  const finishDrag = useCallback((pointerId?: number) => {
-    const drag = dragRef.current;
-    if (!drag) {
-      setIsResizing(false);
-      return;
-    }
-    if (pointerId !== undefined && drag.pointerId !== pointerId) return;
-    if (drag.rafId !== null) {
-      cancelAnimationFrame(drag.rafId);
-    }
-    const finalWidth = drag.latestWidth;
-    const target = drag.target;
-    const capturedId = drag.pointerId;
-    dragRef.current = null;
-    if (target?.hasPointerCapture?.(capturedId)) {
-      try {
-        target.releasePointerCapture(capturedId);
-      } catch {
-        // Ignore if pointer capture was already lost
-      }
-    }
-    setCustomWidth(finalWidth);
-    writeStoredStudioRailWidth(finalWidth);
-    setIsResizing(false);
-  }, []);
-
-  useEffect(() => {
-    if (!enabled) {
-      cancelResetAnim();
-      if (isResizing || dragRef.current !== null) {
-        finishDrag();
-      }
-    }
-  }, [cancelResetAnim, enabled, finishDrag, isResizing]);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const handleResize = () => setViewportWidth(window.innerWidth || 1280);
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (isResizing && enabled) {
-      document.documentElement.dataset.railResizing = 'true';
-    } else {
-      delete document.documentElement.dataset.railResizing;
-    }
-    return () => {
-      delete document.documentElement.dataset.railResizing;
-    };
-  }, [enabled, isResizing]);
-
-  useEffect(() => {
-    if (!isResizing || typeof window === 'undefined') return;
-    const handleWindowBlur = () => finishDrag();
-    const handleGlobalPointerEnd = (event: PointerEvent) => finishDrag(event.pointerId);
-    window.addEventListener('blur', handleWindowBlur);
-    window.addEventListener('pointerup', handleGlobalPointerEnd);
-    window.addEventListener('pointercancel', handleGlobalPointerEnd);
-    return () => {
-      window.removeEventListener('blur', handleWindowBlur);
-      window.removeEventListener('pointerup', handleGlobalPointerEnd);
-      window.removeEventListener('pointercancel', handleGlobalPointerEnd);
-    };
-  }, [finishDrag, isResizing]);
-
-  useEffect(() => {
-    return () => {
-      cancelResetAnim();
-      if (dragRef.current?.rafId != null) {
-        cancelAnimationFrame(dragRef.current.rafId);
-      }
-    };
-  }, [cancelResetAnim]);
-
-  const animateWidthTo = useCallback(
-    (targetWidth: number, clearStoredOnEnd = false) => {
-      cancelResetAnim();
-      const clampedTarget = clampStudioRailWidth(targetWidth, viewportWidth);
-      if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
-        if (clearStoredOnEnd) {
-          setCustomWidth(null);
-          writeStoredStudioRailWidth(null);
-        } else {
-          setCustomWidth(clampedTarget);
-          writeStoredStudioRailWidth(clampedTarget);
-        }
-        return;
-      }
-
-      const startWidth = width;
-      const delta = clampedTarget - startWidth;
-      if (Math.abs(delta) < 1) {
-        if (clearStoredOnEnd) {
-          setCustomWidth(null);
-          writeStoredStudioRailWidth(null);
-        }
-        return;
-      }
-
-      const durationMs = 180;
-      const startTime = performance.now();
-      const step = (now: number) => {
-        const progress = Math.min(1, (now - startTime) / durationMs);
-        const eased = 1 - Math.pow(1 - progress, 3);
-        const current = Math.round(startWidth + delta * eased);
-        setCustomWidth(current);
-        if (progress < 1) {
-          resetAnimRafRef.current = requestAnimationFrame(step);
-        } else {
-          resetAnimRafRef.current = null;
-          if (clearStoredOnEnd) {
-            setCustomWidth(null);
-            writeStoredStudioRailWidth(null);
-          } else {
-            writeStoredStudioRailWidth(clampedTarget);
-          }
-        }
-      };
-      resetAnimRafRef.current = requestAnimationFrame(step);
-    },
-    [cancelResetAnim, viewportWidth, width],
-  );
-
-  const handlePointerDown = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0 && event.pointerType === 'mouse') return;
-      event.preventDefault();
-      cancelResetAnim();
-      event.currentTarget.focus({ preventScroll: true });
-      try {
-        event.currentTarget.setPointerCapture?.(event.pointerId);
-      } catch {
-        // Ignore synthetic or non-capturable pointer events
-      }
-      dragRef.current = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startWidth: width,
-        latestWidth: width,
-        rafId: null,
-        target: event.currentTarget,
-      };
-      setIsResizing(true);
-    },
-    [cancelResetAnim, width],
-  );
-
-  const handlePointerMove = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== event.pointerId) return;
-      const nextWidth = clampStudioRailWidth(
-        drag.startWidth + (drag.startX - event.clientX),
-        viewportWidth,
-      );
-      drag.latestWidth = nextWidth;
-      if (drag.rafId === null) {
-        drag.rafId = requestAnimationFrame(() => {
-          const active = dragRef.current;
-          if (!active) return;
-          active.rafId = null;
-          setCustomWidth(active.latestWidth);
-        });
-      }
-    },
-    [viewportWidth],
-  );
-
-  const endPointerDrag = useCallback(
-    (event: ReactPointerEvent<HTMLDivElement>) => {
-      finishDrag(event.pointerId);
-    },
-    [finishDrag],
-  );
-
-  const handleDoubleClick = useCallback(() => {
-    animateWidthTo(defaultWidth, true);
-  }, [animateWidthTo, defaultWidth]);
-
-  const handleKeyDown = useCallback(
-    (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      const step = event.shiftKey ? 48 : 20;
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        cancelResetAnim();
-        const next = clampStudioRailWidth(width + step, viewportWidth);
-        setCustomWidth(next);
-        writeStoredStudioRailWidth(next);
-      } else if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        cancelResetAnim();
-        const next = clampStudioRailWidth(width - step, viewportWidth);
-        setCustomWidth(next);
-        writeStoredStudioRailWidth(next);
-      } else if (event.key === 'Home') {
-        event.preventDefault();
-        animateWidthTo(defaultWidth, true);
-      } else if (event.key === 'End') {
-        event.preventDefault();
-        animateWidthTo(maxWidth, false);
-      }
-    },
-    [animateWidthTo, cancelResetAnim, defaultWidth, maxWidth, viewportWidth, width],
-  );
-
-  return {
-    width,
+  return useRightPaneResize({
+    enabled,
+    storageKey: STUDIO_RAIL_WIDTH_STORAGE_KEY,
     minWidth: STUDIO_RAIL_MIN_WIDTH,
-    maxWidth,
-    isResizing,
-    handlePointerDown,
-    handlePointerMove,
-    endPointerDrag,
-    handleDoubleClick,
-    handleKeyDown,
-  };
+    maxWidth: STUDIO_RAIL_MAX_WIDTH,
+    resolveDefaultWidth: resolveStudioRailDefaultWidth,
+  });
 }
 
 function renderRailMeetingNotice(params: Readonly<{

@@ -153,7 +153,7 @@ export function HomeAskPill({
           data-testid="home-ask-submit"
           disabled={!canSend}
           aria-label={t('lectureAssistantPanel.sendQuestion')}
-          className="group inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed"
+          className="kl-hit-target-btn group inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed"
           style={{ touchAction: 'manipulation' }}
         >
           <span

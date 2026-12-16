@@ -55,7 +55,10 @@ export function Popover({
     left: number;
     resolvedPlacement: 'bottom' | 'top' | 'left' | 'right';
     arrowLeft: number;
-  }>({ top: 16, left: 16, resolvedPlacement: placement, arrowLeft: 24 });
+    inDialog: boolean;
+  }>({ top: 16, left: 16, resolvedPlacement: placement, arrowLeft: 24, inDialog: false });
+
+  const effectiveFloating = floating || coords.inDialog;
 
   useLayoutEffect(() => {
     if (!open || !anchorRef.current || !panelRef.current) return;
@@ -64,6 +67,7 @@ export function Popover({
       const anchor = anchorRef.current;
       const panel = panelRef.current;
       if (!anchor || !panel) return;
+      const inDialog = Boolean(anchor.closest('[role="dialog"], [role="alertdialog"]'));
       const anchorRect = anchor.getBoundingClientRect();
       const panelRect = panel.getBoundingClientRect();
       const vw = window.visualViewport?.width || window.innerWidth || 1024;
@@ -90,9 +94,12 @@ export function Popover({
         const maxTop = Math.max(topMargin, vh - height - margin);
         const top = Math.max(topMargin, Math.min(centeredTop, maxTop));
         setCoords((prev) =>
-          prev.top === top && prev.left === left && prev.resolvedPlacement === resolvedPlacement
+          prev.top === top &&
+          prev.left === left &&
+          prev.resolvedPlacement === resolvedPlacement &&
+          prev.inDialog === inDialog
             ? prev
-            : { top, left, resolvedPlacement, arrowLeft: 24 },
+            : { top, left, resolvedPlacement, arrowLeft: 24, inDialog },
         );
         return;
       }
@@ -123,9 +130,10 @@ export function Popover({
         prev.top === top &&
         prev.left === left &&
         prev.resolvedPlacement === resolvedPlacement &&
-        prev.arrowLeft === arrowLeft
+        prev.arrowLeft === arrowLeft &&
+        prev.inDialog === inDialog
           ? prev
-          : { top, left, resolvedPlacement, arrowLeft },
+          : { top, left, resolvedPlacement, arrowLeft, inDialog },
       );
     };
 
@@ -155,12 +163,13 @@ export function Popover({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         if (
-          !floating &&
+          !effectiveFloating &&
           document.querySelector('[data-vn-floating="true"], [role="listbox"]')
         ) {
           return;
         }
         event.preventDefault();
+        event.stopPropagation();
         onClose();
         anchorRef.current?.focus();
         onEscapeDismiss?.();
@@ -170,7 +179,7 @@ export function Popover({
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       const insideFloatingChild =
-        !floating &&
+        !effectiveFloating &&
         target instanceof Element &&
         Boolean(target.closest('[data-vn-floating="true"]'));
       if (
@@ -190,7 +199,7 @@ export function Popover({
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('pointerdown', handlePointerDown);
     };
-  }, [open, onClose, onEscapeDismiss, anchorRef, arrowAnchorRef, floating]);
+  }, [open, onClose, onEscapeDismiss, anchorRef, arrowAnchorRef, effectiveFloating]);
 
   if (!open || typeof document === 'undefined') return null;
 
@@ -201,7 +210,7 @@ export function Popover({
       role={role}
       aria-label={ariaLabel}
       tabIndex={-1}
-      data-vn-floating={floating ? 'true' : undefined}
+      data-vn-floating={effectiveFloating ? 'true' : undefined}
       data-placement={coords.resolvedPlacement}
       className={cn('kl-popover-enter kl-scroll-subtle fixed overscroll-contain rounded-xl p-3', className)}
       style={{
@@ -210,7 +219,7 @@ export function Popover({
         maxWidth: 'calc(100vw - 24px)',
         maxHeight: maxHeight ?? 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
         overflowY: overflowY ?? (showArrow ? 'visible' : 'auto'),
-        zIndex: floating ? 'calc(var(--z-modal) + 5)' : 'var(--z-popover)',
+        zIndex: effectiveFloating ? 'calc(var(--z-modal) + 10)' : 'var(--z-popover)',
         backgroundColor: 'var(--bg-elevated)',
         color: 'var(--text-primary)',
         border: '1px solid var(--border-hairline)',

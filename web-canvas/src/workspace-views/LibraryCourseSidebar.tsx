@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { Course, Lecture } from '../bridge-client/types';
+import { useI18n } from '../i18n';
 import { CustomButton, CustomDialog, Icon, Tooltip } from '../ui-primitives';
 
 export type LibraryNavSelection =
@@ -71,6 +72,7 @@ function LibraryCourseListContent({
   onNewCourse,
   inDialog = false,
 }: LibraryCourseSidebarProps & { inDialog?: boolean }) {
+  const { t } = useI18n();
   const [courseQuery, setCourseQuery] = useState('');
 
   const sortedEntries = useMemo(
@@ -105,7 +107,7 @@ function LibraryCourseListContent({
           className="px-2.5 pb-1 text-[12px] font-semibold"
           style={{ color: 'var(--text-secondary)' }}
         >
-          Library
+          {t('home.library')}
         </span>
 
         <button
@@ -125,7 +127,7 @@ function LibraryCourseListContent({
           >
             <span className="flex min-w-0 items-center gap-2.5">
               <Icon name="home" size={15} />
-              <span className="truncate">All Lectures</span>
+              <span className="truncate">{t('home.allLectures')}</span>
             </span>
             <span
               className="shrink-0 font-mono text-[11.5px] tabular-nums"
@@ -168,7 +170,7 @@ function LibraryCourseListContent({
                           : 'var(--text-secondary)',
                   }}
                 />
-                <span className="truncate">Starred</span>
+                <span className="truncate">{t('home.starred')}</span>
               </span>
               <span
                 className="shrink-0 font-mono text-[11.5px] tabular-nums"
@@ -195,18 +197,18 @@ function LibraryCourseListContent({
             className="flex items-center gap-1.5 text-[12px] font-semibold"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <span>Courses</span>
+            <span>{t('nav.courses')}</span>
             <span className="font-mono text-[11.5px] font-medium tabular-nums" style={{ color: 'var(--text-muted)' }}>
               {courses.length}
             </span>
           </span>
 
           {onNewCourse ? (
-            <Tooltip content="New Course" placement="right">
+            <Tooltip content={t('home.newCourse')} placement="right">
               <CustomButton
                 variant="icon"
                 visualSize="xs"
-                aria-label="New Course"
+                aria-label={t('home.newCourse')}
                 onClick={onNewCourse}
               >
                 <Icon name="plus" size={14} />
@@ -227,8 +229,8 @@ function LibraryCourseListContent({
               type="text"
               value={courseQuery}
               onChange={(event) => setCourseQuery(event.target.value)}
-              placeholder="Filter courses…"
-              aria-label="Filter courses"
+              placeholder={t('home.filterCoursesPlaceholder')}
+              aria-label={t('home.filterCoursesPlaceholder')}
               data-testid="sidebar-course-filter"
               className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-muted)] min-[960px]:py-[12px] min-[960px]:text-[12.5px] min-[960px]:leading-[20px]"
               style={{ color: 'var(--text-primary)' }}
@@ -237,7 +239,7 @@ function LibraryCourseListContent({
               <CustomButton
                 variant="icon"
                 visualSize="xs"
-                aria-label="Clear course filter"
+                aria-label={t('home.clearFilter')}
                 className="-mr-1.5"
                 onClick={() => setCourseQuery('')}
               >
@@ -255,19 +257,19 @@ function LibraryCourseListContent({
             ? 'flex-1 pb-2'
             : 'kl-scroll-subtle min-h-0 flex-1 overflow-y-auto px-3 pb-4'
         }
-        aria-label="Courses list"
+        aria-label={t('nav.courses')}
       >
         {courses.length === 0 ? (
           <div className="px-2.5 py-4 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-            No courses yet.
+            {t('home.noCoursesYet')}
           </div>
         ) : filteredEntries.length === 0 ? (
           <div className="flex flex-col items-start gap-2 px-2.5 py-4">
             <span className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-              No matching courses
+              {t('home.noMatchingCourses')}
             </span>
             <CustomButton variant="ghost" size="sm" onClick={() => setCourseQuery('')}>
-              Clear filter
+              {t('home.clearFilter')}
             </CustomButton>
           </div>
         ) : (
@@ -355,8 +357,9 @@ export function MobileCoursesSheet({
   onClose,
   ...props
 }: LibraryCourseSidebarProps & { open: boolean; onClose: () => void }) {
+  const { t } = useI18n();
   return (
-    <CustomDialog open={open} onClose={onClose} title="Courses & Library" maxWidthClass="max-w-[440px]">
+    <CustomDialog open={open} onClose={onClose} title={t('home.coursesAndLibrary')} maxWidthClass="max-w-[440px]">
       <LibraryCourseListContent
         {...props}
         inDialog

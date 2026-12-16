@@ -46,13 +46,6 @@ export type CourseDetailViewProps = Readonly<{
 type CourseFilterKey = 'all' | 'recorded' | 'audio' | 'starred';
 type CourseSortKey = 'newest' | 'oldest' | 'longest' | 'title';
 
-const SORT_OPTIONS: readonly SelectOption[] = [
-  { value: 'newest', label: 'Sorted by newest' },
-  { value: 'oldest', label: 'Oldest first' },
-  { value: 'longest', label: 'Longest audio' },
-  { value: 'title', label: 'Title A-Z' },
-];
-
 function deriveCourseCode(title: string): string {
   const words = title
     .trim()
@@ -75,8 +68,8 @@ function formatTotalAudioDuration(totalMs: number): string {
   return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
 }
 
-function formatShortDate(timestampMs: number): string {
-  return new Intl.DateTimeFormat('en-US', {
+function formatShortDate(timestampMs: number, language: 'en' | 'vi'): string {
+  return new Intl.DateTimeFormat(language === 'vi' ? 'vi-VN' : 'en-US', {
     month: 'short',
     day: 'numeric',
   }).format(new Date(timestampMs));
@@ -137,8 +130,23 @@ export function CourseDetailView({
   onToggleTheme,
   onOpenSettings,
 }: CourseDetailViewProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { pushToast } = useToast();
+  const sortOptions = useMemo<readonly SelectOption[]>(
+    () => [
+      { value: 'newest', label: t('home.sortNewest') },
+      { value: 'oldest', label: t('home.sortOldest') },
+      { value: 'longest', label: t('home.sortLongest') },
+      { value: 'title', label: t('home.sortTitle') },
+    ],
+    [t],
+  );
+  const resolveLectureBadge = (lecture: Lecture): string => {
+    if (lecture.status === 'RECORDING') return t('sessionSidebar.recording');
+    if (lecture.status === 'PAUSED') return t('sessionSidebar.paused');
+    if (lectureHasAudio(lecture)) return t('courseDetail.badgeTranscribed');
+    return t('courseDetail.badgeOutlineOnly');
+  };
   const [filterKey, setFilterKey] = useState<CourseFilterKey>('all');
   const [sortKey, setSortKey] = useState<CourseSortKey>('newest');
   const [searchQuery, setSearchQuery] = useState('');
@@ -164,7 +172,7 @@ export function CourseDetailView({
     if (!file || !onImportAudioFile) return;
     pushToast({
       kind: 'info',
-      title: 'Importing audio',
+      title: t('home.importingAudio'),
       description: file.name,
     });
     onImportAudioFile(course.id, file);
@@ -240,7 +248,7 @@ export function CourseDetailView({
     onDeleteCourse(course);
     pushToast({
       kind: 'info',
-      title: 'Course deleted',
+      title: t('courseDetail.courseDeleted'),
       description: course.title,
     });
   };
@@ -252,17 +260,28 @@ export function CourseDetailView({
     onDeleteLecture(target);
     pushToast({
       kind: 'info',
-      title: 'Lecture deleted',
+      title: t('courseDetail.lectureDeleted'),
       description: target.title,
     });
   };
 
   const filterChips: ReadonlyArray<{ key: CourseFilterKey; label: string; count: number }> = [
-    { key: 'all', label: 'All', count: stats.total },
-    { key: 'recorded', label: 'Recorded', count: stats.recordedCount },
-    { key: 'audio', label: isCompact ? 'Audio' : 'With Audio', count: stats.withAudioCount },
-    { key: 'starred', label: 'Starred', count: stats.starredCount },
+    { key: 'all', label: t('home.all'), count: stats.total },
+    { key: 'recorded', label: t('courseDetail.filterRecorded'), count: stats.recordedCount },
+    {
+      key: 'audio',
+      label: isCompact ? t('courseDetail.filterAudioShort') : t('courseDetail.filterWithAudio'),
+      count: stats.withAudioCount,
+    },
+    { key: 'starred', label: t('home.starred'), count: stats.starredCount },
   ];
+
+  let courseHeaderClass = 'flex flex-wrap items-end justify-between gap-5 pb-5';
+  if (isCompact) {
+    courseHeaderClass = 'flex flex-col gap-3';
+  } else if (askInspectorOpen) {
+    courseHeaderClass = 'flex flex-col items-stretch gap-3.5 pb-5';
+  }
 
   return (
     <div
@@ -392,14 +411,14 @@ export function CourseDetailView({
                 id="course-filter-input"
                 type="text"
                 value={searchQuery}
-                placeholder={`Filter ${courseCode} lectures…`}
+                placeholder={t('courseDetail.filterPlaceholder', { code: courseCode })}
                 aria-label={`Filter ${course.title} lectures`}
                 onChange={(event) => setSearchQuery(event.target.value)}
                 className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[12px] text-[12.5px] leading-[20px] outline-none placeholder:text-[var(--text-secondary)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
-                <Tooltip content="Clear search" placement="bottom">
+                <Tooltip content={t('topCourseStrip.clearSearch')} placement="bottom">
                   <CustomButton
                     variant="icon"
                     visualSize="xs"
@@ -415,13 +434,21 @@ export function CourseDetailView({
           ) : null}
 
           <Tooltip
-            content={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            content={
+              theme === 'light'
+                ? t('topCourseStrip.switchToDark')
+                : t('topCourseStrip.switchToLight')
+            }
             placement="bottom"
           >
             <CustomButton
               variant={isCompact ? 'icon' : 'secondary'}
               visualSize={isCompact ? 'md' : 'sm'}
-              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              aria-label={
+                theme === 'light'
+                  ? t('topCourseStrip.switchToDark')
+                  : t('topCourseStrip.switchToLight')
+              }
               onClick={onToggleTheme}
               style={
                 isCompact
@@ -430,7 +457,9 @@ export function CourseDetailView({
               }
             >
               <Icon name={theme === 'light' ? 'moon' : 'sun'} size={isCompact ? 18 : 14} />
-              {!isCompact ? <span>{theme === 'light' ? 'Dark' : 'Light'}</span> : null}
+              {!isCompact ? (
+                <span>{theme === 'light' ? t('settings.dark') : t('settings.light')}</span>
+              ) : null}
             </CustomButton>
           </Tooltip>
 
@@ -445,11 +474,11 @@ export function CourseDetailView({
               <Icon name="more-horizontal" size={18} />
             </CustomButton>
           ) : (
-            <Tooltip content="Settings" placement="bottom">
+            <Tooltip content={t('settings.title')} placement="bottom">
               <CustomButton
                 variant="icon"
                 visualSize="sm"
-                aria-label="Settings"
+                aria-label={t('settings.title')}
                 onClick={onOpenSettings}
               >
                 <Icon name="settings" size={16} />
@@ -484,18 +513,14 @@ export function CourseDetailView({
           {/* Borderless Apple Notes / Voice Memos Course Header */}
           <section
             aria-label="Course overview"
-            className={
-              isCompact
-                ? 'flex flex-col gap-3'
-                : 'flex flex-wrap items-end justify-between gap-5 pb-5'
-            }
+            className={courseHeaderClass}
             style={
               isCompact
                 ? undefined
                 : { borderBottom: '1px solid var(--border-hairline)' }
             }
           >
-            <div className="min-w-0 flex-1">
+            <div className={isCompact || askInspectorOpen ? 'min-w-0 flex-1' : 'min-w-[260px] flex-1'}>
               <div className="flex items-center gap-2.5">
                 <span
                   aria-hidden="true"
@@ -506,7 +531,7 @@ export function CourseDetailView({
                   className={
                     isCompact
                       ? 'm-0 truncate text-[24px] font-semibold leading-[1.2] tracking-[-0.025em]'
-                      : 'm-0 truncate text-[28px] font-semibold leading-[1.2] tracking-[-0.025em]'
+                      : 'm-0 text-[28px] font-semibold leading-[1.2] tracking-[-0.025em] text-balance'
                   }
                   style={{ color: 'var(--text-primary)' }}
                 >
@@ -520,24 +545,31 @@ export function CourseDetailView({
                 style={{ color: 'var(--text-secondary)' }}
               >
                 <span>
-                  {stats.total} {stats.total === 1 ? 'lecture' : 'lectures'}
+                  {stats.total === 1
+                    ? t('courseAsk.lectureCountOne')
+                    : t('courseAsk.lectureCount', { count: stats.total })}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>
-                  {stats.withAudioCount} with audio ({totalAudioText})
+                  {t('courseDetail.withAudioSummary', {
+                    count: stats.withAudioCount,
+                    duration: totalAudioText,
+                  })}
                 </span>
                 {stats.notesOnlyCount > 0 ? (
                   <>
                     <span aria-hidden="true">·</span>
                     <span>
-                      {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
+                      {stats.notesOnlyCount === 1
+                        ? t('courseDetail.noteOne')
+                        : t('courseDetail.notesCount', { count: stats.notesOnlyCount })}
                     </span>
                   </>
                 ) : null}
                 {stats.starredCount > 0 ? (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span>{stats.starredCount} starred</span>
+                    <span>{t('courseDetail.starredCount', { count: stats.starredCount })}</span>
                   </>
                 ) : null}
               </div>
@@ -552,7 +584,7 @@ export function CourseDetailView({
                 onClick={() => onStartNewLecture(course.id)}
               >
                 <Icon name="plus" size={15} />
-                <span>New Lecture</span>
+                <span>{t('home.newLecture')}</span>
               </CustomButton>
 
               {onImportAudioFile ? (
@@ -586,12 +618,16 @@ export function CourseDetailView({
                   onClick={() => onAskAiForCourse(course.id)}
                 >
                   <Icon name="sparkles" size={14} />
-                  <span>{isCompact ? t('courseAsk.buttonShort') : `Ask AI (${courseCode})`}</span>
+                  <span>
+                    {isCompact
+                      ? t('courseAsk.buttonShort')
+                      : t('courseDetail.askAiCode', { code: courseCode })}
+                  </span>
                 </CustomButton>
               ) : null}
 
               {!isCompact ? (
-                <Tooltip content="Course options" placement="bottom" disabled={courseMenuOpen}>
+                <Tooltip content={t('courseDetail.optionsTooltip')} placement="bottom" disabled={courseMenuOpen}>
                   <CustomButton
                     ref={courseMenuBtnRef}
                     variant="icon"
@@ -622,7 +658,7 @@ export function CourseDetailView({
                       id="course-mobile-filter-input"
                       type="text"
                       value={searchQuery}
-                      placeholder={`Filter ${courseCode} lectures…`}
+                      placeholder={t('courseDetail.filterPlaceholder', { code: courseCode })}
                       aria-label={`Filter ${course.title} lectures`}
                       onChange={(event) => setSearchQuery(event.target.value)}
                       className="kl-input-bare h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-secondary)]"
@@ -646,7 +682,7 @@ export function CourseDetailView({
                       ariaLabel="Sort lectures"
                       variant="ghost"
                       value={sortKey}
-                      options={SORT_OPTIONS}
+                      options={sortOptions}
                       onChange={(nextValue) => setSortKey(nextValue as CourseSortKey)}
                     />
                   </div>
@@ -707,7 +743,7 @@ export function CourseDetailView({
                     ariaLabel="Sort lectures"
                     variant="ghost"
                     value={sortKey}
-                    options={SORT_OPTIONS}
+                    options={sortOptions}
                     onChange={(nextValue) => setSortKey(nextValue as CourseSortKey)}
                   />
                 </div>
@@ -727,12 +763,14 @@ export function CourseDetailView({
               }}
             >
               <p className="m-0 text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                {courseLectures.length === 0 ? 'No lectures yet' : 'No matching lectures'}
+                {courseLectures.length === 0
+                  ? t('courseDetail.noLecturesYet')
+                  : t('home.noMatchingTitle')}
               </p>
               <p className="m-0 text-[13px]" style={{ color: 'var(--text-secondary)' }}>
                 {courseLectures.length === 0
-                  ? `Start a new lecture in ${course.title} to begin taking live notes.`
-                  : 'Try another filter or clear your search query.'}
+                  ? t('courseDetail.noLecturesDesc', { course: course.title })
+                  : t('courseDetail.noMatchingDesc')}
               </p>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 {courseLectures.length > 0 ? (
@@ -744,7 +782,7 @@ export function CourseDetailView({
                       setSearchQuery('');
                     }}
                   >
-                    Reset filters
+                    {t('home.resetFilters')}
                   </CustomButton>
                 ) : null}
                 <CustomButton
@@ -753,7 +791,7 @@ export function CourseDetailView({
                   onClick={() => onStartNewLecture(course.id)}
                 >
                   <Icon name="mic" size={14} />
-                  <span>New Lecture</span>
+                  <span>{t('home.newLecture')}</span>
                 </CustomButton>
               </div>
             </div>
@@ -768,11 +806,11 @@ export function CourseDetailView({
             >
               {visibleLectures.map((lecture, idx) => {
                 const isStarred = starredLectureIds.has(lecture.id);
-                const badgeText = getLectureBadgeText(lecture);
+                const badgeText = resolveLectureBadge(lecture);
                 const hasAudio = lectureHasAudio(lecture);
                 const durationText = hasAudio
                   ? formatExportTimestampMs(lecture.durationMs)
-                  : 'Text only';
+                  : t('courseDetail.textOnly');
                 const preview = getLecturePreviewText(lecture);
 
                 return (
@@ -809,7 +847,7 @@ export function CourseDetailView({
                       >
                         <span>{badgeText}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{formatShortDate(lecture.startedAt)}</span>
+                        <span>{formatShortDate(lecture.startedAt, language)}</span>
                         <span aria-hidden="true">·</span>
                         <span className="font-mono text-[11.5px]">{durationText}</span>
                       </div>
@@ -825,7 +863,11 @@ export function CourseDetailView({
 
                     <div className="-mr-2 flex shrink-0 items-center">
                       <Tooltip
-                        content={isStarred ? 'Remove star' : 'Star lecture'}
+                        content={
+                          isStarred
+                            ? t('desktopStudioRail.unstarLecture')
+                            : t('desktopStudioRail.starLecture')
+                        }
                         placement="top"
                         wrapperClassName="relative z-10"
                       >
@@ -855,7 +897,7 @@ export function CourseDetailView({
 
                       {!isCompact ? (
                         <Tooltip
-                          content="Delete lecture"
+                          content={t('courseDetail.deleteLectureTip')}
                           placement="top"
                           wrapperClassName="relative z-10 -ml-1.5"
                         >
@@ -898,7 +940,7 @@ export function CourseDetailView({
         open={courseMenuOpen}
         onClose={() => setCourseMenuOpen(false)}
         anchorRef={courseMenuBtnRef}
-        ariaLabel="Course options"
+        ariaLabel={t('courseDetail.optionsTooltip')}
         align="end"
         className="w-[220px]"
       >
@@ -913,7 +955,7 @@ export function CourseDetailView({
               }}
             >
               <Icon name="sparkles" size={16} />
-              <span>Ask AI</span>
+              <span>{t('courseAsk.buttonShort')}</span>
             </CustomButton>
           ) : null}
 
@@ -926,7 +968,7 @@ export function CourseDetailView({
             }}
           >
             <Icon name="pencil" size={16} />
-            <span>Rename Course</span>
+            <span>{t('courseDetail.renameCourse')}</span>
           </CustomButton>
 
           <CustomButton
@@ -938,7 +980,7 @@ export function CourseDetailView({
             }}
           >
             <Icon name="export" size={16} />
-            <span>Export Course</span>
+            <span>{t('courseDetail.exportCourse')}</span>
           </CustomButton>
 
           <CustomButton
@@ -950,7 +992,7 @@ export function CourseDetailView({
             }}
           >
             <Icon name="settings" size={16} />
-            <span>Settings</span>
+            <span>{t('settings.title')}</span>
           </CustomButton>
 
           <div
@@ -968,7 +1010,7 @@ export function CourseDetailView({
             }}
           >
             <Icon name="trash" size={16} />
-            <span>Delete Course</span>
+            <span>{t('courseDetail.deleteCourse')}</span>
           </CustomButton>
         </div>
       </Popover>
@@ -976,10 +1018,10 @@ export function CourseDetailView({
       {/* Safe Non-Native Delete Course Confirmation */}
       <CustomAlertDialog
         open={confirmDeleteCourseOpen}
-        title="Delete this course?"
-        description={`Removing "${course.title}" deletes its lectures and saved notes from this workspace.`}
-        cancelLabel="Cancel"
-        confirmLabel="Delete Course"
+        title={t('confirm.deleteCourseTitle')}
+        description={t('courseDetail.deleteCourseConfirmDesc', { course: course.title })}
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('courseDetail.deleteCourse')}
         confirmVariant="danger"
         onCancel={() => setConfirmDeleteCourseOpen(false)}
         onConfirm={handleConfirmDeleteCourse}
@@ -988,14 +1030,17 @@ export function CourseDetailView({
       {/* Safe Non-Native Delete Lecture Confirmation */}
       <CustomAlertDialog
         open={pendingDeleteLecture !== null}
-        title="Delete this lecture?"
+        title={t('confirm.deleteLectureTitle')}
         description={
           pendingDeleteLecture
-            ? `Remove "${pendingDeleteLecture.title}" and its saved notes from ${course.title}?`
+            ? t('courseDetail.deleteLectureConfirmDesc', {
+                lecture: pendingDeleteLecture.title,
+                course: course.title,
+              })
             : ''
         }
-        cancelLabel="Cancel"
-        confirmLabel="Delete Lecture"
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('courseDetail.deleteLecture')}
         confirmVariant="danger"
         onCancel={() => setPendingDeleteLecture(null)}
         onConfirm={handleConfirmDeleteLecture}

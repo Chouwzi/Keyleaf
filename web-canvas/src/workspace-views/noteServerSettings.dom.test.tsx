@@ -536,4 +536,61 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
     });
     expect(setRememberKeys).toHaveBeenCalledWith(false);
   });
+
+  it('uses Liquid Glass SegmentedControl for Settings section nav and reports tab-only wording when secret vault is unsupported (#171/#172)', () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <SettingsDialog
+            open
+            settings={{
+              ...BASE_SETTINGS,
+              baseUrl: 'https://proxy.example.com/v1',
+              hasApiKey: true,
+              apiKey: '',
+            }}
+            theme="light"
+            permissions={{
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            }}
+            testConnectionResult={null}
+            secretPersistence={{
+              supported: false,
+              getRememberKeys: () => true,
+              setRememberKeys: async () => false,
+              isHydrated: () => true,
+            }}
+            onClose={vi.fn()}
+            onSave={vi.fn()}
+            onTestConnection={vi.fn()}
+            onSetTheme={vi.fn()}
+            onRequestPermission={vi.fn()}
+          />
+        </ToastProvider>,
+      );
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    const nav = dialog.querySelector('[data-testid="settings-section-nav"]') as HTMLElement;
+    expect(nav.querySelector('[role="radiogroup"]')).not.toBeNull();
+    expect(nav.querySelector('[data-testid="segmented-thumb"]')).not.toBeNull();
+
+    // Clicking AI & Keys highlights AI & Keys immediately and does not snap back
+    const aiBtn = dialog.querySelector<HTMLButtonElement>('[data-testid="settings-nav-ai"]')!;
+    act(() => {
+      aiBtn.click();
+    });
+    expect(aiBtn.getAttribute('aria-checked')).toBe('true');
+
+    // Unsupported vault MUST NOT claim "Saved securely on this device"
+    expect(dialog.querySelector('#settings-remember-keys-switch')).toBeNull();
+    expect(dialog.textContent).toContain('Saved for this tab only');
+    expect(dialog.textContent).not.toContain('Saved securely on this device');
+  });
 });

@@ -55,52 +55,60 @@ export type HomeViewProps = Readonly<{
 type HomeLibraryTab = 'all' | 'starred';
 type HomeSortKey = 'newest' | 'oldest' | 'longest' | 'title';
 
-const HOME_SORT_OPTIONS: readonly SelectOption[] = [
-  { value: 'newest', label: 'Sorted by newest' },
-  { value: 'oldest', label: 'Oldest first' },
-  { value: 'longest', label: 'Longest audio' },
-  { value: 'title', label: 'Title A-Z' },
-];
-
-function formatRelativeDate(timestampMs: number): string {
+function formatRelativeDate(
+  timestampMs: number,
+  t: ReturnType<typeof useI18n>['t'],
+  language: 'en' | 'vi',
+): string {
   const now = Date.now();
   const diffMs = Math.max(0, now - timestampMs);
   const diffMins = Math.floor(diffMs / 60_000);
-  if (diffMins < 1) return 'Just now';
-  if (diffMins < 60) return `${diffMins}m ago`;
+  if (diffMins < 1) return t('home.justNow');
+  if (diffMins < 60) return t('home.minsAgo', { count: diffMins });
   const diffHours = Math.floor(diffMs / 3_600_000);
-  if (diffHours < 24) return `${diffHours}h ago`;
+  if (diffHours < 24) return t('home.hoursAgo', { count: diffHours });
   const diffDays = Math.floor(diffMs / 86_400_000);
-  if (diffDays === 1) return 'Yesterday';
-  if (diffDays < 7) return `${diffDays} days ago`;
-  return new Intl.DateTimeFormat('en-US', {
+  if (diffDays === 1) return t('home.yesterday');
+  if (diffDays < 7) return t('home.daysAgo', { count: diffDays });
+  return new Intl.DateTimeFormat(language === 'vi' ? 'vi-VN' : 'en-US', {
     month: 'short',
     day: 'numeric',
   }).format(new Date(timestampMs));
 }
 
-function formatLectureDurationBadge(lecture: Lecture): string {
-  if (lecture.status === 'RECORDING') return 'Live';
-  if (lecture.status === 'PAUSED') return 'Paused';
+function formatLectureDurationBadge(
+  lecture: Lecture,
+  t: ReturnType<typeof useI18n>['t'],
+): string {
+  if (lecture.status === 'RECORDING') return t('home.badgeLive');
+  if (lecture.status === 'PAUSED') return t('sessionSidebar.paused');
   if (lecture.durationMs > 0) return formatExportTimestampMs(lecture.durationMs);
-  return 'Notes';
+  return t('home.badgeNotes');
 }
 
-function getLectureSubtitle(lecture: Lecture): string | null {
+function getLectureSubtitle(
+  lecture: Lecture,
+  t: ReturnType<typeof useI18n>['t'],
+): string | null {
   if (lecture.status === 'RECORDING') {
-    return 'Recording live audio and building notes now.';
+    return t('home.subtitleRecording');
   }
   if (lecture.status === 'PAUSED') {
-    return 'Recording paused. Reopen to resume or review.';
+    return t('home.subtitlePaused');
   }
   return null;
 }
 
-function getLectureStatusLabel(lecture: Lecture): string {
-  if (lecture.status === 'RECORDING') return 'Recording';
-  if (lecture.status === 'PAUSED') return 'Paused';
-  if (lecture.durationMs > 0 || lecture.audioPath.trim().length > 0) return 'Audio saved';
-  return 'Notes only';
+function getLectureStatusLabel(
+  lecture: Lecture,
+  t: ReturnType<typeof useI18n>['t'],
+): string {
+  if (lecture.status === 'RECORDING') return t('sessionSidebar.recording');
+  if (lecture.status === 'PAUSED') return t('sessionSidebar.paused');
+  if (lecture.durationMs > 0 || lecture.audioPath.trim().length > 0) {
+    return t('home.statusAudioSaved');
+  }
+  return t('home.statusNotesOnly');
 }
 
 export function HomeView({
@@ -128,8 +136,17 @@ export function HomeView({
   onNewBlankNote: _onNewBlankNote,
   onAskAiPrompt: _onAskAiPrompt,
 }: HomeViewProps) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const { pushToast } = useToast();
+  const homeSortOptions = useMemo<readonly SelectOption[]>(
+    () => [
+      { value: 'newest', label: t('home.sortNewest') },
+      { value: 'oldest', label: t('home.sortOldest') },
+      { value: 'longest', label: t('home.sortLongest') },
+      { value: 'title', label: t('home.sortTitle') },
+    ],
+    [t],
+  );
   const [libraryTab, setLibraryTab] = useState<HomeLibraryTab>(initialLibraryTab);
 
   useEffect(() => {
@@ -215,8 +232,8 @@ export function HomeView({
     if (!targetCourseId) {
       pushToast({
         kind: 'info',
-        title: 'Create a course first',
-        description: 'Add a course to organize your lectures.',
+        title: t('home.createCourseFirst'),
+        description: t('home.createCourseFirstDesc'),
       });
       onNewCourse();
       return;
@@ -229,8 +246,8 @@ export function HomeView({
     if (!targetCourseId) {
       pushToast({
         kind: 'info',
-        title: 'Create a course first',
-        description: 'Select or create a course before importing audio.',
+        title: t('home.createCourseFirst'),
+        description: t('home.createCourseImportDesc'),
       });
       onNewCourse();
       return;
@@ -249,7 +266,7 @@ export function HomeView({
     }
     pushToast({
       kind: 'info',
-      title: 'Importing audio',
+      title: t('home.importingAudio'),
       description: file.name,
     });
     onImportAudioFile(targetCourseId, file);
@@ -261,9 +278,18 @@ export function HomeView({
     searchInputRef.current?.focus();
   };
 
-  const lectureCountLabel = `${lectures.length} recorded ${lectures.length === 1 ? 'lecture' : 'lectures'}`;
-  const courseCountLabel = `${courses.length} ${courses.length === 1 ? 'active course' : 'active courses'}`;
-  const visibleCountLabel = `Showing ${filteredLectures.length} ${filteredLectures.length === 1 ? 'lecture' : 'lectures'}`;
+  const lectureCountLabel =
+    lectures.length === 1
+      ? t('home.recordedLectureOne')
+      : t('home.recordedLectures', { count: lectures.length });
+  const courseCountLabel =
+    courses.length === 1
+      ? t('home.activeCourseOne')
+      : t('home.activeCourses', { count: courses.length });
+  const visibleCountLabel =
+    filteredLectures.length === 1
+      ? t('home.showingLectureOne')
+      : t('home.showingLectures', { count: filteredLectures.length });
   const starredCount = useMemo(() => {
     let count = 0;
     for (const lecture of lectures) {
@@ -273,6 +299,21 @@ export function HomeView({
   }, [lectures, starredLectureIds]);
 
   const sidebarSelection = libraryTab === 'starred' ? ({ kind: 'starred' } as const) : ({ kind: 'all' } as const);
+
+  let headerSubtitle: string;
+  if (libraryTab === 'starred') {
+    headerSubtitle =
+      starredCount === 1
+        ? t('home.starredLectureOne')
+        : t('home.starredLecturesCount', { count: starredCount });
+  } else if (isCompact) {
+    headerSubtitle = lectureCountLabel;
+  } else {
+    headerSubtitle = t('home.acrossSummary', {
+      lectures: lectureCountLabel,
+      courses: courseCountLabel,
+    });
+  }
 
   return (
     <div
@@ -341,8 +382,8 @@ export function HomeView({
                 id="home-search-input"
                 type="text"
                 value={searchQuery}
-                placeholder="Search all lectures…"
-                aria-label="Search all lectures"
+                placeholder={t('home.searchPlaceholder')}
+                aria-label={t('home.searchPlaceholder')}
                 onChange={(event) => setSearchQuery(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && searchQuery.trim().length > 0) {
@@ -354,7 +395,7 @@ export function HomeView({
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
-                <Tooltip content="Clear search" placement="bottom">
+                <Tooltip content={t('topCourseStrip.clearSearch')} placement="bottom">
                   <CustomButton
                     variant="icon"
                     visualSize="xs"
@@ -374,13 +415,21 @@ export function HomeView({
           ) : null}
 
           <Tooltip
-            content={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            content={
+              theme === 'light'
+                ? t('topCourseStrip.switchToDark')
+                : t('topCourseStrip.switchToLight')
+            }
             placement="bottom"
           >
             <CustomButton
               variant={isCompact ? 'icon' : 'secondary'}
               visualSize={isCompact ? 'md' : 'sm'}
-              aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+              aria-label={
+                theme === 'light'
+                  ? t('topCourseStrip.switchToDark')
+                  : t('topCourseStrip.switchToLight')
+              }
               onClick={onToggleTheme}
               style={
                 isCompact
@@ -389,15 +438,17 @@ export function HomeView({
               }
             >
               <Icon name={theme === 'light' ? 'moon' : 'sun'} size={isCompact ? 18 : 14} />
-              {!isCompact ? <span>{theme === 'light' ? 'Dark' : 'Light'}</span> : null}
+              {!isCompact ? (
+                <span>{theme === 'light' ? t('settings.dark') : t('settings.light')}</span>
+              ) : null}
             </CustomButton>
           </Tooltip>
 
-          <Tooltip content="Settings" placement="bottom">
+          <Tooltip content={t('settings.title')} placement="bottom">
             <CustomButton
               variant="icon"
               visualSize={isCompact ? 'md' : 'sm'}
-              aria-label="Settings"
+              aria-label={t('settings.title')}
               onClick={onOpenSettings}
             >
               <Icon name="settings" size={isCompact ? 18 : 16} />
@@ -428,7 +479,7 @@ export function HomeView({
           <div className={`kl-pane-glide-content mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[1040px] gap-5'}`}>
             {/* Header Row */}
             <div className="flex flex-wrap items-end justify-between gap-4">
-              <div className="min-w-0">
+              <div className={isCompact ? 'min-w-0' : 'min-w-[240px] flex-1'}>
                 <h1
                   className={
                     isCompact
@@ -437,17 +488,13 @@ export function HomeView({
                   }
                   style={{ color: 'var(--text-primary)' }}
                 >
-                  {libraryTab === 'starred' ? 'Starred Lectures' : 'My Lectures'}
+                  {libraryTab === 'starred' ? t('home.starredLectures') : t('home.myLectures')}
                 </h1>
                 <p
                   className="m-0 mt-1 text-[13.5px] tabular-nums"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  {libraryTab === 'starred'
-                    ? `${starredCount} starred ${starredCount === 1 ? 'lecture' : 'lectures'}`
-                    : isCompact
-                      ? `${lectureCountLabel}`
-                      : `${lectureCountLabel} across ${courseCountLabel}`}
+                  {headerSubtitle}
                 </p>
               </div>
 
@@ -467,7 +514,7 @@ export function HomeView({
                     onClick={handleTriggerNewLecture}
                   >
                     <Icon name="plus" size={15} />
-                    <span>New Lecture</span>
+                    <span>{t('home.newLecture')}</span>
                   </CustomButton>
                 </div>
               ) : null}
@@ -492,8 +539,8 @@ export function HomeView({
                     id="home-mobile-search-input"
                     type="text"
                     value={searchQuery}
-                    placeholder="Search all lectures…"
-                    aria-label="Search all lectures"
+                    placeholder={t('home.searchPlaceholder')}
+                    aria-label={t('home.searchPlaceholder')}
                     onChange={(event) => setSearchQuery(event.target.value)}
                     onKeyDown={(event) => {
                       if (event.key === 'Enter' && searchQuery.trim().length > 0) {
@@ -527,7 +574,7 @@ export function HomeView({
                     onClick={handleTriggerNewLecture}
                   >
                     <Icon name="plus" size={15} />
-                    <span>New Lecture</span>
+                    <span>{t('home.newLecture')}</span>
                   </CustomButton>
                   <CustomButton
                     variant="secondary"
@@ -562,7 +609,7 @@ export function HomeView({
                         style={{ color: 'var(--accent-text)' }}
                       >
                         <Icon name="plus" size={13} />
-                        <span>New Course</span>
+                        <span>{t('home.newCourse')}</span>
                       </button>
                     </div>
 
@@ -639,7 +686,7 @@ export function HomeView({
                     className="px-1 text-[11.5px] font-semibold uppercase tracking-[0.06em]"
                     style={{ color: 'var(--text-muted)' }}
                   >
-                    Recent Lectures
+                    {t('home.recentLectures')}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -656,7 +703,7 @@ export function HomeView({
                             : { backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }
                         }
                       >
-                        All
+                        {t('home.all')}
                       </span>
                     </button>
 
@@ -675,7 +722,7 @@ export function HomeView({
                         }
                       >
                         <Icon name="star" size={12} filled={libraryTab === 'starred'} />
-                        <span>Starred</span>
+                        <span>{t('home.starred')}</span>
                       </span>
                     </button>
                   </div>
@@ -703,7 +750,7 @@ export function HomeView({
                     ariaLabel="Sort lectures"
                     variant="ghost"
                     value={sortKey}
-                    options={HOME_SORT_OPTIONS}
+                    options={homeSortOptions}
                     onChange={(nextValue) => setSortKey(nextValue as HomeSortKey)}
                   />
                 </div>
@@ -720,18 +767,18 @@ export function HomeView({
                 }}
               >
                 <p className="m-0 text-[16px] font-semibold" style={{ color: 'var(--text-primary)' }}>
-                  Ready for your first lecture
+                  {t('home.emptyTitle')}
                 </p>
                 <p
                   className="m-0 max-w-[380px] text-[13.5px] leading-[1.55] text-pretty"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Create your first course to start recording live lectures, importing audio, and organizing notes.
+                  {t('home.emptyDesc')}
                 </p>
                 <div className="mt-2">
                   <CustomButton variant="primary" onClick={onNewCourse}>
                     <Icon name="plus" size={15} />
-                    <span>New Course</span>
+                    <span>{t('home.newCourse')}</span>
                   </CustomButton>
                 </div>
               </div>
@@ -746,23 +793,23 @@ export function HomeView({
               >
                 <p className="m-0 text-[15px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                   {libraryTab === 'starred' && searchQuery.trim().length === 0
-                    ? 'No starred lectures yet'
-                    : 'No matching lectures'}
+                    ? t('home.noStarredTitle')
+                    : t('home.noMatchingTitle')}
                 </p>
                 <p className="m-0 text-[13px] text-pretty" style={{ color: 'var(--text-secondary)' }}>
                   {libraryTab === 'starred' && searchQuery.trim().length === 0
-                    ? 'Star important lectures so you can jump back to them quickly.'
-                    : 'Try clearing your search or viewing all lectures.'}
+                    ? t('home.noStarredDesc')
+                    : t('home.noMatchingDesc')}
                 </p>
                 <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                   {libraryTab !== 'all' || searchQuery.trim().length > 0 ? (
                     <CustomButton variant="secondary" size="sm" onClick={handleClearFilters}>
-                      Clear filters
+                      {t('home.clearFilters')}
                     </CustomButton>
                   ) : null}
                   <CustomButton variant="primary" size="sm" onClick={handleTriggerNewLecture}>
                     <Icon name="plus" size={14} />
-                    <span>New Lecture</span>
+                    <span>{t('home.newLecture')}</span>
                   </CustomButton>
                 </div>
               </div>
@@ -777,10 +824,11 @@ export function HomeView({
               >
                 {filteredLectures.map((lecture, idx) => {
                   const course = courseById.get(lecture.courseId);
-                  const durationBadge = formatLectureDurationBadge(lecture);
-                  const statusLabel = getLectureStatusLabel(lecture);
-                  const subtitle = getLectureSubtitle(lecture);
+                  const durationBadge = formatLectureDurationBadge(lecture, t);
+                  const statusLabel = getLectureStatusLabel(lecture, t);
+                  const subtitle = getLectureSubtitle(lecture, t);
                   const isStarred = starredLectureIds.has(lecture.id);
+                  const notesOnlyBadge = lecture.status !== 'RECORDING' && lecture.status !== 'PAUSED' && lecture.durationMs <= 0;
 
                   return (
                     <article
@@ -824,13 +872,13 @@ export function HomeView({
                             </span>
                           ) : null}
                           <span className="shrink-0 whitespace-nowrap">
-                            {durationBadge === 'Notes' ? statusLabel : durationBadge}
+                            {notesOnlyBadge ? statusLabel : durationBadge}
                           </span>
                           <span aria-hidden="true" className="shrink-0">
                             ·
                           </span>
                           <span className="shrink-0 whitespace-nowrap">
-                            {formatRelativeDate(lecture.startedAt)}
+                            {formatRelativeDate(lecture.startedAt, t, language)}
                           </span>
                         </div>
                         {subtitle ? (
@@ -878,13 +926,13 @@ export function HomeView({
             ) : (
               <section
                 aria-label="Recent lectures"
-                className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3"
+                className="grid grid-cols-[repeat(auto-fill,minmax(265px,1fr))] gap-3.5"
               >
                 {filteredLectures.map((lecture) => {
                   const course = courseById.get(lecture.courseId);
-                  const durationBadge = formatLectureDurationBadge(lecture);
-                  const statusLabel = getLectureStatusLabel(lecture);
-                  const subtitle = getLectureSubtitle(lecture);
+                  const durationBadge = formatLectureDurationBadge(lecture, t);
+                  const statusLabel = getLectureStatusLabel(lecture, t);
+                  const subtitle = getLectureSubtitle(lecture, t);
                   const isStarred = starredLectureIds.has(lecture.id);
 
                   return (
@@ -909,7 +957,7 @@ export function HomeView({
                               type="button"
                               onClick={() => onOpenCourseDetail(course.id)}
                               aria-label={`Open course ${course.title}`}
-                              className="group/course -ml-2 inline-flex min-h-[44px] min-w-[44px] max-w-[66%] cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                              className="group/course -ml-2 inline-flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-[7px] px-2 text-left text-[12px] font-medium transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
                               style={{ color: 'var(--text-secondary)' }}
                             >
                               <span
@@ -929,7 +977,7 @@ export function HomeView({
                               className="text-[12px] font-medium"
                               style={{ color: 'var(--text-secondary)' }}
                             >
-                              General
+                              {t('home.general')}
                             </span>
                           )}
 
@@ -945,7 +993,11 @@ export function HomeView({
                             </span>
 
                             <Tooltip
-                              content={isStarred ? 'Remove star' : 'Star lecture'}
+                              content={
+                                isStarred
+                                  ? t('desktopStudioRail.unstarLecture')
+                                  : t('desktopStudioRail.starLecture')
+                              }
                               placement="top"
                             >
                               <button
@@ -1010,7 +1062,9 @@ export function HomeView({
                         }}
                       >
                         <span>{statusLabel}</span>
-                        <span className="tabular-nums">{formatRelativeDate(lecture.startedAt)}</span>
+                        <span className="tabular-nums">
+                          {formatRelativeDate(lecture.startedAt, t, language)}
+                        </span>
                       </div>
                     </article>
                   );

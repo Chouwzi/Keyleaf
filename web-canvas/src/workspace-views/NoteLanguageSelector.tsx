@@ -91,7 +91,7 @@ export function NoteLanguageSelector({
       {showCaption ? (
         <p
           className="m-0 text-[11.5px] leading-[1.4]"
-          style={{ color: 'var(--text-tertiary)' }}
+          style={{ color: 'var(--text-muted)' }}
         >
           {t('noteLanguage.caption')}
         </p>
@@ -107,6 +107,7 @@ export function NoteLanguageSelector({
         placement="bottom"
         offsetPx={6}
         focusFirst
+        floating
         className="w-[228px] p-1.5"
       >
         <div className="flex flex-col gap-0.5" data-testid={`${testIdPrefix}-more-menu`}>
@@ -133,7 +134,7 @@ export function NoteLanguageSelector({
                   <span className="truncate font-medium leading-tight">{opt.nativeLabel}</span>
                   <span
                     className="truncate text-[11px] leading-tight"
-                    style={{ color: selected ? 'var(--accent-text)' : 'var(--text-tertiary)' }}
+                    style={{ color: selected ? 'var(--accent-text)' : 'var(--text-muted)' }}
                   >
                     {opt.englishName}
                   </span>

@@ -19,10 +19,27 @@ import {
   type CourseQaTurn,
 } from '../bridge-client';
 import { useI18n } from '../i18n';
-import { CustomButton, CustomInput, Icon } from '../ui-primitives';
+import { CustomButton, CustomInput, Icon, Tooltip } from '../ui-primitives';
 import { getFocusableElements, trapTabKey, useFocusRestore } from '../ui-primitives/focusTrap';
 import { FormattedAnswerBody } from './LectureAssistantPanel';
 import { sanitizePlainError } from './plainErrors';
+import { useRightPaneResize } from './useRightPaneResize';
+
+export const ASK_SIDEBAR_WIDTH_STORAGE_KEY = 'keyleaf_ask_sidebar_width_v1';
+const ASK_SIDEBAR_MIN_WIDTH = 340;
+const ASK_SIDEBAR_MAX_WIDTH = 680;
+const ASK_SIDEBAR_DEFAULT_WIDTH = 392;
+
+function resolveAskSidebarDefaultWidth(): number {
+  return ASK_SIDEBAR_DEFAULT_WIDTH;
+}
+
+function resolveAskSidebarMaxWidth(viewportWidth: number): number {
+  if (!Number.isFinite(viewportWidth) || viewportWidth <= 0) return ASK_SIDEBAR_MAX_WIDTH;
+  const maxByFraction = Math.floor(viewportWidth * 0.52);
+  const maxLeavingMain = viewportWidth - 260 - 340;
+  return Math.min(ASK_SIDEBAR_MAX_WIDTH, Math.max(ASK_SIDEBAR_MIN_WIDTH, Math.min(maxByFraction, maxLeavingMain)));
+}
 
 export interface CourseAskSheetProps {
   open: boolean;
@@ -74,18 +91,34 @@ export function CourseAskSheet({
   const consumedInitialIdRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const onInitialQuestionConsumedRef = useRef(onInitialQuestionConsumed);
+  onInitialQuestionConsumedRef.current = onInitialQuestionConsumed;
 
   const [turns, setTurns] = useState<readonly CourseQaTurn[]>(() =>
     courseQa.getCourseQaTurns(course.id),
   );
   const [questionInput, setQuestionInput] = useState('');
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const pendingQuestionRef = useRef<string | null>(null);
   const [streamState, setStreamState] = useState<CourseQaStreamState | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const requestSeqRef = useRef(0);
   const activeCourseIdRef = useRef(course.id);
   activeCourseIdRef.current = course.id;
+  const prevScopeRef = useRef<{ courseId: string; courseQa: CourseQaBridge }>({
+    courseId: course.id,
+    courseQa,
+  });
+
+  const askResize = useRightPaneResize({
+    enabled: open && !isCompact,
+    storageKey: ASK_SIDEBAR_WIDTH_STORAGE_KEY,
+    minWidth: ASK_SIDEBAR_MIN_WIDTH,
+    maxWidth: ASK_SIDEBAR_MAX_WIDTH,
+    resolveDefaultWidth: resolveAskSidebarDefaultWidth,
+    resolveMaxWidth: resolveAskSidebarMaxWidth,
+  });
 
   const isLibraryScope = course.id === LIBRARY_QA_SCOPE_ID;
 
@@ -102,8 +135,17 @@ export function CourseAskSheet({
     wasOpenRef.current = open;
   }, [open, course.id, courseQa]);
 
+  // Only reset thread state when the active scope or QA bridge actually changes (never on StrictMode mount).
   useEffect(() => {
+    if (
+      prevScopeRef.current.courseId === course.id &&
+      prevScopeRef.current.courseQa === courseQa
+    ) {
+      return;
+    }
+    prevScopeRef.current = { courseId: course.id, courseQa };
     requestSeqRef.current += 1;
+    pendingQuestionRef.current = null;
     setTurns(courseQa.getCourseQaTurns(course.id));
     setPendingQuestion(null);
     setStreamState(null);
@@ -218,16 +260,27 @@ export function CourseAskSheet({
 
   useEffect(() => {
     if (!open || !scrollRef.current) return;
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const scroller = scrollRef.current;
+    scroller.scrollTop = scroller.scrollHeight;
+    if (typeof requestAnimationFrame === 'function') {
+      const raf = requestAnimationFrame(() => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+    return undefined;
   }, [open, turns.length, pendingQuestion, streamState?.text]);
 
   const submitQuestion = useCallback(
     async (raw: string) => {
       const trimmed = raw.trim();
-      if (!trimmed || pendingQuestion !== null) return;
+      if (!trimmed || pendingQuestionRef.current !== null) return;
       const targetCourseId = course.id;
       const reqSeq = ++requestSeqRef.current;
 
+      pendingQuestionRef.current = trimmed;
       setErrorText(null);
       setPendingQuestion(trimmed);
       setQuestionInput('');
@@ -248,12 +301,13 @@ export function CourseAskSheet({
         setQuestionInput(trimmed);
       } finally {
         if (requestSeqRef.current === reqSeq && activeCourseIdRef.current === targetCourseId) {
+          pendingQuestionRef.current = null;
           setPendingQuestion(null);
           setStreamState(null);
         }
       }
     },
-    [course.id, courseQa, pendingQuestion, t],
+    [course.id, courseQa, t],
   );
 
   // Automatically submit queued initialQuestion from HomeAskPill once when opened.
@@ -261,9 +315,9 @@ export function CourseAskSheet({
     if (!open || !initialQuestion) return;
     if (consumedInitialIdRef.current === initialQuestion.id) return;
     consumedInitialIdRef.current = initialQuestion.id;
-    onInitialQuestionConsumed?.();
+    onInitialQuestionConsumedRef.current?.();
     void submitQuestion(initialQuestion.text);
-  }, [open, initialQuestion, onInitialQuestionConsumed, submitQuestion]);
+  }, [open, initialQuestion, submitQuestion]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -272,6 +326,7 @@ export function CourseAskSheet({
 
   const handleClearChat = () => {
     requestSeqRef.current += 1;
+    pendingQuestionRef.current = null;
     courseQa.clearCourseQa(course.id);
     setTurns([]);
     setPendingQuestion(null);
@@ -425,11 +480,15 @@ export function CourseAskSheet({
       <div
         ref={scrollRef}
         data-testid="course-ask-messages-pane"
-        className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-240px))] flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
+        className={
+          isCompact
+            ? 'kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-240px))] flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-4 py-3'
+            : 'kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain px-4 py-3'
+        }
       >
         {turns.length > 0 ? (
           <span
-            className="text-[12px] font-medium tabular-nums"
+            className="shrink-0 text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
             {messageCountLabel}
@@ -440,7 +499,7 @@ export function CourseAskSheet({
           turn.role === 'user' ? (
             <div
               key={turn.id}
-              className="ml-6 rounded-xl px-3.5 py-2.5"
+              className="ml-6 shrink-0 rounded-xl px-3.5 py-2.5"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--text-primary)',
@@ -454,7 +513,7 @@ export function CourseAskSheet({
           ) : (
             <div
               key={turn.id}
-              className="min-w-0 max-w-full overflow-hidden rounded-xl px-3.5 py-3"
+              className="min-w-0 max-w-full shrink-0 overflow-hidden rounded-xl px-3.5 py-3"
               style={{
                 backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
                 color: 'var(--text-primary)',
@@ -502,7 +561,8 @@ export function CourseAskSheet({
         {pendingQuestion ? (
           <>
             <div
-              className="ml-6 rounded-xl px-3.5 py-2.5"
+              data-testid="course-ask-pending-bubble"
+              className="ml-6 shrink-0 rounded-xl px-3.5 py-2.5"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--text-primary)',
@@ -517,7 +577,7 @@ export function CourseAskSheet({
               <div
                 role="status"
                 aria-live="polite"
-                className="rounded-xl px-3.5 py-3"
+                className="min-w-0 max-w-full shrink-0 overflow-hidden rounded-xl px-3.5 py-3"
                 style={{
                   backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
                   color: 'var(--text-primary)',
@@ -534,7 +594,7 @@ export function CourseAskSheet({
               <div
                 role="status"
                 aria-live="polite"
-                className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
+                className="shrink-0 rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
                 style={{
                   backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
                   color: 'var(--text-secondary)',
@@ -596,7 +656,7 @@ export function CourseAskSheet({
     </>
   );
 
-  // Desktop (>= 960px): inline non-modal docked 392px Right Inspector Sidebar (zero scrim/blur).
+  // Desktop (>= 960px): inline non-modal docked resizable Right Inspector Sidebar (zero scrim/blur).
   if (!isCompact) {
     return (
       <aside
@@ -607,13 +667,50 @@ export function CourseAskSheet({
         tabIndex={-1}
         data-testid="course-ask-sheet"
         data-sheet-layout="desktop"
-        className="kl-ask-inspector-enter flex h-full w-[392px] shrink-0 flex-col overflow-hidden outline-none"
+        data-rail-resizing={askResize.isResizing ? 'true' : undefined}
+        className="kl-ask-inspector-enter relative flex h-full min-h-0 shrink-0 flex-col overflow-hidden outline-none"
         style={{
+          width: `${askResize.width}px`,
           backgroundColor: 'var(--bg-sidebar)',
           color: 'var(--text-primary)',
           borderLeft: '1px solid var(--border-hairline)',
         }}
       >
+        <Tooltip
+          content={t('courseAsk.resizeTip')}
+          placement="left"
+          delayMs={260}
+          disabled={askResize.isResizing}
+          wrapperClassName="pointer-events-none absolute inset-y-0 left-0 z-[var(--z-chrome)] w-[10px]"
+        >
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label={t('courseAsk.resizeLabel')}
+            aria-valuemin={askResize.minWidth}
+            aria-valuemax={askResize.maxWidth}
+            aria-valuenow={askResize.width}
+            data-testid="course-ask-resizer"
+            data-resizing={askResize.isResizing ? 'true' : 'false'}
+            onPointerDown={askResize.handlePointerDown}
+            onPointerMove={askResize.handlePointerMove}
+            onPointerUp={askResize.endPointerDrag}
+            onPointerCancel={askResize.endPointerDrag}
+            onLostPointerCapture={askResize.endPointerDrag}
+            onDoubleClick={askResize.handleDoubleClick}
+            onKeyDown={askResize.handleKeyDown}
+            className="kl-rail-resizer pointer-events-auto"
+          >
+            <span aria-hidden="true" className="kl-rail-resizer-line" />
+            <span aria-hidden="true" className="kl-rail-resizer-pill" />
+            {askResize.isResizing ? (
+              <span aria-hidden="true" className="kl-rail-width-badge">
+                {askResize.width}px
+              </span>
+            ) : null}
+          </div>
+        </Tooltip>
         {innerContent}
       </aside>
     );

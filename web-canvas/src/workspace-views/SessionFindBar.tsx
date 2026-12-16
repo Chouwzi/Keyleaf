@@ -254,7 +254,7 @@ export function SessionFindBar({
   };
 
   const optionButtonClass =
-    'group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none';
+    'kl-hit-target-btn group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0';
 
   const optionPillClass = (active: boolean) =>
     `inline-flex h-[26px] min-w-[26px] items-center justify-center rounded-[6px] px-1 font-mono text-[11.5px] font-semibold leading-none transition-colors duration-150 group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)] ${
@@ -324,7 +324,7 @@ export function SessionFindBar({
               setActiveIndex(0);
               inputRef.current?.focus();
             }}
-            className="group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+            className="kl-hit-target-btn group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >
             <span className="inline-flex size-[26px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
@@ -406,7 +406,7 @@ export function SessionFindBar({
             aria-label={t('sessionFind.previous')}
             disabled={!hasMatches}
             onClick={() => handleStep(-1)}
-            className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+            className="kl-hit-target-btn group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
             style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
             <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
@@ -422,7 +422,7 @@ export function SessionFindBar({
             aria-label={t('sessionFind.next')}
             disabled={!hasMatches}
             onClick={() => handleStep(1)}
-            className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+            className="kl-hit-target-btn group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
             style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
             <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
@@ -437,7 +437,7 @@ export function SessionFindBar({
             data-testid="session-find-close"
             aria-label={t('sessionFind.close')}
             onClick={handleClose}
-            className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+            className="kl-hit-target-btn group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
             style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
             <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">

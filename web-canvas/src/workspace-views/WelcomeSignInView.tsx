@@ -1,10 +1,11 @@
-import { useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useId, useRef, useState, type FormEvent } from 'react';
 import type { AppTheme } from '../bridge-client/types';
 import {
   CustomButton,
   FluidDropletOrb,
   Icon,
   KeyleafLogo,
+  SegmentedControl,
   useToast,
 } from '../ui-primitives';
 import {
@@ -123,8 +124,6 @@ export function WelcomeSignInView({
   const signupTabId = `${authBaseId}-tab-signup`;
   const authPanelId = `${authBaseId}-panel`;
   const errorMessageId = `${authBaseId}-error`;
-  const signinTabRef = useRef<HTMLButtonElement | null>(null);
-  const signupTabRef = useRef<HTMLButtonElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
@@ -136,22 +135,6 @@ export function WelcomeSignInView({
     setMode(nextMode);
     setErrorMessage(null);
     setErrorField(null);
-  };
-
-  const handleAuthTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    let nextMode: AuthMode | null = null;
-    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
-      nextMode = isSignUp ? 'signin' : 'signup';
-    } else if (event.key === 'Home') {
-      nextMode = 'signin';
-    } else if (event.key === 'End') {
-      nextMode = 'signup';
-    }
-    if (nextMode !== null) {
-      event.preventDefault();
-      handleModeChange(nextMode);
-      (nextMode === 'signin' ? signinTabRef.current : signupTabRef.current)?.focus();
-    }
   };
 
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
@@ -284,68 +267,29 @@ export function WelcomeSignInView({
       ) : null}
 
       {/* Segmented Switch */}
-      <div
-        role="tablist"
-        aria-label="Authentication mode"
-        className={`mb-5 grid grid-cols-2 gap-1 p-1 ${isCompact ? 'rounded-[12px]' : 'rounded-[10px]'}`}
-        style={{ backgroundColor: 'var(--bg-subtle)' }}
-      >
-        <button
-          ref={signinTabRef}
-          id={signinTabId}
-          type="button"
-          role="tab"
-          tabIndex={!isSignUp ? 0 : -1}
-          aria-selected={!isSignUp}
-          aria-controls={!isSignUp ? authPanelId : undefined}
-          onClick={() => handleModeChange('signin')}
-          onKeyDown={handleAuthTabKeyDown}
-          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
-            isCompact ? '-my-[3px]' : '-my-[5px]'
-          }`}
-        >
-          <span
-            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
-              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
-            }`}
-            style={{
-              backgroundColor: !isSignUp ? 'var(--bg-canvas)' : 'transparent',
-              color: !isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow: !isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-            }}
-          >
-            Sign in
-          </span>
-        </button>
-
-        <button
-          ref={signupTabRef}
-          id={signupTabId}
-          type="button"
-          role="tab"
-          tabIndex={isSignUp ? 0 : -1}
-          aria-selected={isSignUp}
-          aria-controls={isSignUp ? authPanelId : undefined}
-          onClick={() => handleModeChange('signup')}
-          onKeyDown={handleAuthTabKeyDown}
-          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
-            isCompact ? '-my-[3px]' : '-my-[5px]'
-          }`}
-        >
-          <span
-            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
-              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
-            }`}
-            style={{
-              backgroundColor: isSignUp ? 'var(--bg-canvas)' : 'transparent',
-              color: isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow: isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-            }}
-          >
-            Create account
-          </span>
-        </button>
-      </div>
+      <SegmentedControl<AuthMode>
+        groupRole="tablist"
+        ariaLabel="Authentication mode"
+        fullWidth
+        size={isCompact ? 'lg' : 'md'}
+        className="mb-5"
+        value={mode}
+        onChange={handleModeChange}
+        options={[
+          {
+            id: signinTabId,
+            value: 'signin',
+            label: 'Sign in',
+            ariaControls: !isSignUp ? authPanelId : undefined,
+          },
+          {
+            id: signupTabId,
+            value: 'signup',
+            label: 'Create account',
+            ariaControls: isSignUp ? authPanelId : undefined,
+          },
+        ]}
+      />
 
       <div id={authPanelId} role="tabpanel" aria-labelledby={isSignUp ? signupTabId : signinTabId}>
 

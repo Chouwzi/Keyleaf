@@ -123,6 +123,7 @@ export function SettingsDialog({
   );
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('audio');
   const dialogBodyRef = useRef<HTMLDivElement | null>(null);
+  const scrollLockRef = useRef<{ target: SettingsSectionId; expiresAt: number } | null>(null);
   const cloudSyncAvailable = capabilities?.cloudSync === true;
   const savedHasPersonalCredentials =
     settings.baseUrl.trim().length > 0 &&
@@ -199,6 +200,7 @@ export function SettingsDialog({
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
     setRememberKeysDraft(secretPersistence?.getRememberKeys() ?? true);
+    scrollLockRef.current = null;
     setActiveSection('audio');
   }, [
     open,
@@ -217,20 +219,52 @@ export function SettingsDialog({
     if (!open) return;
     const container = dialogBodyRef.current;
     if (!container) return;
+    const clearLock = () => {
+      scrollLockRef.current = null;
+    };
     const handleScroll = () => {
+      const lock = scrollLockRef.current;
+      if (lock) {
+        if (Date.now() < lock.expiresAt) {
+          setActiveSection(lock.target);
+          return;
+        }
+        scrollLockRef.current = null;
+      }
+      const hasOverflow = container.scrollHeight > container.clientHeight + 8;
+      if (
+        hasOverflow &&
+        container.scrollTop + container.clientHeight >= container.scrollHeight - 8
+      ) {
+        setActiveSection('notes');
+        return;
+      }
+      const containerRect = container.getBoundingClientRect();
+      const useGeometry = containerRect.height > 0;
       const scrollTop = container.scrollTop;
       let current: SettingsSectionId = 'audio';
       for (const sec of SETTINGS_SECTIONS) {
         const el = container.querySelector<HTMLElement>(`#${sec.domId}`);
         if (!el) continue;
-        if (el.offsetTop - 24 <= scrollTop) {
+        const passed = useGeometry
+          ? el.getBoundingClientRect().top - containerRect.top <= 40
+          : el.offsetTop - 24 <= scrollTop;
+        if (passed) {
           current = sec.id;
         }
       }
       setActiveSection(current);
     };
     container.addEventListener('scroll', handleScroll, { passive: true });
-    return () => container.removeEventListener('scroll', handleScroll);
+    container.addEventListener('wheel', clearLock, { passive: true });
+    container.addEventListener('touchstart', clearLock, { passive: true });
+    container.addEventListener('pointerdown', clearLock, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', handleScroll);
+      container.removeEventListener('wheel', clearLock);
+      container.removeEventListener('touchstart', clearLock);
+      container.removeEventListener('pointerdown', clearLock);
+    };
   }, [open]);
 
   const handleJumpToSection = useCallback((sectionId: SettingsSectionId, domId: string) => {
@@ -243,7 +277,22 @@ export function SettingsDialog({
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const top = Math.max(0, target.offsetTop - 8);
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const rawTop =
+      containerRect.height > 0
+        ? container.scrollTop + (targetRect.top - containerRect.top) - 8
+        : target.offsetTop - 8;
+    const maxScroll =
+      container.scrollHeight > container.clientHeight
+        ? container.scrollHeight - container.clientHeight
+        : rawTop;
+    const top = Math.max(0, Math.min(rawTop, maxScroll));
+    // Hold the clicked section active while smooth scrolling settles or when clamped by bottom height
+    scrollLockRef.current = {
+      target: sectionId,
+      expiresAt: Date.now() + (reducedMotion ? 150 : 750),
+    };
     if (typeof container.scrollTo === 'function') {
       container.scrollTo({ top, behavior: reducedMotion ? 'auto' : 'smooth' });
     } else {
@@ -469,40 +518,24 @@ export function SettingsDialog({
       maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
       bodyRef={dialogBodyRef}
       subheader={
-        <nav
-          aria-label={t('settings.sectionNavAria')}
-          data-testid="settings-section-nav"
-          className="grid grid-cols-4 gap-1 rounded-[10px] p-1"
-          style={{
-            backgroundColor: 'var(--bg-subtle)',
-            border: '1px solid var(--border-hairline)',
-          }}
-        >
-          {SETTINGS_SECTIONS.map((sec) => {
-            const active = activeSection === sec.id;
-            return (
-              <button
-                key={sec.id}
-                type="button"
-                aria-current={active ? 'location' : undefined}
-                data-testid={`settings-nav-${sec.id}`}
-                onClick={() => handleJumpToSection(sec.id, sec.domId)}
-                className="kl-segment-btn -my-1.5 inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-[7px] px-0.5 py-1.5 transition-colors duration-150"
-                style={{ touchAction: 'manipulation' }}
-              >
-                <span
-                  className="kl-segment-label inline-flex h-[28px] w-full items-center justify-center truncate rounded-[7px] px-1.5 text-[12px] font-medium transition-colors duration-150 sm:px-2.5 sm:text-[12.5px]"
-                  style={{
-                    backgroundColor: active ? 'var(--bg-canvas)' : 'transparent',
-                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    boxShadow: active ? 'var(--shadow-sm)' : 'none',
-                  }}
-                >
-                  {t(sec.labelKey)}
-                </span>
-              </button>
-            );
-          })}
+        <nav aria-label={t('settings.sectionNavAria')} data-testid="settings-section-nav">
+          <SegmentedControl<SettingsSectionId>
+            ariaLabel={t('settings.sectionNavAria')}
+            size="sm"
+            fullWidth
+            value={activeSection}
+            onChange={(nextId) => {
+              const target = SETTINGS_SECTIONS.find((sec) => sec.id === nextId);
+              if (target) {
+                handleJumpToSection(target.id, target.domId);
+              }
+            }}
+            options={SETTINGS_SECTIONS.map((sec) => ({
+              value: sec.id,
+              label: t(sec.labelKey),
+              testId: `settings-nav-${sec.id}`,
+            }))}
+          />
         </nav>
       }
       footer={
@@ -728,7 +761,9 @@ export function SettingsDialog({
                   className="truncate text-[12px]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  {userProfile.email}
+                  {isGuestProfile && userProfile.email === 'Local device workspace'
+                    ? t('settings.localDeviceWorkspace')
+                    : userProfile.email}
                 </div>
               </div>
             </div>
@@ -788,7 +823,9 @@ export function SettingsDialog({
             fetchHostedCatalog={fetchHostedCatalog}
             probePersonalModels={probePersonalModels}
             showRememberKeysToggle={Boolean(secretPersistence?.supported)}
-            rememberKeysOnDevice={rememberKeysDraft}
+            rememberKeysOnDevice={
+              secretPersistence ? secretPersistence.supported && rememberKeysDraft : true
+            }
             onChangeRememberKeysOnDevice={setRememberKeysDraft}
           />
         </div>
