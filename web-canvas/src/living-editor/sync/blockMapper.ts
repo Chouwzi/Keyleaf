@@ -300,18 +300,34 @@ function buildLineStyleTagCache(raw: string, anchorIdx: number): LineStyleTagCac
   const matches = new Map<number, StyleTagMatch>();
   const stacks = new Map<string, Array<{ openStart: number; openEnd: number; mark: InlineMark }>>();
 
-  for (let i = lineStart; i < lineEnd; i += 1) {
-    if (raw[i] !== '<') continue;
+  let i = lineStart;
+  while (i < lineEnd) {
+    if (raw[i] !== '<') {
+      i += 1;
+      continue;
+    }
     const isClosing = raw[i + 1] === '/';
     const prefixStart = isClosing ? i + 2 : i + 1;
-    if (raw[prefixStart] !== 'f') continue;
+    if (raw[prefixStart] !== 'f') {
+      i += 1;
+      continue;
+    }
     const kindChar = raw[prefixStart + 1];
-    if ((kindChar !== 's' && kindChar !== 'c') || raw[prefixStart + 2] !== '-') continue;
+    if ((kindChar !== 's' && kindChar !== 'c') || raw[prefixStart + 2] !== '-') {
+      i += 1;
+      continue;
+    }
     const gt = raw.indexOf('>', prefixStart + 3);
-    if (gt === -1 || gt >= lineEnd || gt - prefixStart > 16) continue;
+    if (gt === -1 || gt >= lineEnd || gt - prefixStart > 16) {
+      i += 1;
+      continue;
+    }
     const tagName = raw.slice(prefixStart, gt);
     const mark = parseStyleTagHeader(tagName);
-    if (!mark) continue;
+    if (!mark) {
+      i += 1;
+      continue;
+    }
 
     if (isClosing) {
       const stack = stacks.get(tagName);
@@ -332,7 +348,7 @@ function buildLineStyleTagCache(raw: string, anchorIdx: number): LineStyleTagCac
       }
       stack.push({ openStart: i, openEnd: gt + 1, mark });
     }
-    i = gt;
+    i = gt + 1;
   }
 
   return { start: lineStart, end: lineEnd, matches };

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import type { Lecture } from '../bridge-client/types';
-import { decodeMarkdownText } from '../shared/markdownText';
+import { stripMarkdownForPreview } from '../shared/markdownText';
 
 export function formatLectureShortMeta(lecture: Lecture): string {
   const dateLabel = new Intl.DateTimeFormat('en-US', {
@@ -12,7 +12,7 @@ export function formatLectureShortMeta(lecture: Lecture): string {
 }
 
 export function renderHighlightedSnippet(snippet: string, query: string): ReactNode {
-  const displayed = decodeMarkdownText(snippet);
+  const displayed = stripMarkdownForPreview(snippet);
   const trimmed = query.trim();
   if (!trimmed) return displayed;
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

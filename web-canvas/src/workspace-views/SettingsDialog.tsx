@@ -521,8 +521,8 @@ export function SettingsDialog({
         {/* Language */}
         <section className="flex flex-col gap-2.5" data-testid="settings-language-section">
           <h3
-            className="m-0 text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-secondary)' }}
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
           >
             {t('settings.language')}
           </h3>
