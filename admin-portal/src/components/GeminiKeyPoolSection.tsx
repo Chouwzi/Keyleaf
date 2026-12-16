@@ -29,6 +29,7 @@ const MAX_BULK_KEYS = 50;
 
 const SECRET_KEY_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z\-_]{10,}/,
+  /AQ\.[0-9A-Za-z\-_.]{16,}/,
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
@@ -962,7 +963,7 @@ export function GeminiKeyPoolSection({
               <CustomInput
                 id="gemini-single-key"
                 label="Gemini Access Key"
-                placeholder="AIza..."
+                placeholder="AIza... or AQ..."
                 autoComplete="off"
                 spellCheck={false}
                 revealToggle
@@ -992,7 +993,7 @@ export function GeminiKeyPoolSection({
                 rows={6}
                 monospace
                 spellCheck={false}
-                placeholder={'AIzaSy...\nBackup Pool, AIzaSy...'}
+                placeholder={'AIzaSy...\nVertex Pool, AQ...'}
                 value={bulkText}
                 onChange={(e) => setBulkText(e.target.value)}
               />

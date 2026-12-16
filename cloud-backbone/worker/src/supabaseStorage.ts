@@ -11,6 +11,7 @@ import type {
   SyncStorageBackend,
 } from './opLogSync';
 import {
+  bindDefaultFetch,
   CloudApiError,
   normalizeUuid,
   readBoundedResponseBytes,
@@ -84,7 +85,7 @@ export class SupabasePostgrestStorageBackend implements SyncStorageBackend {
     this.anonKey = config.anonKey.trim();
     this.serviceRoleKey = config.serviceRoleKey?.trim() || undefined;
     this.userBearerToken = config.userBearerToken?.trim() || undefined;
-    this.fetchFn = config.fetchFn ?? fetch;
+    this.fetchFn = bindDefaultFetch(config.fetchFn);
   }
 
   private buildHeaders(useServiceRole: boolean = false): Record<string, string> {

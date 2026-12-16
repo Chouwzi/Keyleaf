@@ -13,8 +13,8 @@ import {
   type WorkerEnv,
 } from './types';
 
-const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
-const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
+const DEFAULT_FAST_MODEL_ID = 'gemini-3.1-flash-lite';
+const DEFAULT_DEEP_MODEL_ID = 'gemini-3.1-flash-lite';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -38,11 +38,23 @@ type SeedModelTuple = readonly [
 ];
 
 const DEFAULT_SEED_MODEL_TUPLES: readonly SeedModelTuple[] = [
-  ['gemini-flash-lite-latest', 'Gemini Flash Lite', 'gemini', 'fast', ['fast', 'deep'], true, true, true, 10, 1_048_576, 0.075, 0.3, 'Fast everyday lecture note capture and structured summaries.', true, true],
-  ['gemini-2.5-flash', 'Gemini 2.5 Flash', 'gemini', 'balanced', ['fast', 'deep'], false, true, true, 20, 1_048_576, 0.3, 2.5, 'Balanced reasoning and rich multi-section lecture synthesis.', false, false],
-  ['gemini-2.5-pro', 'Gemini 2.5 Pro', 'gemini', 'deep', ['deep'], false, true, true, 30, 2_097_152, 1.25, 10.0, 'Deep academic synthesis for complex technical and math lectures.', false, false],
-  ['gpt-4o-transcribe', 'GPT-4o Transcribe', 'openai_transcriptions', 'fast', ['fast'], false, true, false, 40, 128_000, 2.5, 10.0, 'Direct speech transcription via OpenAI audio service.', false, false],
-  ['gpt-4o-audio-preview', 'GPT-4o Audio', 'openai_chat_input_audio', 'deep', ['fast', 'deep'], false, false, true, 50, 128_000, 2.5, 10.0, 'Multimodal audio-to-notes synthesis via OpenAI service.', false, false],
+  [
+    'gemini-3.1-flash-lite',
+    'Gemini 3.1 Flash-Lite',
+    'gemini',
+    'fast',
+    ['fast', 'deep'],
+    true,
+    true,
+    true,
+    10,
+    1_048_576,
+    0.25,
+    1.5,
+    'Fast multimodal lecture note capture, math and diagram structuring, and live Q&A.',
+    true,
+    true,
+  ],
 ];
 
 function createDefaultSeedModels(nowMs: number = 1765450000000): AdminModelRecord[] {

@@ -3,10 +3,16 @@
   "name": "keyleaf-cloud-backbone-live",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["fetch_redirect_error"],
   // Free-tier live launch profile: Cloudflare Workers Free + D1 + unified Workers Static Assets
   // serving Landing (`/`), Web Canvas (`/app/`), Admin Portal (`/admin/`), and API (`/v1/*`).
   // No Paid-only `cpu_ms` override and no required R2 binding (audio endpoints degrade cleanly to 503 until R2 is enabled).
   "workers_dev": true,
+  // Pin Worker execution to US West (close to APAC/VN) so outbound Google AI Studio
+  // calls never egress through geo-restricted APAC edge PoPs (e.g. HKG).
+  "placement": {
+    "region": "gcp:us-west1"
+  },
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1
@@ -41,12 +47,12 @@
     "SUPABASE_AUDIENCE": "authenticated",
     "ADMIN_BOOTSTRAP_EMAIL": "admin@keyleaf.dev",
     "ALLOWED_ORIGINS": "https://keyleaf-cloud-backbone-live.chouwzi.workers.dev,https://app.keyleaf.dev",
-    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
+    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,aiplatform.googleapis.com,api.openai.com",
     "MAX_AUDIO_UPLOAD_BYTES": "52428800",
     "MAX_JSON_BODY_BYTES": "1048576",
     "MAX_SYNTHESIS_BODY_BYTES": "8388608",
-    "DEFAULT_FAST_MODEL": "gemini-flash-lite-latest",
-    "DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest",
+    "DEFAULT_FAST_MODEL": "gemini-3.1-flash-lite",
+    "DEFAULT_DEEP_MODEL": "gemini-3.1-flash-lite",
     "AVAILABLE_MODELS_JSON": ""
   }
 }

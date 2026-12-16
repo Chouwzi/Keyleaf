@@ -1251,10 +1251,84 @@ export function validateCorsOriginEntry(entry: string): string | null {
   return null;
 }
 
+export const GEMINI_AI_STUDIO_HOST = 'generativelanguage.googleapis.com';
+export const GEMINI_VERTEX_EXPRESS_HOST = 'aiplatform.googleapis.com';
+
+export type GeminiApiSurface = 'ai_studio' | 'vertex_express';
+
 export const DEFAULT_ALLOWED_UPSTREAM_HOSTS: readonly string[] = [
-  'generativelanguage.googleapis.com',
+  GEMINI_AI_STUDIO_HOST,
+  GEMINI_VERTEX_EXPRESS_HOST,
   'api.openai.com',
 ];
+
+/**
+ * Wraps `globalThis.fetch` (or an injected test `fetch`) in a plain arrow function so
+ * invoking `this.fetchFn(...)` as a class method never binds `this` to a class instance
+ * and never throws `TypeError: Illegal invocation` in Cloudflare `workerd`.
+ */
+export function bindDefaultFetch(customFetch?: typeof fetch): typeof fetch {
+  if (customFetch) {
+    return (input, init) => customFetch(input, init);
+  }
+  return (input, init) => globalThis.fetch(input, init);
+}
+
+/**
+ * Detects Google `AQ.` authentication keys, which Google issues for BOTH Google AI Studio
+ * (`generativelanguage.googleapis.com`) and Vertex AI Express Mode (`aiplatform.googleapis.com`).
+ */
+export function isGoogleAqApiKey(apiKey: string | null | undefined): boolean {
+  return typeof apiKey === 'string' && apiKey.trim().startsWith('AQ.');
+}
+
+export function getGeminiSurfaceHost(surface: GeminiApiSurface): string {
+  return surface === 'vertex_express' ? GEMINI_VERTEX_EXPRESS_HOST : GEMINI_AI_STUDIO_HOST;
+}
+
+/**
+ * Resolves the ordered list of allowed Gemini API surfaces for an API key.
+ * - `AIza...` (legacy AI Studio) keys target `ai_studio` only.
+ * - `AQ.` keys try their cached preferred surface first (defaulting to `ai_studio`) and fall
+ *   back to the alternate surface (`vertex_express` / `ai_studio`) if allowed by `allowedHosts`.
+ */
+export function resolveGeminiCandidateSurfaces(
+  apiKey: string | null | undefined,
+  allowedHosts: readonly string[],
+  preferredSurface?: GeminiApiSurface,
+): GeminiApiSurface[] {
+  const configuredSet = new Set(allowedHosts.map((h) => h.trim().toLowerCase()));
+  const allowAiStudio = configuredSet.has(GEMINI_AI_STUDIO_HOST);
+  const allowVertex = configuredSet.has(GEMINI_VERTEX_EXPRESS_HOST);
+
+  if (!isGoogleAqApiKey(apiKey)) {
+    return allowAiStudio ? ['ai_studio'] : [];
+  }
+
+  const ordered: GeminiApiSurface[] =
+    preferredSurface === 'vertex_express'
+      ? ['vertex_express', 'ai_studio']
+      : ['ai_studio', 'vertex_express'];
+  return ordered.filter((surface) =>
+    surface === 'vertex_express' ? allowVertex : allowAiStudio,
+  );
+}
+
+/**
+ * Builds the canonical Gemini `generateContent` / `streamGenerateContent` URL for a given
+ * surface (`ai_studio` or `vertex_express`).
+ */
+export function buildGeminiGenerateContentUrl(
+  model: string,
+  surface: GeminiApiSurface = 'ai_studio',
+  stream: boolean = false,
+): string {
+  const action = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+  if (surface === 'vertex_express') {
+    return `https://${GEMINI_VERTEX_EXPRESS_HOST}/v1/publishers/google/models/${model}:${action}`;
+  }
+  return `https://${GEMINI_AI_STUDIO_HOST}/v1beta/models/${model}:${action}`;
+}
 
 function isIpv4NumericOrPrivateHost(host: string): boolean {
   // Reject IPv6 literals or bracketed addresses

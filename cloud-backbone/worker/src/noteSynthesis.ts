@@ -1,14 +1,25 @@
 import { isValidKey } from './fractionalIndex';
-import { classifyGeminiHttpError, type GeminiKeyPool } from './geminiKeyPool';
+import {
+  classifyGeminiHttpError,
+  shouldRetryGeminiAlternateSurface,
+  type GeminiErrorDiagnostic,
+  type GeminiKeyPool,
+} from './geminiKeyPool';
 import { validateOggMagicBytes } from './r2Audio';
 import {
   base64ToBytes,
+  bindDefaultFetch,
+  buildGeminiGenerateContentUrl,
   bytesToBase64,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  GEMINI_AI_STUDIO_HOST,
+  GEMINI_VERTEX_EXPRESS_HOST,
+  getGeminiSurfaceHost,
   isValidEntityId,
   isValidModelId,
   readBoundedResponseBytes,
+  resolveGeminiCandidateSurfaces,
   VALID_BLOCK_STATUSES,
   VALID_BLOCK_TYPES,
   VALID_CALLOUT_KINDS,
@@ -22,6 +33,7 @@ import {
   type BlockStatus,
   type BlockType,
   type CalloutKind,
+  type GeminiApiSurface,
   type NoteLanguage,
   type StudioPreferences,
   type SynthesisCacheStatus,
@@ -31,10 +43,32 @@ const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
-  gemini: ['generativelanguage.googleapis.com'],
+  gemini: [GEMINI_AI_STUDIO_HOST, GEMINI_VERTEX_EXPRESS_HOST],
   openai_transcriptions: ['api.openai.com'],
   openai_chat_input_audio: ['api.openai.com'],
 };
+
+interface GeminiContentPart {
+  text?: string;
+  thought?: boolean;
+}
+
+/**
+ * Extracts non-thought response text from Gemini `candidates[0].content.parts`,
+ * skipping internal reasoning parts (`thought: true`) emitted by Gemini 3.x models.
+ */
+function extractGeminiPartsText(parts: readonly GeminiContentPart[] | undefined): string {
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return '';
+  }
+  let combined = '';
+  for (const part of parts) {
+    if (part && part.thought !== true && typeof part.text === 'string') {
+      combined += part.text;
+    }
+  }
+  return combined;
+}
 
 export type SynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
 
@@ -161,7 +195,7 @@ interface NoteSynthesisModuleConfig {
   clock?: () => number;
 }
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 
@@ -1397,6 +1431,7 @@ interface ProviderProbeResult {
   responseMs: number;
   providerStatus: number;
   summary: string;
+  diagnostic?: GeminiErrorDiagnostic;
   sampleTokens?: {
     inputTokens: number;
     outputTokens: number;
@@ -1426,6 +1461,7 @@ export class NoteSynthesisModule {
   private readonly fetchFn: typeof fetch;
   private readonly oggToWavTranscoder?: OggToWavTranscoder;
   private readonly clock: () => number;
+  private singleKeyGeminiSurface?: GeminiApiSurface;
 
   constructor(config: NoteSynthesisModuleConfig = {}) {
     this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
@@ -1436,7 +1472,7 @@ export class NoteSynthesisModule {
     this.defaultOpenAiTranscriptionModel =
       config.defaultOpenAiTranscriptionModel ?? DEFAULT_OPENAI_TRANSCRIPTION_MODEL;
     this.defaultOpenAiChatModel = config.defaultOpenAiChatModel ?? DEFAULT_OPENAI_CHAT_MODEL;
-    this.fetchFn = config.fetchFn ?? fetch;
+    this.fetchFn = bindDefaultFetch(config.fetchFn);
     this.oggToWavTranscoder = config.oggToWavTranscoder;
     this.clock = config.clock ?? (() => Date.now());
   }
@@ -1457,6 +1493,7 @@ export class NoteSynthesisModule {
     model: string,
     overrideUrl?: string,
     stream: boolean = false,
+    surface?: GeminiApiSurface,
   ): URL {
     // Pin allowed hosts strictly to this provider so API keys can never be sent cross-provider.
     const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
@@ -1467,10 +1504,16 @@ export class NoteSynthesisModule {
       if (validated.search !== '' || validated.hash !== '') {
         throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
       }
+      const host = validated.hostname.toLowerCase();
       // Prevent same-host confused-deputy path pivoting onto non-synthesis API routes.
       const pathOk =
         (provider === 'gemini' &&
-          /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+          ((host === GEMINI_AI_STUDIO_HOST &&
+            /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+            (host === GEMINI_VERTEX_EXPRESS_HOST &&
+              /^\/v1\/publishers\/google\/models\/[A-Za-z0-9._-]+:generateContent$/.test(
+                validated.pathname,
+              )))) ||
         (provider === 'openai_transcriptions' && validated.pathname === '/v1/audio/transcriptions') ||
         (provider === 'openai_chat_input_audio' && validated.pathname === '/v1/chat/completions');
       if (!pathOk) {
@@ -1479,13 +1522,27 @@ export class NoteSynthesisModule {
       return validated;
     }
     switch (provider) {
-      case 'gemini':
+      case 'gemini': {
+        if (surface !== undefined) {
+          const surfaceHost = getGeminiSurfaceHost(surface);
+          const allowedTarget = providerHosts.filter((host) => host === surfaceHost);
+          return validateUpstreamUrl(
+            buildGeminiGenerateContentUrl(model, surface, stream),
+            allowedTarget,
+          );
+        }
+        // Preflight check before key selection: require at least one allowed Gemini host.
+        if (providerHosts.length === 0) {
+          throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+        }
+        const preflightSurface: GeminiApiSurface = providerHosts.includes(GEMINI_AI_STUDIO_HOST)
+          ? 'ai_studio'
+          : 'vertex_express';
         return validateUpstreamUrl(
-          stream
-            ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`
-            : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          buildGeminiGenerateContentUrl(model, preflightSurface, stream),
           providerHosts,
         );
+      }
       case 'openai_transcriptions':
         return validateUpstreamUrl(
           'https://api.openai.com/v1/audio/transcriptions',
@@ -1497,6 +1554,84 @@ export class NoteSynthesisModule {
           providerHosts,
         );
     }
+  }
+
+  /**
+   * Executes a Gemini HTTP request across candidate surfaces for an API key:
+   * `AIza...` keys only target AI Studio; `AQ.` keys try their cached surface first
+   * (defaulting to AI Studio) and automatically retry once on the alternate surface
+   * (Vertex AI Express Mode <-> AI Studio) if rejected with 401/403.
+   */
+  private async fetchGeminiAcrossSurfaces(params: {
+    apiKey: string;
+    preferredSurface?: GeminiApiSurface;
+    onSurfaceWin?: (surface: GeminiApiSurface) => void;
+    overrideUrl?: URL;
+    buildRequest: (surface: GeminiApiSurface) => { url: URL; init: RequestInit };
+  }): Promise<
+    | { ok: true; response: Response }
+    | {
+        ok: false;
+        status: number;
+        retryAfterHeader: string | null;
+        diagnostic?: GeminiErrorDiagnostic;
+      }
+  > {
+    if (params.overrideUrl) {
+      const overrideSurface: GeminiApiSurface =
+        params.overrideUrl.hostname.toLowerCase() === GEMINI_VERTEX_EXPRESS_HOST
+          ? 'vertex_express'
+          : 'ai_studio';
+      const built = params.buildRequest(overrideSurface);
+      const res = await this.fetchFn(params.overrideUrl.toString(), built.init);
+      if (res.ok) {
+        return { ok: true, response: res };
+      }
+      const classified = await classifyGeminiHttpError(res, overrideSurface);
+      return {
+        ok: false,
+        status: classified.status,
+        retryAfterHeader: classified.retryAfterHeader,
+        diagnostic: classified.diagnostic,
+      };
+    }
+
+    const surfaces = resolveGeminiCandidateSurfaces(
+      params.apiKey,
+      this.allowedHosts,
+      params.preferredSurface,
+    );
+    if (surfaces.length === 0) {
+      throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+    }
+
+    let lastStatus = 502;
+    let lastRetryAfter: string | null = null;
+    let lastDiagnostic: GeminiErrorDiagnostic | undefined;
+    for (let i = 0; i < surfaces.length; i += 1) {
+      const surface = surfaces[i]!;
+      const built = params.buildRequest(surface);
+      const res = await this.fetchFn(built.url.toString(), built.init);
+      if (res.ok) {
+        params.onSurfaceWin?.(surface);
+        return { ok: true, response: res };
+      }
+      const classified = await classifyGeminiHttpError(res, surface);
+      lastStatus = classified.status;
+      lastRetryAfter = classified.retryAfterHeader;
+      lastDiagnostic = classified.diagnostic;
+      if (shouldRetryGeminiAlternateSurface(lastStatus, lastDiagnostic) && i + 1 < surfaces.length) {
+        continue;
+      }
+      break;
+    }
+
+    return {
+      ok: false,
+      status: lastStatus,
+      retryAfterHeader: lastRetryAfter,
+      diagnostic: lastDiagnostic,
+    };
   }
 
   private prepareRequest(input: SynthesisRequestInput, stream: boolean = false) {
@@ -1609,6 +1744,7 @@ export class NoteSynthesisModule {
       provider,
       model,
       upstreamUrl,
+      hasExplicitUpstreamUrl: input.upstreamUrl !== undefined,
       lockedBlockIds,
       audioOggBytes,
       audioWavBytes,
@@ -1751,23 +1887,28 @@ export class NoteSynthesisModule {
         });
       }
 
-      const response = await this.fetchGeminiUpstream(upstreamUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      const response = await this.fetchGeminiUpstream({
+        model,
+        stream: false,
+        overrideUrl: prep.hasExplicitUpstreamUrl ? upstreamUrl : undefined,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts }],
+            generationConfig: { responseMimeType: 'application/json' },
+          }),
         },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
       });
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
         usageMetadata?: GeminiUsageMetadataRaw;
       };
-      rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      rawModelText = extractGeminiPartsText(body.candidates?.[0]?.content?.parts) || '{}';
       const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
       inputTokens = parsedUsage.inputTokens;
       outputTokens = parsedUsage.outputTokens;
@@ -2019,26 +2160,31 @@ export class NoteSynthesisModule {
       });
     }
 
-    const upstreamResponse = await this.fetchGeminiUpstream(prep.upstreamUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
+    const upstreamResponse = await this.fetchGeminiUpstream({
+      model: prep.model,
+      stream: true,
+      overrideUrl: prep.hasExplicitUpstreamUrl ? prep.upstreamUrl : undefined,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: prep.systemInstruction }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: { responseMimeType: 'application/json' },
+        }),
       },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: prep.systemInstruction }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { responseMimeType: 'application/json' },
-      }),
     });
 
     const contentType = (upstreamResponse.headers.get('content-type') ?? '').toLowerCase();
     if (!contentType.includes('text/event-stream') || !upstreamResponse.body) {
       const body = (await this.readBoundedUpstreamJson(upstreamResponse)) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
         usageMetadata?: GeminiUsageMetadataRaw;
       };
-      const rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const rawModelText = extractGeminiPartsText(body.candidates?.[0]?.content?.parts) || '{}';
       const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
       const result = this.finalizeResult({
         input,
@@ -2141,10 +2287,10 @@ export class NoteSynthesisModule {
           if (!jsonPayload || jsonPayload === '[DONE]') return;
           try {
             const chunkObj = JSON.parse(jsonPayload) as {
-              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
               usageMetadata?: GeminiUsageMetadataRaw;
             };
-            const piece = chunkObj.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+            const piece = extractGeminiPartsText(chunkObj.candidates?.[0]?.content?.parts);
             if (piece) {
               accumulatedText += piece;
               enqueue(`event: delta\ndata: ${JSON.stringify({ text: piece })}\n\n`);
@@ -2244,44 +2390,51 @@ export class NoteSynthesisModule {
     }
 
     if (provider === 'gemini') {
-      const url = this.resolveUpstreamUrl('gemini', model);
       const requestBody = JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt.slice(0, 200) }] }],
-        generationConfig: { maxOutputTokens: 32 },
+        generationConfig: { maxOutputTokens: 64 },
       });
 
       if (this.geminiKeyPool) {
         const rotated = await this.geminiKeyPool.executeWithRotation<ProviderProbeResult>(
-          async (apiKey) => {
-            const res = await this.fetchFn(url.toString(), {
-              method: 'POST',
-              redirect: 'error',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey,
-              },
-              body: requestBody,
+          async (apiKey, meta) => {
+            const attempt = await this.fetchGeminiAcrossSurfaces({
+              apiKey,
+              preferredSurface: meta.preferredSurface,
+              onSurfaceWin: meta.setPreferredSurface,
+              buildRequest: (surface) => ({
+                url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
+                init: {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey,
+                  },
+                  body: requestBody,
+                },
+              }),
             });
-            if (!res.ok) {
-              const classified = await classifyGeminiHttpError(res);
+            if (!attempt.ok) {
               return {
                 ok: false,
-                status: classified.status,
-                retryAfterHeader: classified.retryAfterHeader,
+                status: attempt.status,
+                retryAfterHeader: attempt.retryAfterHeader,
+                diagnostic: attempt.diagnostic,
               };
             }
             try {
-              const body = (await this.readBoundedUpstreamJson(res)) as {
+              const body = (await this.readBoundedUpstreamJson(attempt.response)) as {
                 usageMetadata?: GeminiUsageMetadataRaw;
               };
               const u = parseGeminiUsageMetadata(body.usageMetadata);
               return {
                 ok: true,
-                status: res.status,
+                status: attempt.response.status,
                 value: {
                   ok: true,
                   responseMs: Math.max(0, this.clock() - startedAt),
-                  providerStatus: res.status,
+                  providerStatus: attempt.response.status,
                   summary: `Model ${model} responded normally.`,
                   sampleTokens: {
                     inputTokens: u.inputTokens,
@@ -2322,9 +2475,13 @@ export class NoteSynthesisModule {
           ok: false,
           responseMs: rotated.latencyMs,
           providerStatus: rotated.lastStatus ?? 502,
-          summary: rotated.lastStatus
-            ? `Upstream Gemini service returned status ${rotated.lastStatus}.`
-            : 'Could not reach the Gemini service.',
+          summary:
+            rotated.lastStatus === 404
+              ? `Model ${model} was not found on Google Gemini (status 404).`
+              : rotated.lastStatus
+                ? `Upstream Gemini service returned status ${rotated.lastStatus}.`
+                : 'Could not reach the Gemini service.',
+          ...(rotated.lastDiagnostic ? { diagnostic: rotated.lastDiagnostic } : {}),
         };
       }
 
@@ -2337,33 +2494,46 @@ export class NoteSynthesisModule {
         };
       }
       try {
-        const res = await this.fetchFn(url.toString(), {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': this.geminiApiKey,
+        const attempt = await this.fetchGeminiAcrossSurfaces({
+          apiKey: this.geminiApiKey,
+          preferredSurface: this.singleKeyGeminiSurface,
+          onSurfaceWin: (surface) => {
+            this.singleKeyGeminiSurface = surface;
           },
-          body: requestBody,
+          buildRequest: (surface) => ({
+            url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
+            init: {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': this.geminiApiKey,
+              },
+              body: requestBody,
+            },
+          }),
         });
         const responseMs = Math.max(0, this.clock() - startedAt);
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => undefined);
+        if (!attempt.ok) {
           return {
             ok: false,
             responseMs,
-            providerStatus: res.status,
-            summary: `Upstream Gemini service returned status ${res.status}.`,
+            providerStatus: attempt.status,
+            summary:
+              attempt.status === 404
+                ? `Model ${model} was not found on Google Gemini (status 404).`
+                : `Upstream Gemini service returned status ${attempt.status}.`,
+            ...(attempt.diagnostic ? { diagnostic: attempt.diagnostic } : {}),
           };
         }
-        const body = (await this.readBoundedUpstreamJson(res)) as {
+        const body = (await this.readBoundedUpstreamJson(attempt.response)) as {
           usageMetadata?: GeminiUsageMetadataRaw;
         };
         const u = parseGeminiUsageMetadata(body.usageMetadata);
         return {
           ok: true,
           responseMs,
-          providerStatus: res.status,
+          providerStatus: attempt.response.status,
           summary: `Model ${model} responded normally.`,
           sampleTokens: {
             inputTokens: u.inputTokens,
@@ -2373,7 +2543,10 @@ export class NoteSynthesisModule {
             totalTokens: u.totalTokens,
           },
         };
-      } catch {
+      } catch (err) {
+        if (err instanceof CloudApiError) {
+          throw err;
+        }
         return {
           ok: false,
           responseMs: Math.max(0, this.clock() - startedAt),
@@ -2397,6 +2570,49 @@ export class NoteSynthesisModule {
     });
   }
 
+  private buildGeminiHealthProbe(
+    apiKey: string,
+    surface: GeminiApiSurface,
+    vertexProbeModel: string = this.defaultGeminiModel,
+  ): { url: URL; init: RequestInit } {
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    if (surface === 'vertex_express') {
+      const hosts = [GEMINI_VERTEX_EXPRESS_HOST].filter((h) => configuredSet.has(h));
+      const url = validateUpstreamUrl(
+        buildGeminiGenerateContentUrl(vertexProbeModel, 'vertex_express', false),
+        hosts,
+      );
+      return {
+        url,
+        init: {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+            generationConfig: { maxOutputTokens: 16 },
+          }),
+        },
+      };
+    }
+    const hosts = [GEMINI_AI_STUDIO_HOST].filter((h) => configuredSet.has(h));
+    const url = validateUpstreamUrl(
+      `https://${GEMINI_AI_STUDIO_HOST}/v1beta/models?pageSize=1`,
+      hosts,
+    );
+    return {
+      url,
+      init: {
+        method: 'GET',
+        redirect: 'error',
+        headers: { 'x-goog-api-key': apiKey },
+      },
+    };
+  }
+
   /**
    * Executes a read-only provider health check (used by `/v1/admin/system/providers/:id/health-check`).
    */
@@ -2404,29 +2620,25 @@ export class NoteSynthesisModule {
     const startedAt = this.clock();
     if (providerId === 'gemini') {
       if (this.geminiKeyPool) {
-        const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
-        const hosts = ['generativelanguage.googleapis.com'].filter((h) => configuredSet.has(h));
-        const validatedUrl = validateUpstreamUrl(
-          'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-          hosts,
-        );
+        const vertexProbeModel = await this.geminiKeyPool.resolveVertexProbeModel();
         const rotated = await this.geminiKeyPool.executeWithRotation<number>(
-          async (apiKey) => {
-            const res = await this.fetchFn(validatedUrl.toString(), {
-              method: 'GET',
-              redirect: 'error',
-              headers: { 'x-goog-api-key': apiKey },
+          async (apiKey, meta) => {
+            const attempt = await this.fetchGeminiAcrossSurfaces({
+              apiKey,
+              preferredSurface: meta.preferredSurface,
+              onSurfaceWin: meta.setPreferredSurface,
+              buildRequest: (surface) => this.buildGeminiHealthProbe(apiKey, surface, vertexProbeModel),
             });
-            if (!res.ok) {
-              const classified = await classifyGeminiHttpError(res);
+            if (!attempt.ok) {
               return {
                 ok: false,
-                status: classified.status,
-                retryAfterHeader: classified.retryAfterHeader,
+                status: attempt.status,
+                retryAfterHeader: attempt.retryAfterHeader,
+                diagnostic: attempt.diagnostic,
               };
             }
-            await res.body?.cancel().catch(() => undefined);
-            return { ok: true, status: res.status, value: res.status };
+            await attempt.response.body?.cancel().catch(() => undefined);
+            return { ok: true, status: attempt.response.status, value: attempt.response.status };
           },
           { throwOnFailure: false },
         );
@@ -2461,20 +2673,54 @@ export class NoteSynthesisModule {
           summary: rotated.lastStatus
             ? `Google Gemini returned status ${rotated.lastStatus}.`
             : 'Could not reach Google Gemini service.',
+          ...(rotated.lastDiagnostic ? { diagnostic: rotated.lastDiagnostic } : {}),
         };
       }
 
-      return this.probeGetEndpoint({
-        apiKey: this.geminiApiKey,
-        missingKeySummary: 'Gemini provider secret is not configured.',
-        host: 'generativelanguage.googleapis.com',
-        url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-        headers: { 'x-goog-api-key': this.geminiApiKey ?? '' },
-        okSummary: 'Google Gemini service is healthy and authenticated.',
-        statusSummary: (status) => `Google Gemini returned status ${status}.`,
-        networkErrorSummary: 'Could not reach Google Gemini service.',
-        startedAt,
-      });
+      if (!this.geminiApiKey || this.geminiApiKey.startsWith('REPLACE_WITH_')) {
+        return {
+          ok: false,
+          responseMs: 0,
+          providerStatus: 0,
+          summary: 'Gemini provider secret is not configured.',
+        };
+      }
+      try {
+        const attempt = await this.fetchGeminiAcrossSurfaces({
+          apiKey: this.geminiApiKey,
+          preferredSurface: this.singleKeyGeminiSurface,
+          onSurfaceWin: (surface) => {
+            this.singleKeyGeminiSurface = surface;
+          },
+          buildRequest: (surface) => this.buildGeminiHealthProbe(this.geminiApiKey, surface),
+        });
+        if (attempt.ok) {
+          await attempt.response.body?.cancel().catch(() => undefined);
+          return {
+            ok: true,
+            responseMs: Math.max(0, this.clock() - startedAt),
+            providerStatus: attempt.response.status,
+            summary: 'Google Gemini service is healthy and authenticated.',
+          };
+        }
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: attempt.status,
+          summary: `Google Gemini returned status ${attempt.status}.`,
+          ...(attempt.diagnostic ? { diagnostic: attempt.diagnostic } : {}),
+        };
+      } catch (err) {
+        if (err instanceof CloudApiError) {
+          throw err;
+        }
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: 502,
+          summary: 'Could not reach Google Gemini service.',
+        };
+      }
     }
     return this.probeGetEndpoint({
       apiKey: this.openaiApiKey,
@@ -2556,31 +2802,44 @@ export class NoteSynthesisModule {
     return parsed as Record<string, unknown>;
   }
 
-  private async fetchGeminiUpstream(
-    url: URL,
-    init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string },
-  ): Promise<Response> {
+  private async fetchGeminiUpstream(params: {
+    model: string;
+    stream: boolean;
+    overrideUrl?: URL;
+    init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
+  }): Promise<Response> {
+    const { model, stream, overrideUrl, init } = params;
     if (this.geminiKeyPool) {
-      const rotated = await this.geminiKeyPool.executeWithRotation<Response>(async (apiKey) => {
-        const res = await this.fetchFn(url.toString(), {
-          method: init.method,
-          headers: {
-            ...init.headers,
-            'x-goog-api-key': apiKey,
-          },
-          body: init.body,
-          redirect: 'error',
-        });
-        if (!res.ok) {
-          const classified = await classifyGeminiHttpError(res);
-          return {
-            ok: false,
-            status: classified.status,
-            retryAfterHeader: classified.retryAfterHeader,
-          };
-        }
-        return { ok: true, status: res.status, value: res };
-      });
+      const rotated = await this.geminiKeyPool.executeWithRotation<Response>(
+        async (apiKey, meta) => {
+          const attempt = await this.fetchGeminiAcrossSurfaces({
+            apiKey,
+            preferredSurface: meta.preferredSurface,
+            onSurfaceWin: meta.setPreferredSurface,
+            overrideUrl,
+            buildRequest: (surface) => ({
+              url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
+              init: {
+                method: init.method,
+                headers: {
+                  ...init.headers,
+                  'x-goog-api-key': apiKey,
+                },
+                body: init.body,
+                redirect: 'error',
+              },
+            }),
+          });
+          if (!attempt.ok) {
+            return {
+              ok: false,
+              status: attempt.status,
+              retryAfterHeader: attempt.retryAfterHeader,
+            };
+          }
+          return { ok: true, status: attempt.response.status, value: attempt.response };
+        },
+      );
       if (!rotated.ok) {
         throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
       }
@@ -2591,11 +2850,34 @@ export class NoteSynthesisModule {
     if (this.geminiApiKey) {
       headers['x-goog-api-key'] = this.geminiApiKey;
     }
-    return this.safeUpstreamFetch(url, {
-      method: init.method,
-      headers,
-      body: init.body,
-    });
+    try {
+      const attempt = await this.fetchGeminiAcrossSurfaces({
+        apiKey: this.geminiApiKey,
+        preferredSurface: this.singleKeyGeminiSurface,
+        onSurfaceWin: (surface) => {
+          this.singleKeyGeminiSurface = surface;
+        },
+        overrideUrl,
+        buildRequest: (surface) => ({
+          url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
+          init: {
+            method: init.method,
+            headers,
+            body: init.body,
+            redirect: 'error',
+          },
+        }),
+      });
+      if (!attempt.ok) {
+        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+      }
+      return attempt.response;
+    } catch (err) {
+      if (err instanceof CloudApiError) {
+        throw err;
+      }
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
   }
 
   private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {
