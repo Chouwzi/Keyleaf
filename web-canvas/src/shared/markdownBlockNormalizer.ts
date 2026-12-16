@@ -371,7 +371,7 @@ function parseNumberedLine(line: string): { indent: number; ordinal: number } | 
   return { indent, ordinal: Number.parseInt(rest.slice(0, digits), 10) };
 }
 
-function containsStructuralBreakInList(text: string): boolean {
+export function containsStructuralBreakInList(text: string): boolean {
   const lines = normalizeLineEndings(text).split('\n');
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!;
@@ -829,6 +829,50 @@ function normalizeOpaqueBlock(
   ];
 }
 
+function dedentLineBySpaces(line: string, minIndent: number): string {
+  if (line.trim().length === 0) return '';
+  let removed = 0;
+  let idx = 0;
+  while (idx < line.length && removed < minIndent) {
+    const ch = line[idx];
+    if (ch !== ' ' && ch !== '\t') break;
+    removed += ch === '\t' ? 2 : 1;
+    idx += 1;
+  }
+  const prefix = removed > minIndent ? ' '.repeat(removed - minIndent) : '';
+  return `${prefix}${line.slice(idx).trimEnd()}`;
+}
+
+function findMinIndentInLines(lines: readonly string[]): number {
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const indent = countIndentSpaces(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  return Number.isFinite(minIndent) ? minIndent : 0;
+}
+
+/**
+ * Linear-time blank-line trimming and uniform dedent for bullet/numbered list blocks
+ * so relative 2-space nested sub-bullet indentation is never flattened by `.trim()`.
+ */
+export function normalizeListBlockIndentation(raw: string): string {
+  const lines = normalizeLineEndings(raw).split('\n');
+  let start = 0;
+  while (start < lines.length && lines[start]!.trim().length === 0) start += 1;
+  let end = lines.length - 1;
+  while (end >= start && lines[end]!.trim().length === 0) end -= 1;
+  if (start > end) return '';
+
+  const slice = lines.slice(start, end + 1);
+  const minIndent = findMinIndentInLines(slice);
+  if (minIndent <= 0) {
+    return slice.map((line) => line.trimEnd()).join('\n');
+  }
+  return slice.map((line) => dedentLineBySpaces(line, minIndent)).join('\n');
+}
+
 export function normalizeOpContentToAtomicBlocks(input: {
   type: BlockType;
   contentMd: string;
@@ -848,11 +892,11 @@ export function normalizeOpContentToAtomicBlocks(input: {
     return normalizeCalloutBlock(raw, input.calloutKind ?? null);
   }
   if (type === 'bullet' || type === 'numbered') {
-    const trimmed = raw.trim();
-    if (!trimmed) return [];
-    return containsStructuralBreakInList(trimmed)
-      ? splitParagraphContent(trimmed)
-      : [{ type, contentMd: trimmed, codeLang: null, calloutKind: null }];
+    const normalized = normalizeListBlockIndentation(raw);
+    if (!normalized) return [];
+    return containsStructuralBreakInList(normalized)
+      ? splitParagraphContent(normalized)
+      : [{ type, contentMd: normalized, codeLang: null, calloutKind: null }];
   }
   return raw.trim().length === 0 ? [] : splitParagraphContent(raw);
 }

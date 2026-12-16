@@ -442,6 +442,7 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
  * Extracts NFC subject head before `:` (stripping bullets/ordinals/markdown/ASCII glosses).
  */
 export function extractLeadSubjectTerm(rawMd: string): string | null {
+  if (!rawMd.includes(':')) return null;
   const firstLine = rawMd.replaceAll('\r\n', '\n').split('\n')[0]?.trim() ?? '';
   if (!firstLine) return null;
   let cleaned = firstLine
@@ -463,22 +464,200 @@ export function extractLeadSubjectTerm(rawMd: string): string | null {
   return nfc;
 }
 
+const GENERIC_REPEATABLE_LEAD_LABELS = new Set([
+  'ví dụ',
+  'example',
+  'lưu ý',
+  'chú ý',
+  'note',
+  'tip',
+  'warning',
+  'ưu điểm',
+  'nhược điểm',
+  'pros',
+  'cons',
+  'tóm tắt',
+  'kết luận',
+  'câu hỏi',
+  'trả lời',
+]);
+
 /**
- * Vietnamese diacritic minimal-pair & distinct-subject guard (`#161` Stress D).
- * Prevents merging `Kinh tế vi mô` vs `Kinh tế vĩ mô` or unrelated `TermA:` vs `TermB:`.
+ * Extracts raw label (preserving original casing, inline code, and math) and body text
+ * before/after the first `:` on line 1, without regex backtracking.
+ */
+function extractRawLeadSegment(rawMd: string): { rawLabel: string; body: string } | null {
+  if (!rawMd.includes(':')) return null;
+  const normalized = rawMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  const nlIdx = normalized.indexOf('\n');
+  const firstLine = (nlIdx === -1 ? normalized : normalized.slice(0, nlIdx)).trim();
+  if (!firstLine) return null;
+
+  let line = firstLine;
+  if (/^[-*•]\s+/.test(line)) {
+    line = line.replace(/^[-*•]\s+/, '');
+  } else if (/^\d{1,3}[.)]\s+/.test(line)) {
+    line = line.replace(/^\d{1,3}[.)]\s+/, '');
+  }
+  const colonIdx = line.indexOf(':');
+  if (colonIdx <= 0 || colonIdx > 96) return null;
+
+  const rawLabel = line
+    .slice(0, colonIdx)
+    .replaceAll('**', '')
+    .replaceAll('*', '')
+    .replaceAll('==', '')
+    .trim();
+  if (!rawLabel) return null;
+
+  const firstBody = line.slice(colonIdx + 1).trim();
+  const restLines = nlIdx === -1 ? '' : normalized.slice(nlIdx + 1).trim();
+  const body = restLines ? `${firstBody}\n${restLines}`.trim() : firstBody;
+  return { rawLabel, body };
+}
+
+/**
+ * Extracts technical identifiers from a lead label in strict O(n) linear time:
+ * Big-O notation, inline code/math spans, version/ordinal numbers, and all-caps acronyms
+ * or symbol-suffixed identifiers (e.g., BFS, DFS, TCP, UDP, C++, C#, L1, L2).
+ */
+function extractLeadTechnicalIds(rawLabel: string): Set<string> {
+  const ids = new Set<string>();
+  if (!/[A-Z0-9`$ΘΩ]/.test(rawLabel)) return ids;
+  if (rawLabel.includes('(')) {
+    const bigOMatches = rawLabel.match(/[OΘΩ]\([^)\n]{1,40}\)/g) ?? [];
+    for (const m of bigOMatches) {
+      ids.add(`bigo:${m.toLowerCase().replaceAll(/\s+/g, '')}`);
+    }
+  }
+  if (rawLabel.includes('`')) {
+    for (const span of extractInlineDelimitedSpans(rawLabel, '`')) {
+      if (span.length > 0) ids.add(`code:${span}`);
+    }
+  }
+  if (rawLabel.includes('$')) {
+    for (const span of extractInlineDelimitedSpans(rawLabel, '$')) {
+      if (span.length > 0) ids.add(`math:${span}`);
+    }
+  }
+  const numMatches = rawLabel.match(/\d+(?:\.\d+)*/g) ?? [];
+  for (const num of numMatches) {
+    ids.add(`num:${num}`);
+  }
+  const tokens = rawLabel.split(/[\s.,;:!?"'()[\]{}<>\\/]+/);
+  for (const tok of tokens) {
+    if (tok.length >= 2 && /^[A-Z][A-Z0-9_+#-]{1,}$/.test(tok)) {
+      ids.add(`acr:${tok}`);
+    }
+  }
+  return ids;
+}
+
+function isPureAsciiShortDisjointLabel(
+  termA: string,
+  termB: string,
+  labelShared: number,
+): boolean {
+  if (labelShared > 0) return false;
+  if (!isAsciiPrintable(termA) || !isAsciiPrintable(termB)) return false;
+  return termA.split(' ').length <= 2 && termB.split(' ').length <= 2;
+}
+
+function evaluateLeadBodyOverlap(
+  bodyA: string,
+  bodyB: string,
+): {
+  compatible: boolean;
+  shared: number;
+  containMin: number;
+  jaccard: number;
+  minSize: number;
+} {
+  if (!bodyA.trim() || !bodyB.trim()) {
+    return { compatible: false, shared: 0, containMin: 0, jaccard: 0, minSize: 0 };
+  }
+  const bodySigA = extractBlockSignature('paragraph', bodyA);
+  const bodySigB = extractBlockSignature('paragraph', bodyB);
+  if (canSafelyConsolidate(bodySigA, bodySigB) === 'distinct') {
+    return { compatible: false, shared: 0, containMin: 0, jaccard: 0, minSize: 0 };
+  }
+  const bTokA = bodySigA.coreTokensNoGloss;
+  const bTokB = bodySigB.coreTokensNoGloss;
+  return {
+    compatible: true,
+    shared: setIntersectionCount(bTokA, bTokB),
+    containMin: setContainMin(bTokA, bTokB),
+    jaccard: setJaccard(bTokA, bTokB),
+    minSize: Math.min(bTokA.size, bTokB.size),
+  };
+}
+
+function hasTechnicalLeadIdConflict(
+  rawA: { rawLabel: string; body: string } | null,
+  rawB: { rawLabel: string; body: string } | null,
+): boolean {
+  if (!rawA || !rawB) return false;
+  const techA = extractLeadTechnicalIds(rawA.rawLabel);
+  const techB = extractLeadTechnicalIds(rawB.rawLabel);
+  return (techA.size > 0 || techB.size > 0) && !setsEqual(techA, techB);
+}
+
+function isSynonymLeadBodyMatch(
+  rawA: { rawLabel: string; body: string } | null,
+  rawB: { rawLabel: string; body: string } | null,
+  labelShared: number,
+): boolean {
+  if (!rawA || !rawB || !rawA.body.trim() || !rawB.body.trim()) return false;
+  // Cheap token pre-filter before full critical-fact signature extraction (keeps 500-block audit O(n) fast)
+  const fastTokA = tokenizeNfcSalient(rawA.body);
+  const fastTokB = tokenizeNfcSalient(rawB.body);
+  const minSharedNeeded = labelShared >= 1 ? 4 : 5;
+  if (fastTokA.size < 4 || fastTokB.size < 4 || setIntersectionCount(fastTokA, fastTokB) < minSharedNeeded) {
+    return false;
+  }
+
+  const overlap = evaluateLeadBodyOverlap(rawA.body, rawB.body);
+  if (!overlap.compatible || overlap.minSize < 4) return false;
+  if (
+    labelShared >= 1 &&
+    overlap.shared >= 4 &&
+    (overlap.containMin >= 0.62 || overlap.jaccard >= 0.45)
+  ) {
+    return true;
+  }
+  return overlap.shared >= 5 && (overlap.containMin >= 0.78 || overlap.jaccard >= 0.6);
+}
+
+/**
+ * Vietnamese diacritic minimal-pair & distinct-subject guard (`#161` Stress D)
+ * with 2-tier body-overlap relaxation for generic Vietnamese synonym labels.
  */
 export function leadTermsConflict(mdA: string, mdB: string): boolean {
   const termA = extractLeadSubjectTerm(mdA);
   const termB = extractLeadSubjectTerm(mdB);
-  if (!termA || !termB) return false;
-  if (termA === termB) return false;
-  if (foldVietnameseDiacritics(termA) === foldVietnameseDiacritics(termB)) {
-    return true;
-  }
+  if (!termA || !termB || termA === termB) return false;
+
+  // Hard Guard 1: Vietnamese diacritic minimal pairs (e.g. vi mô vs vĩ mô) — NEVER overridden
+  if (foldVietnameseDiacritics(termA) === foldVietnameseDiacritics(termB)) return true;
+
+  const rawA = extractRawLeadSegment(mdA);
+  const rawB = extractRawLeadSegment(mdB);
+
+  // Hard Guard 2: Distinct Big-O, code/math, numbers/versions, or all-caps acronyms (BFS/DFS, C++/C#, Bước 1/2)
+  if (hasTechnicalLeadIdConflict(rawA, rawB)) return true;
+
   const tokA = tokenizeNfcSalient(termA);
   const tokB = tokenizeNfcSalient(termB);
   if (tokA.size === 0 || tokB.size === 0) return termA !== termB;
-  return setJaccard(tokA, tokB) < 0.72 && setContainMin(tokA, tokB) < 0.85;
+
+  // Hard Guard 3: Pure-ASCII short disjoint labels (Stack/Queue, Heap/Trie, Map/Set)
+  const labelShared = setIntersectionCount(tokA, tokB);
+  if (isPureAsciiShortDisjointLabel(termA, termB, labelShared)) return true;
+
+  // Fast pass: high label lexical similarity
+  if (setJaccard(tokA, tokB) >= 0.72 || setContainMin(tokA, tokB) >= 0.85) return false;
+
+  return !isSynonymLeadBodyMatch(rawA, rawB, labelShared);
 }
 
 function isOpaqueCodeOrMath(type: BlockType): boolean {
@@ -700,7 +879,7 @@ function headingLevel(type: BlockType): number {
   return 0;
 }
 
-function isDuplicateHeadingTitle(titleA: string, titleB: string): boolean {
+export function isDuplicateHeadingTitle(titleA: string, titleB: string): boolean {
   const normA = cleanHeadingTitle(titleA).normalize('NFC').toLowerCase();
   const normB = cleanHeadingTitle(titleB).normalize('NFC').toLowerCase();
   if (!normA || !normB) return false;
@@ -709,6 +888,28 @@ function isDuplicateHeadingTitle(titleA: string, titleB: string): boolean {
   const tokB = tokenizeNfcSalient(normB);
   if (tokA.size === 0 || tokB.size === 0) return false;
   return setContainMin(tokA, tokB) >= 0.85 && setJaccard(tokA, tokB) >= 0.7;
+}
+
+function isNearDuplicateH1Title(titleA: string, titleB: string): boolean {
+  if (isDuplicateHeadingTitle(titleA, titleB)) return true;
+  const tokA = tokenizeNfcSalient(cleanHeadingTitle(titleA));
+  const tokB = tokenizeNfcSalient(cleanHeadingTitle(titleB));
+  if (tokA.size === 0 || tokB.size === 0) return false;
+  return setContainMin(tokA, tokB) >= 0.55;
+}
+
+export function resolveSingletonH1Action(
+  incomingTitle: string,
+  existingBlocks: readonly LiveCandidateBlock[],
+): { action: 'keep' } | { action: 'drop'; matchedBlockId: string } | { action: 'demote_h2'; existingH1Id: string } {
+  for (const b of existingBlocks) {
+    if (b.status === 'retracted' || b.type !== 'h1') continue;
+    if (isNearDuplicateH1Title(b.contentMd, incomingTitle)) {
+      return { action: 'drop', matchedBlockId: b.id };
+    }
+    return { action: 'demote_h2', existingH1Id: b.id };
+  }
+  return { action: 'keep' };
 }
 
 function collectSameSectionBlocks(
@@ -728,7 +929,7 @@ function collectSameSectionBlocks(
   return out;
 }
 
-function parseTopLevelListItems(contentMd: string): string[] {
+export function parseTopLevelListItems(contentMd: string): string[] {
   const lines = contentMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   const items: string[] = [];
   let minIndent = Number.POSITIVE_INFINITY;
@@ -751,26 +952,80 @@ function parseTopLevelListItems(contentMd: string): string[] {
   return items;
 }
 
-function renumberListItems(items: readonly string[], type: 'bullet' | 'numbered'): string {
+export function renumberListItems(
+  items: readonly string[],
+  type: 'bullet' | 'numbered',
+  startOrdinal = 1,
+): string {
   if (type === 'bullet') return items.join('\n');
   return items
     .map((item, idx) => {
       const lines = item.split('\n');
       const first = lines[0]!.replace(/^\s*(?:\d{1,3}[.)]|[-*•])\s+/, '');
-      lines[0] = `${idx + 1}. ${first}`;
+      lines[0] = `${startOrdinal + idx}. ${first}`;
       return lines.join('\n');
     })
     .join('\n');
 }
 
-function listItemsMatch(itemA: string, itemB: string): boolean {
+function hasExactNonGenericSubjectMatch(mdA: string, mdB: string): boolean {
+  const termA = extractLeadSubjectTerm(mdA);
+  const termB = extractLeadSubjectTerm(mdB);
+  if (!termA || !termB || termA !== termB) return false;
+  if (GENERIC_REPEATABLE_LEAD_LABELS.has(termA)) return false;
+
+  const rawA = extractRawLeadSegment(mdA);
+  const rawB = extractRawLeadSegment(mdB);
+  if (!rawA || !rawB) return false;
+  const overlap = evaluateLeadBodyOverlap(rawA.body, rawB.body);
+  if (!overlap.compatible) return false;
+  return overlap.shared >= 1 || overlap.containMin >= 0.25;
+}
+
+/**
+ * Merges a richer replacement list item with any non-overlapping indented child lines
+ * from the older item so nested `  - detail` sub-bullets are never lost on upgrade.
+ */
+export function mergeMatchedListItemWithChildren(oldItem: string, newItem: string): string {
+  const oldLines = oldItem.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  if (oldLines.length <= 1) return newItem;
+  const oldChildren = oldLines.slice(1).filter((l) => l.trim().length > 0);
+  if (oldChildren.length === 0) return newItem;
+
+  const newSig = extractBlockSignature('bullet', newItem);
+  const preserved: string[] = [];
+  for (const childLine of oldChildren) {
+    const childSig = extractBlockSignature('bullet', childLine);
+    if (
+      childSig.coreTokensNoGloss.size === 0 ||
+      setContainment(childSig.coreTokensNoGloss, newSig.coreTokensNoGloss) >= 0.68
+    ) {
+      continue;
+    }
+    preserved.push(childLine);
+  }
+  return preserved.length > 0 ? `${newItem.trimEnd()}\n${preserved.join('\n')}` : newItem;
+}
+
+export function listItemsMatch(itemA: string, itemB: string): boolean {
   if (leadTermsConflict(itemA, itemB)) return false;
   const sigA = extractBlockSignature('bullet', itemA);
   const sigB = extractBlockSignature('bullet', itemB);
   if (canSafelyConsolidate(sigA, sigB) === 'distinct') return false;
   if (sigA.normalizedExact === sigB.normalizedExact) return true;
-  if (sigA.coreTokensNoGloss.size < 2 || sigB.coreTokensNoGloss.size < 2) return false;
-  return setContainMin(sigA.coreTokensNoGloss, sigB.coreTokensNoGloss) >= 0.68;
+  if (hasExactNonGenericSubjectMatch(itemA, itemB)) return true;
+  if (sigA.coreTokensNoGloss.size >= 2 && sigB.coreTokensNoGloss.size >= 2) {
+    if (setContainMin(sigA.coreTokensNoGloss, sigB.coreTokensNoGloss) >= 0.68) return true;
+  }
+  const rawA = extractRawLeadSegment(itemA);
+  const rawB = extractRawLeadSegment(itemB);
+  if (rawA && rawB) {
+    const overlap = evaluateLeadBodyOverlap(rawA.body, rawB.body);
+    if (overlap.compatible && overlap.shared >= 4 && overlap.containMin >= 0.62 && overlap.jaccard >= 0.45) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function mergeTwoLists(
@@ -792,7 +1047,9 @@ function mergeTwoLists(
       const sigA = extractBlockSignature(existingType, merged[matchIdx]!);
       const sigB = extractBlockSignature(existingType, itemB);
       if (sigB.richnessScore > sigA.richnessScore) {
-        merged[matchIdx] = itemB;
+        merged[matchIdx] = mergeMatchedListItemWithChildren(merged[matchIdx]!, itemB);
+      } else {
+        merged[matchIdx] = mergeMatchedListItemWithChildren(itemB, merged[matchIdx]!);
       }
     } else {
       merged.push(itemB);
@@ -848,6 +1105,19 @@ function checkHeadingDuplicate(
   existingBlocks: readonly LiveCandidateBlock[],
   protectedBlockIds?: ReadonlySet<string>,
 ): LiveDedupResolution | null {
+  // Singleton h1 invariant: scan all active blocks regardless of intermediate headings or locks
+  if (incomingType === 'h1') {
+    const h1Decision = resolveSingletonH1Action(incomingMd, existingBlocks);
+    if (h1Decision.action === 'drop') {
+      return {
+        action: 'drop',
+        matchedBlockId: h1Decision.matchedBlockId,
+        reason: 'duplicate_singleton_h1',
+      };
+    }
+    return null;
+  }
+
   const currLevel = headingLevel(incomingType);
   for (let i = existingBlocks.length - 1; i >= 0; i -= 1) {
     const b = existingBlocks[i]!;
@@ -1062,6 +1332,14 @@ function selectGeneralOverlapResolution(
   return { action: 'drop', matchedBlockId: existing.id, reason: 'near_exact_drop' };
 }
 
+function isSingleConceptBody(type: BlockType, contentMd: string): boolean {
+  if (type === 'paragraph') return true;
+  if (type === 'bullet' || type === 'numbered') {
+    return parseTopLevelListItems(contentMd).length === 1;
+  }
+  return false;
+}
+
 function checkGeneralOverlap(
   existing: LiveCandidateBlock,
   existingSig: BlockSignature,
@@ -1073,10 +1351,36 @@ function checkGeneralOverlap(
   const safety = canSafelyConsolidate(existingSig, incomingSig);
   if (safety === 'distinct') return null;
 
+  const bothBody = isBodyType(existing.type) && isBodyType(incoming.type);
+  const canMutateExisting = isMutableUnprotectedBlock(existing, protectedBlockIds);
+
+  // Exact non-generic subject match on single-concept body blocks (e.g. Difference Array weak -> rich nested upgrade)
+  if (
+    bothBody &&
+    isSingleConceptBody(existing.type, existing.contentMd) &&
+    isSingleConceptBody(incoming.type, incoming.contentMd) &&
+    hasExactNonGenericSubjectMatch(existing.contentMd, incoming.contentMd)
+  ) {
+    const canUpgrade = canMutateExisting && (safety === 'allow_upgrade' || safety === 'allow_both');
+    const canDrop = safety === 'allow_drop_new' || safety === 'allow_both';
+    if (canUpgrade && incomingSig.richnessScore > existingSig.richnessScore) {
+      return {
+        action: 'update',
+        targetBlockId: existing.id,
+        type: incoming.type,
+        contentMd: mergeMatchedListItemWithChildren(existing.contentMd, incoming.contentMd),
+        calloutKind: incoming.calloutKind,
+        reason: 'exact_subject_upgrade',
+      };
+    }
+    if (canDrop && existingSig.richnessScore >= incomingSig.richnessScore) {
+      return { action: 'drop', matchedBlockId: existing.id, reason: 'exact_subject_drop' };
+    }
+  }
+
   const shared = setIntersectionCount(existingSig.coreTokensNoGloss, incomingSig.coreTokensNoGloss);
   const jaccard = setJaccard(existingSig.coreTokensNoGloss, incomingSig.coreTokensNoGloss);
   const containMin = setContainMin(existingSig.coreTokensNoGloss, incomingSig.coreTokensNoGloss);
-  const bothBody = isBodyType(existing.type) && isBodyType(incoming.type);
   const exactMatch = existingSig.normalizedExact === incomingSig.normalizedExact;
   const isDuplicate =
     exactMatch ||
@@ -1096,7 +1400,7 @@ function checkGeneralOverlap(
       newInOld: setContainment(incomingSig.coreTokensNoGloss, existingSig.coreTokensNoGloss),
     },
     safety,
-    isMutableUnprotectedBlock(existing, protectedBlockIds),
+    canMutateExisting,
   );
 }
 
@@ -1110,6 +1414,13 @@ function tryItemLevelListMerge(
   if (
     (existing.type !== 'bullet' && existing.type !== 'numbered') ||
     (incoming.type !== 'bullet' && incoming.type !== 'numbered')
+  ) {
+    return null;
+  }
+  if (
+    !existing.contentMd.includes('\n') &&
+    !incoming.contentMd.includes('\n') &&
+    canSafelyConsolidate(existingSig, incomingSig) === 'distinct'
   ) {
     return null;
   }
@@ -1317,6 +1628,126 @@ function countBlockRedundancyIssues(
   return { duplicates, rawDefects };
 }
 
+interface H2SectionSnapshot {
+  heading: LiveCandidateBlock;
+  blocks: LiveCandidateBlock[];
+}
+
+function collectH2ChildrenUntilNextMajorHeading(
+  active: readonly NoteBlock[],
+  h2Idx: number,
+): NoteBlock[] {
+  const children: NoteBlock[] = [];
+  for (let j = h2Idx + 1; j < active.length; j += 1) {
+    const next = active[j]!;
+    if (next.type === 'h1' || next.type === 'h2') break;
+    children.push(next);
+  }
+  return children;
+}
+
+function findMatchingEarlierH2Section(
+  seenH2Sections: readonly H2SectionSnapshot[],
+  title: string,
+): H2SectionSnapshot | null {
+  for (let i = seenH2Sections.length - 1; i >= 0; i -= 1) {
+    const sec = seenH2Sections[i]!;
+    if (isDuplicateHeadingTitle(sec.heading.contentMd, title)) {
+      return sec;
+    }
+  }
+  return null;
+}
+
+function evaluateDuplicateH2SectionRedundancy(
+  children: readonly NoteBlock[],
+  earlierSection: H2SectionSnapshot,
+  protectedBlockIds?: ReadonlySet<string>,
+  scopeBlockIds?: ReadonlySet<string>,
+): { allRedundant: boolean; resolutions: Array<{ child: NoteBlock; resolution: LiveDedupResolution }> } {
+  if (children.length === 0) {
+    return { allRedundant: true, resolutions: [] };
+  }
+  const simEarlier: LiveCandidateBlock[] = earlierSection.blocks.map((b) => ({ ...b }));
+  const resolutions: Array<{ child: NoteBlock; resolution: LiveDedupResolution }> = [];
+  for (const child of children) {
+    const inScope = !scopeBlockIds || scopeBlockIds.has(child.id);
+    if (!isMutableUnprotectedBlock(child, protectedBlockIds) || !inScope) {
+      return { allRedundant: false, resolutions: [] };
+    }
+    const res = resolveLiveCandidateDedup(
+      {
+        type: child.type,
+        contentMd: child.contentMd,
+        codeLang: child.codeLang,
+        calloutKind: child.calloutKind,
+        audioStartMs: child.audioStartMs,
+      },
+      simEarlier,
+      protectedBlockIds,
+    );
+    if (res.action === 'keep') {
+      return { allRedundant: false, resolutions: [] };
+    }
+    if (res.action === 'update') {
+      const target = simEarlier.find((e) => e.id === res.targetBlockId);
+      const targetInScope = !scopeBlockIds || scopeBlockIds.has(res.targetBlockId);
+      if (!target || target.id.startsWith('__cleanup_') || !targetInScope) {
+        return { allRedundant: false, resolutions: [] };
+      }
+      target.type = res.type;
+      target.contentMd = res.contentMd;
+      target.calloutKind = res.calloutKind ?? null;
+    }
+    resolutions.push({ child, resolution: res });
+  }
+  return { allRedundant: true, resolutions };
+}
+
+interface SectionTrackerState {
+  seenH1: LiveCandidateBlock | null;
+  seenH2Sections: H2SectionSnapshot[];
+  currentH2Section: H2SectionSnapshot | null;
+}
+
+function recordCandidateInSectionTracker(
+  tracker: SectionTrackerState,
+  snap: LiveCandidateBlock,
+): void {
+  if (snap.type === 'h1') {
+    tracker.seenH1 = tracker.seenH1 ?? snap;
+    tracker.currentH2Section = null;
+  } else if (snap.type === 'h2') {
+    tracker.currentH2Section = { heading: snap, blocks: [] };
+    tracker.seenH2Sections.push(tracker.currentH2Section);
+  } else if (tracker.currentH2Section) {
+    tracker.currentH2Section.blocks.push(snap);
+  }
+}
+
+function tryAuditDuplicateH2Section(
+  active: readonly NoteBlock[],
+  index: number,
+  b: NoteBlock,
+  tracker: SectionTrackerState,
+  allFacts: Set<string>,
+  protectedBlockIds?: ReadonlySet<string>,
+): { skippedCount: number; duplicates: number; rawDefects: number } | null {
+  const earlierH2 = findMatchingEarlierH2Section(tracker.seenH2Sections, b.contentMd);
+  if (!earlierH2) return null;
+  const children = collectH2ChildrenUntilNextMajorHeading(active, index);
+  const evalRes = evaluateDuplicateH2SectionRedundancy(children, earlierH2, protectedBlockIds);
+  if (!evalRes.allRedundant) return null;
+  for (const child of children) {
+    recordCriticalFacts(extractBlockSignature(child.type, child.contentMd, child.calloutKind), allFacts);
+  }
+  return {
+    skippedCount: children.length,
+    duplicates: 1 + children.length,
+    rawDefects: hasRawMarkdownDefect(b) ? 1 : 0,
+  };
+}
+
 /**
  * Layer 4 Document Redundancy & Structural Integrity Auditor.
  */
@@ -1330,9 +1761,11 @@ export function auditDocumentRedundancy(
   let chronologyInversions = 0;
   const allFacts = new Set<string>();
   const seenInSection: LiveCandidateBlock[] = [];
+  const tracker: SectionTrackerState = { seenH1: null, seenH2Sections: [], currentH2Section: null };
   let prevNonHeadingStartMs: number | null = null;
 
-  for (const b of active) {
+  for (let i = 0; i < active.length; i += 1) {
+    const b = active[i]!;
     const sig = extractBlockSignature(b.type, b.contentMd, b.calloutKind);
     recordCriticalFacts(sig, allFacts);
 
@@ -1343,10 +1776,32 @@ export function auditDocumentRedundancy(
       prevNonHeadingStartMs = b.audioStartMs;
     }
 
+    const mutable = isMutableUnprotectedBlock(b, protectedBlockIds);
+    if (b.type === 'h1') {
+      if (tracker.seenH1 !== null && mutable) duplicatePairCount += 1;
+      if (mutable && hasRawMarkdownDefect(b)) rawMarkdownDefectCount += 1;
+      const snap = toCandidateSnapshot(b);
+      seenInSection.push(snap);
+      recordCandidateInSectionTracker(tracker, snap);
+      continue;
+    }
+
+    if (b.type === 'h2' && mutable) {
+      const dupH2 = tryAuditDuplicateH2Section(active, i, b, tracker, allFacts, protectedBlockIds);
+      if (dupH2) {
+        duplicatePairCount += dupH2.duplicates;
+        rawMarkdownDefectCount += dupH2.rawDefects;
+        i += dupH2.skippedCount;
+        continue;
+      }
+    }
+
     const counts = countBlockRedundancyIssues(b, sig, seenInSection, protectedBlockIds);
     duplicatePairCount += counts.duplicates;
     rawMarkdownDefectCount += counts.rawDefects;
-    seenInSection.push(toCandidateSnapshot(b));
+    const snap = toCandidateSnapshot(b);
+    seenInSection.push(snap);
+    recordCandidateInSectionTracker(tracker, snap);
   }
 
   return {
@@ -1517,6 +1972,73 @@ function processCleanupCandidateBlock(
   simSeen.push(toCandidateSnapshot(b, workingMd));
 }
 
+function applySingletonH1Cleanup(
+  b: NoteBlock,
+  seenH1: LiveCandidateBlock,
+  actions: CleanupAction[],
+  simSeen: LiveCandidateBlock[],
+  tracker: SectionTrackerState,
+): void {
+  if (isNearDuplicateH1Title(seenH1.contentMd, b.contentMd)) {
+    actions.push({ kind: 'retract', targetBlockId: b.id, reason: 'duplicate_singleton_h1' });
+    return;
+  }
+  const demotedTitle = cleanHeadingTitle(b.contentMd) || b.contentMd.trim();
+  actions.push({
+    kind: 'update',
+    targetBlockId: b.id,
+    type: 'h2',
+    contentMd: demotedTitle,
+    codeLang: null,
+    calloutKind: null,
+  });
+  const snap: LiveCandidateBlock = { ...toCandidateSnapshot(b, demotedTitle), type: 'h2' };
+  simSeen.push(snap);
+  recordCandidateInSectionTracker(tracker, snap);
+}
+
+function tryApplyDuplicateH2Cleanup(
+  active: readonly NoteBlock[],
+  index: number,
+  b: NoteBlock,
+  actions: CleanupAction[],
+  simSeen: LiveCandidateBlock[],
+  tracker: SectionTrackerState,
+  protectedBlockIds?: ReadonlySet<string>,
+  scopeBlockIds?: ReadonlySet<string>,
+): number | null {
+  const earlierH2 = findMatchingEarlierH2Section(tracker.seenH2Sections, b.contentMd);
+  if (!earlierH2) return null;
+  const children = collectH2ChildrenUntilNextMajorHeading(active, index);
+  const evalRes = evaluateDuplicateH2SectionRedundancy(
+    children,
+    earlierH2,
+    protectedBlockIds,
+    scopeBlockIds,
+  );
+  if (!evalRes.allRedundant) return null;
+
+  actions.push({
+    kind: 'retract',
+    targetBlockId: b.id,
+    reason: children.length === 0 ? 'duplicate_empty_h2' : 'duplicate_h2_section',
+  });
+  for (const { child, resolution } of evalRes.resolutions) {
+    if (resolution.action === 'drop') {
+      actions.push({ kind: 'retract', targetBlockId: child.id, reason: resolution.reason });
+    } else if (resolution.action === 'update') {
+      applyCleanupUpdateResolution(actions, simSeen, child.id, resolution, scopeBlockIds);
+      const earlierEntry = earlierH2.blocks.find((e) => e.id === resolution.targetBlockId);
+      if (earlierEntry) {
+        earlierEntry.type = resolution.type;
+        earlierEntry.contentMd = resolution.contentMd;
+        earlierEntry.calloutKind = resolution.calloutKind ?? null;
+      }
+    }
+  }
+  return children.length;
+}
+
 /**
  * Layer 4 Deterministic Self-Cleaning Pass (`runDeterministicCleanupOps` engine).
  * Strictly idempotent: running on already-clean blocks emits `[]`.
@@ -1530,15 +2052,46 @@ export function buildDeterministicCleanupPlan(
   const active = blocks.filter((b) => b.status !== 'retracted');
   const actions: CleanupAction[] = [];
   const simSeen: LiveCandidateBlock[] = [];
+  const tracker: SectionTrackerState = { seenH1: null, seenH2Sections: [], currentH2Section: null };
   const tempCounter = { value: 0 };
 
-  for (const b of active) {
+  for (let i = 0; i < active.length; i += 1) {
+    const b = active[i]!;
     const inScope = !scopeBlockIds || scopeBlockIds.has(b.id);
     if (!isMutableUnprotectedBlock(b, protectedBlockIds) || !inScope) {
-      simSeen.push(toCandidateSnapshot(b));
+      const snap = toCandidateSnapshot(b);
+      simSeen.push(snap);
+      recordCandidateInSectionTracker(tracker, snap);
       continue;
     }
+
+    if (b.type === 'h1' && tracker.seenH1 !== null) {
+      applySingletonH1Cleanup(b, tracker.seenH1, actions, simSeen, tracker);
+      continue;
+    }
+
+    if (b.type === 'h2') {
+      const skipped = tryApplyDuplicateH2Cleanup(
+        active,
+        i,
+        b,
+        actions,
+        simSeen,
+        tracker,
+        protectedBlockIds,
+        scopeBlockIds,
+      );
+      if (skipped !== null) {
+        i += skipped;
+        continue;
+      }
+    }
+
+    const prevSeenLen = simSeen.length;
     processCleanupCandidateBlock(b, actions, simSeen, tempCounter, protectedBlockIds, scopeBlockIds);
+    for (let s = prevSeenLen; s < simSeen.length; s += 1) {
+      recordCandidateInSectionTracker(tracker, simSeen[s]!);
+    }
   }
 
   return actions;

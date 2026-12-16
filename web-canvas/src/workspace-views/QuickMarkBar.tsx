@@ -62,13 +62,22 @@ export function QuickMarkBar({
           aria-expanded={open}
           aria-controls={open ? popoverId : undefined}
           onClick={() => setOpen((wasOpen) => !wasOpen)}
-          className={`inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] ${floating ? 'kl-glass-surface' : 'bg-transparent'}`}
-          style={{
-            borderColor: floating ? undefined : 'var(--border-hairline)',
-            color: 'var(--text-secondary)',
-          }}
+          className={
+            floating
+              ? 'inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] kl-glass-surface'
+              : 'group inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none'
+          }
+          style={floating ? { color: 'var(--text-secondary)' } : undefined}
         >
-          <Icon name="bookmark" size={16} />
+          {floating ? (
+            <Icon name="bookmark" size={16} />
+          ) : (
+            <span
+              className="inline-flex size-9 items-center justify-center rounded-[8px] bg-[var(--bg-subtle)] text-[var(--text-primary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] motion-safe:group-active:scale-[0.97]"
+            >
+              <Icon name="bookmark" size={16} />
+            </span>
+          )}
         </button>
       </Tooltip>
       <Popover

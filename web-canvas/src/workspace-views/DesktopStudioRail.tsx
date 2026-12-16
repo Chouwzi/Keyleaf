@@ -1513,6 +1513,7 @@ function renderRailQuickActions(params: Readonly<{
   canPlayAudio: boolean;
   isPlayingAudio: boolean;
   onTogglePlayAudio?: (lectureId: string) => void;
+  inlineQuickMarkSlot?: ReactNode;
   fluid: boolean;
   t: TranslateFn;
 }>): ReactNode {
@@ -1524,13 +1525,14 @@ function renderRailQuickActions(params: Readonly<{
     canPlayAudio,
     isPlayingAudio,
     onTogglePlayAudio,
+    inlineQuickMarkSlot,
     fluid,
     t,
   } = params;
-  if (!activeLecture) return null;
-  const showEdit = canEditNotes && Boolean(onToggleEditMode);
-  const showPlay = canPlayAudio && Boolean(onTogglePlayAudio);
-  if (!showEdit && !showPlay) return null;
+  if (!activeLecture && !inlineQuickMarkSlot) return null;
+  const showEdit = Boolean(activeLecture) && canEditNotes && Boolean(onToggleEditMode);
+  const showPlay = Boolean(activeLecture) && canPlayAudio && Boolean(onTogglePlayAudio);
+  if (!showEdit && !showPlay && !inlineQuickMarkSlot) return null;
 
   const isEditing = editorMode === 'edit';
 
@@ -1548,7 +1550,7 @@ function renderRailQuickActions(params: Readonly<{
         >
           <CustomButton
             variant={isEditing ? 'primary' : 'secondary'}
-            visualSize="sm"
+            visualSize="md"
             className="w-full"
             pillClassName="w-full justify-center"
             data-testid="studio-rail-edit-toggle"
@@ -1568,10 +1570,10 @@ function renderRailQuickActions(params: Readonly<{
         </Tooltip>
       ) : null}
 
-      {showPlay && onTogglePlayAudio ? (
+      {showPlay && onTogglePlayAudio && activeLecture ? (
         <CustomButton
           variant="secondary"
-          visualSize="sm"
+          visualSize="md"
           className={showEdit ? 'shrink-0' : 'flex-1'}
           pillClassName={showEdit ? undefined : 'w-full justify-center'}
           data-testid="studio-rail-play-audio"
@@ -1583,6 +1585,15 @@ function renderRailQuickActions(params: Readonly<{
             {isPlayingAudio ? t('desktopStudioRail.pauseAudio') : t('desktopStudioRail.playAudio')}
           </span>
         </CustomButton>
+      ) : null}
+
+      {inlineQuickMarkSlot ? (
+        <div
+          data-testid="studio-rail-quick-mark"
+          className={showEdit || showPlay ? 'shrink-0' : 'ml-auto shrink-0'}
+        >
+          {inlineQuickMarkSlot}
+        </div>
       ) : null}
     </div>
   );
@@ -1898,14 +1909,17 @@ export function DesktopStudioRail({
           })}
 
           {showRecordingNotice ? (
-            <div className="pt-0.5">
-              <RecordingNotice className="w-full justify-center" />
-            </div>
-          ) : null}
-
-          {!fluid && isCapturing && quickMarkSlot ? (
-            <div data-testid="studio-rail-quick-mark" className="pt-0.5">
-              {quickMarkSlot}
+            <div className="flex items-center gap-2 pt-0.5">
+              <RecordingNotice
+                visualSize="md"
+                className="min-w-0 flex-1 w-full"
+                pillClassName="w-full min-w-0 justify-center px-2.5"
+              />
+              {!fluid && isCapturing && quickMarkSlot ? (
+                <div data-testid="studio-rail-quick-mark" className="shrink-0">
+                  {quickMarkSlot}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1919,6 +1933,10 @@ export function DesktopStudioRail({
         canPlayAudio,
         isPlayingAudio,
         onTogglePlayAudio,
+        inlineQuickMarkSlot:
+          !showRecordingNotice && !fluid && isCapturing && quickMarkSlot
+            ? quickMarkSlot
+            : undefined,
         fluid,
         t,
       })}
