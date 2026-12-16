@@ -5,11 +5,12 @@ import {
   stripInlineFormatting,
 } from '../../shared/noteFormatting';
 import { filterPrivateNotesForExport } from '../../shared/notePrivacy';
-import type {
-  CourseQaCitation,
-  CourseQaResult,
-  CourseQaStreamState,
-  CourseQaTurn,
+import {
+  LIBRARY_QA_SCOPE_ID,
+  type CourseQaCitation,
+  type CourseQaResult,
+  type CourseQaStreamState,
+  type CourseQaTurn,
 } from '../courseQaTypes';
 import type { AppSettings, Course, Lecture, NoteBlock } from '../types';
 import type { PcAiClientLike } from './pcAiPipeline';
@@ -100,11 +101,13 @@ export interface IndexedCourseLecture {
   refId: string;
   index: number;
   lecture: Lecture;
+  courseTitle?: string;
   publicBlocks: NoteBlock[];
 }
 
 export interface BuiltCoursePromptContext {
   course: Course;
+  isLibraryScope?: boolean;
   lectures: readonly IndexedCourseLecture[];
   refToLecture: ReadonlyMap<string, IndexedCourseLecture>;
   promptText: string;
@@ -212,7 +215,10 @@ function formatPromptBlockLine(refId: string, lecture: Lecture, block: NoteBlock
 }
 
 function formatLectureBanner(entry: IndexedCourseLecture): string {
-  return `=== [${entry.refId}] ${entry.lecture.title} (${formatShortLectureDate(entry.lecture.startedAt)}) ===`;
+  const titlePart = entry.courseTitle
+    ? `${entry.courseTitle} · ${entry.lecture.title}`
+    : entry.lecture.title;
+  return `=== [${entry.refId}] ${titlePart} (${formatShortLectureDate(entry.lecture.startedAt)}) ===`;
 }
 
 function isHeadingBlock(block: NoteBlock): boolean {
@@ -303,16 +309,36 @@ export function buildCoursePromptContext(params: Readonly<{
     filterPublicBlocks = filterPrivateNotesForExport,
   } = params;
 
-  const course = store.getCourses().find((c) => c.id === courseId);
-  if (!course) return null;
+  const isLibraryScope = courseId === LIBRARY_QA_SCOPE_ID;
+  const allCourses = store.getCourses();
+  const courseById = new Map<string, Course>();
+  for (const c of allCourses) {
+    courseById.set(c.id, c);
+  }
+
+  let course: Course | undefined;
+  if (isLibraryScope) {
+    course = {
+      id: LIBRARY_QA_SCOPE_ID,
+      title: 'All courses',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 0,
+      updatedAt: 0,
+    };
+  } else {
+    course = courseById.get(courseId);
+    if (!course) return null;
+  }
 
   const sortedLectures = store
     .getLectures()
-    .filter((l) => l.courseId === courseId)
+    .filter((l) => (isLibraryScope ? courseById.has(l.courseId) : l.courseId === courseId))
     .sort((a, b) => a.startedAt - b.startedAt || a.id.localeCompare(b.id));
 
   const indexed: IndexedCourseLecture[] = [];
   const refToLecture = new Map<string, IndexedCourseLecture>();
+  const activeCourseIdsWithPublicNotes = new Set<string>();
   let nextIdx = 1;
   for (const lecture of sortedLectures) {
     const publicBlocks = safeFilterPublicBlocks(
@@ -321,16 +347,44 @@ export function buildCoursePromptContext(params: Readonly<{
       store.getBlocks(lecture.id),
     );
     if (publicBlocks.length === 0) continue;
+    activeCourseIdsWithPublicNotes.add(lecture.courseId);
     const refId = `L${nextIdx}`;
-    const entry: IndexedCourseLecture = { refId, index: nextIdx, lecture, publicBlocks };
+    const entry: IndexedCourseLecture = {
+      refId,
+      index: nextIdx,
+      lecture,
+      ...(isLibraryScope ? { courseTitle: courseById.get(lecture.courseId)?.title } : {}),
+      publicBlocks,
+    };
     indexed.push(entry);
     refToLecture.set(refId, entry);
     nextIdx += 1;
   }
 
+  // Guardrail S3: in library scope, aggregate glossary terms STRICTLY from courses
+  // that have at least one lecture with publicBlocks.length > 0.
+  if (isLibraryScope) {
+    const glossaryParts: string[] = [];
+    const seenGlossary = new Set<string>();
+    for (const c of allCourses) {
+      if (!activeCourseIdsWithPublicNotes.has(c.id)) continue;
+      const hint = c.glossaryHint.trim();
+      if (!hint) continue;
+      for (const piece of hint.split(/[\n,;]+/)) {
+        const cleaned = piece.trim();
+        const key = cleaned.toLowerCase();
+        if (!cleaned || seenGlossary.has(key)) continue;
+        seenGlossary.add(key);
+        glossaryParts.push(cleaned);
+      }
+    }
+    course = { ...course, glossaryHint: glossaryParts.join(', ') };
+  }
+
   if (indexed.length === 0) {
     return {
       course,
+      isLibraryScope,
       lectures: [],
       refToLecture,
       promptText: '',
@@ -356,6 +410,7 @@ export function buildCoursePromptContext(params: Readonly<{
   if (totalChars <= charBudget) {
     return {
       course,
+      isLibraryScope,
       lectures: indexed,
       refToLecture,
       promptText: fullSections.join('\n\n'),
@@ -443,6 +498,7 @@ export function buildCoursePromptContext(params: Readonly<{
 
   return {
     course,
+    isLibraryScope,
     lectures: indexed,
     refToLecture,
     promptText,
@@ -458,11 +514,19 @@ export function buildCourseTutorMessages(params: Readonly<{
   const { context, priorTurns, question } = params;
   const vocabBlock = formatCourseVocabulary(context.course.glossaryHint);
   const lectureList = context.lectures
-    .map((entry) => `- ${entry.refId}: ${entry.lecture.title}`)
+    .map((entry) =>
+      entry.courseTitle
+        ? `- ${entry.refId}: ${entry.courseTitle} · ${entry.lecture.title}`
+        : `- ${entry.refId}: ${entry.lecture.title}`,
+    )
     .join('\n');
 
+  const scopeIntro = context.isLibraryScope
+    ? `You are Keyleaf, a concise, accurate multi-course academic assistant searching across all courses (${context.lectures.length} sessions with notes).`
+    : `You are Keyleaf, a concise, accurate course-wide academic assistant for the course "${context.course.title}" (${context.lectures.length} sessions with notes).`;
+
   const systemPrompt = [
-    `You are Keyleaf, a concise, accurate course-wide academic assistant for the course "${context.course.title}" (${context.lectures.length} sessions with notes).`,
+    scopeIntro,
     'Answer strictly using ONLY the provided course notes below. Never invent facts, lectures, or timestamps.',
     'Reply in the same language as the user question (natural Vietnamese with full diacritics or English).',
     'Preserve technical terms, LaTeX formulas ($...$ or $$...$$), code snippets, and GFM tables cleanly.',
@@ -518,9 +582,11 @@ const COURSE_CITATION_RE = /\[L(\d{1,4})(?:[ \t@·:,-]{1,3}(\d{1,2}:\d{2}(?::\d{
 export function extractCourseAnswerCitations(
   rawAnswerMd: string,
   refToLecture: ReadonlyMap<string, IndexedCourseLecture>,
+  options?: Readonly<{ includeCourseTitle?: boolean }>,
 ): { displayAnswerMd: string; citations: CourseQaCitation[] } {
   const citations: CourseQaCitation[] = [];
   const seenKeys = new Set<string>();
+  const includeCourseTitle = options?.includeCourseTitle ?? false;
 
   const displayAnswerMd = rawAnswerMd.replace(
     COURSE_CITATION_RE,
@@ -533,9 +599,11 @@ export function extractCourseAnswerCitations(
 
       const parsedMs = rawStamp ? parseTimestampLabelMs(rawStamp) : null;
       const formattedStamp = parsedMs !== null ? formatCitationTimestamp(parsedMs) : null;
-      const label = formattedStamp
-        ? `${entry.lecture.title} · ${formattedStamp}`
-        : entry.lecture.title;
+      const baseTitle =
+        includeCourseTitle && entry.courseTitle
+          ? `${entry.courseTitle} · ${entry.lecture.title}`
+          : entry.lecture.title;
+      const label = formattedStamp ? `${baseTitle} · ${formattedStamp}` : baseTitle;
 
       const matchedBlock = findClosestPublicBlock(entry.publicBlocks, parsedMs);
       const hasAudio = entry.lecture.durationMs > 0 || entry.lecture.audioPath.trim().length > 0;
@@ -553,6 +621,7 @@ export function extractCourseAnswerCitations(
           key: `${entry.lecture.id}:${resolvedAudioMs ?? 'none'}:${matchedBlock?.id ?? label}`,
           lectureId: entry.lecture.id,
           lectureTitle: entry.lecture.title,
+          ...(entry.courseTitle ? { courseTitle: entry.courseTitle } : {}),
           label,
           blockId: matchedBlock?.id ?? null,
           audioStartMs: resolvedAudioMs,
@@ -692,6 +761,7 @@ export async function runLiveCourseQaTurn(params: Readonly<{
     const { displayAnswerMd, citations } = extractCourseAnswerCitations(
       cleaned,
       context.refToLecture,
+      { includeCourseTitle: context.isLibraryScope === true },
     );
 
     const endNow = (params.clock ?? Date.now)();
@@ -798,6 +868,7 @@ export function runMockCourseQaTurn(params: Readonly<{
   const { displayAnswerMd, citations } = extractCourseAnswerCitations(
     rawAnswer,
     context.refToLecture,
+    { includeCourseTitle: context.isLibraryScope === true },
   );
 
   const userTurn: CourseQaTurn = {

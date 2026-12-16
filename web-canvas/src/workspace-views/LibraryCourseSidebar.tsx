@@ -217,7 +217,7 @@ function LibraryCourseListContent({
 
         {showCourseSearch ? (
           <div
-            className="kl-focus-ring flex h-[34px] items-center gap-1.5 rounded-[8px] border border-transparent pl-2.5 pr-1"
+            className="kl-focus-ring flex h-[36px] items-center gap-1.5 rounded-[8px] border border-transparent pl-2.5 pr-1"
             style={{ backgroundColor: 'var(--bg-subtle)' }}
           >
             <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
@@ -230,7 +230,7 @@ function LibraryCourseListContent({
               placeholder="Filter courses…"
               aria-label="Filter courses"
               data-testid="sidebar-course-filter"
-              className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-muted)] md:text-[12.5px]"
+              className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-muted)] min-[960px]:py-[12px] min-[960px]:text-[12.5px] min-[960px]:leading-[20px]"
               style={{ color: 'var(--text-primary)' }}
             />
             {courseQuery.trim().length > 0 ? (

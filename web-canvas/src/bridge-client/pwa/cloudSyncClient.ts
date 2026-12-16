@@ -479,7 +479,7 @@ export interface CloudSynthesisRequest {
   fullTranscript?: string;
   question?: string;
   courseGlossary?: string;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   existingBlocks: readonly CloudSynthesisContextBlock[];
 }
 

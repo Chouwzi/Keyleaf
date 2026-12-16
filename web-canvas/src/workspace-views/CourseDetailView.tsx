@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { useI18n } from '../i18n';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
@@ -14,6 +14,7 @@ import {
   type SelectOption,
 } from '../ui-primitives';
 import { LibraryCourseSidebar } from './LibraryCourseSidebar';
+import { usePaneShiftGlide } from './usePaneShiftGlide';
 
 export type CourseDetailViewProps = Readonly<{
   isCompact: boolean;
@@ -23,6 +24,8 @@ export type CourseDetailViewProps = Readonly<{
   lectures: readonly Lecture[];
   starredLectureIds: ReadonlySet<string>;
   supportsLectureQa: boolean;
+  askInspectorSlot?: ReactNode;
+  askInspectorOpen?: boolean;
   onBackHome: () => void;
   onOpenStarred?: () => void;
   onSelectCourse?: (courseId: string) => void;
@@ -116,6 +119,8 @@ export function CourseDetailView({
   lectures,
   starredLectureIds,
   supportsLectureQa,
+  askInspectorSlot,
+  askInspectorOpen = false,
   onBackHome,
   onOpenStarred,
   onSelectCourse,
@@ -143,6 +148,15 @@ export function CourseDetailView({
 
   const courseMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+
+  usePaneShiftGlide({
+    containerRef: mainRef,
+    targetSelector: '.kl-pane-glide-content',
+    layoutKey: String(Boolean(askInspectorOpen && !isCompact)),
+    resetKey: course.id,
+    enabled: !isCompact,
+  });
 
   const handleImportFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -366,7 +380,7 @@ export function CourseDetailView({
         <div className="flex shrink-0 items-center gap-1">
           {!isCompact && courseLectures.length > 0 ? (
             <div
-              className="kl-focus-ring flex h-[32px] w-[220px] items-center gap-1.5 rounded-[8px] border border-transparent pl-2.5 pr-1.5"
+              className="kl-focus-ring flex h-[36px] w-[220px] items-center gap-1.5 rounded-[8px] border border-transparent pl-2.5 pr-1.5"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
               }}
@@ -381,7 +395,7 @@ export function CourseDetailView({
                 placeholder={`Filter ${courseCode} lectures…`}
                 aria-label={`Filter ${course.title} lectures`}
                 onChange={(event) => setSearchQuery(event.target.value)}
-                className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-secondary)]"
+                className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[12px] text-[12.5px] leading-[20px] outline-none placeholder:text-[var(--text-secondary)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
@@ -461,10 +475,11 @@ export function CourseDetailView({
         ) : null}
 
       <main
+        ref={mainRef}
         className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-4 pb-[max(32px,env(safe-area-inset-bottom))]' : 'px-8 py-8 pb-16'}`}
       >
         <div
-          className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[980px] gap-5'}`}
+          className={`kl-pane-glide-content mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[980px] gap-5'}`}
         >
           {/* Borderless Apple Notes / Voice Memos Course Header */}
           <section
@@ -518,7 +533,8 @@ export function CourseDetailView({
                       {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
                     </span>
                   </>
-                ) : stats.starredCount > 0 ? (
+                ) : null}
+                {stats.starredCount > 0 ? (
                   <>
                     <span aria-hidden="true">·</span>
                     <span>{stats.starredCount} starred</span>
@@ -556,7 +572,17 @@ export function CourseDetailView({
                   variant="secondary"
                   visualSize="md"
                   data-testid="course-ask-ai-button"
+                  aria-pressed={Boolean(askInspectorOpen)}
                   pillClassName={isCompact ? undefined : 'h-[38px] rounded-[9px]'}
+                  style={
+                    askInspectorOpen && !isCompact
+                      ? {
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-text)',
+                          border: '1px solid var(--accent-surface-border)',
+                        }
+                      : undefined
+                  }
                   onClick={() => onAskAiForCourse(course.id)}
                 >
                   <Icon name="sparkles" size={14} />
@@ -580,9 +606,54 @@ export function CourseDetailView({
             </div>
           </section>
 
-          {/* Filter Chips & Ghost Sort Selector (only shown when course has lectures) */}
+          {/* Filter Chips & Sort Selector (only shown when course has lectures) */}
           {courseLectures.length > 0 ? (
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-col gap-2.5">
+              {isCompact ? (
+                <div className="flex items-center gap-2">
+                  <div
+                    className="kl-focus-ring flex h-[44px] min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-transparent px-3"
+                    style={{ backgroundColor: 'var(--bg-subtle)' }}
+                  >
+                    <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+                      <Icon name="search" size={15} />
+                    </span>
+                    <input
+                      id="course-mobile-filter-input"
+                      type="text"
+                      value={searchQuery}
+                      placeholder={`Filter ${courseCode} lectures…`}
+                      aria-label={`Filter ${course.title} lectures`}
+                      onChange={(event) => setSearchQuery(event.target.value)}
+                      className="kl-input-bare h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-secondary)]"
+                      style={{ color: 'var(--text-primary)' }}
+                    />
+                    {searchQuery.trim().length > 0 ? (
+                      <CustomButton
+                        variant="icon"
+                        visualSize="xs"
+                        aria-label="Clear course search"
+                        className="-mr-2"
+                        onClick={() => setSearchQuery('')}
+                      >
+                        <Icon name="x" size={14} />
+                      </CustomButton>
+                    ) : null}
+                  </div>
+                  <div className="shrink-0">
+                    <CustomSelect
+                      id="course-mobile-sort-select"
+                      ariaLabel="Sort lectures"
+                      variant="ghost"
+                      value={sortKey}
+                      options={SORT_OPTIONS}
+                      onChange={(nextValue) => setSortKey(nextValue as CourseSortKey)}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="flex items-center justify-between gap-3">
               <div
                 role="group"
                 aria-label="Filter lectures"
@@ -641,6 +712,7 @@ export function CourseDetailView({
                   />
                 </div>
               ) : null}
+            </div>
             </div>
           ) : null}
 
@@ -817,6 +889,8 @@ export function CourseDetailView({
           )}
         </div>
       </main>
+
+      {!isCompact && askInspectorSlot ? askInspectorSlot : null}
       </div>
 
       {/* Course Options Popover */}

@@ -34,10 +34,12 @@ import {
   type IntentOp,
   type IntentPayloadForOp,
   type IntentReply,
+  type NoteSummaryStyle,
   type PermissionKind,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
   type RunAssistantPayload,
+  type SecretPersistenceBridge,
   type StudioPreferencesPatch,
   type TelemetryKind,
   type VaultProjection,
@@ -79,6 +81,8 @@ export interface HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
@@ -123,6 +127,8 @@ export class DefaultHostRuntime implements HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
@@ -151,6 +157,12 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.hasCloudAuth) {
       this.hasCloudAuth = link.hasCloudAuth.bind(link);
+    }
+    if (link.setCaptureStyleOverride) {
+      this.setCaptureStyleOverride = link.setCaptureStyleOverride.bind(link);
+    }
+    if (link.secretPersistence) {
+      this.secretPersistence = link.secretPersistence;
     }
     if (link.courseQa) {
       this.courseQa = link.courseQa;

@@ -31,7 +31,7 @@ export interface HostedChunkSynthesisInput {
   startMs: number;
   endMs: number;
   settings: Pick<AppSettings, 'liveModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   transcriptHint?: string;
   existingBlocks: readonly NoteBlock[];
@@ -50,7 +50,7 @@ export interface HostedChunkSynthesisOutput {
 export interface HostedPolishInput {
   lectureId: string;
   settings: Pick<AppSettings, 'consolidatorModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   fullTranscript?: string;
   existingBlocks: readonly NoteBlock[];
@@ -70,7 +70,7 @@ export interface HostedAskInput {
   lectureId: string;
   question: string;
   settings: Pick<AppSettings, 'consolidatorModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   recentTranscripts?: readonly string[];
   existingBlocks: readonly NoteBlock[];
@@ -150,12 +150,23 @@ function materializeNoteBlock(
         ? 'stable'
         : 'draft';
 
+  const modelTimestampUnset =
+    !existing &&
+    options.defaultAudioStartMs > 0 &&
+    payload.audioStartMs === 0 &&
+    payload.audioEndMs === 0;
   const audioStartMs =
-    typeof payload.audioStartMs === 'number' && Number.isFinite(payload.audioStartMs) && payload.audioStartMs >= 0
+    !modelTimestampUnset &&
+    typeof payload.audioStartMs === 'number' &&
+    Number.isFinite(payload.audioStartMs) &&
+    payload.audioStartMs >= 0
       ? payload.audioStartMs
       : existing?.audioStartMs ?? options.defaultAudioStartMs;
   const audioEndMs =
-    typeof payload.audioEndMs === 'number' && Number.isFinite(payload.audioEndMs) && payload.audioEndMs >= audioStartMs
+    !modelTimestampUnset &&
+    typeof payload.audioEndMs === 'number' &&
+    Number.isFinite(payload.audioEndMs) &&
+    payload.audioEndMs >= audioStartMs
       ? payload.audioEndMs
       : Math.max(audioStartMs, existing?.audioEndMs ?? options.defaultAudioEndMs);
 

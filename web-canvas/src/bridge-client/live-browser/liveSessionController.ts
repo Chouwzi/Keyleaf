@@ -30,6 +30,7 @@ import {
   type BrowserAudioSessionFactory,
   coalesceQueuedWavChunks,
   decodeSavedAudioSegmentsToSpeechChunks,
+  hasAudibleSpeechInWav,
 } from './pcAudioEngine';
 import { savePcAudioBlob, type StudioCapturePreferences } from './pcStorage';
 import {
@@ -215,6 +216,9 @@ export class LiveSessionController {
   private elapsedMs = 0;
   private activeSegmentIndex = 0;
   private activeSegmentBaseOffsetMs = 0;
+  private activeSegmentHadAudibleSpeech = false;
+  private activeSegmentHadCaptionHint = false;
+  private activeSegmentStartBlockCount = 0;
   private captureTransitionInFlight = false;
   private captureStateEpoch = 0;
   private rmsDb = -60;
@@ -385,6 +389,9 @@ export class LiveSessionController {
     lectureId: string,
     hint: { speaker: string | null; text: string; lineId: string | null },
   ): void {
+    if (this.recordingLectureId === lectureId && hint.text.trim().length > 0) {
+      this.activeSegmentHadCaptionHint = true;
+    }
     this.synthesis.addMeetingCaptionHint(lectureId, hint);
   }
 
@@ -664,7 +671,7 @@ export class LiveSessionController {
     lectureId: string,
     consolidateAtEnd: boolean,
     discardAudio = false,
-    onCaptureStopped?: () => void,
+    onCaptureStopped?: (summary?: { noSpeechDetected?: boolean }) => void,
   ): Promise<void> {
     if (this.activeStopFinalize && this.activeStopLectureId === lectureId) {
       await this.activeStopFinalize;
@@ -687,6 +694,9 @@ export class LiveSessionController {
     const baseOffset = this.activeSegmentBaseOffsetMs;
     const session = this.activeSession;
     const stopToken = this.getLectureConsolidationToken(lectureId);
+    const hadAudibleSpeechBeforeStop = this.activeSegmentHadAudibleSpeech;
+    const hadCaptionHintBeforeStop = this.activeSegmentHadCaptionHint;
+    const startBlockCount = this.activeSegmentStartBlockCount;
 
     this.resetOwnedLiveCaptureState(lectureId);
 
@@ -709,11 +719,28 @@ export class LiveSessionController {
         this.activeStopLectureId = null;
       }
     }
-    onCaptureStopped?.();
+
+    const segDurationMs = Math.max(0, Math.round(elapsed - baseOffset));
+    const hasQueuedForLecture = this.chunkQueue.some((item) => item.lectureId === lectureId);
+    const blocksAfterStop = this.store.getActiveBlocks(lectureId).length;
+    const noSpeechDetected =
+      !discardAudio &&
+      segDurationMs >= 400 &&
+      !hadAudibleSpeechBeforeStop &&
+      !hadCaptionHintBeforeStop &&
+      !hasQueuedForLecture &&
+      blocksAfterStop <= startBlockCount;
+
+    if (noSpeechDetected && !this.disposed) {
+      this.delegate.onToast?.(true, 'No speech detected in this recording.');
+    }
+
+    onCaptureStopped?.(noSpeechDetected ? { noSpeechDetected: true } : undefined);
 
     if (
       consolidateAtEnd &&
       !discardAudio &&
+      !noSpeechDetected &&
       !this.disposed &&
       this.recordingLectureId !== lectureId &&
       this.getLectureConsolidationToken(lectureId) === stopToken &&
@@ -1078,6 +1105,9 @@ export class LiveSessionController {
     this.elapsedMs = 0;
     this.activeSegmentIndex = 0;
     this.activeSegmentBaseOffsetMs = 0;
+    this.activeSegmentHadAudibleSpeech = false;
+    this.activeSegmentHadCaptionHint = false;
+    this.activeSegmentStartBlockCount = 0;
     this.rmsDb = -60;
     this.silenced = false;
   }
@@ -1141,6 +1171,12 @@ export class LiveSessionController {
         const lectureId = getLectureId();
         if (this.disposed || !lectureId || !this.store.getLectures().some((l) => l.id === lectureId)) {
           return;
+        }
+        if (!hasAudibleSpeechInWav(wavBytes)) {
+          return;
+        }
+        if (this.recordingLectureId === lectureId) {
+          this.activeSegmentHadAudibleSpeech = true;
         }
         this.chunkQueue.push({ lectureId, wavBytes, startMs, endMs, retries: 0 });
         this.delegate.onCapturePendingChange(this.getPendingChunks());
@@ -1252,6 +1288,9 @@ export class LiveSessionController {
       this.elapsedMs = baseOffsetMs;
       this.activeSegmentIndex = segmentIndex;
       this.activeSegmentBaseOffsetMs = baseOffsetMs;
+      this.activeSegmentHadAudibleSpeech = false;
+      this.activeSegmentHadCaptionHint = false;
+      this.activeSegmentStartBlockCount = this.store.getActiveBlocks(activeLectureId).length;
       this.rmsDb = -54;
       this.silenced = false;
 
@@ -1284,6 +1323,9 @@ export class LiveSessionController {
     this.elapsedMs = baseOffsetMs;
     this.activeSegmentIndex = segmentIndex;
     this.activeSegmentBaseOffsetMs = baseOffsetMs;
+    this.activeSegmentHadAudibleSpeech = false;
+    this.activeSegmentHadCaptionHint = false;
+    this.activeSegmentStartBlockCount = this.store.getActiveBlocks(lectureId).length;
     this.rmsDb = -54;
     this.silenced = false;
     const launchEpoch = this.captureStateEpoch;
@@ -1965,7 +2007,7 @@ export class LiveSessionController {
       const { merged: chunk, consumedCount } = coalesceQueuedWavChunks(this.chunkQueue);
       lastProcessedLectureId = chunk.lectureId;
       const lecture = this.store.getLectures().find((l) => l.id === chunk.lectureId);
-      if (!lecture) {
+      if (!lecture || !hasAudibleSpeechInWav(chunk.wavBytes)) {
         this.chunkQueue.splice(0, consumedCount);
         this.delegate.onCapturePendingChange(this.getPendingChunks());
         continue;

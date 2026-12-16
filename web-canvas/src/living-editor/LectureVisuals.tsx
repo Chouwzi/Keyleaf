@@ -374,7 +374,7 @@ export function LectureVisuals({
         )}
       </div>
       {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
-      <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
+      <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Keyleaf AI to read course vocabulary.</p>
       {!visiblePreview && (feedback || working) && <p role="status" className="m-0 min-w-0 break-words text-sm leading-[1.45]">{feedback || 'Working on the attachment…'}</p>}
       {!visiblePreview && vocabularyReview}
       {entries.length > 0 && (
@@ -538,7 +538,7 @@ export function LectureVisuals({
               </div>
             )}
             {visiblePreview.visual.collection !== staged && (
-              <p className="text-xs text-[var(--text-secondary)]">Formula and code extraction sends this attachment to Gemini.</p>
+              <p className="text-xs text-[var(--text-secondary)]">Formula and code extraction sends this attachment to Keyleaf AI.</p>
             )}
             {suggestions?.visualId === visiblePreview.visual.id && vocabularyReview}
             {(previewFeedback || extracting || working) && (

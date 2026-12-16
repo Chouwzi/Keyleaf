@@ -59,8 +59,8 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
             aria-invalid={error ? 'true' : undefined}
             aria-describedby={describedBy}
             className={cn(
-              'kl-input-bare min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
-              monospace && 'font-mono text-[13px]',
+              'kl-input-bare min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[16px] min-[960px]:text-[14px] outline-none placeholder:text-[var(--text-muted)]',
+              monospace && 'font-mono text-[16px] min-[960px]:text-[13px]',
               className,
             )}
             style={{ color: 'var(--text-primary)' }}

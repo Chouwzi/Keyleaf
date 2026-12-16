@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { isBlockedMetadataHost, isLoopbackHost } from '../pwa/cloudSyncClient';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
+import { hasAudibleSpeechInWav } from './pcAudioDsp';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 import { resolveThinkingEffort, withThinkingEffort } from './pcThinkingOptions';
 
@@ -1726,6 +1727,12 @@ export class PcAiClient implements PcAiClientLike {
     }
     if (isEmptyOrHeaderOnlyWav(wavBytes)) {
       throw new Error('Recorded audio clip was empty.');
+    }
+    if (!hasAudibleSpeechInWav(wavBytes)) {
+      return {
+        rawContent: '{"verbatim_heard":"","no_lecture_content":true,"ops":[]}',
+        latencyMs: 0,
+      };
     }
     const b64 = uint8ToBase64(wavBytes);
 

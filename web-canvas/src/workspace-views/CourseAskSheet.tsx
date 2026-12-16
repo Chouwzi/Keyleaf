@@ -2,19 +2,21 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import type {
-  AppTheme,
-  Course,
-  CourseQaBridge,
-  CourseQaCitation,
-  CourseQaStreamState,
-  CourseQaTurn,
+import {
+  LIBRARY_QA_SCOPE_ID,
+  type AppTheme,
+  type Course,
+  type CourseQaBridge,
+  type CourseQaCitation,
+  type CourseQaStreamState,
+  type CourseQaTurn,
 } from '../bridge-client';
 import { useI18n } from '../i18n';
 import { CustomButton, CustomInput, Icon } from '../ui-primitives';
@@ -29,6 +31,8 @@ export interface CourseAskSheetProps {
   course: Course;
   lectureCount: number;
   courseQa: CourseQaBridge;
+  initialQuestion?: { id: number; text: string } | null;
+  onInitialQuestionConsumed?: () => void;
   onClose: () => void;
   onSelectCitation: (citation: CourseQaCitation) => void;
 }
@@ -41,8 +45,8 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
- * Apple HIG Course-Wide Ask AI sheet rendered directly over CourseDetailView.
- * Desktop (>=960px): right-side floating opaque sheet safely below the top header (<=600px).
+ * Apple HIG Course-Wide / All-Courses Ask AI Inspector.
+ * Desktop (>=960px): non-modal docked 392px right inspector sidebar (zero scrim/blur; main feed stays live).
  * Mobile (<960px): keyboard-aware Apple bottom sheet with grabber and swipe-down dismiss.
  */
 export function CourseAskSheet({
@@ -52,6 +56,8 @@ export function CourseAskSheet({
   course,
   lectureCount,
   courseQa,
+  initialQuestion = null,
+  onInitialQuestionConsumed,
   onClose,
   onSelectCitation,
 }: CourseAskSheetProps) {
@@ -63,6 +69,9 @@ export function CourseAskSheet({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<{ pointerId: number; startY: number; offsetY: number } | null>(null);
+  const desktopTriggerRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  const consumedInitialIdRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -78,7 +87,20 @@ export function CourseAskSheet({
   const activeCourseIdRef = useRef(course.id);
   activeCourseIdRef.current = course.id;
 
-  useFocusRestore(open);
+  const isLibraryScope = course.id === LIBRARY_QA_SCOPE_ID;
+
+  // Guardrail S1: unconditional focus restore applies ONLY to Mobile modal Bottom Sheet.
+  useFocusRestore(open && isCompact);
+
+  // Capture trigger focus on closed -> open transition (for Desktop scoped Escape) & re-sync turns (S1).
+  useLayoutEffect(() => {
+    if (open && !wasOpenRef.current) {
+      desktopTriggerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      setTurns(courseQa.getCourseQaTurns(course.id));
+    }
+    wasOpenRef.current = open;
+  }, [open, course.id, courseQa]);
 
   useEffect(() => {
     requestSeqRef.current += 1;
@@ -107,61 +129,92 @@ export function CourseAskSheet({
       panel.style.transform = '';
       panel.style.transition = '';
     }
+    const focusComposer = () => {
+      if (inputRef.current) {
+        inputRef.current.focus();
+      } else if (panel) {
+        (getFocusableElements(panel)[0] ?? panel).focus();
+      }
+    };
     const raf =
-      typeof requestAnimationFrame === 'function'
-        ? requestAnimationFrame(() => {
-            if (inputRef.current) {
-              inputRef.current.focus();
-            } else if (panel) {
-              (getFocusableElements(panel)[0] ?? panel).focus();
-            }
-          })
-        : null;
+      typeof requestAnimationFrame === 'function' ? requestAnimationFrame(focusComposer) : null;
     if (raf === null) {
-      inputRef.current?.focus();
+      focusComposer();
     }
     return () => {
       if (raf !== null) cancelAnimationFrame(raf);
     };
   }, [open, course.id]);
 
+  // Keyboard handling: full modal trap on Mobile; scoped Escape-only on Desktop non-modal inspector (S1).
   useEffect(() => {
     if (!open) return;
 
-    const isTopmostModal = () => {
-      if (!panelRef.current) return false;
-      const modals = document.querySelectorAll(
-        '[role="alertdialog"], [role="dialog"][aria-modal="true"]',
-      );
-      return modals.length === 0 || modals[modals.length - 1] === panelRef.current;
-    };
+    if (isCompact) {
+      const isTopmostModal = () => {
+        if (!panelRef.current) return false;
+        const modals = document.querySelectorAll(
+          '[role="alertdialog"], [role="dialog"][aria-modal="true"]',
+        );
+        return modals.length === 0 || modals[modals.length - 1] === panelRef.current;
+      };
 
-    const handleCaptureKeyDown = (event: KeyboardEvent) => {
-      if (!isTopmostModal()) return;
-      if (event.key === 'Escape') {
-        if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) return;
-        event.preventDefault();
-        event.stopPropagation();
-        onCloseRef.current();
+      const handleCaptureKeyDown = (event: KeyboardEvent) => {
+        if (!isTopmostModal()) return;
+        if (event.key === 'Escape') {
+          if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) return;
+          event.preventDefault();
+          event.stopPropagation();
+          onCloseRef.current();
+        }
+      };
+
+      const handleBubbleKeyDown = (event: KeyboardEvent) => {
+        if (!isTopmostModal()) return;
+        if (event.key === 'Tab' && panelRef.current) {
+          trapTabKey(event, panelRef.current);
+          event.stopPropagation();
+          event.stopImmediatePropagation();
+        }
+      };
+
+      window.addEventListener('keydown', handleCaptureKeyDown, true);
+      window.addEventListener('keydown', handleBubbleKeyDown);
+      return () => {
+        window.removeEventListener('keydown', handleCaptureKeyDown, true);
+        window.removeEventListener('keydown', handleBubbleKeyDown);
+      };
+    }
+
+    const handleDesktopEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (
+        document.querySelector(
+          '[role="alertdialog"], [role="dialog"][aria-modal="true"], [data-vn-floating="true"], [role="listbox"]',
+        )
+      ) {
+        return;
+      }
+      const panel = panelRef.current;
+      const active = document.activeElement;
+      if (panel && active && active !== document.body && !panel.contains(active)) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const trigger = desktopTriggerRef.current;
+      desktopTriggerRef.current = null;
+      onCloseRef.current();
+      if (trigger && trigger.isConnected) {
+        trigger.focus();
       }
     };
 
-    const handleBubbleKeyDown = (event: KeyboardEvent) => {
-      if (!isTopmostModal()) return;
-      if (event.key === 'Tab' && panelRef.current) {
-        trapTabKey(event, panelRef.current);
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-      }
-    };
-
-    window.addEventListener('keydown', handleCaptureKeyDown, true);
-    window.addEventListener('keydown', handleBubbleKeyDown);
+    window.addEventListener('keydown', handleDesktopEscape, true);
     return () => {
-      window.removeEventListener('keydown', handleCaptureKeyDown, true);
-      window.removeEventListener('keydown', handleBubbleKeyDown);
+      window.removeEventListener('keydown', handleDesktopEscape, true);
     };
-  }, [open]);
+  }, [open, isCompact]);
 
   useEffect(() => {
     if (!open || !scrollRef.current) return;
@@ -202,6 +255,15 @@ export function CourseAskSheet({
     },
     [course.id, courseQa, pendingQuestion, t],
   );
+
+  // Automatically submit queued initialQuestion from HomeAskPill once when opened.
+  useEffect(() => {
+    if (!open || !initialQuestion) return;
+    if (consumedInitialIdRef.current === initialQuestion.id) return;
+    consumedInitialIdRef.current = initialQuestion.id;
+    onInitialQuestionConsumed?.();
+    void submitQuestion(initialQuestion.text);
+  }, [open, initialQuestion, onInitialQuestionConsumed, submitQuestion]);
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
@@ -271,15 +333,297 @@ export function CourseAskSheet({
     turns.length === 1
       ? t('courseAsk.messageCountOne')
       : t('courseAsk.messageCount', { count: turns.length });
+  const headingTitle = isLibraryScope ? t('courseAsk.allCourses') : course.title;
+  const dialogLabel = isLibraryScope
+    ? t('courseAsk.allCoursesDialogLabel')
+    : t('courseAsk.dialogLabel', { course: course.title });
+  const inputPlaceholder = isLibraryScope
+    ? t('courseAsk.allCoursesPlaceholder')
+    : t('courseAsk.placeholder', { course: course.title });
 
+  const innerContent = (
+    <>
+      {/* Header */}
+      <div
+        className={
+          isCompact
+            ? 'flex shrink-0 touch-none flex-col items-center pt-2'
+            : 'flex shrink-0 flex-col'
+        }
+        style={{ borderBottom: '1px solid var(--border-hairline)' }}
+        onPointerDown={handleHeaderPointerDown}
+        onPointerMove={handleHeaderPointerMove}
+        onPointerUp={finishHeaderDrag}
+        onPointerCancel={finishHeaderDrag}
+      >
+        {isCompact ? (
+          <span
+            aria-hidden="true"
+            className="mb-1 h-1 w-9 rounded-full"
+            style={{ backgroundColor: 'var(--border-strong)' }}
+          />
+        ) : null}
+
+        <div className="flex w-full items-center justify-between gap-2 px-4 py-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            {!isLibraryScope ? (
+              <span
+                aria-hidden="true"
+                className="size-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: course.colorHex }}
+              />
+            ) : null}
+            <Icon
+              name="sparkles"
+              size={14}
+              className="shrink-0"
+              style={{ color: 'var(--accent-text)' }}
+            />
+            <h2
+              id={titleId}
+              className="m-0 min-w-0 truncate text-[14.5px] font-semibold tracking-[-0.01em]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {headingTitle}
+            </h2>
+            <span
+              data-testid="course-ask-scope"
+              className="shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-medium tabular-nums"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {scopeBadgeLabel}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {turns.length > 0 ? (
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                disabled={pendingQuestion !== null}
+                onClick={handleClearChat}
+              >
+                {t('courseAsk.clearChat')}
+              </CustomButton>
+            ) : null}
+            <CustomButton
+              variant="icon"
+              visualSize="sm"
+              aria-label={t('common.close')}
+              onClick={onClose}
+            >
+              <Icon name="x" size={16} />
+            </CustomButton>
+          </div>
+        </div>
+      </div>
+
+      {/* Scrollable Message Thread (clean & balanced when empty, 0 hardcoded starter chips) */}
+      <div
+        ref={scrollRef}
+        data-testid="course-ask-messages-pane"
+        className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-240px))] flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
+      >
+        {turns.length > 0 ? (
+          <span
+            className="text-[12px] font-medium tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {messageCountLabel}
+          </span>
+        ) : null}
+
+        {turns.map((turn) =>
+          turn.role === 'user' ? (
+            <div
+              key={turn.id}
+              className="ml-6 rounded-xl px-3.5 py-2.5"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
+                {turn.contentMd}
+              </p>
+            </div>
+          ) : (
+            <div
+              key={turn.id}
+              className="min-w-0 max-w-full overflow-hidden rounded-xl px-3.5 py-3"
+              style={{
+                backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <FormattedAnswerBody
+                answerMd={turn.contentMd}
+                scopePrefix={`${scopeId}_${turn.id}`}
+                theme={theme}
+              />
+              {turn.citations && turn.citations.length > 0 ? (
+                <div className="mt-2.5 flex min-w-0 max-w-full flex-wrap gap-2">
+                  {turn.citations.map((cit) => {
+                    const stampIdx = cit.label.lastIndexOf(' · ');
+                    const titlePart = stampIdx > 0 ? cit.label.slice(0, stampIdx) : cit.label;
+                    const stampPart = stampIdx > 0 ? cit.label.slice(stampIdx) : '';
+                    return (
+                      <CustomButton
+                        key={cit.key}
+                        variant="secondary"
+                        size="sm"
+                        data-testid="course-ask-citation"
+                        className="max-w-full min-w-0 shrink justify-start overflow-hidden"
+                        onClick={() => onSelectCitation(cit)}
+                      >
+                        <Icon name="arrow-right" size={13} className="shrink-0" />
+                        <span className="min-w-0 truncate text-[12.5px] font-medium">
+                          {titlePart}
+                        </span>
+                        {stampPart ? (
+                          <span className="shrink-0 font-mono text-[12px] tabular-nums">
+                            {stampPart}
+                          </span>
+                        ) : null}
+                      </CustomButton>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ),
+        )}
+
+        {pendingQuestion ? (
+          <>
+            <div
+              className="ml-6 rounded-xl px-3.5 py-2.5"
+              style={{
+                backgroundColor: 'var(--accent-soft)',
+                color: 'var(--text-primary)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
+                {pendingQuestion}
+              </p>
+            </div>
+            {streamState?.phase === 'content' && streamState.text.trim().length > 0 ? (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-xl px-3.5 py-3"
+                style={{
+                  backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <FormattedAnswerBody
+                  answerMd={streamState.text}
+                  scopePrefix={`${scopeId}_stream`}
+                  theme={theme}
+                />
+              </div>
+            ) : (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
+                style={{
+                  backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-card)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                {t('courseAsk.thinking')}
+              </div>
+            )}
+          </>
+        ) : null}
+      </div>
+
+      {errorText ? (
+        <p
+          role="alert"
+          className="m-0 px-4 pb-1 text-[12.5px] font-medium leading-[1.4]"
+          style={{ color: 'var(--danger-text)' }}
+        >
+          {errorText}
+        </p>
+      ) : null}
+
+      {/* Composer */}
+      <form
+        onSubmit={handleSubmit}
+        className={
+          isCompact
+            ? 'flex shrink-0 items-stretch gap-1.5 px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))]'
+            : 'flex shrink-0 items-stretch gap-1.5 px-4 py-3'
+        }
+        style={{ borderTop: '1px solid var(--border-hairline)' }}
+      >
+        <div className="min-w-0 flex-1">
+          <CustomInput
+            ref={inputRef}
+            id={inputId}
+            label={dialogLabel}
+            hideLabelVisually
+            placeholder={inputPlaceholder}
+            className="px-2.5 text-[16px] min-[960px]:text-[13.5px]"
+            value={questionInput}
+            disabled={pendingQuestion !== null}
+            onChange={(event) => setQuestionInput(event.target.value)}
+          />
+        </div>
+        <CustomButton
+          type="submit"
+          variant="primary"
+          size="sm"
+          loading={pendingQuestion !== null}
+          disabled={pendingQuestion !== null || questionInput.trim().length === 0}
+          aria-label={t('lectureAssistantPanel.sendQuestion')}
+          className="aspect-square min-h-[44px] min-w-[44px] self-stretch !rounded-[9px] !px-0"
+        >
+          <Icon name="arrow-up" size={18} strokeWidth={2} />
+        </CustomButton>
+      </form>
+    </>
+  );
+
+  // Desktop (>= 960px): inline non-modal docked 392px Right Inspector Sidebar (zero scrim/blur).
+  if (!isCompact) {
+    return (
+      <aside
+        ref={panelRef}
+        role="complementary"
+        aria-label={dialogLabel}
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        data-testid="course-ask-sheet"
+        data-sheet-layout="desktop"
+        className="kl-ask-inspector-enter flex h-full w-[392px] shrink-0 flex-col overflow-hidden outline-none"
+        style={{
+          backgroundColor: 'var(--bg-sidebar)',
+          color: 'var(--text-primary)',
+          borderLeft: '1px solid var(--border-hairline)',
+        }}
+      >
+        {innerContent}
+      </aside>
+    );
+  }
+
+  // Mobile (< 960px): Apple Bottom Sheet modal portal with grabber and swipe-down dismiss.
   return createPortal(
     <div
       role="presentation"
-      className={
-        isCompact
-          ? 'fixed inset-0 flex items-end justify-center'
-          : 'fixed inset-0 top-[52px] flex items-center justify-end p-5'
-      }
+      className="fixed inset-0 flex items-end justify-center"
       style={{
         zIndex: 'var(--z-modal)',
         backgroundColor: 'var(--scrim)',
@@ -294,278 +638,23 @@ export function CourseAskSheet({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-label={t('courseAsk.dialogLabel', { course: course.title })}
+        aria-label={dialogLabel}
         aria-labelledby={titleId}
         tabIndex={-1}
         data-testid="course-ask-sheet"
-        data-sheet-layout={isCompact ? 'mobile' : 'desktop'}
-        className={
-          isCompact
-            ? 'kl-modal-enter flex w-full max-w-[560px] flex-col overflow-hidden rounded-t-[20px] outline-none'
-            : 'kl-modal-enter flex w-[min(440px,calc(100vw-40px))] flex-col overflow-hidden rounded-[20px] outline-none'
-        }
+        data-sheet-layout="mobile"
+        className="kl-modal-enter flex w-full max-w-[560px] flex-col overflow-hidden rounded-t-[20px] outline-none"
         style={{
-          minHeight: isCompact
-            ? 'min(360px, 62dvh)'
-            : 'min(360px, calc(var(--vn-viewport-height, 100dvh) - 120px))',
-          maxHeight: isCompact
-            ? 'calc(var(--vn-viewport-height, 100dvh) - 24px)'
-            : 'min(600px, calc(var(--vn-viewport-height, 100dvh) - 120px))',
+          minHeight: 'min(360px, 62dvh)',
+          maxHeight: 'calc(var(--vn-viewport-height, 100dvh) - 24px)',
           backgroundColor: 'var(--bg-elevated)',
           color: 'var(--text-primary)',
           border: '1px solid var(--border-hairline)',
-          borderBottom: isCompact ? 0 : '1px solid var(--border-hairline)',
+          borderBottom: 0,
           boxShadow: 'var(--shadow-settings)',
         }}
       >
-        {/* Header */}
-        <div
-          className={
-            isCompact
-              ? 'flex shrink-0 touch-none flex-col items-center pt-2'
-              : 'flex shrink-0 flex-col'
-          }
-          style={{ borderBottom: '1px solid var(--border-hairline)' }}
-          onPointerDown={handleHeaderPointerDown}
-          onPointerMove={handleHeaderPointerMove}
-          onPointerUp={finishHeaderDrag}
-          onPointerCancel={finishHeaderDrag}
-        >
-          {isCompact ? (
-            <span
-              aria-hidden="true"
-              className="mb-1 h-1 w-9 rounded-full"
-              style={{ backgroundColor: 'var(--border-strong)' }}
-            />
-          ) : null}
-
-          <div className="flex w-full items-center justify-between gap-2 px-4 py-2.5">
-            <div className="flex min-w-0 flex-1 items-center gap-2">
-              <span
-                aria-hidden="true"
-                className="size-2.5 shrink-0 rounded-full"
-                style={{ backgroundColor: course.colorHex }}
-              />
-              <Icon
-                name="sparkles"
-                size={14}
-                className="shrink-0"
-                style={{ color: 'var(--accent-text)' }}
-              />
-              <h2
-                id={titleId}
-                className="m-0 min-w-0 truncate text-[14.5px] font-semibold tracking-[-0.01em]"
-                style={{ color: 'var(--text-primary)' }}
-              >
-                {course.title}
-              </h2>
-              <span
-                data-testid="course-ask-scope"
-                className="shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-medium tabular-nums"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {scopeBadgeLabel}
-              </span>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-0.5">
-              {turns.length > 0 ? (
-                <CustomButton
-                  variant="ghost"
-                  size="sm"
-                  disabled={pendingQuestion !== null}
-                  onClick={handleClearChat}
-                >
-                  {t('courseAsk.clearChat')}
-                </CustomButton>
-              ) : null}
-              <CustomButton
-                variant="icon"
-                visualSize="sm"
-                aria-label={t('common.close')}
-                onClick={onClose}
-              >
-                <Icon name="x" size={16} />
-              </CustomButton>
-            </div>
-          </div>
-        </div>
-
-        {/* Scrollable Message Thread (clean & balanced when empty, 0 hardcoded starter chips) */}
-        <div
-          ref={scrollRef}
-          data-testid="course-ask-messages-pane"
-          className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-240px))] flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
-        >
-          {turns.length > 0 ? (
-            <span
-              className="text-[12px] font-medium tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {messageCountLabel}
-            </span>
-          ) : null}
-
-          {turns.map((turn) =>
-            turn.role === 'user' ? (
-              <div
-                key={turn.id}
-                className="ml-6 rounded-xl px-3.5 py-2.5"
-                style={{
-                  backgroundColor: 'var(--accent-soft)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
-                  {turn.contentMd}
-                </p>
-              </div>
-            ) : (
-              <div
-                key={turn.id}
-                className="min-w-0 max-w-full overflow-hidden rounded-xl px-3.5 py-3"
-                style={{
-                  backgroundColor: 'var(--bg-rail)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <FormattedAnswerBody
-                  answerMd={turn.contentMd}
-                  scopePrefix={`${scopeId}_${turn.id}`}
-                  theme={theme}
-                />
-                {turn.citations && turn.citations.length > 0 ? (
-                  <div className="mt-2.5 flex min-w-0 max-w-full flex-wrap gap-2">
-                    {turn.citations.map((cit) => {
-                      const stampIdx = cit.label.lastIndexOf(' · ');
-                      const titlePart = stampIdx > 0 ? cit.label.slice(0, stampIdx) : cit.label;
-                      const stampPart = stampIdx > 0 ? cit.label.slice(stampIdx) : '';
-                      return (
-                        <CustomButton
-                          key={cit.key}
-                          variant="secondary"
-                          size="sm"
-                          data-testid="course-ask-citation"
-                          className="max-w-full min-w-0 shrink justify-start overflow-hidden"
-                          onClick={() => onSelectCitation(cit)}
-                        >
-                          <Icon name="arrow-right" size={13} className="shrink-0" />
-                          <span className="min-w-0 truncate text-[12.5px] font-medium">
-                            {titlePart}
-                          </span>
-                          {stampPart ? (
-                            <span className="shrink-0 font-mono text-[12px] tabular-nums">
-                              {stampPart}
-                            </span>
-                          ) : null}
-                        </CustomButton>
-                      );
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            ),
-          )}
-
-          {pendingQuestion ? (
-            <>
-              <div
-                className="ml-6 rounded-xl px-3.5 py-2.5"
-                style={{
-                  backgroundColor: 'var(--accent-soft)',
-                  color: 'var(--text-primary)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
-                  {pendingQuestion}
-                </p>
-              </div>
-              {streamState?.phase === 'content' && streamState.text.trim().length > 0 ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="rounded-xl px-3.5 py-3"
-                  style={{
-                    backgroundColor: 'var(--bg-rail)',
-                    color: 'var(--text-primary)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <FormattedAnswerBody
-                    answerMd={streamState.text}
-                    scopePrefix={`${scopeId}_stream`}
-                    theme={theme}
-                  />
-                </div>
-              ) : (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
-                  style={{
-                    backgroundColor: 'var(--bg-rail)',
-                    color: 'var(--text-secondary)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  {t('courseAsk.thinking')}
-                </div>
-              )}
-            </>
-          ) : null}
-        </div>
-
-        {errorText ? (
-          <p
-            role="alert"
-            className="m-0 px-4 pb-1 text-[12.5px] font-medium leading-[1.4]"
-            style={{ color: 'var(--danger-text)' }}
-          >
-            {errorText}
-          </p>
-        ) : null}
-
-        {/* Composer */}
-        <form
-          onSubmit={handleSubmit}
-          className={
-            isCompact
-              ? 'flex shrink-0 items-stretch gap-1.5 px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))]'
-              : 'flex shrink-0 items-stretch gap-1.5 px-4 py-3'
-          }
-          style={{ borderTop: '1px solid var(--border-hairline)' }}
-        >
-          <div className="min-w-0 flex-1">
-            <CustomInput
-              ref={inputRef}
-              id={inputId}
-              label={t('courseAsk.dialogLabel', { course: course.title })}
-              hideLabelVisually
-              placeholder={t('courseAsk.placeholder', { course: course.title })}
-              className="px-2.5 text-[16px] lg:text-[13.5px]"
-              value={questionInput}
-              disabled={pendingQuestion !== null}
-              onChange={(event) => setQuestionInput(event.target.value)}
-            />
-          </div>
-          <CustomButton
-            type="submit"
-            variant="primary"
-            size="sm"
-            loading={pendingQuestion !== null}
-            disabled={pendingQuestion !== null || questionInput.trim().length === 0}
-            aria-label={t('lectureAssistantPanel.sendQuestion')}
-            className="aspect-square min-h-[44px] min-w-[44px] self-stretch !rounded-[9px] !px-0"
-          >
-            <Icon name="arrow-up" size={18} strokeWidth={2} />
-          </CustomButton>
-        </form>
+        {innerContent}
       </div>
     </div>,
     document.body,

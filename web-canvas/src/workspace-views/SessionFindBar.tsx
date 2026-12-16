@@ -9,56 +9,56 @@ import {
   type RefObject,
 } from 'react';
 import type { NoteBlock } from '../bridge-client/types';
+import {
+  clearEditorFindState,
+  findTextRanges,
+  normalizeFindText,
+  setEditorFindState,
+  type FindQueryOptions,
+  type LivingEditorInstance,
+} from '../living-editor';
 import { useI18n } from '../i18n';
 import { Icon, Tooltip } from '../ui-primitives';
+
+export { normalizeFindText };
 
 export type SessionFindBarProps = Readonly<{
   open: boolean;
   isCompact: boolean;
   lectureId: string | null;
   blocks: readonly NoteBlock[];
+  editor?: LivingEditorInstance | null;
   containerRef: RefObject<HTMLElement | null>;
   focusNonce: number;
   onClose: () => void;
 }>;
 
-/**
- * Case-insensitive + Vietnamese diacritic-insensitive normalizer so queries such as
- * "duong di" match "đường đi" and "Đường đi".
- */
-export function normalizeFindText(value: string): string {
-  return value
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[đĐ]/g, 'd')
-    .toLowerCase();
-}
-
 export function matchBlocksByQuery(
   blocks: readonly NoteBlock[],
   query: string,
   domTextByBlockId?: ReadonlyMap<string, string>,
+  options?: Partial<Omit<FindQueryOptions, 'query'>>,
 ): string[] {
-  const normalizedQuery = normalizeFindText(query.trim());
-  if (!normalizedQuery) return [];
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+  const opts: FindQueryOptions = {
+    query: trimmed,
+    caseSensitive: options?.caseSensitive ?? false,
+    wholeWord: options?.wholeWord ?? false,
+    useRegex: options?.useRegex ?? false,
+  };
   const matched: string[] = [];
   for (const block of blocks) {
     if (block.status === 'retracted' || block.type === 'divider') continue;
     const domText = domTextByBlockId?.get(block.id) ?? '';
-    const haystack = normalizeFindText(`${domText} ${block.contentMd}`);
-    if (haystack.includes(normalizedQuery)) {
+    const candidate = domText.length > 0 ? domText : block.contentMd;
+    const res = findTextRanges(candidate, opts);
+    if (res.invalidRegex) return [];
+    if (res.ranges.length > 0) {
       matched.push(block.id);
     }
   }
   return matched;
-}
-
-function clearFindHighlightClasses(root: HTMLElement | null): void {
-  if (!root) return;
-  const highlighted = root.querySelectorAll<HTMLElement>('.vn-find-match, .vn-find-active');
-  for (const el of highlighted) {
-    el.classList.remove('vn-find-match', 'vn-find-active');
-  }
 }
 
 function prefersReducedMotion(): boolean {
@@ -71,18 +71,37 @@ export function SessionFindBar({
   isCompact,
   lectureId,
   blocks,
+  editor,
   containerRef,
   focusNonce,
   onClose,
 }: SessionFindBarProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [editorMatchSummary, setEditorMatchSummary] = useState<{
+    total: number;
+    invalidRegex: boolean;
+  }>({ total: 0, invalidRegex: false });
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
 
-  // Capture trigger focus on closed -> open transition; clear query on close.
+  const findOptions = useMemo<FindQueryOptions>(
+    () => ({
+      query,
+      caseSensitive,
+      wholeWord,
+      useRegex,
+    }),
+    [query, caseSensitive, wholeWord, useRegex],
+  );
+
+  // Capture trigger focus on closed -> open transition; clear query & decorations on close.
   useLayoutEffect(() => {
     if (open && !wasOpenRef.current) {
       previousFocusRef.current =
@@ -91,17 +110,19 @@ export function SessionFindBar({
     if (!open && wasOpenRef.current) {
       setQuery('');
       setActiveIndex(0);
-      clearFindHighlightClasses(containerRef.current);
+      setEditorMatchSummary({ total: 0, invalidRegex: false });
+      clearEditorFindState(editor);
     }
     wasOpenRef.current = open;
-  }, [open, containerRef]);
+  }, [open, editor]);
 
   // Reset find query whenever the active lecture switches.
   useEffect(() => {
     setQuery('');
     setActiveIndex(0);
-    clearFindHighlightClasses(containerRef.current);
-  }, [lectureId, containerRef]);
+    setEditorMatchSummary({ total: 0, invalidRegex: false });
+    clearEditorFindState(editor);
+  }, [lectureId, editor]);
 
   // Focus and select query input whenever opened or re-invoked via Ctrl+F / Cmd+F.
   useEffect(() => {
@@ -118,81 +139,84 @@ export function SessionFindBar({
     return () => cancelAnimationFrame(raf);
   }, [open, focusNonce]);
 
-  // Compute matching block IDs across all visible lecture blocks (enriched with live DOM text
-  // so plain text, headings, callouts, code, math, tables, and unsaved live edits all match).
-  const matchedBlockIds = useMemo(() => {
-    if (!open || query.trim().length === 0) return [];
-    const root = containerRef.current;
-    const domTextByBlockId = new Map<string, string>();
-    if (root) {
-      for (const el of root.querySelectorAll<HTMLElement>('.vn-block[data-block-id]')) {
-        const blockId = el.getAttribute('data-block-id');
-        if (!blockId) continue;
-        const contentEl = el.querySelector<HTMLElement>('.vn-block-content');
-        domTextByBlockId.set(blockId, (contentEl ?? el).textContent ?? '');
-      }
+  // Fallback match counting when mounted without a TipTap editor instance (e.g. isolated unit tests).
+  const fallbackSummary = useMemo(() => {
+    if (!open || !query || editor) {
+      return { total: 0, invalidRegex: false };
     }
-    return matchBlocksByQuery(blocks, query, domTextByBlockId);
-  }, [open, query, blocks, containerRef]);
+    let total = 0;
+    for (const block of blocks) {
+      if (block.status === 'retracted' || block.type === 'divider') continue;
+      const res = findTextRanges(block.contentMd, findOptions);
+      if (res.invalidRegex) {
+        return { total: 0, invalidRegex: true };
+      }
+      total += res.ranges.length;
+    }
+    return { total, invalidRegex: false };
+  }, [open, query, editor, blocks, findOptions]);
 
-  // Clamp activeIndex whenever match count changes.
+  // Synchronize read-only ProseMirror inline decorations whenever query, options, blocks, or activeIndex changes.
   useEffect(() => {
-    setActiveIndex((prev) => {
-      if (matchedBlockIds.length === 0) return 0;
-      return prev >= matchedBlockIds.length ? 0 : prev;
+    if (!editor || editor.isDestroyed) return;
+    if (!open || query.length === 0) {
+      clearEditorFindState(editor);
+      setEditorMatchSummary({ total: 0, invalidRegex: false });
+      return;
+    }
+
+    const state = setEditorFindState(editor, findOptions, activeIndex);
+    if (!state) return;
+    setEditorMatchSummary({
+      total: state.matches.length,
+      invalidRegex: state.invalidRegex,
     });
-  }, [matchedBlockIds]);
+    if (state.matches.length > 0 && state.activeIndex !== activeIndex) {
+      setActiveIndex(state.activeIndex);
+    }
 
-  const safeActiveIndex =
-    matchedBlockIds.length > 0 ? Math.min(activeIndex, matchedBlockIds.length - 1) : 0;
-  const activeBlockId = matchedBlockIds[safeActiveIndex] ?? null;
-
-  // Apply calm Apple highlight washes and scroll active match into view.
-  useEffect(() => {
+    // Scroll active inline span (or atom block fallback) cleanly into center view.
     const root = containerRef.current;
-    clearFindHighlightClasses(root);
-    if (!open || !root || matchedBlockIds.length === 0) return;
-
-    const matchSet = new Set(matchedBlockIds);
-    let activeEl: HTMLElement | null = null;
-    for (const el of root.querySelectorAll<HTMLElement>('.vn-block[data-block-id]')) {
-      const id = el.getAttribute('data-block-id');
-      if (!id || !matchSet.has(id)) continue;
-      el.classList.add('vn-find-match');
-      if (id === activeBlockId) {
-        el.classList.add('vn-find-active');
-        activeEl = el;
+    if (root && state.matches.length > 0) {
+      const activeEl = root.querySelector<HTMLElement>(
+        '.vn-find-hit-active, .vn-find-atom-hit-active',
+      );
+      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+        activeEl.scrollIntoView({
+          behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+          block: 'center',
+        });
       }
     }
+  }, [open, query, findOptions, activeIndex, blocks, editor, containerRef]);
 
-    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
-      activeEl.scrollIntoView({
-        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-        block: 'center',
-      });
-    }
-
+  // Clear ProseMirror decorations cleanly on unmount.
+  useEffect(() => {
     return () => {
-      clearFindHighlightClasses(root);
+      clearEditorFindState(editor);
     };
-  }, [open, matchedBlockIds, activeBlockId, containerRef]);
+  }, [editor]);
+
+  const totalMatches = editor ? editorMatchSummary.total : fallbackSummary.total;
+  const invalidRegex = editor ? editorMatchSummary.invalidRegex : fallbackSummary.invalidRegex;
+  const safeActiveIndex = totalMatches > 0 ? Math.min(activeIndex, totalMatches - 1) : 0;
 
   const handleClose = useCallback(() => {
-    clearFindHighlightClasses(containerRef.current);
+    clearEditorFindState(editor);
     onClose();
     const prev = previousFocusRef.current;
     previousFocusRef.current = null;
     if (prev && prev.isConnected) {
       prev.focus();
     }
-  }, [containerRef, onClose]);
+  }, [editor, onClose]);
 
   const handleStep = useCallback(
     (delta: 1 | -1) => {
-      if (matchedBlockIds.length === 0) return;
-      setActiveIndex((prev) => (prev + delta + matchedBlockIds.length) % matchedBlockIds.length);
+      if (totalMatches === 0) return;
+      setActiveIndex((prev) => (prev + delta + totalMatches) % totalMatches);
     },
-    [matchedBlockIds.length],
+    [totalMatches],
   );
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -210,13 +234,40 @@ export function SessionFindBar({
 
   if (!open) return null;
 
-  const trimmed = query.trim();
-  const hasMatches = matchedBlockIds.length > 0;
-  let countLabel = '';
-  if (hasMatches) {
-    countLabel = `${safeActiveIndex + 1} / ${matchedBlockIds.length}`;
-  } else if (trimmed.length > 0) {
-    countLabel = '0 / 0';
+  const hasQuery = query.length > 0;
+  const hasMatches = totalMatches > 0 && !invalidRegex;
+  let statusLabel = '';
+  if (invalidRegex && hasQuery) {
+    statusLabel = t('sessionFind.invalidRegex');
+  } else if (hasMatches) {
+    statusLabel = `${safeActiveIndex + 1} / ${totalMatches}`;
+  } else if (hasQuery) {
+    statusLabel = '0 / 0';
+  }
+
+  const toggleOption = (
+    setter: (updater: (prev: boolean) => boolean) => void,
+  ) => {
+    setter((prev) => !prev);
+    setActiveIndex(0);
+    inputRef.current?.focus();
+  };
+
+  const optionButtonClass =
+    'group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none';
+
+  const optionPillClass = (active: boolean) =>
+    `inline-flex h-[26px] min-w-[26px] items-center justify-center rounded-[6px] px-1 font-mono text-[11.5px] font-semibold leading-none transition-colors duration-150 group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)] ${
+      active
+        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-inset ring-[var(--accent-surface-border)]'
+        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+    }`;
+
+  let searchIconColor = 'var(--text-muted)';
+  if (invalidRegex) {
+    searchIconColor = 'var(--danger-text)';
+  } else if (hasQuery) {
+    searchIconColor = 'var(--accent-text)';
   }
 
   return (
@@ -233,24 +284,25 @@ export function SessionFindBar({
       }}
       className={
         isCompact
-          ? 'absolute inset-x-3 top-[58px] flex items-center gap-1 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 shadow-[var(--shadow-popover)]'
-          : 'absolute right-4 top-3 flex w-[min(392px,calc(100%-32px))] items-center gap-1 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 shadow-[var(--shadow-popover)]'
+          ? 'absolute inset-x-3 top-[58px] flex flex-wrap items-center gap-1 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 shadow-[var(--shadow-popover)]'
+          : 'absolute right-4 top-[58px] flex w-[min(488px,calc(100%-32px))] items-center gap-1 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1.5 shadow-[var(--shadow-popover)]'
       }
       style={{ zIndex: 'var(--z-popover)' }}
     >
-      <div className="kl-focus-ring flex min-w-0 flex-1 items-center gap-1.5 rounded-[8px] border border-transparent pl-2 pr-0.5">
+      <div className="kl-focus-ring flex min-w-0 flex-1 items-center gap-1 rounded-[8px] border border-transparent pl-2 pr-0.5">
         <Icon
           name="search"
           size={15}
           aria-hidden="true"
           className="shrink-0"
-          style={{ color: trimmed.length > 0 ? 'var(--accent-text)' : 'var(--text-muted)' }}
+          style={{ color: searchIconColor }}
         />
         <input
           ref={inputRef}
           type="text"
           data-testid="session-find-input"
           aria-label={t('sessionFind.placeholder')}
+          aria-invalid={invalidRegex || undefined}
           placeholder={t('sessionFind.placeholder')}
           value={query}
           onChange={(event) => {
@@ -258,10 +310,11 @@ export function SessionFindBar({
             setActiveIndex(0);
           }}
           onKeyDown={handleInputKeyDown}
-          className="kl-input-bare -my-1.5 h-[44px] min-h-[44px] min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-muted)] min-[960px]:text-[13.5px]"
+          className="kl-input-bare -my-1.5 h-[44px] min-h-[44px] min-w-[72px] flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-muted)] min-[960px]:text-[13.5px]"
           style={{ color: 'var(--text-primary)' }}
         />
-        {query.length > 0 ? (
+
+        {hasQuery ? (
           <button
             type="button"
             data-testid="session-find-clear"
@@ -271,26 +324,72 @@ export function SessionFindBar({
               setActiveIndex(0);
               inputRef.current?.focus();
             }}
-            className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+            className="group -my-1.5 -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
             style={{ color: 'var(--text-secondary)' }}
           >
-            <span className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
-              <Icon name="x" size={13} />
+            <span className="inline-flex size-[26px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
+              <Icon name="x" size={12} />
             </span>
           </button>
         ) : null}
+
+        <div className="flex shrink-0 items-center gap-0.5 pl-0.5" role="group" aria-label={t('sessionFind.label')}>
+          <Tooltip content={t('sessionFind.matchCase')} placement="bottom">
+            <button
+              type="button"
+              data-testid="session-find-opt-case"
+              aria-label={t('sessionFind.matchCase')}
+              aria-pressed={caseSensitive}
+              onClick={() => toggleOption(setCaseSensitive)}
+              className={optionButtonClass}
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span className={optionPillClass(caseSensitive)}>Aa</span>
+            </button>
+          </Tooltip>
+
+          <Tooltip content={t('sessionFind.wholeWord')} placement="bottom">
+            <button
+              type="button"
+              data-testid="session-find-opt-word"
+              aria-label={t('sessionFind.wholeWord')}
+              aria-pressed={wholeWord}
+              onClick={() => toggleOption(setWholeWord)}
+              className={optionButtonClass}
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span className={optionPillClass(wholeWord)}>
+                <span className="underline decoration-current underline-offset-2">ab</span>
+              </span>
+            </button>
+          </Tooltip>
+
+          <Tooltip content={t('sessionFind.useRegex')} placement="bottom">
+            <button
+              type="button"
+              data-testid="session-find-opt-regex"
+              aria-label={t('sessionFind.useRegex')}
+              aria-pressed={useRegex}
+              onClick={() => toggleOption(setUseRegex)}
+              className={optionButtonClass}
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span className={optionPillClass(useRegex)}>.*</span>
+            </button>
+          </Tooltip>
+        </div>
       </div>
 
-      {countLabel ? (
+      {statusLabel ? (
         <span
           data-testid="session-find-count"
           aria-live="polite"
-          className="shrink-0 px-1 font-mono text-[12px] font-medium tabular-nums"
+          className="shrink-0 px-1 font-mono text-[11.5px] font-medium tabular-nums"
           style={{
             color: hasMatches ? 'var(--text-secondary)' : 'var(--danger-text)',
           }}
         >
-          {countLabel}
+          {statusLabel}
         </span>
       ) : null}
 
@@ -308,9 +407,9 @@ export function SessionFindBar({
             disabled={!hasMatches}
             onClick={() => handleStep(-1)}
             className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
-            style={{ color: 'var(--text-secondary)' }}
+            style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
-            <span className="inline-flex size-[32px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
+            <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
               <Icon name="arrow-up" size={14} />
             </span>
           </button>
@@ -324,9 +423,9 @@ export function SessionFindBar({
             disabled={!hasMatches}
             onClick={() => handleStep(1)}
             className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-40"
-            style={{ color: 'var(--text-secondary)' }}
+            style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
-            <span className="inline-flex size-[32px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
+            <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
               <Icon name="arrow-down" size={14} />
             </span>
           </button>
@@ -339,10 +438,10 @@ export function SessionFindBar({
             aria-label={t('sessionFind.close')}
             onClick={handleClose}
             className="group -my-1.5 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
-            style={{ color: 'var(--text-secondary)' }}
+            style={{ color: 'var(--text-secondary)', touchAction: 'manipulation' }}
           >
-            <span className="inline-flex size-[32px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
-              <Icon name="x" size={15} />
+            <span className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]">
+              <Icon name="x" size={14} />
             </span>
           </button>
         </Tooltip>

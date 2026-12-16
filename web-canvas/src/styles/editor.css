@@ -84,15 +84,57 @@
   background-color: var(--accent-soft);
 }
 
-.vn-block.vn-find-match {
-  border-color: var(--accent-surface-border);
-  background-color: var(--accent-soft);
+/* In-session Find inline substring highlights (ProseMirror read-only decorations) */
+.vn-find-hit {
+  padding: 0.04em 0;
+  margin: 0;
+  background-color: rgba(245, 158, 11, 0.24);
+  color: inherit;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
-.vn-block.vn-find-active {
-  border-color: var(--accent-text);
-  background-color: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent-surface-border);
+.vn-find-hit-active {
+  padding: 0.04em 0;
+  margin: 0;
+  background-color: rgba(245, 158, 11, 0.52);
+  color: inherit;
+  border-radius: 3px;
+  outline: 1.5px solid rgba(217, 119, 6, 0.85);
+  outline-offset: 0;
+}
+
+:root[data-theme='dark'] .vn-find-hit {
+  background-color: rgba(251, 191, 36, 0.24);
+}
+
+:root[data-theme='dark'] .vn-find-hit-active {
+  background-color: rgba(251, 191, 36, 0.44);
+  outline-color: rgba(251, 191, 36, 0.9);
+}
+
+/* Subtle fallback tint for non-textblock atom cards (code, math, table, visuals) */
+.vn-block.vn-find-atom-hit {
+  border-color: rgba(217, 119, 6, 0.45);
+  background-color: rgba(245, 158, 11, 0.08);
+}
+
+.vn-block.vn-find-atom-hit-active {
+  border-color: rgba(217, 119, 6, 0.88);
+  background-color: rgba(245, 158, 11, 0.14);
+  box-shadow: 0 0 0 1px rgba(217, 119, 6, 0.35);
+}
+
+:root[data-theme='dark'] .vn-block.vn-find-atom-hit {
+  border-color: rgba(251, 191, 36, 0.42);
+  background-color: rgba(251, 191, 36, 0.08);
+}
+
+:root[data-theme='dark'] .vn-block.vn-find-atom-hit-active {
+  border-color: rgba(251, 191, 36, 0.88);
+  background-color: rgba(251, 191, 36, 0.14);
+  box-shadow: 0 0 0 1px rgba(251, 191, 36, 0.36);
 }
 
 .vn-block[data-read-selected="true"]:not([data-active-playback="true"]):not([data-search-highlight="true"]) {
@@ -538,12 +580,13 @@
 
 /* Semantic Inline Highlights, Strikethrough & Underline */
 .vn-hl {
-  padding: 1px 4px;
-  border-radius: 4px;
+  padding: 0.04em 0;
+  margin: 0;
+  border-radius: 3px;
   color: inherit;
   background-color: var(--hl-amber-bg);
-  box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .vn-hl[data-hl-color="amber"] {
@@ -1496,7 +1539,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   width: 100%;
   max-width: min(560px, calc(100vw - 24px));
   margin-inline: auto;
-  padding: 4px 6px;
+  padding: 6px;
   border-radius: 9999px;
   animation: kl-mobile-float-in 260ms var(--ease-apple-spring) both;
 }
@@ -1544,7 +1587,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   width: min(640px, calc(100% - 32px));
   height: 56px;
   border-radius: 9999px;
-  padding: 6px 10px 6px 12px;
+  padding: 6px 10px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1569,7 +1612,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   max-width: min(560px, calc(100vw - 24px));
   margin-inline: auto;
   border-radius: 9999px;
-  padding: 4px 8px 4px 10px;
+  padding: 6px 8px;
   display: flex;
   align-items: center;
   gap: 6px;

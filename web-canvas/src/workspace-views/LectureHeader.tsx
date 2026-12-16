@@ -48,6 +48,7 @@ export type LectureHeaderProps = Readonly<{
   isStarred?: boolean;
   showSheetTitle?: boolean;
   hideEditDoneAction?: boolean;
+  hideQuickMarkBar?: boolean;
   hasToolsBadge?: boolean;
   privateCount?: number;
   canPlayAudio?: boolean;
@@ -482,6 +483,7 @@ export function LectureHeader({
   isStarred = false,
   showSheetTitle = false,
   hideEditDoneAction = false,
+  hideQuickMarkBar = false,
   hasToolsBadge = false,
   privateCount = 0,
   canPlayAudio = false,
@@ -756,7 +758,9 @@ export function LectureHeader({
             doneEditingLabel: t('lectureHeader.doneEditing'),
             onChangeEditorMode,
           })}
-          {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
+          {!hideQuickMarkBar &&
+          (audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') &&
+          onQuickMark ? (
             <QuickMarkBar
               onMark={onQuickMark}
               placement="bottom"

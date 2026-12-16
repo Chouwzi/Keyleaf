@@ -4,6 +4,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type ReactNode,
 } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { useI18n } from '../i18n';
@@ -23,6 +24,7 @@ import {
   MobileCoursesSheet,
 } from './LibraryCourseSidebar';
 import type { UserProfile } from './useWorkspaceStorage';
+import { usePaneShiftGlide } from './usePaneShiftGlide';
 
 export type HomeViewProps = Readonly<{
   isCompact: boolean;
@@ -33,6 +35,9 @@ export type HomeViewProps = Readonly<{
   initialLibraryTab?: 'all' | 'starred';
   starredLectureIds: ReadonlySet<string>;
   userProfile: UserProfile;
+  askPillSlot?: ReactNode;
+  askInspectorSlot?: ReactNode;
+  askInspectorOpen?: boolean;
   onSelectLecture: (lectureId: string) => void;
   onOpenCourseDetail: (courseId: string) => void;
   onNewCourse: () => void;
@@ -107,6 +112,9 @@ export function HomeView({
   initialLibraryTab = 'all',
   starredLectureIds,
   userProfile: _userProfile,
+  askPillSlot,
+  askInspectorSlot,
+  askInspectorOpen = false,
   onSelectLecture,
   onOpenCourseDetail,
   onNewCourse,
@@ -132,6 +140,14 @@ export function HomeView({
   const [mobileCoursesOpen, setMobileCoursesOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+
+  usePaneShiftGlide({
+    containerRef: mainRef,
+    targetSelector: '.kl-pane-glide-content',
+    layoutKey: String(Boolean(askInspectorOpen && !isCompact)),
+    enabled: !isCompact,
+  });
 
   // Wire Ctrl+K / Cmd+K shortcut to Global Search (when no modal dialog is open)
   useEffect(() => {
@@ -304,7 +320,7 @@ export function HomeView({
         <div className="flex shrink-0 items-center gap-1">
           {!isCompact ? (
             <div
-              className="kl-focus-ring flex h-[32px] w-[260px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
+              className="kl-focus-ring flex h-[36px] w-[260px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
               }}
@@ -334,7 +350,7 @@ export function HomeView({
                     onOpenGlobalSearch(searchQuery.trim());
                   }
                 }}
-                className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-secondary)]"
+                className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[12px] text-[12.5px] leading-[20px] outline-none placeholder:text-[var(--text-secondary)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {searchQuery.trim().length > 0 ? (
@@ -406,9 +422,10 @@ export function HomeView({
         ) : null}
 
         <main
+          ref={mainRef}
           className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-4 pb-[max(32px,env(safe-area-inset-bottom))]' : 'px-8 pt-8 pb-[72px]'}`}
         >
-          <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[1040px] gap-5'}`}>
+          <div className={`kl-pane-glide-content mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[1040px] gap-5'}`}>
             {/* Header Row */}
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div className="min-w-0">
@@ -434,7 +451,7 @@ export function HomeView({
                 </p>
               </div>
 
-              {!isCompact ? (
+              {!isCompact && courses.length > 0 ? (
                 <div className="flex flex-wrap items-center gap-2.5">
                   <CustomButton
                     variant="secondary"
@@ -456,11 +473,13 @@ export function HomeView({
               ) : null}
             </div>
 
+            {!isCompact && askPillSlot ? askPillSlot : null}
+
             {/* Mobile Search + 2-Button Action Row + Visible Apple Inset-Grouped Courses Section */}
-            {isCompact ? (
+            {isCompact && courses.length > 0 ? (
               <div className="flex flex-col gap-3">
                 <div
-                  className="kl-focus-ring flex h-[40px] items-center gap-2 rounded-[10px] border border-transparent px-3"
+                  className="kl-focus-ring flex h-[44px] items-center gap-2 rounded-[10px] border border-transparent px-3"
                   style={{
                     backgroundColor: 'var(--bg-subtle)',
                   }}
@@ -482,7 +501,7 @@ export function HomeView({
                         onOpenGlobalSearch(searchQuery.trim());
                       }
                     }}
-                    className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-[var(--text-secondary)]"
+                    className="kl-input-bare h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] outline-none placeholder:text-[var(--text-secondary)]"
                     style={{ color: 'var(--text-primary)' }}
                   />
                   {searchQuery.trim().length > 0 ? (
@@ -519,6 +538,8 @@ export function HomeView({
                     <span>{t('courseDetail.importAudio')}</span>
                   </CustomButton>
                 </div>
+
+                {askPillSlot ? askPillSlot : null}
 
                 {/* Visible Apple Inset-Grouped Courses Section on Mobile */}
                 {courses.length > 0 ? (
@@ -663,7 +684,7 @@ export function HomeView({
             ) : null}
 
             {/* Desktop Utility Strip: Visible Count + Sort */}
-            {!isCompact ? (
+            {!isCompact && courses.length > 0 ? (
               <div
                 className="flex items-center justify-between gap-3 pb-3"
                 style={{ borderBottom: '1px solid var(--border-hairline)' }}
@@ -784,11 +805,11 @@ export function HomeView({
                           {lecture.title}
                         </h2>
                         <div
-                          className="flex flex-wrap items-center gap-1.5 text-[12px] tabular-nums"
+                          className="flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden text-[12px] tabular-nums"
                           style={{ color: 'var(--text-secondary)' }}
                         >
                           {course ? (
-                            <span className="inline-flex max-w-[140px] items-center gap-1 truncate">
+                            <span className="inline-flex min-w-0 max-w-[140px] items-center gap-1 truncate">
                               <span
                                 aria-hidden="true"
                                 className="size-1.5 shrink-0 rounded-full"
@@ -797,10 +818,20 @@ export function HomeView({
                               <span className="truncate">{course.title}</span>
                             </span>
                           ) : null}
-                          <span aria-hidden="true">·</span>
-                          <span>{durationBadge === 'Notes' ? statusLabel : durationBadge}</span>
-                          <span aria-hidden="true">·</span>
-                          <span>{formatRelativeDate(lecture.startedAt)}</span>
+                          {course ? (
+                            <span aria-hidden="true" className="shrink-0">
+                              ·
+                            </span>
+                          ) : null}
+                          <span className="shrink-0 whitespace-nowrap">
+                            {durationBadge === 'Notes' ? statusLabel : durationBadge}
+                          </span>
+                          <span aria-hidden="true" className="shrink-0">
+                            ·
+                          </span>
+                          <span className="shrink-0 whitespace-nowrap">
+                            {formatRelativeDate(lecture.startedAt)}
+                          </span>
                         </div>
                         {subtitle ? (
                           <p
@@ -988,6 +1019,8 @@ export function HomeView({
             )}
           </div>
         </main>
+
+        {!isCompact && askInspectorSlot ? askInspectorSlot : null}
       </div>
 
       {/* Mobile Searchable Courses Sheet */}

@@ -1,9 +1,10 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, useRef } from 'react';
+import { act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SegmentedControl } from '../ui-primitives';
 import {
   BrowserLiveHostLink,
   createHostRuntime,
@@ -14,6 +15,10 @@ import {
   type HostRuntime,
 } from '../bridge-client';
 import { I18nProvider, LANGUAGE_STORAGE_KEY } from '../i18n';
+import {
+  findTextRanges,
+  isPotentiallyCatastrophicRegex,
+} from '../living-editor/extensions/findHighlightPlugin';
 import {
   computeRubberBandPeekPx,
   isInsideHorizontalScrollContainer,
@@ -1664,16 +1669,20 @@ describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipp
     expect(document.activeElement).toBe(findInput);
 
     const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    // Vietnamese diacritic-insensitive query matches "đường đi" in seeded demo lecture
+    // Vietnamese diacritic-insensitive query highlights exact inline substring "đường đi" (never whole-block border)
     act(() => {
       setter?.call(findInput, 'duong di');
       findInput!.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('1 / 1');
-    expect(el.querySelectorAll('.vn-block.vn-find-match').length).toBe(1);
-    expect(el.querySelectorAll('.vn-block.vn-find-active').length).toBe(1);
+    const vnHits = el.querySelectorAll<HTMLElement>('.vn-find-hit');
+    const vnActiveHits = el.querySelectorAll<HTMLElement>('.vn-find-hit-active');
+    expect(vnHits.length).toBe(1);
+    expect(vnActiveHits.length).toBe(1);
+    expect(vnActiveHits[0]?.textContent?.toLowerCase()).toBe('đường đi');
+    expect(el.querySelectorAll('.vn-block.vn-find-match').length).toBe(0);
 
-    // Multi-match cycling with Enter & Shift+Enter
+    // Multi-match cycling with Enter & Shift+Enter across inline hits
     act(() => {
       setter?.call(findInput, 'AVL');
       findInput!.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1682,6 +1691,7 @@ describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipp
     const totalMatches = Number(initialCountText.split('/')[1]?.trim() ?? '0');
     expect(totalMatches).toBeGreaterThanOrEqual(2);
     expect(initialCountText).toBe(`1 / ${totalMatches}`);
+    expect(el.querySelectorAll('.vn-find-hit, .vn-find-atom-hit').length).toBeGreaterThanOrEqual(2);
 
     act(() => {
       findInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -1699,6 +1709,56 @@ describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipp
       `1 / ${totalMatches}`,
     );
 
+    // #153 VS Code inline options: Aa (Match Case), ab (Whole Word), .* (Safe Regex + invalid pattern)
+    const caseBtn = el.querySelector<HTMLButtonElement>('[data-testid="session-find-opt-case"]');
+    const wordBtn = el.querySelector<HTMLButtonElement>('[data-testid="session-find-opt-word"]');
+    const regexBtn = el.querySelector<HTMLButtonElement>('[data-testid="session-find-opt-regex"]');
+    expect(caseBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(wordBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(regexBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    act(() => {
+      setter?.call(findInput, 'avl');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).not.toBe('0 / 0');
+
+    act(() => {
+      caseBtn!.click();
+    });
+    expect(caseBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('0 / 0');
+
+    act(() => {
+      caseBtn!.click();
+      wordBtn!.click();
+      setter?.call(findInput, 'AV');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(wordBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('0 / 0');
+
+    act(() => {
+      wordBtn!.click();
+      regexBtn!.click();
+      setter?.call(findInput, 'AVL|đường');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(regexBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).not.toBe('0 / 0');
+
+    // Invalid regex never throws and shows calm invalid-pattern status
+    act(() => {
+      setter?.call(findInput, '[unclosed');
+      findInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(findInput?.getAttribute('aria-invalid')).toBe('true');
+    expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('Invalid pattern');
+
+    act(() => {
+      regexBtn!.click();
+    });
+
     // Non-matching query displays 0 / 0
     act(() => {
       setter?.call(findInput, 'zzzz-nonexistent-term');
@@ -1706,12 +1766,12 @@ describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipp
     });
     expect(el.querySelector('[data-testid="session-find-count"]')?.textContent).toBe('0 / 0');
 
-    // Escape closes bar, strips highlight classes, and restores focus to trigger
+    // Escape closes bar, strips highlight decorations, and restores focus to trigger
     act(() => {
       findInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
     expect(el.querySelector('[data-testid="session-find-bar"]')).toBeNull();
-    expect(el.querySelectorAll('.vn-block.vn-find-match, .vn-block.vn-find-active').length).toBe(0);
+    expect(el.querySelectorAll('.vn-find-hit, .vn-find-hit-active, .vn-find-atom-hit').length).toBe(0);
     expect(document.activeElement).toBe(triggerBtn);
 
     // 1-tap Desktop trigger reopens bar, and switching lectures closes & resets it
@@ -1753,5 +1813,395 @@ describe('Apple HIG Studio Redesign — Group 12: Concentric Micro-Pill, Unclipp
     );
     expect(mobileFindInput).not.toBeNull();
     expect(mobileFindInput!.className).toContain('text-[16px]');
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 13: Sticky Rail Edit/Scrollspy (#138), Zero-Gap Inline Highlight (#154) & Scrubbable SegmentedControl (#155)', () => {
+  it('#138 renders sticky Edit notes + Play audio above untouched studio-document-tools, toggles via Ctrl+Shift+E, deduplicates QuickMarkBar (S4), and tracks Outline scrollspy without scrollIntoView', async () => {
+    const { el } = mountShell({ widthPx: 1440 });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Sticky Edit notes button sits in studio-rail-quick-actions ABOVE untouched studio-document-tools
+    const quickActions = el.querySelector<HTMLElement>('[data-testid="studio-rail-quick-actions"]');
+    const docTools = el.querySelector<HTMLElement>('[data-testid="studio-document-tools"]');
+    expect(quickActions).not.toBeNull();
+    expect(docTools).not.toBeNull();
+    expect(
+      Boolean(quickActions!.compareDocumentPosition(docTools!) & Node.DOCUMENT_POSITION_FOLLOWING),
+    ).toBe(true);
+
+    const railEditBtn = el.querySelector<HTMLButtonElement>('[data-testid="studio-rail-edit-toggle"]')!;
+    expect(railEditBtn).not.toBeNull();
+    expect(railEditBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Click sticky Edit notes -> enters edit mode immediately
+    act(() => {
+      railEditBtn.click();
+    });
+    expect(railEditBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Ctrl+Shift+E toggles edit mode cleanly
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'E', ctrlKey: true, shiftKey: true, bubbles: true }),
+      );
+    });
+    expect(railEditBtn.getAttribute('aria-pressed')).toBe('false');
+
+    // Ctrl+Shift+E is ignored when focus is inside an <input>
+    const dummyInput = document.createElement('input');
+    document.body.appendChild(dummyInput);
+    try {
+      dummyInput.focus();
+      act(() => {
+        dummyInput.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'E', ctrlKey: true, shiftKey: true, bubbles: true }),
+        );
+      });
+      expect(railEditBtn.getAttribute('aria-pressed')).toBe('false');
+    } finally {
+      dummyInput.remove();
+    }
+
+    // Outline scrollspy updates active heading & reveals studio-outline-jump-top WITHOUT calling scrollIntoView
+    const scrollIntoViewSpy = vi.fn();
+    const outlinePanel = el.querySelector<HTMLElement>('#inspector-panel-outline')!;
+    for (const btn of outlinePanel.querySelectorAll('button')) {
+      btn.scrollIntoView = scrollIntoViewSpy;
+    }
+
+    const scroller = el.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+    Object.defineProperty(scroller, 'scrollTop', { value: 260, writable: true, configurable: true });
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 800,
+      left: 0,
+      right: 760,
+      width: 760,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const headingNodes = Array.from(scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]'));
+    headingNodes.forEach((node, idx) => {
+      vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
+        top: idx === 0 ? -120 : 20,
+        bottom: idx === 0 ? -80 : 60,
+        left: 0,
+        right: 700,
+        width: 700,
+        height: 40,
+        x: 0,
+        y: idx === 0 ? -120 : 20,
+        toJSON: () => ({}),
+      });
+    });
+
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    expect(el.querySelector('[data-testid="studio-outline-jump-top"]')).not.toBeNull();
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+  });
+
+  it('#154 enforces 0px horizontal padding/margin on inline .vn-hl and .vn-find-hit marks with webkit-first box-decoration-break', () => {
+    const editorCss = readFileSync(resolve(__dirname, '../styles/editor.css'), 'utf8');
+    const vnHlBlock = editorCss.match(/\.vn-hl\s*\{[\s\S]*?\}/)?.[0] ?? '';
+    expect(vnHlBlock).toContain('padding: 0.04em 0;');
+    expect(vnHlBlock).toContain('margin: 0;');
+    expect(vnHlBlock).not.toMatch(/padding:\s*1px\s+4px/);
+    expect(vnHlBlock.indexOf('-webkit-box-decoration-break: clone')).toBeGreaterThan(-1);
+    expect(vnHlBlock.indexOf('-webkit-box-decoration-break: clone')).toBeLessThan(
+      vnHlBlock.indexOf('box-decoration-break: clone'),
+    );
+
+    const findHitBlock = editorCss.match(/\.vn-find-hit\s*\{[\s\S]*?\}/)?.[0] ?? '';
+    expect(findHitBlock).toContain('padding: 0.04em 0;');
+    expect(findHitBlock).toContain('margin: 0;');
+    expect(findHitBlock.indexOf('-webkit-box-decoration-break: clone')).toBeLessThan(
+      findHitBlock.indexOf('box-decoration-break: clone'),
+    );
+  });
+
+  it('#155 SegmentedControl scrubs thumb smoothly across segments on pointerdown->pointermove->pointerup, reverts on pointercancel, and eliminates protruding focus outline', () => {
+    const tokensCss = readFileSync(resolve(__dirname, '../styles/tokens.css'), 'utf8');
+    expect(tokensCss).toContain('.kl-segment-btn:focus-visible');
+    expect(tokensCss).toContain('outline: none;');
+    expect(tokensCss).toContain('.kl-segment-btn:focus-visible .kl-segment-label');
+
+    const onChange = vi.fn();
+    function Harness() {
+      const [val, setVal] = useState<'auto' | 'study' | 'meeting'>('auto');
+      return (
+        <SegmentedControl
+          ariaLabel="Note style"
+          fullWidth
+          size="md"
+          value={val}
+          onChange={(next) => {
+            onChange(next);
+            setVal(next);
+          }}
+          options={[
+            { value: 'auto', label: 'Auto', testId: 'seg-auto' },
+            { value: 'study', label: 'Study', testId: 'seg-study' },
+            { value: 'meeting', label: 'Meeting', testId: 'seg-meeting' },
+          ]}
+        />
+      );
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<Harness />);
+    });
+
+    const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]'));
+    const inner = buttons[0]!.parentElement as HTMLDivElement;
+    vi.spyOn(inner, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 300,
+      top: 0,
+      bottom: 34,
+      width: 300,
+      height: 34,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    buttons.forEach((btn, idx) => {
+      vi.spyOn(btn, 'getBoundingClientRect').mockReturnValue({
+        left: idx * 100,
+        right: (idx + 1) * 100,
+        top: 0,
+        bottom: 34,
+        width: 100,
+        height: 34,
+        x: idx * 100,
+        y: 0,
+        toJSON: () => ({}),
+      });
+    });
+
+    const thumb = container.querySelector<HTMLElement>('[data-testid="segmented-thumb"]')!;
+    expect(thumb).not.toBeNull();
+
+    // (a) Press on Auto (x=40) -> drag right over Study (x=150) -> lift -> commits 'study'
+    act(() => {
+      buttons[0]!.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          button: 0,
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 40,
+          clientY: 16,
+        }),
+      );
+    });
+    act(() => {
+      inner.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 150,
+          clientY: 16,
+        }),
+      );
+    });
+    expect(thumb.getAttribute('data-scrubbing')).toBe('true');
+    expect(thumb.style.transform).toContain('translate3d(110.00px');
+    expect(buttons[1]!.getAttribute('data-hovered-segment')).toBe('true');
+
+    act(() => {
+      inner.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 150,
+          clientY: 16,
+        }),
+      );
+    });
+    expect(onChange).toHaveBeenCalledWith('study');
+    expect(buttons[1]!.getAttribute('aria-checked')).toBe('true');
+    expect(thumb.getAttribute('data-scrubbing')).toBe('false');
+
+    // (b) pointerdown on Study -> drag to Meeting -> pointercancel -> reverts WITHOUT calling onChange
+    onChange.mockClear();
+    act(() => {
+      buttons[1]!.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          button: 0,
+          pointerId: 2,
+          pointerType: 'mouse',
+          clientX: 140,
+          clientY: 16,
+        }),
+      );
+      inner.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 2,
+          pointerType: 'mouse',
+          clientX: 255,
+          clientY: 16,
+        }),
+      );
+    });
+    expect(buttons[2]!.getAttribute('data-hovered-segment')).toBe('true');
+    act(() => {
+      inner.dispatchEvent(
+        new PointerEvent('pointercancel', {
+          bubbles: true,
+          pointerId: 2,
+          pointerType: 'mouse',
+        }),
+      );
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(buttons[1]!.getAttribute('aria-checked')).toBe('true');
+    expect(thumb.getAttribute('data-scrubbing')).toBe('false');
+
+    // (c) #161 Item 6: drag past right edge clamps rubber-band within <= +4px; drag vertically > 96px off-track cancels commit
+    onChange.mockClear();
+    act(() => {
+      buttons[1]!.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          button: 0,
+          pointerId: 3,
+          pointerType: 'mouse',
+          clientX: 150,
+          clientY: 16,
+        }),
+      );
+      inner.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 3,
+          pointerType: 'mouse',
+          clientX: 600,
+          clientY: 16,
+        }),
+      );
+    });
+    const overEdgeMatch = thumb.style.transform.match(/translate3d\(([-\d.]+)px/);
+    expect(Number(overEdgeMatch?.[1] ?? 0)).toBeLessThanOrEqual(204);
+
+    // Drag vertically far off-track (clientY = 220 -> > 96px away from bottom=34) -> cancels preview & pointerup does NOT commit
+    act(() => {
+      inner.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 3,
+          pointerType: 'mouse',
+          clientX: 260,
+          clientY: 220,
+        }),
+      );
+      inner.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          pointerId: 3,
+          pointerType: 'mouse',
+          clientX: 260,
+          clientY: 220,
+        }),
+      );
+    });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(buttons[1]!.getAttribute('aria-checked')).toBe('true');
+
+    // Keyboard ArrowRight advances cleanly
+    act(() => {
+      buttons[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onChange).toHaveBeenCalledWith('meeting');
+  });
+
+  it('#161 Item 5 ultra-rare Find edge cases: NFC/NFD Vietnamese match, adjacent matches, ReDoS rejection, zero-length regex, and invalid regex', () => {
+    // 1. NFC vs NFD Vietnamese normalization (both default folded and Aa case-sensitive!)
+    const nfdWord = 'đối tượng'.normalize('NFD');
+    const nfcQuery = 'tượng'.normalize('NFC');
+    const nfdResultFolded = findTextRanges(nfdWord, {
+      query: nfcQuery,
+      caseSensitive: false,
+      wholeWord: true,
+      useRegex: false,
+    });
+    expect(nfdResultFolded.invalidRegex).toBe(false);
+    expect(nfdResultFolded.ranges).toHaveLength(1);
+    expect(nfdWord.slice(nfdResultFolded.ranges[0]!.start, nfdResultFolded.ranges[0]!.end).normalize('NFC')).toBe('tượng');
+
+    const nfdResultCaseSensitive = findTextRanges(nfdWord, {
+      query: nfcQuery,
+      caseSensitive: true,
+      wholeWord: true,
+      useRegex: false,
+    });
+    expect(nfdResultCaseSensitive.ranges).toHaveLength(1);
+    expect(
+      nfdWord
+        .slice(nfdResultCaseSensitive.ranges[0]!.start, nfdResultCaseSensitive.ranges[0]!.end)
+        .normalize('NFC'),
+    ).toBe('tượng');
+
+    // 2. Adjacent matches ("aa" in "aaaa" -> 2 non-overlapping hits)
+    const adj = findTextRanges('aaaa', {
+      query: 'aa',
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: false,
+    });
+    expect(adj.ranges).toEqual([
+      { start: 0, end: 2 },
+      { start: 2, end: 4 },
+    ]);
+
+    // 3. ReDoS / catastrophic backtracking patterns rejected instantaneously
+    expect(isPotentiallyCatastrophicRegex('(a+)+$')).toBe(true);
+    expect(isPotentiallyCatastrophicRegex('([a-z]+)*')).toBe(true);
+    expect(isPotentiallyCatastrophicRegex('(foo|bar)+')).toBe(true);
+    const redos = findTextRanges('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab', {
+      query: '(a+)+$',
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: true,
+    });
+    expect(redos.invalidRegex).toBe(true);
+    expect(redos.ranges).toHaveLength(0);
+
+    // 4. Zero-length regexes (^, .*, \b) terminate immediately without hanging
+    for (const pattern of ['^', '.*', '\\b']) {
+      const res = findTextRanges('hello world', {
+        query: pattern,
+        caseSensitive: false,
+        wholeWord: false,
+        useRegex: true,
+      });
+      expect(res.invalidRegex).toBe(false);
+    }
+
+    // 5. Invalid regex fails gracefully
+    const bad = findTextRanges('hello', {
+      query: '[unclosed',
+      caseSensitive: false,
+      wholeWord: false,
+      useRegex: true,
+    });
+    expect(bad.invalidRegex).toBe(true);
+    expect(bad.ranges).toHaveLength(0);
   });
 });

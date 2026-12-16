@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from './cn';
+import { isProgrammaticFocusRestoreActive } from './focusTrap';
 
 export type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
 
@@ -50,6 +51,7 @@ function ensureModalityListeners(): void {
 }
 
 function isFocusSuppressedByPointer(target: EventTarget | null): boolean {
+  if (isProgrammaticFocusRestoreActive()) return true;
   if (lastGlobalPointerDownAt <= 0) return false;
   if (Date.now() - lastGlobalPointerDownAt > RECENT_POINTER_MS) return false;
   if (target instanceof Element) {

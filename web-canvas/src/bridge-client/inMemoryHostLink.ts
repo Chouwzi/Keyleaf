@@ -18,7 +18,7 @@ import {
   type StatePatch,
   type TelemetryFrame,
 } from './hostLink';
-import type { CourseQaBridge, CourseQaTurn } from './courseQaTypes';
+import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import {
@@ -316,6 +316,8 @@ export class InMemoryHostLink implements HostLink {
 
       case 'notebook.deleteCourse': {
         this.courseQaTurns.delete(frame.payload.courseId);
+        // Guardrail S3: clear cross-course library history when a course is deleted
+        this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const removed = this.store.deleteCourse(frame.payload.courseId);
         for (const id of removed) {
           this.importedAudioBlobs.delete(id);

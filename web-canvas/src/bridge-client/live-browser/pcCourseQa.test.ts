@@ -7,6 +7,8 @@ import {
   setPrivateNotesBatch,
 } from '../../shared/notePrivacy';
 import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import { LIBRARY_QA_SCOPE_ID } from '../courseQaTypes';
+import { createHostRuntime } from '../hostRuntime';
 import { InMemoryHostLink } from '../inMemoryHostLink';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import type { BlockType, NoteBlock } from '../types';
@@ -386,5 +388,88 @@ describe('pcCourseQa — multi-lecture context budgeting, fail-closed privacy, a
     } finally {
       delete (window as unknown as Record<string, unknown>).__KEYLEAF_NOTE_PRIVACY__;
     }
+  });
+
+  it('supports LIBRARY_QA_SCOPE_ID across courses with strict S3 glossary privacy, <Course> · <Session> citations, and deleteCourse cleanup', async () => {
+    const { store, courseB, lec1, lecB } = createCourseStoreWithTwoLectures();
+    const privateOnlyCourse = store.saveCourse({
+      id: 'crs_priv',
+      title: 'Private Lab',
+      colorHex: '#EF4444',
+      glossaryHint: 'TOP_SECRET_GLOSSARY_TERM',
+    });
+    const privLec = store.createLecture(privateOnlyCourse.id, 'Confidential Session');
+    store.updateLecture(privLec.id, { status: 'COMPLETED', durationMs: 60_000 });
+    store.setBlocks(privLec.id, [
+      {
+        id: 'blk_priv_only',
+        lectureId: privLec.id,
+        sortKey: 'a0',
+        type: 'paragraph',
+        contentMd: 'CONFIDENTIAL_LAB_DATA',
+        codeLang: null,
+        calloutKind: null,
+        status: 'stable',
+        audioStartMs: 10_000,
+        audioEndMs: 15_000,
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1_700_000_000_000,
+      },
+    ]);
+
+    // Lock the entire private-only course + individual private notes in courseA
+    await setPrivateNote(privLec.id, 'blk_priv_only', true);
+    await setPrivateNote(lec1.id, 'blk_1_priv', true);
+
+    const ctx = buildCoursePromptContext({
+      store,
+      courseId: LIBRARY_QA_SCOPE_ID,
+      question: 'Compare A* search and B-Trees',
+    });
+    expect(ctx).not.toBeNull();
+    expect(ctx!.isLibraryScope).toBe(true);
+    // Contains public content from BOTH Artificial Intelligence and Database Systems
+    expect(ctx!.promptText).toContain('A* search uses f(n)');
+    expect(ctx!.promptText).toContain('B-Trees keep sorted keys balanced');
+    // Guardrail S3: excludes private blocks AND glossary hints of private-only courses!
+    expect(ctx!.promptText).not.toContain('SECRET_BUDGET_TOKEN_L1');
+    expect(ctx!.promptText).not.toContain('CONFIDENTIAL_LAB_DATA');
+    expect(ctx!.course.glossaryHint).not.toContain('TOP_SECRET_GLOSSARY_TERM');
+    expect(ctx!.course.glossaryHint).toContain('Heuristic, A* Search');
+    expect(ctx!.course.glossaryHint).toContain('B-Tree');
+
+    // Cross-course citations include courseTitle (<Course> · <Session> · mm:ss)
+    const { displayAnswerMd, citations } = extractCourseAnswerCitations(
+      'See A* [L1 01:15] and B-Trees [L3].',
+      ctx!.refToLecture,
+      { includeCourseTitle: true },
+    );
+    expect(displayAnswerMd).toContain('[Artificial Intelligence · Session 1 · 01:15]');
+    expect(displayAnswerMd).toContain('[Database Systems · Indexes]');
+    expect(citations[0]).toMatchObject({
+      lectureId: lec1.id,
+      courseTitle: 'Artificial Intelligence',
+      label: 'Artificial Intelligence · Session 1 · 01:15',
+    });
+    expect(citations[1]).toMatchObject({
+      lectureId: lecB.id,
+      courseTitle: 'Database Systems',
+      label: 'Database Systems · Indexes',
+    });
+
+    // Guardrail S3: deleting a course clears LIBRARY_QA_SCOPE_ID history too
+    const link = new InMemoryHostLink({ store, autoInstallHook: false });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    await link.courseQa.askCourseQuestion(LIBRARY_QA_SCOPE_ID, 'Compare A* and B-Trees');
+    expect(link.courseQa.getCourseQaTurns(LIBRARY_QA_SCOPE_ID).length).toBeGreaterThan(0);
+    await runtime.submit('notebook.deleteCourse', { courseId: courseB.id });
+    expect(link.courseQa.getCourseQaTurns(LIBRARY_QA_SCOPE_ID)).toHaveLength(0);
+    runtime.dispose();
+    link.dispose();
+
+    clearPrivateNotes(privLec.id);
+    clearPrivateNotes(lec1.id);
   });
 });

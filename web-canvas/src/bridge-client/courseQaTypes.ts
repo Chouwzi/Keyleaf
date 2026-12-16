@@ -1,8 +1,11 @@
+export const LIBRARY_QA_SCOPE_ID = '__library__';
+
 export interface CourseQaCitation {
   key: string;
   lectureId: string;
   lectureTitle: string;
-  /** Human-readable chip label, e.g. "Session 2 · 04:14" or "Untitled Note". */
+  courseTitle?: string;
+  /** Human-readable chip label, e.g. "Session 2 · 04:14" or "Algorithms · Session 2 · 04:14". */
   label: string;
   blockId?: string | null;
   audioStartMs?: number | null;

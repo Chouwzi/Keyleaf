@@ -842,15 +842,15 @@ export function ExportShareModal({
               onKeyDown={handleTabKeyDown}
               className={
                 isCompact
-                  ? '-my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
-                  : '-my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  ? 'kl-segment-btn -my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  : 'kl-segment-btn -my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
               }
             >
               <span
                 className={
                   isCompact
-                    ? 'inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
-                    : 'inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
+                    ? 'kl-segment-label inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
+                    : 'kl-segment-label inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
                 }
                 style={{
                   backgroundColor: activeTab === 'export' ? 'var(--bg-canvas)' : 'transparent',
@@ -874,15 +874,15 @@ export function ExportShareModal({
               onKeyDown={handleTabKeyDown}
               className={
                 isCompact
-                  ? '-my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
-                  : '-my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  ? 'kl-segment-btn -my-[3px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
+                  : 'kl-segment-btn -my-[5px] inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center bg-transparent p-0'
               }
             >
               <span
                 className={
                   isCompact
-                    ? 'inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
-                    : 'inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
+                    ? 'kl-segment-label inline-flex h-[38px] w-full items-center justify-center rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150'
+                    : 'kl-segment-label inline-flex h-[34px] w-full items-center justify-center rounded-[7px] px-3 text-[13px] font-medium transition-colors duration-150'
                 }
                 style={{
                   backgroundColor: activeTab === 'share' ? 'var(--bg-canvas)' : 'transparent',
@@ -900,8 +900,8 @@ export function ExportShareModal({
         <div
           className={
             isCompact
-              ? 'flex-1 overflow-y-auto overscroll-contain px-5 py-4'
-              : 'flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]'
+              ? 'kl-scroll-subtle flex-1 overflow-y-auto overscroll-contain px-5 py-4'
+              : 'kl-scroll-subtle flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]'
           }
         >
           <div className="mb-4">
@@ -1335,7 +1335,7 @@ export function ExportShareModal({
           }
           style={{
             backgroundColor: isCompact ? 'var(--bg-canvas)' : 'var(--bg-rail)',
-            borderTop: '1px solid var(--border-subtle)',
+            borderTop: '1px solid var(--border-hairline)',
           }}
         >
           {isCompact ? (

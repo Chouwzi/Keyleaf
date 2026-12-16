@@ -1,10 +1,11 @@
 export * from './types';
-export type {
-  CourseQaBridge,
-  CourseQaCitation,
-  CourseQaResult,
-  CourseQaStreamState,
-  CourseQaTurn,
+export {
+  LIBRARY_QA_SCOPE_ID,
+  type CourseQaBridge,
+  type CourseQaCitation,
+  type CourseQaResult,
+  type CourseQaStreamState,
+  type CourseQaTurn,
 } from './courseQaTypes';
 export {
   HOST_ERROR_CODES,
@@ -59,6 +60,7 @@ export {
   type PlaybackStatePatchFrame,
   type PlaybackTelemetryPayload,
   type RunAssistantPayload,
+  type SecretPersistenceBridge,
   type StatePatch,
   type StudioPreferencesPatch,
   type TelemetryFrame,

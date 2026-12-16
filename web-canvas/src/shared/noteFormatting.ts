@@ -12,6 +12,7 @@ import {
   type PresetHighlightColor,
 } from './colorUtils';
 import { decodeMarkdownText, stripEditorOnlyTags } from './markdownText';
+import { normalizeNoteLanguage, type NoteLanguage } from './noteLanguage';
 import { filterPrivateNotesForExport } from './notePrivacy';
 
 // ---------------------------------------------------------------------------
@@ -38,12 +39,14 @@ export const HIGHLIGHT_COLORS: readonly PresetHighlightColor[] = PRESET_HIGHLIGH
 export type NoteSummaryStyle = 'auto' | 'study' | 'meeting' | 'concise' | 'custom';
 export type FinalReviewDepth = 'thorough' | 'standard' | 'off';
 export type CapturePace = 'balanced' | 'fast';
+export type { NoteLanguage };
 
 export interface NoteCapturePreferences {
   summaryStyle: NoteSummaryStyle;
   customSummaryPrompt: string;
   finalReviewDepth: FinalReviewDepth;
   capturePace?: CapturePace;
+  noteLanguage?: NoteLanguage;
 }
 
 export const DEFAULT_NOTE_PREFERENCES: NoteCapturePreferences = {
@@ -51,6 +54,7 @@ export const DEFAULT_NOTE_PREFERENCES: NoteCapturePreferences = {
   customSummaryPrompt: '',
   finalReviewDepth: 'standard',
   capturePace: 'balanced',
+  noteLanguage: 'auto',
 };
 
 const VALID_STYLES: ReadonlySet<string> = new Set([
@@ -91,6 +95,9 @@ export function normalizeNoteCapturePreferences(
     result.capturePace = VALID_PACES.has(String(parsed.capturePace))
       ? (parsed.capturePace as CapturePace)
       : 'balanced';
+  }
+  if (parsed.noteLanguage !== undefined) {
+    result.noteLanguage = normalizeNoteLanguage(parsed.noteLanguage);
   }
   return result;
 }

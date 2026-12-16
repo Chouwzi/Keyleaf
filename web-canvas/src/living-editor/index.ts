@@ -6,6 +6,21 @@ export {
 } from './createLivingEditor';
 export { EditFormattingBar, type EditFormattingBarProps } from './EditFormattingBar';
 export {
+  FindHighlightExtension,
+  FIND_HIGHLIGHT_PLUGIN_KEY,
+  EMPTY_FIND_OPTIONS,
+  clearEditorFindState,
+  computeFindState,
+  findTextRanges,
+  getEditorFindState,
+  normalizeFindText,
+  setEditorFindState,
+  type FindHighlightPluginState,
+  type FindOccurrence,
+  type FindQueryOptions,
+  type FindTextRange,
+} from './extensions/findHighlightPlugin';
+export {
   HighlightMark,
   HIGHLIGHT_COLORS,
   isHighlightColor,

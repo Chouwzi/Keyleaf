@@ -1570,4 +1570,105 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     const providerProbe = await synth.checkProviderHealth('gemini');
     expect(providerProbe.ok).toBe(true);
   });
+
+  test('#147 Part A & B (S9/S11): rejects silent PCM16 WAV with 0 upstream calls and validates/applies noteLanguage allowlist', async () => {
+    const buildSilentPcm16Wav = (samplesCount: number): Uint8Array => {
+      const dataSize = samplesCount * 2;
+      const buf = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      bytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      view.setUint32(4, 36 + dataSize, true);
+      bytes.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+      bytes.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // mono
+      view.setUint32(24, 16_000, true);
+      view.setUint32(28, 32_000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      bytes.set([0x64, 0x61, 0x74, 0x61], 36); // data
+      view.setUint32(40, dataSize, true);
+      return bytes;
+    };
+
+    const seenSystemPrompts: string[] = [];
+    let fetchCalls = 0;
+    const fetchSpy: typeof fetch = async (_url, init) => {
+      fetchCalls += 1;
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        system_instruction?: { parts?: Array<{ text?: string }> };
+      };
+      seenSystemPrompts.push(parsed.system_instruction?.parts?.[0]?.text ?? '');
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      verbatimTranscript: '',
+                      answerMd: null,
+                      citations: [],
+                      mutations: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const synth = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-key',
+      fetchFn: fetchSpy,
+    });
+
+    // 1. Silent 1s PCM16 WAV returns immediate empty result with 0 upstream calls (both synthesize & synthesizeStream)
+    const silentWavBase64 = bytesToBase64(buildSilentPcm16Wav(16_000));
+    const silentRes = await synth.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-silent-1',
+      audioWavBase64: silentWavBase64,
+      existingBlocks: [],
+    });
+    expect(silentRes.mutations).toHaveLength(0);
+    expect(silentRes.verbatimTranscript).toBe('');
+    expect(fetchCalls).toBe(0);
+
+    const silentStreamRes = await synth.synthesizeStream({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-silent-1',
+      audioWavBase64: silentWavBase64,
+      existingBlocks: [],
+    });
+    expect(silentStreamRes.status).toBe(200);
+    expect(fetchCalls).toBe(0);
+
+    // 2. Valid noteLanguage ('ja') injects smart language directive without OOP examples (S9 & S11)
+    await synth.synthesize({
+      action: 'polish',
+      lectureId: 'lec-lang-1',
+      preferences: { summaryStyle: 'study', noteLanguage: 'ja' },
+      existingBlocks: [],
+    });
+    expect(seenSystemPrompts).toHaveLength(1);
+    expect(seenSystemPrompts[0]).toContain('Japanese');
+    expect(seenSystemPrompts[0]).not.toMatch(/Object-Oriented Programming/i);
+
+    // 3. Invalid noteLanguage is strictly rejected (S9)
+    await expect(
+      synth.synthesize({
+        action: 'polish',
+        lectureId: 'lec-lang-bad',
+        preferences: { noteLanguage: 'klingon' as unknown as 'en' },
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+  });
 });

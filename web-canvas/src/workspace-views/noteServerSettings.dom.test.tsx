@@ -458,4 +458,82 @@ describe('NoteServerSettingsSection (Keyleaf Server vs Personal Service Free BYO
       CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
     );
   });
+
+  it('#140/#144 (S7): renders sticky 4-section jump nav, Remember access keys toggle with honest status copy, and NoteLanguageSelector', () => {
+    const setRememberKeys = vi.fn().mockResolvedValue(true);
+    let remembered = true;
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <SettingsDialog
+            open
+            settings={{
+              ...BASE_SETTINGS,
+              baseUrl: 'https://proxy.example.com/v1',
+              hasApiKey: true,
+              apiKey: '',
+            }}
+            theme="light"
+            permissions={{
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            }}
+            testConnectionResult={null}
+            secretPersistence={{
+              supported: true,
+              getRememberKeys: () => remembered,
+              setRememberKeys: async (val) => {
+                remembered = val;
+                return setRememberKeys(val);
+              },
+              isHydrated: () => true,
+            }}
+            onClose={vi.fn()}
+            onSave={vi.fn()}
+            onTestConnection={vi.fn()}
+            onSetTheme={vi.fn()}
+            onRequestPermission={vi.fn()}
+          />
+        </ToastProvider>,
+      );
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog.querySelector('[data-testid="settings-section-nav"]')).not.toBeNull();
+    expect(dialog.querySelector('[data-testid="settings-nav-audio"]')?.textContent).toBe('Audio');
+    expect(dialog.querySelector('[data-testid="settings-nav-general"]')?.textContent).toBe('General');
+    expect(dialog.querySelector('[data-testid="settings-nav-ai"]')?.textContent).toBe('AI & Keys');
+    expect(dialog.querySelector('[data-testid="settings-nav-notes"]')?.textContent).toBe('Notes');
+    expect(dialog.querySelector('#settings-section-audio')).not.toBeNull();
+    expect(dialog.querySelector('#settings-section-general')).not.toBeNull();
+    expect(dialog.querySelector('#settings-section-ai')).not.toBeNull();
+    expect(dialog.querySelector('#settings-section-notes')).not.toBeNull();
+    expect(dialog.querySelector('[data-testid="settings-note-language-selector"]')).not.toBeNull();
+
+    const rememberSwitch = dialog.querySelector<HTMLButtonElement>('#settings-remember-keys-switch');
+    expect(rememberSwitch).not.toBeNull();
+    expect(rememberSwitch!.getAttribute('aria-checked')).toBe('true');
+    expect(dialog.textContent).toContain('Saved securely on this device');
+
+    act(() => {
+      rememberSwitch!.click();
+    });
+    expect(rememberSwitch!.getAttribute('aria-checked')).toBe('false');
+    expect(dialog.textContent).toContain('Saved for this tab only');
+
+    // Clicking Save commits setRememberKeys(false)
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    ) as HTMLButtonElement;
+    act(() => {
+      saveBtn.click();
+    });
+    expect(setRememberKeys).toHaveBeenCalledWith(false);
+  });
 });

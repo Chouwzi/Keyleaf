@@ -171,7 +171,8 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
     await expect(page.locator('#settings-server-address')).toHaveValue('');
     await expect(page.locator('#settings-access-key')).toHaveValue('');
 
-    // Save BYOK credentials -> localStorage must contain zero secrets while sessionStorage holds them
+    // Save BYOK credentials -> localStorage & sessionStorage must contain ZERO cleartext secrets
+    // while Remember access keys (default ON) persists encrypted in IndexedDB across restarts (#140).
     await page.locator('#settings-server-address').fill('https://api.example.com/v1');
     await page.locator('#settings-access-key').fill('sk-e2e-session-secret');
     await page.getByRole('button', { name: 'Save' }).click();
@@ -184,6 +185,36 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
 
     expect(storageAudit.localRaw).toContain('https://api.example.com/v1');
     expect(storageAudit.localRaw).not.toContain('sk-e2e-session-secret');
-    expect(storageAudit.sessionRaw).toContain('sk-e2e-session-secret');
+    expect(storageAudit.sessionRaw).not.toContain('sk-e2e-session-secret');
+
+    // Simulate full browser restart (wipe sessionStorage + reload) -> encrypted IndexedDB vault still hydrates key
+    await page.evaluate(() => window.sessionStorage.clear());
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
+    if (width < 960) {
+      await page.getByRole('button', { name: 'Show sidebar' }).click();
+    }
+    await page.getByRole('button', { name: 'Settings' }).first().click();
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();
+    await expect(page.locator('#settings-remember-keys-switch')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    await expect(page.locator('#settings-access-key')).toHaveAttribute(
+      'placeholder',
+      /Saved securely on this device/i,
+    );
+
+    // Turning OFF Remember access keys wipes IndexedDB and falls back to sessionStorage for this tab
+    await page.locator('#settings-remember-keys-switch').click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Settings' })).toHaveCount(0);
+
+    const sessionFallbackAudit = await page.evaluate(() => ({
+      localRaw: window.localStorage.getItem('keyleaf:pc:notebook:v1') ?? '',
+      sessionRaw: window.sessionStorage.getItem('keyleaf:pc:secrets:v1') ?? '',
+    }));
+    expect(sessionFallbackAudit.localRaw).not.toContain('sk-e2e-session-secret');
+    expect(sessionFallbackAudit.sessionRaw).toContain('sk-e2e-session-secret');
   });
 });

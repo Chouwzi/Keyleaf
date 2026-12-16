@@ -8,8 +8,10 @@ import {
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
+  type NoteLanguage,
   type NoteSummaryStyle,
 } from '../../shared/noteFormatting';
+import { getNoteLanguageOption, normalizeNoteLanguage } from '../../shared/noteLanguage';
 import { sanitizeSuggestedQuestions } from '../../shared/askSuggestionsStore';
 import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type {
@@ -181,6 +183,29 @@ export const STUDY_RECAP_DIRECTIVE = [
   `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
   `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
 ].join('\n');
+export function buildLanguageDirective(noteLanguage?: NoteLanguage): string {
+  const normalized = normalizeNoteLanguage(noteLanguage);
+  if (normalized === 'auto') {
+    return '';
+  }
+  if (normalized === 'vi') {
+    return 'LANGUAGE (VIETNAMESE): Write headings/explanations in natural Vietnamese with accurate diacritics. Keep specialized technical terms ("machine learning", "code", "debug", "API") in original form — never word-for-word translate or phonetically transliterate them; add a brief Vietnamese gloss in parentheses only when helpful.';
+  }
+  if (normalized === 'en') {
+    return 'LANGUAGE (ENGLISH): Write headings/explanations in clear English. Keep proper nouns, code, formulas, and technical terms verbatim; never phonetically transliterate.';
+  }
+  const opt = getNoteLanguageOption(normalized);
+  return `LANGUAGE (${opt.englishName.toUpperCase()}): Write headings/explanations in natural ${opt.englishName}. Keep specialized technical terms ("machine learning", "code", "debug", "API"), code, and notation in original form — never stiffly translate or phonetically transliterate; add a brief ${opt.englishName} gloss in parentheses only when helpful.`;
+}
+
+function buildMeetingLocalizationNote(prefs?: Partial<NoteCapturePreferences>): string {
+  if (prefs?.summaryStyle !== 'meeting') return '';
+  const lang = normalizeNoteLanguage(prefs.noteLanguage);
+  if (lang === 'auto' || lang === 'vi') return '';
+  const opt = getNoteLanguageOption(lang);
+  return `\nLocalize the three meeting section headings (Decisions / Action Items / Needs Clarification) to ${opt.englishName} while keeping the exact same 3-section plain "h2" structure without "##".`;
+}
+
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
@@ -189,6 +214,9 @@ export function buildLiveSystemPrompt(
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const isMeeting = prefs?.summaryStyle === 'meeting';
   const styleBlock = buildStyleDirective(prefs);
+  const languageDirective = buildLanguageDirective(prefs?.noteLanguage);
+  const languageBlock = languageDirective ? `\n${languageDirective}` : '';
+  const meetingLocalization = buildMeetingLocalizationNote(prefs);
   const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // Only a meeting note separates settled work from open questions; other
   // styles keep the shared rules unchanged.
@@ -196,21 +224,21 @@ export function buildLiveSystemPrompt(
     ? `\n7. Meeting: ${MEETING_HEDGE_RULE}`
     : '';
 
-  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
-${styleBlock}${discussionBlock}
+  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches.
+${styleBlock}${meetingLocalization}${languageBlock}${discussionBlock}
 TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
 Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
 
 RULES:
-1. Filter: Never invent facts. "no_lecture_content":true,"ops":[] ONLY for silence, noise, MC/host filler, or small talk; false for any concept, derivation, decision, action item, or conversational point.
-2. Structure: Start with h1/h2 if OUTLINE is empty; emit real h2/h3 on topic shifts or BLOCKS_SINCE_HEADING>=5 (never bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"); group numbered steps in one "numbered" block ("1. ...\\n2. ...") or "append_lines".
+1. Filter: NEVER invent facts. On silence, noise, clicks, unintelligible, MC/host, or conversational filler -> "verbatim_heard":"","no_lecture_content":true,"ops":[]. Emit ONLY for clear speech.
+2. Structure: Start with h1/h2 if OUTLINE is empty; emit real h2/h3 on topic shifts or BLOCKS_SINCE_HEADING>=5 (no bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"); group numbered steps in one "numbered" block ("1. ...\\n2. ...") or "append_lines".
 3. Fidelity: Keep exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, action items (owners/deadlines). Fuse Q&A -> Answer -> Reasoning.
 4. Self-Heal RECENT_BLOCKS: Use short IDs (b1,b2...) in "target_id"/"after_id". Fix misheard terms, proper nouns, or cut thoughts via "update_block"; drop duplicates via "retract_block". Never edit locked blocks.
 5. Overlap (640ms): Use LAST_BOUNDARY_TAIL/RECENT_BLOCKS to skip repeats and mid-word cut hallucinations; complete open blocks/open_construct_target_id via "update_block"/"append_lines" without "...".
-6. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.${meetingRule}
+6. Bilingual: Match spoken language; keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese; keep diacritics accurate.${meetingRule}
 
 JSON ONLY:
-{"verbatim_heard":"transcript","no_lecture_content":false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
+{"verbatim_heard":"transcript or empty","no_lecture_content":true|false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
 }
 
 export function buildConsolidationSystemPrompt(
@@ -220,6 +248,9 @@ export function buildConsolidationSystemPrompt(
   const vocabulary = formatCourseVocabulary(glossaryHint);
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const styleBlock = buildStyleDirective(prefs);
+  const languageDirective = buildLanguageDirective(prefs?.noteLanguage);
+  const languageBlock = languageDirective ? `\n${languageDirective}` : '';
+  const meetingLocalization = buildMeetingLocalizationNote(prefs);
   const discussionBlock =
     prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // The cleanup pass must honour the same three sections as the live pass.
@@ -228,7 +259,7 @@ export function buildConsolidationSystemPrompt(
     : '';
 
   return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.
-${styleBlock}${discussionBlock}
+${styleBlock}${meetingLocalization}${languageBlock}${discussionBlock}
 SCOPE: Update/extend/retract ONLY draft_blocks; insert_before/insert_after anchors in draft_blocks or read-only section_context (never edit section_context or duplicate headings/locked anchors). Never edit "<visual preserved ...>" blocks.
 FIDELITY: Keep 100% of spoken facts, numbers/coordinates, inequalities (<= vs <), formulas, Big-O, code, Q&A conclusions, decisions, action items (owners/deadlines). Never invent facts absent from transcript_window/draft_blocks.
 

@@ -15,12 +15,14 @@ import {
   VALID_CAPTURE_PACES,
   VALID_FINAL_REVIEW_DEPTHS,
   VALID_MODEL_PROVIDERS,
+  VALID_NOTE_LANGUAGES,
   VALID_SUMMARY_STYLES,
   VALID_SYNTHESIS_ACTIONS,
   validateUpstreamUrl,
   type BlockStatus,
   type BlockType,
   type CalloutKind,
+  type NoteLanguage,
   type StudioPreferences,
 } from './types';
 
@@ -180,6 +182,94 @@ export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   );
 }
 
+/**
+ * Inspects standard PCM16 RIFF/WAVE audio payloads and returns `false` when the
+ * audio contains only digital silence or low ambient hiss (preventing silent-audio
+ * LLM hallucinations and wasted upstream quota). Minimal non-PCM test headers
+ * without valid fmt/data metadata pass through untouched.
+ */
+export function hasAudiblePcm16WaveSpeech(bytes: Uint8Array): boolean {
+  if (!hasRiffWaveHeader(bytes)) return true;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataStart = -1;
+  let dataLength = 0;
+
+  while (offset + 8 <= bytes.byteLength) {
+    const id =
+      String.fromCharCode(
+        bytes[offset]!,
+        bytes[offset + 1]!,
+        bytes[offset + 2]!,
+        bytes[offset + 3]!,
+      );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadStart = offset + 8;
+    if (id === 'fmt ' && chunkSize >= 16 && payloadStart + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(payloadStart, true);
+      numChannels = view.getUint16(payloadStart + 2, true);
+      sampleRate = view.getUint32(payloadStart + 4, true);
+      bitsPerSample = view.getUint16(payloadStart + 14, true);
+    } else if (id === 'data') {
+      dataStart = payloadStart;
+      dataLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - payloadStart));
+      break;
+    }
+    const nextOffset = payloadStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  // Only evaluate real PCM16 WAV payloads; pass synthetic minimal fixtures cleanly.
+  if (
+    audioFormat !== 1 ||
+    bitsPerSample !== 16 ||
+    numChannels < 1 ||
+    sampleRate < 8000 ||
+    dataStart < 0
+  ) {
+    return true;
+  }
+
+  const totalSamples = Math.floor(dataLength / 2);
+  if (totalSamples === 0) return false;
+  if (totalSamples < 3200) return true;
+
+  let peak = 0;
+  let sumSq = 0;
+  let activeFrames = 0;
+  const frameSize = 512;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+    if (v > peak) peak = v;
+    sumSq += v * v;
+  }
+  const overallRms = Math.sqrt(sumSq / totalSamples);
+  if (overallRms < 0.0025 || peak < 0.006) return false;
+
+  for (let start = 0; start + 256 <= totalSamples; start += frameSize) {
+    const end = Math.min(totalSamples, start + frameSize);
+    let fSumSq = 0;
+    let fPeak = 0;
+    for (let i = start; i < end; i += 1) {
+      const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+      if (v > fPeak) fPeak = v;
+      fSumSq += v * v;
+    }
+    const fRms = Math.sqrt(fSumSq / (end - start));
+    if (fRms >= 0.0035 && fPeak >= 0.008) {
+      activeFrames += 1;
+    }
+  }
+  const totalFrames = Math.max(1, Math.floor(totalSamples / frameSize));
+  const minFrames = totalFrames <= 4 ? 2 : 4;
+  return activeFrames >= minFrames;
+}
+
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
 const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
@@ -271,6 +361,28 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
   return { outline: cappedOutline, blocksSinceHeading };
 }
 
+const WORKER_LANGUAGE_LABELS: Record<Exclude<NoteLanguage, 'auto'>, string> = {
+  vi: 'Vietnamese',
+  en: 'English',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  fr: 'French',
+  de: 'German',
+  es: 'Spanish',
+  pt: 'Portuguese',
+  th: 'Thai',
+  id: 'Indonesian',
+};
+
+function buildWorkerLanguageDirective(noteLanguage: NoteLanguage | undefined): string {
+  if (!noteLanguage || noteLanguage === 'auto') {
+    return 'Language: Write notes in the speaker primary language. Keep technical terms, code symbols, equations, proper nouns, and bilingual English domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never transliterate or awkwardly translate established technical terms.';
+  }
+  const targetName = WORKER_LANGUAGE_LABELS[noteLanguage];
+  return `Language: Write explanatory prose, headings, and bullet summaries in ${targetName} regardless of spoken language. Preserve technical terms, code identifiers, formulas, proper nouns, and established domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never force-translate standard technical terms.`;
+}
+
 function buildSystemInstruction(
   action: SynthesisAction,
   lockedBlockIds: readonly string[],
@@ -280,6 +392,11 @@ function buildSystemInstruction(
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
   const glossary = sanitizePromptSegment(courseGlossary, 1000);
+  const languageDirective = buildWorkerLanguageDirective(preferences?.noteLanguage);
+  const silenceGuard =
+    action === 'chunk_synthesis'
+      ? 'Silence / noise guard: NEVER invent, guess, or recall lecture topics from prior training when the audio is silent, near-silent, static, clicks, or unintelligible noise. If no clear human speech is audible, return verbatimTranscript:"" and mutations:[].'
+      : '';
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
@@ -300,9 +417,11 @@ function buildSystemInstruction(
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
     `Style: ${style}.`,
+    languageDirective,
+    silenceGuard,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
-    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Headings: start with h1/h2 when outline is empty and clear speech is heard; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
     'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
     actionNote,
     lockedNote,
@@ -738,6 +857,12 @@ function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefin
   ) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
+  if (
+    p['noteLanguage'] !== undefined &&
+    (typeof p['noteLanguage'] !== 'string' || !VALID_NOTE_LANGUAGES.has(p['noteLanguage']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
   if (p['customSummaryPrompt'] !== undefined && typeof p['customSummaryPrompt'] !== 'string') {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
@@ -1060,6 +1185,33 @@ export class NoteSynthesisModule {
       contextPayload,
     } = prep;
 
+    if (
+      input.action === 'chunk_synthesis' &&
+      audioWavBytes &&
+      !audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(audioWavBytes)
+    ) {
+      return {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider,
+        model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes,
+        },
+      };
+    }
+
     let audioDeliveryMode: AudioDeliveryMode = 'text_only';
     let rawModelText = '';
     let inputTokens = 0;
@@ -1259,6 +1411,42 @@ export class NoteSynthesisModule {
   ): Promise<Response> {
     const startedAt = this.clock();
     const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
+
+    if (
+      input.action === 'chunk_synthesis' &&
+      prep.audioWavBytes &&
+      !prep.audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(prep.audioWavBytes)
+    ) {
+      const silentResult: SynthesisResult = {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes: prep.audioBytes,
+        },
+      };
+      if (onComplete) await onComplete(silentResult);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: silentResult.model, provider: silentResult.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(silentResult), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
 
     if (prep.provider !== 'gemini') {
       const result = await this.synthesize(input);

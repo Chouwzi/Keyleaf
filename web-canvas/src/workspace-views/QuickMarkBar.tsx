@@ -62,10 +62,9 @@ export function QuickMarkBar({
           aria-expanded={open}
           aria-controls={open ? popoverId : undefined}
           onClick={() => setOpen((wasOpen) => !wasOpen)}
-          className={`inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] ${floating ? 'bg-[var(--bg-dock)] backdrop-blur-lg' : 'bg-transparent'}`}
+          className={`inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border transition-colors hover:bg-[var(--bg-hover)] active:scale-[0.97] ${floating ? 'kl-glass-surface' : 'bg-transparent'}`}
           style={{
-            borderColor: 'var(--border-hairline)',
-            boxShadow: floating ? 'var(--shadow-float)' : undefined,
+            borderColor: floating ? undefined : 'var(--border-hairline)',
             color: 'var(--text-secondary)',
           }}
         >

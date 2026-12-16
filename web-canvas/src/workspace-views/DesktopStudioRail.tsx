@@ -27,8 +27,9 @@ import {
 } from '../bridge-client';
 import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
-import { formatTimestampMs } from '../living-editor';
+import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { useI18n, type TranslationKey } from '../i18n';
+import type { NoteLanguage } from '../shared/noteLanguage';
 import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
@@ -42,6 +43,7 @@ import {
 } from '../ui-primitives';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
+import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
 import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
@@ -130,6 +132,18 @@ export type DesktopStudioRailProps = Readonly<{
   onCollapse?: () => void;
   /** Fill the parent's width (mobile sheet) instead of the fixed desktop rail width. */
   fluid?: boolean;
+  editorMode?: EditorMode;
+  canEditNotes?: boolean;
+  onToggleEditMode?: () => void;
+  canPlayAudio?: boolean;
+  isPlayingAudio?: boolean;
+  onTogglePlayAudio?: (lectureId: string) => void;
+  isStarred?: boolean;
+  onToggleStarred?: (lectureId: string) => void;
+  noteLanguage?: NoteLanguage;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
+  quickMarkSlot?: ReactNode;
+  scrollContainerRef?: RefObject<HTMLElement | null>;
 }>;
 
 type StudioVoiceMonitorProps = Readonly<{
@@ -143,6 +157,7 @@ type StudioVoiceMonitorProps = Readonly<{
   fallbackTranscript?: string;
   showInlineCaption?: boolean;
   showSessionUtility: boolean;
+  sessionMenuOpen: boolean;
   sessionBtnRef: RefObject<HTMLButtonElement | null>;
   onToggleSessionMenu: () => void;
   onCollapse?: () => void;
@@ -264,6 +279,7 @@ function StudioVoiceMonitor({
   fallbackTranscript,
   showInlineCaption = false,
   showSessionUtility,
+  sessionMenuOpen,
   sessionBtnRef,
   onToggleSessionMenu,
   onCollapse,
@@ -417,28 +433,36 @@ function StudioVoiceMonitor({
           ) : null}
 
           {showSessionUtility && activeLecture !== null ? (
-            <CustomButton
-              ref={sessionBtnRef}
-              variant="icon"
-              visualSize="xs"
-              className="-mr-2 opacity-70 hover:opacity-100"
-              aria-label={`Lecture options for ${activeLecture.title}`}
-              onClick={onToggleSessionMenu}
+            <Tooltip
+              content={t('desktopStudioRail.lectureOptionsTooltip')}
+              placement="bottom"
+              disabled={sessionMenuOpen}
             >
-              <Icon name="more-horizontal" size={15} />
-            </CustomButton>
+              <CustomButton
+                ref={sessionBtnRef}
+                variant="icon"
+                visualSize="xs"
+                className="-mr-2 opacity-70 hover:opacity-100"
+                aria-label={`Lecture options for ${activeLecture.title}`}
+                onClick={onToggleSessionMenu}
+              >
+                <Icon name="more-horizontal" size={15} />
+              </CustomButton>
+            </Tooltip>
           ) : null}
           {onCollapse ? (
-            <CustomButton
-              variant="icon"
-              visualSize="xs"
-              data-testid="studio-rail-collapse"
-              className="opacity-70 hover:opacity-100"
-              aria-label={t('desktopStudioRail.collapseToPill')}
-              onClick={onCollapse}
-            >
-              <Icon name="chevron-right" size={15} />
-            </CustomButton>
+            <Tooltip content={t('desktopStudioRail.collapseToPill')} placement="bottom">
+              <CustomButton
+                variant="icon"
+                visualSize="xs"
+                data-testid="studio-rail-collapse"
+                className="opacity-70 hover:opacity-100"
+                aria-label={t('desktopStudioRail.collapseToPill')}
+                onClick={onCollapse}
+              >
+                <Icon name="chevron-right" size={15} />
+              </CustomButton>
+            </Tooltip>
           ) : null}
         </div>
       </div>
@@ -792,8 +816,12 @@ type StudioSessionOptionsPopoverProps = Readonly<{
   refinementStatus?: RefinementStatus;
   refiningKind: 'polish' | 'rebuild' | null;
   studioPreferences: StudioPreferences;
+  isStarred?: boolean;
+  noteLanguage?: NoteLanguage;
   onClose: () => void;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
+  onToggleStarred?: (lectureId: string) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
   onSelectLecture?: (lectureId: string) => void;
@@ -804,37 +832,63 @@ type StudioSessionOptionsPopoverProps = Readonly<{
 function renderSessionPreferencesSection(
   studioPreferences: StudioPreferences,
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void,
+  noteLanguage?: NoteLanguage,
+  onChangeNoteLanguage?: (language: NoteLanguage) => void,
+  noteLanguageLabel?: string,
 ): ReactNode {
-  if (!onSaveStudioPreferences) return null;
+  if (!onSaveStudioPreferences && !(noteLanguage && onChangeNoteLanguage)) return null;
   return (
     <div className="flex flex-col gap-2 pb-1">
-      <CustomSelect
-        id="studio-note-style"
-        label="Note style"
-        value={studioPreferences.summaryStyle}
-        options={NOTE_STYLE_OPTIONS}
-        onChange={(val) => {
-          onSaveStudioPreferences({
-            ...studioPreferences,
-            summaryStyle: val as NoteSummaryStyle,
-          });
-        }}
-      />
-      {studioPreferences.summaryStyle === 'custom' ? (
-        <CustomTextarea
-          id="studio-custom-instructions"
-          label="Your instructions"
-          rows={2}
-          className="min-h-[68px] text-[13px]"
-          placeholder="Write how you want notes summarized in plain words..."
-          value={studioPreferences.customSummaryPrompt}
-          onChange={(e) =>
-            onSaveStudioPreferences({
-              ...studioPreferences,
-              customSummaryPrompt: e.target.value,
-            })
-          }
-        />
+      {onSaveStudioPreferences ? (
+        <>
+          <CustomSelect
+            id="studio-note-style"
+            label="Note style"
+            value={studioPreferences.summaryStyle}
+            options={NOTE_STYLE_OPTIONS}
+            onChange={(val) => {
+              onSaveStudioPreferences({
+                ...studioPreferences,
+                summaryStyle: val as NoteSummaryStyle,
+              });
+            }}
+          />
+          {studioPreferences.summaryStyle === 'custom' ? (
+            <CustomTextarea
+              id="studio-custom-instructions"
+              label="Your instructions"
+              rows={2}
+              className="min-h-[68px] text-[16px] min-[960px]:text-[13px]"
+              placeholder="Write how you want notes summarized in plain words..."
+              value={studioPreferences.customSummaryPrompt}
+              onChange={(e) =>
+                onSaveStudioPreferences({
+                  ...studioPreferences,
+                  customSummaryPrompt: e.target.value,
+                })
+              }
+            />
+          ) : null}
+        </>
+      ) : null}
+      {noteLanguage && onChangeNoteLanguage ? (
+        <div className="flex flex-col gap-1">
+          {noteLanguageLabel ? (
+            <span
+              className="text-[12px] font-medium"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {noteLanguageLabel}
+            </span>
+          ) : null}
+          <NoteLanguageSelector
+            value={noteLanguage}
+            onChange={onChangeNoteLanguage}
+            compact
+            showCaption={false}
+            testIdPrefix="studio-rail-language"
+          />
+        </div>
       ) : null}
     </div>
   );
@@ -1009,8 +1063,12 @@ function StudioSessionOptionsPopover({
   refinementStatus,
   refiningKind,
   studioPreferences,
+  isStarred = false,
+  noteLanguage,
   onClose,
   onSaveStudioPreferences,
+  onChangeNoteLanguage,
+  onToggleStarred,
   onPolishLecture,
   onRebuildFromAudio,
   onSelectLecture,
@@ -1032,7 +1090,35 @@ function StudioSessionOptionsPopover({
       className="w-[300px]"
     >
       <div className="flex flex-col gap-1.5">
-        {renderSessionPreferencesSection(studioPreferences, onSaveStudioPreferences)}
+        {onToggleStarred ? (
+          <CustomButton
+            variant="ghost"
+            className="w-full justify-start"
+            data-testid="studio-rail-star-action"
+            aria-pressed={isStarred}
+            onClick={() => {
+              onToggleStarred(activeLecture.id);
+              onClose();
+            }}
+          >
+            <Icon
+              name="star"
+              size={15}
+              filled={isStarred}
+              style={isStarred ? { color: 'var(--warning)' } : undefined}
+            />
+            <span>
+              {isStarred ? t('desktopStudioRail.unstarLecture') : t('desktopStudioRail.starLecture')}
+            </span>
+          </CustomButton>
+        ) : null}
+        {renderSessionPreferencesSection(
+          studioPreferences,
+          onSaveStudioPreferences,
+          noteLanguage,
+          onChangeNoteLanguage,
+          t('noteLanguage.label'),
+        )}
         {renderSessionRefinementSection({
           activeLectureId: activeLecture.id,
           isCapturing,
@@ -1047,7 +1133,11 @@ function StudioSessionOptionsPopover({
         {renderSessionLecturesSection({
           activeLectureId: activeLecture.id,
           courseLectures,
-          showDivider: Boolean(onSaveStudioPreferences) || showRefinementRow,
+          showDivider:
+            Boolean(onToggleStarred) ||
+            Boolean(onSaveStudioPreferences) ||
+            Boolean(noteLanguage && onChangeNoteLanguage) ||
+            showRefinementRow,
           onClose,
           onSelectLecture,
         })}
@@ -1067,6 +1157,12 @@ function renderOutlineTabPanel(
   outlineItems: readonly OutlineItem[],
   highlightedBlockId: string | null,
   onSelectHeading: (blockId: string) => void,
+  jumpToTop?: Readonly<{
+    visible: boolean;
+    label: string;
+    ariaLabel: string;
+    onClick: () => void;
+  }>,
 ): ReactNode {
   if (outlineItems.length === 0) {
     return (
@@ -1095,42 +1191,67 @@ function renderOutlineTabPanel(
   }
 
   return (
-    <nav aria-label="Section outline" className="flex flex-col gap-0.5">
-      {outlineItems.map((item) => {
-        const isHighlighted = highlightedBlockId === item.id;
-        const indentClass = OUTLINE_INDENT_CLASS[item.level];
-        return (
+    <div className="flex flex-col gap-0.5">
+      {jumpToTop?.visible ? (
+        <div className="mb-1 flex shrink-0 justify-end">
           <button
-            key={item.id}
             type="button"
-            data-active={isHighlighted ? 'true' : undefined}
-            onClick={() => onSelectHeading(item.id)}
-            className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-[7px] py-2 pr-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)] ${indentClass}`}
-            style={{
-              backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'transparent',
-            }}
+            data-testid="studio-outline-jump-top"
+            aria-label={jumpToTop.ariaLabel}
+            onClick={jumpToTop.onClick}
+            className="kl-focus-ring -my-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
           >
             <span
-              data-lecture-content="true"
-              className={`min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.4] ${
-                isHighlighted || item.level === 1 ? 'font-medium' : 'font-normal'
-              }`}
+              className="inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
               style={{
-                color: isHighlighted ? 'var(--accent-text)' : 'var(--text-primary)',
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
               }}
             >
-              {item.title}
-            </span>
-            <span
-              className="shrink-0 font-mono text-[11px] tabular-nums"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {formatTimestampMs(item.audioStartMs)}
+              <Icon name="arrow-up" size={11} />
+              <span>{jumpToTop.label}</span>
             </span>
           </button>
-        );
-      })}
-    </nav>
+        </div>
+      ) : null}
+      <nav aria-label="Section outline" className="flex flex-col gap-0.5">
+        {outlineItems.map((item) => {
+          const isHighlighted = highlightedBlockId === item.id;
+          const indentClass = OUTLINE_INDENT_CLASS[item.level];
+          return (
+            <button
+              key={item.id}
+              type="button"
+              data-outline-block-id={item.id}
+              data-active={isHighlighted ? 'true' : undefined}
+              onClick={() => onSelectHeading(item.id)}
+              className={`flex min-h-[44px] w-full items-center justify-between gap-2.5 rounded-[7px] py-2 pr-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)] ${indentClass}`}
+              style={{
+                backgroundColor: isHighlighted ? 'var(--accent-soft)' : 'transparent',
+              }}
+            >
+              <span
+                data-lecture-content="true"
+                className={`min-w-0 flex-1 line-clamp-2 text-[12.5px] leading-[1.4] ${
+                  isHighlighted || item.level === 1 ? 'font-medium' : 'font-normal'
+                }`}
+                style={{
+                  color: isHighlighted ? 'var(--accent-text)' : 'var(--text-primary)',
+                }}
+              >
+                {item.title}
+              </span>
+              <span
+                className="shrink-0 font-mono text-[11px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                {formatTimestampMs(item.audioStartMs)}
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+    </div>
   );
 }
 
@@ -1565,6 +1686,182 @@ function renderRailMeetingNotice(params: Readonly<{
   return null;
 }
 
+function resolveLectureScrollHost(container: HTMLElement | null): HTMLElement | null {
+  if (!container) return null;
+  if (container.classList.contains('vn-canvas-scroll')) return container;
+  return container.querySelector<HTMLElement>('.vn-canvas-scroll') ?? container;
+}
+
+function useOutlineScrollSpy(params: Readonly<{
+  scrollContainerRef?: RefObject<HTMLElement | null>;
+  outlineItems: readonly OutlineItem[];
+  lectureId: string | null;
+  enabled: boolean;
+}>): Readonly<{
+  activeHeadingId: string | null;
+  isScrolledDown: boolean;
+  jumpToTop: () => void;
+}> {
+  const { scrollContainerRef, outlineItems, lectureId, enabled } = params;
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+  const [isScrolledDown, setIsScrolledDown] = useState(false);
+
+  const outlineKey = outlineItems.map((item) => item.id).join('|');
+
+  useEffect(() => {
+    if (!enabled || !scrollContainerRef) {
+      setActiveHeadingId(null);
+      setIsScrolledDown(false);
+      return;
+    }
+
+    const scroller = resolveLectureScrollHost(scrollContainerRef.current);
+    if (!scroller) return;
+
+    const outlineIdSet = new Set(outlineItems.map((item) => item.id));
+    let rafId: number | null = null;
+
+    const compute = () => {
+      rafId = null;
+      setIsScrolledDown(scroller.scrollTop > 180);
+      if (outlineIdSet.size === 0) {
+        setActiveHeadingId(null);
+        return;
+      }
+      const containerTop = scroller.getBoundingClientRect().top;
+      const nodes = scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]');
+      let matched: string | null = null;
+      for (const node of nodes) {
+        const blockId = node.dataset.blockId;
+        if (!blockId || !outlineIdSet.has(blockId)) continue;
+        const rect = node.getBoundingClientRect();
+        if (rect.top <= containerTop + 96) {
+          matched = blockId;
+        } else {
+          break;
+        }
+      }
+      setActiveHeadingId(matched);
+    };
+
+    const scheduleCompute = () => {
+      if (rafId !== null) return;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(compute);
+      } else {
+        compute();
+      }
+    };
+
+    compute();
+    scroller.addEventListener('scroll', scheduleCompute, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', scheduleCompute);
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId);
+      }
+    };
+  }, [enabled, lectureId, outlineKey, scrollContainerRef]);
+
+  const jumpToTop = useCallback(() => {
+    const scroller = resolveLectureScrollHost(scrollContainerRef?.current ?? null);
+    if (!scroller) return;
+    if (typeof scroller.scrollTo === 'function') {
+      scroller.scrollTo({
+        top: 0,
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      });
+    } else {
+      scroller.scrollTop = 0;
+    }
+  }, [scrollContainerRef]);
+
+  return { activeHeadingId, isScrolledDown, jumpToTop };
+}
+
+function renderRailQuickActions(params: Readonly<{
+  activeLecture: Lecture | null;
+  editorMode: EditorMode;
+  canEditNotes: boolean;
+  onToggleEditMode?: () => void;
+  canPlayAudio: boolean;
+  isPlayingAudio: boolean;
+  onTogglePlayAudio?: (lectureId: string) => void;
+  fluid: boolean;
+  t: TranslateFn;
+}>): ReactNode {
+  const {
+    activeLecture,
+    editorMode,
+    canEditNotes,
+    onToggleEditMode,
+    canPlayAudio,
+    isPlayingAudio,
+    onTogglePlayAudio,
+    fluid,
+    t,
+  } = params;
+  if (!activeLecture) return null;
+  const showEdit = canEditNotes && Boolean(onToggleEditMode);
+  const showPlay = canPlayAudio && Boolean(onTogglePlayAudio);
+  if (!showEdit && !showPlay) return null;
+
+  const isEditing = editorMode === 'edit';
+
+  return (
+    <div
+      data-testid="studio-rail-quick-actions"
+      className="flex shrink-0 items-center gap-2"
+    >
+      {showEdit && onToggleEditMode ? (
+        <Tooltip
+          content={t('desktopStudioRail.editShortcutTip')}
+          placement="top"
+          disabled={fluid}
+          wrapperClassName="flex-1 min-w-0"
+        >
+          <CustomButton
+            variant={isEditing ? 'primary' : 'secondary'}
+            visualSize="sm"
+            className="w-full"
+            pillClassName="w-full justify-center"
+            data-testid="studio-rail-edit-toggle"
+            aria-label={
+              isEditing
+                ? t('desktopStudioRail.doneEditingAria')
+                : t('desktopStudioRail.editNotesAria')
+            }
+            aria-pressed={isEditing}
+            onClick={onToggleEditMode}
+          >
+            <Icon name={isEditing ? 'check' : 'pencil'} size={14} />
+            <span className="truncate">
+              {isEditing ? t('desktopStudioRail.doneEditing') : t('desktopStudioRail.editNotes')}
+            </span>
+          </CustomButton>
+        </Tooltip>
+      ) : null}
+
+      {showPlay && onTogglePlayAudio ? (
+        <CustomButton
+          variant="secondary"
+          visualSize="sm"
+          className={showEdit ? 'shrink-0' : 'flex-1'}
+          pillClassName={showEdit ? undefined : 'w-full justify-center'}
+          data-testid="studio-rail-play-audio"
+          aria-pressed={isPlayingAudio}
+          onClick={() => onTogglePlayAudio(activeLecture.id)}
+        >
+          <Icon name={isPlayingAudio ? 'pause' : 'play'} size={14} />
+          <span>
+            {isPlayingAudio ? t('desktopStudioRail.pauseAudio') : t('desktopStudioRail.playAudio')}
+          </span>
+        </CustomButton>
+      ) : null}
+    </div>
+  );
+}
+
 export function DesktopStudioRail({
   theme,
   activeLecture,
@@ -1619,6 +1916,18 @@ export function DesktopStudioRail({
   studyRecapBuilding = false,
   onCollapse,
   fluid = false,
+  editorMode = 'live',
+  canEditNotes = false,
+  onToggleEditMode,
+  canPlayAudio = false,
+  isPlayingAudio = false,
+  onTogglePlayAudio,
+  isStarred = false,
+  onToggleStarred,
+  noteLanguage,
+  onChangeNoteLanguage,
+  quickMarkSlot,
+  scrollContainerRef,
 }: DesktopStudioRailProps) {
   const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
@@ -1626,6 +1935,8 @@ export function DesktopStudioRail({
   const [activeToolPanel, setActiveToolPanel] = useState<'slides' | 'privacy' | null>(null);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const outlinePanelRef = useRef<HTMLDivElement | null>(null);
+  const outlineHoveredRef = useRef(false);
   const railVisible = activeLecture !== null || emptyMode;
   const railResize = useStudioRailResize(railVisible && !fluid);
 
@@ -1658,6 +1969,39 @@ export function DesktopStudioRail({
   }, [queuedQuestion]);
 
   const { ids: privateIds } = usePrivateNotes(activeLecture?.id, blocks);
+  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
+  const outlineScrollSpy = useOutlineScrollSpy({
+    scrollContainerRef,
+    outlineItems,
+    lectureId: activeLecture?.id ?? null,
+    enabled: railVisible && !fluid && activeLecture !== null,
+  });
+  const effectiveOutlineActiveId = highlightedBlockId ?? outlineScrollSpy.activeHeadingId;
+
+  useEffect(() => {
+    if (!effectiveOutlineActiveId || studioTab !== 'outline' || outlineHoveredRef.current) return;
+    const panel = outlinePanelRef.current;
+    if (!panel) return;
+    const buttons = panel.querySelectorAll<HTMLElement>('button[data-outline-block-id]');
+    let activeBtn: HTMLElement | null = null;
+    for (const btn of buttons) {
+      if (btn.dataset.outlineBlockId === effectiveOutlineActiveId) {
+        activeBtn = btn;
+        break;
+      }
+    }
+    if (!activeBtn) return;
+    const btnTop = activeBtn.offsetTop;
+    const btnBottom = btnTop + activeBtn.offsetHeight;
+    const viewTop = panel.scrollTop;
+    const viewBottom = viewTop + panel.clientHeight;
+    if (btnTop < viewTop + 8) {
+      panel.scrollTop = Math.max(0, btnTop - 8);
+    } else if (btnBottom > viewBottom - 8 && panel.clientHeight > 0) {
+      panel.scrollTop = Math.max(0, btnBottom - panel.clientHeight + 8);
+    }
+  }, [effectiveOutlineActiveId, studioTab]);
+
   if (activeLecture === null && !emptyMode) return null;
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
@@ -1665,7 +2009,6 @@ export function DesktopStudioRail({
   const isAwaitingScreenSelection =
     isAwaitingCaptureStart && pendingCaptureSourceKind === 'meeting';
   const isRefiningActive = isRefiningLecture(refinementStatus, activeLecture);
-  const outlineItems = extractCleanOutlineItems(blocks.filter(({ id }) => !privateIds.has(id)));
   const openTaskCount = blocks
     .filter((block) => block.status !== 'retracted' && !privateIds.has(block.id))
     .reduce(
@@ -1706,7 +2049,9 @@ export function DesktopStudioRail({
   const resolvedIsMeetingSource = isMeetingSource || captureMode === 'meeting';
   const showSessionUtility =
     activeLecture !== null &&
-    (Boolean(onSaveStudioPreferences) ||
+    (Boolean(onToggleStarred) ||
+      Boolean(onSaveStudioPreferences) ||
+      Boolean(noteLanguage && onChangeNoteLanguage) ||
       Boolean(onPolishLecture) ||
       Boolean(onRebuildFromAudio) ||
       Boolean(onDeleteLecture));
@@ -1782,6 +2127,7 @@ export function DesktopStudioRail({
           fallbackTranscript={liveTranscript}
           showInlineCaption={showInlineCaption}
           showSessionUtility={showSessionUtility}
+          sessionMenuOpen={sessionMenuOpen}
           sessionBtnRef={sessionBtnRef}
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
           onCollapse={onCollapse}
@@ -1829,8 +2175,26 @@ export function DesktopStudioRail({
               <RecordingNotice className="w-full justify-center" />
             </div>
           ) : null}
+
+          {!fluid && isCapturing && quickMarkSlot ? (
+            <div data-testid="studio-rail-quick-mark" className="pt-0.5">
+              {quickMarkSlot}
+            </div>
+          ) : null}
         </div>
       </section>
+
+      {renderRailQuickActions({
+        activeLecture,
+        editorMode,
+        canEditNotes,
+        onToggleEditMode,
+        canPlayAudio,
+        isPlayingAudio,
+        onTogglePlayAudio,
+        fluid,
+        t,
+      })}
 
       {renderSlidesTool || renderPrivacyTool ? (
         <div
@@ -1872,12 +2236,31 @@ export function DesktopStudioRail({
 
         {resolvedStudioTab === 'outline' ? (
           <div
+            ref={outlinePanelRef}
             id="inspector-panel-outline"
             role="region"
             aria-label={t('desktopStudioRail.sectionOutline')}
+            onPointerEnter={() => {
+              outlineHoveredRef.current = true;
+            }}
+            onPointerLeave={() => {
+              outlineHoveredRef.current = false;
+            }}
             className="kl-scroll-subtle flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain"
           >
-            {renderOutlineTabPanel(outlineItems, highlightedBlockId, onSelectHeading)}
+            {renderOutlineTabPanel(
+              outlineItems,
+              effectiveOutlineActiveId,
+              onSelectHeading,
+              !fluid
+                ? {
+                    visible: outlineScrollSpy.isScrolledDown,
+                    label: t('desktopStudioRail.jumpToTop'),
+                    ariaLabel: t('desktopStudioRail.jumpToTopAria'),
+                    onClick: outlineScrollSpy.jumpToTop,
+                  }
+                : undefined,
+            )}
           </div>
         ) : resolvedStudioTab === 'tasks' && taskOverviewSlot ? (
           <div
@@ -1930,8 +2313,12 @@ export function DesktopStudioRail({
           refinementStatus={refinementStatus}
           refiningKind={refiningKind}
           studioPreferences={studioPreferences}
+          isStarred={isStarred}
+          noteLanguage={noteLanguage}
           onClose={() => setSessionMenuOpen(false)}
           onSaveStudioPreferences={onSaveStudioPreferences}
+          onChangeNoteLanguage={onChangeNoteLanguage}
+          onToggleStarred={onToggleStarred}
           onPolishLecture={onPolishLecture}
           onRebuildFromAudio={onRebuildFromAudio}
           onSelectLecture={onSelectLecture}

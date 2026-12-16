@@ -261,7 +261,7 @@ export function SessionSidebar({
             </div>
           ) : null}
 
-          <div className="flex-1 overflow-y-auto p-2">
+          <div className="kl-scroll-subtle flex-1 overflow-y-auto p-2">
             {courseLectures.length === 0 ? (
               <p
                 className="m-0 px-3 py-6 text-center text-[13px]"
@@ -443,7 +443,7 @@ export function SessionSidebar({
                 />
               </button>
               {otherCoursesOpen ? (
-                <ul className="m-0 mt-1 flex max-h-[168px] list-none flex-col gap-0.5 overflow-y-auto p-0">
+                <ul className="kl-scroll-subtle m-0 mt-1 flex max-h-[168px] list-none flex-col gap-0.5 overflow-y-auto p-0">
                   {otherCourses.map((sibling) => (
                     <li key={sibling.id}>
                       <button

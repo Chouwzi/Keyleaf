@@ -4,6 +4,7 @@ import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { BlockSchemaExtension } from './extensions/blockSchema';
 import { CalloutNode } from './extensions/CalloutNode';
 import { CodeBlockNode } from './extensions/CodeBlockNode';
+import { FindHighlightExtension } from './extensions/findHighlightPlugin';
 import { HighlightMark } from './extensions/HighlightMark';
 import { FontSizeMark, InlineDrawingNode, TextColorMark } from './extensions/richTextExtras';
 import { InlineMathNode } from './extensions/InlineMathNode';
@@ -43,6 +44,7 @@ export function buildLivingEditorExtensions(options: {
 
   return [
     createStarterExtension(),
+    FindHighlightExtension,
     HighlightMark,
     FontSizeMark,
     TextColorMark,

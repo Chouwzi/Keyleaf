@@ -17,6 +17,7 @@ import {
   downsampleTo16kHz,
   encodePcm16Wav,
   extractPcm16Mono16kWavData,
+  hasAudibleSpeechInWav,
   normalizeSpeechSamples,
   type SegmentedAudioChunk,
   slicePcmIntoOverlappingSpeechChunks,
@@ -51,6 +52,7 @@ export {
   DEFAULT_MIC_SENSITIVITY,
   downsampleTo16kHz,
   encodePcm16Wav,
+  hasAudibleSpeechInWav,
   normalizeSpeechSamples,
   slicePcmIntoOverlappingSpeechChunks,
   VadChunkSegmenter,
@@ -340,6 +342,9 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         normalizeSpeechSamples(samples, { enableDenoise: resolveDenoiseEnabled() }),
         16_000,
       );
+      if (!hasAudibleSpeechInWav(wavBytes, { strictShortClips: true })) {
+        return;
+      }
       callbacks.onSpeechChunk({ wavBytes, startMs, endMs });
     },
     onIdleSilence: (ms) => callbacks.onIdleSilence(ms),

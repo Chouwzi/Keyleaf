@@ -447,4 +447,118 @@ describe('Course-Wide Ask AI Sheet (#116) & Direct-Manipulation Private Notes (#
     );
     clearPrivateNotes('lec_scoped');
   });
+
+  it('#137 renders Desktop non-modal right Ask Inspector sidebar with zero scrim, S1 scoped Escape focus restore, and HomeAskPill across courses (S2)', async () => {
+    const { el, runtime, lec3 } = mountWorkspace(1440);
+
+    // 1. Navigate to CourseDetailView and open Desktop Ask Inspector
+    const courseCrumb = el.querySelector<HTMLButtonElement>('[data-testid="nav-crumb-course"]')!;
+    act(() => {
+      courseCrumb.click();
+    });
+    const askCourseBtn = el.querySelector<HTMLButtonElement>('[data-testid="course-ask-ai-button"]')!;
+    act(() => {
+      askCourseBtn.focus();
+      askCourseBtn.click();
+    });
+
+    const aside = el.querySelector<HTMLElement>('aside[data-testid="course-ask-sheet"]');
+    expect(aside).not.toBeNull();
+    expect(aside!.getAttribute('role')).toBe('complementary');
+    expect(aside!.getAttribute('data-sheet-layout')).toBe('desktop');
+    expect(aside!.getAttribute('aria-modal')).toBeNull();
+    // Main CourseDetailView remains fully interactive (zero modal backdrop scrim!)
+    expect(el.querySelector('[data-testid="course-ask-backdrop"]')).toBeNull();
+    expect(askCourseBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // S1: Pressing Escape INSIDE the Desktop sidebar closes it and restores focus cleanly
+    const asideInput = aside!.querySelector<HTMLInputElement>('input')!;
+    act(() => {
+      asideInput.focus();
+      asideInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="course-ask-sheet"]')).toBeNull();
+
+    // 2. Navigate to HomeView -> HomeAskPill is visible, submits cross-course question into right sidebar
+    const homeCrumb = el.querySelector<HTMLButtonElement>('[data-testid="nav-crumb-home"]')!;
+    act(() => {
+      homeCrumb.click();
+    });
+    expect(el.querySelector('[data-view="home"]')).not.toBeNull();
+
+    const homePill = el.querySelector<HTMLElement>('[data-testid="home-ask-pill"]');
+    expect(homePill).not.toBeNull();
+    const scopeBtn = el.querySelector<HTMLButtonElement>('[data-testid="home-ask-scope-trigger"]')!;
+    expect(scopeBtn.textContent).toContain('All courses');
+
+    const pillInput = el.querySelector<HTMLInputElement>('[data-testid="home-ask-input"]')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(pillInput, 'How does memoization work?');
+      pillInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('[data-testid="home-ask-submit"]')!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const homeSidebar = el.querySelector<HTMLElement>('aside[data-testid="course-ask-sheet"]');
+    expect(homeSidebar).not.toBeNull();
+    expect(homeSidebar!.getAttribute('role')).toBe('complementary');
+    const citations = homeSidebar!.querySelectorAll<HTMLButtonElement>('[data-testid="course-ask-citation"]');
+    expect(citations.length).toBeGreaterThanOrEqual(1);
+    expect(citations[0]!.textContent).toContain('Algorithms');
+    expect(citations[0]!.textContent).toContain('Dynamic Programming');
+
+    // 1-click citation jump closes sidebar and opens Dynamic Programming lecture
+    await act(async () => {
+      citations[0]!.click();
+      await Promise.resolve();
+    });
+    expect(runtime.read().document.activeLectureId).toBe(lec3.id);
+    expect(el.querySelector('[data-testid="course-ask-sheet"]')).toBeNull();
+  });
+
+  it('#137 S2 hides HomeAskPill when library has 0 lectures', () => {
+    mockViewport(1440);
+    const emptyStore = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      defaultEndpoint: {
+        baseUrl: 'http://127.0.0.1:8045/v1',
+        liveModel: 'live',
+        consolidatorModel: 'deep',
+        cfAccessClientId: '',
+      },
+      defaultSecrets: { apiKey: 'sk-test', cfAccessClientSecret: '' },
+      defaultTheme: 'light',
+      seedDemo: false,
+    });
+    emptyStore.saveCourse({ id: 'crs_empty', title: 'Empty Course', colorHex: '#2563EB', glossaryHint: '' });
+    const link = new InMemoryHostLink({ store: emptyStore, autoInstallHook: false });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    activeRuntime = runtime;
+
+    window.history.replaceState({}, '', '/?view=home');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <ToastProvider>
+            <HostRuntimeProvider runtime={runtime}>
+              <WorkspaceShell />
+            </HostRuntimeProvider>
+            <ToastViewport />
+          </ToastProvider>
+        </I18nProvider>,
+      );
+    });
+
+    expect(container.querySelector('[data-view="home"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="home-ask-pill"]')).toBeNull();
+  });
 });

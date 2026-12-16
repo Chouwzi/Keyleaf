@@ -456,6 +456,13 @@ export type HostLinkFrame = IntentRequest | HostToWebFrame;
 
 // ─── HostLink Transport Interface ────────────────────────────────────────────
 
+export interface SecretPersistenceBridge {
+  readonly supported: boolean;
+  getRememberKeys(): boolean;
+  setRememberKeys(remember: boolean): Promise<boolean>;
+  isHydrated(): boolean;
+}
+
 export interface HostLink {
   send(frame: IntentRequest): void;
   subscribe(listener: (frame: HostToWebFrame) => void): () => void;
@@ -479,6 +486,8 @@ export interface HostLink {
     serviceMode?: AiServiceMode,
   ): Promise<EndpointHealthResult>;
   hasCloudAuth?(): boolean;
+  setCaptureStyleOverride?(style: NoteSummaryStyle | null): void;
+  readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
 }
 

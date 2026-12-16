@@ -15,6 +15,7 @@ import {
   type PermissionKind,
   type PermissionStatus,
   type ProbePersonalModelsResult,
+  type SecretPersistenceBridge,
   type TestConnectionResultPayload,
 } from '../bridge-client';
 import {
@@ -29,6 +30,8 @@ import {
   useToast,
 } from '../ui-primitives';
 import { useI18n, type Language } from '../i18n';
+import { useNoteLanguage, type NoteLanguage } from '../shared/noteLanguage';
+import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import {
   type CapturePace,
@@ -49,7 +52,7 @@ export type SettingsDialogProps = Readonly<{
   testConnectionResult: TestConnectionResultPayload | null;
   userProfile?: UserProfile;
   onClose: () => void;
-  onSave: (settings: AppSettings) => void;
+  onSave: (settings: AppSettings) => void | Promise<void>;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
   onTestConnection: (settings: AppSettings) => void;
   onTestConnectionForMode?: (settings: AppSettings, serviceMode: AiServiceMode) => void;
@@ -65,7 +68,23 @@ export type SettingsDialogProps = Readonly<{
     settings: AppSettings,
     signal?: AbortSignal,
   ) => Promise<ProbePersonalModelsResult>;
+  secretPersistence?: SecretPersistenceBridge;
+  noteLanguage?: NoteLanguage;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
 }>;
+
+type SettingsSectionId = 'audio' | 'general' | 'ai' | 'notes';
+
+const SETTINGS_SECTIONS: readonly {
+  id: SettingsSectionId;
+  domId: string;
+  labelKey: 'settings.navAudio' | 'settings.navGeneral' | 'settings.navAiKeys' | 'settings.navNotes';
+}[] = [
+  { id: 'audio', domId: 'settings-section-audio', labelKey: 'settings.navAudio' },
+  { id: 'general', domId: 'settings-section-general', labelKey: 'settings.navGeneral' },
+  { id: 'ai', domId: 'settings-section-ai', labelKey: 'settings.navAiKeys' },
+  { id: 'notes', domId: 'settings-section-notes', labelKey: 'settings.navNotes' },
+];
 
 export function SettingsDialog({
   open,
@@ -90,9 +109,20 @@ export function SettingsDialog({
   serviceModeStorage,
   fetchHostedCatalog,
   probePersonalModels,
+  secretPersistence,
+  noteLanguage: controlledNoteLanguage,
+  onChangeNoteLanguage: controlledOnChangeNoteLanguage,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
   const { t, language, setLanguage } = useI18n();
+  const [storedNoteLanguage, setStoredNoteLanguage] = useNoteLanguage();
+  const activeNoteLanguage = controlledNoteLanguage ?? storedNoteLanguage;
+  const handleNoteLanguageChange = controlledOnChangeNoteLanguage ?? setStoredNoteLanguage;
+  const [rememberKeysDraft, setRememberKeysDraft] = useState<boolean>(
+    () => secretPersistence?.getRememberKeys() ?? true,
+  );
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('audio');
+  const dialogBodyRef = useRef<HTMLDivElement | null>(null);
   const cloudSyncAvailable = capabilities?.cloudSync === true;
   const savedHasPersonalCredentials =
     settings.baseUrl.trim().length > 0 &&
@@ -168,6 +198,8 @@ export function SettingsDialog({
     setClearApiKey(false);
     setClearCfAccessSecret(false);
     setVaultResetPending(false);
+    setRememberKeysDraft(secretPersistence?.getRememberKeys() ?? true);
+    setActiveSection('audio');
   }, [
     open,
     settings,
@@ -177,7 +209,47 @@ export function SettingsDialog({
     savedHasPersonalCredentials,
     hasCloudAuth,
     serviceModeStorage,
+    secretPersistence,
   ]);
+
+  // Track active section while scrolling the Settings dialog body (never scrolls outer window)
+  useEffect(() => {
+    if (!open) return;
+    const container = dialogBodyRef.current;
+    if (!container) return;
+    const handleScroll = () => {
+      const scrollTop = container.scrollTop;
+      let current: SettingsSectionId = 'audio';
+      for (const sec of SETTINGS_SECTIONS) {
+        const el = container.querySelector<HTMLElement>(`#${sec.domId}`);
+        if (!el) continue;
+        if (el.offsetTop - 24 <= scrollTop) {
+          current = sec.id;
+        }
+      }
+      setActiveSection(current);
+    };
+    container.addEventListener('scroll', handleScroll, { passive: true });
+    return () => container.removeEventListener('scroll', handleScroll);
+  }, [open]);
+
+  const handleJumpToSection = useCallback((sectionId: SettingsSectionId, domId: string) => {
+    setActiveSection(sectionId);
+    const container = dialogBodyRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(`#${domId}`);
+    if (!target) return;
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const top = Math.max(0, target.offsetTop - 8);
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top, behavior: reducedMotion ? 'auto' : 'smooth' });
+    } else {
+      container.scrollTop = top;
+    }
+  }, []);
 
   const handleCancel = () => {
     if (theme !== initialThemeRef.current) {
@@ -327,14 +399,31 @@ export function SettingsDialog({
     if (cloudSyncAvailable) {
       saveStoredServiceMode(draftServiceMode, serviceModeStorage);
     }
+    const rememberPromise =
+      secretPersistence?.supported && rememberKeysDraft !== secretPersistence.getRememberKeys()
+        ? secretPersistence.setRememberKeys(rememberKeysDraft)
+        : undefined;
     onSaveStudioPreferences?.(prefsForm);
-    onSave(buildOutboundSettings());
+    const saveResult = onSave(buildOutboundSettings());
     pushToast({
       kind: 'success',
       icon: 'check',
       title: t('settings.saved'),
     });
-    onClose();
+    const pending: Promise<unknown>[] = [];
+    if (rememberPromise) {
+      pending.push(rememberPromise);
+    }
+    if (saveResult && typeof (saveResult as Promise<unknown>).then === 'function') {
+      pending.push(saveResult as Promise<unknown>);
+    }
+    if (pending.length > 0) {
+      void Promise.allSettled(pending).finally(() => {
+        onClose();
+      });
+    } else {
+      onClose();
+    }
   };
 
   const handleThemeSelect = (nextTheme: AppTheme) => {
@@ -376,8 +465,46 @@ export function SettingsDialog({
       open={open}
       onClose={handleCancel}
       title={t('settings.title')}
-      maxWidthClass="max-w-[440px]"
+      maxWidthClass="max-w-[520px]"
       maxHeightStyle="min(736px, calc(var(--vn-viewport-height, 100dvh) * 0.92))"
+      bodyRef={dialogBodyRef}
+      subheader={
+        <nav
+          aria-label={t('settings.sectionNavAria')}
+          data-testid="settings-section-nav"
+          className="grid grid-cols-4 gap-1 rounded-[10px] p-1"
+          style={{
+            backgroundColor: 'var(--bg-subtle)',
+            border: '1px solid var(--border-hairline)',
+          }}
+        >
+          {SETTINGS_SECTIONS.map((sec) => {
+            const active = activeSection === sec.id;
+            return (
+              <button
+                key={sec.id}
+                type="button"
+                aria-current={active ? 'location' : undefined}
+                data-testid={`settings-nav-${sec.id}`}
+                onClick={() => handleJumpToSection(sec.id, sec.domId)}
+                className="kl-segment-btn -my-1.5 inline-flex min-h-[44px] cursor-pointer items-center justify-center rounded-[7px] px-0.5 py-1.5 transition-colors duration-150"
+                style={{ touchAction: 'manipulation' }}
+              >
+                <span
+                  className="kl-segment-label inline-flex h-[28px] w-full items-center justify-center truncate rounded-[7px] px-1.5 text-[12px] font-medium transition-colors duration-150 sm:px-2.5 sm:text-[12.5px]"
+                  style={{
+                    backgroundColor: active ? 'var(--bg-canvas)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    boxShadow: active ? 'var(--shadow-sm)' : 'none',
+                  }}
+                >
+                  {t(sec.labelKey)}
+                </span>
+              </button>
+            );
+          })}
+        </nav>
+      }
       footer={
         <>
           <CustomButton variant="ghost" visualSize="sm" onClick={handleCancel}>
@@ -389,9 +516,9 @@ export function SettingsDialog({
         </>
       }
     >
-      <div className="flex flex-col gap-4">
+      <div className="relative flex flex-col gap-4">
         {/* Audio & Microphone Sensitivity */}
-        <section className="flex flex-col gap-2.5">
+        <section id="settings-section-audio" className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
@@ -483,7 +610,7 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Appearance */}
-        <section className="flex flex-col gap-2.5">
+        <section id="settings-section-general" className="flex flex-col gap-2.5">
           <h3
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
@@ -630,41 +757,46 @@ export function SettingsDialog({
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Note Server (Mounted in DOM for E2E & direct scroll access) */}
-        <NoteServerSettingsSection
-          open={open}
-          settingsForm={settingsForm}
-          capabilities={capabilities}
-          userProfile={userProfile}
-          isVaultCorrupted={isVaultCorrupted}
-          hasSavedApiKey={hasSavedApiKey}
-          hasSavedCfSecret={hasSavedCfSecret}
-          clearApiKey={clearApiKey}
-          clearCfAccessSecret={clearCfAccessSecret}
-          testing={testing}
-          testConnectionResult={testConnectionResult}
-          onChangeSettings={handleChangeSettings}
-          onToggleClearApiKey={() => setClearApiKey((prev) => !prev)}
-          onClearApiKeyFlag={() => setClearApiKey(false)}
-          onToggleClearCfSecret={() => setClearCfAccessSecret((prev) => !prev)}
-          onClearCfSecretFlag={() => setClearCfAccessSecret(false)}
-          onResetSavedKeys={handleResetSavedKeys}
-          onTestConnection={handleTest}
-          onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
-          cloudBaseUrl={cloudBaseUrl}
-          hasCloudAuth={hasCloudAuth}
-          serviceMode={draftServiceMode}
-          onChangeServiceMode={handleChangeServiceMode}
-          onHostedSelfHeal={handleHostedSelfHeal}
-          buildProbeSettings={buildOutboundSettings}
-          serviceModeStorage={serviceModeStorage}
-          fetchHostedCatalog={fetchHostedCatalog}
-          probePersonalModels={probePersonalModels}
-        />
+        <div id="settings-section-ai">
+          <NoteServerSettingsSection
+            open={open}
+            settingsForm={settingsForm}
+            capabilities={capabilities}
+            userProfile={userProfile}
+            isVaultCorrupted={isVaultCorrupted}
+            hasSavedApiKey={hasSavedApiKey}
+            hasSavedCfSecret={hasSavedCfSecret}
+            clearApiKey={clearApiKey}
+            clearCfAccessSecret={clearCfAccessSecret}
+            testing={testing}
+            testConnectionResult={testConnectionResult}
+            onChangeSettings={handleChangeSettings}
+            onToggleClearApiKey={() => setClearApiKey((prev) => !prev)}
+            onClearApiKeyFlag={() => setClearApiKey(false)}
+            onToggleClearCfSecret={() => setClearCfAccessSecret((prev) => !prev)}
+            onClearCfSecretFlag={() => setClearCfAccessSecret(false)}
+            onResetSavedKeys={handleResetSavedKeys}
+            onTestConnection={handleTest}
+            onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
+            cloudBaseUrl={cloudBaseUrl}
+            hasCloudAuth={hasCloudAuth}
+            serviceMode={draftServiceMode}
+            onChangeServiceMode={handleChangeServiceMode}
+            onHostedSelfHeal={handleHostedSelfHeal}
+            buildProbeSettings={buildOutboundSettings}
+            serviceModeStorage={serviceModeStorage}
+            fetchHostedCatalog={fetchHostedCatalog}
+            probePersonalModels={probePersonalModels}
+            showRememberKeysToggle={Boolean(secretPersistence?.supported)}
+            rememberKeysOnDevice={rememberKeysDraft}
+            onChangeRememberKeysOnDevice={setRememberKeysDraft}
+          />
+        </div>
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
         {/* Note Summary & Capture Preferences */}
-        <section className="flex flex-col gap-3">
+        <section id="settings-section-notes" className="flex flex-col gap-3">
           <h3
             className="m-0 text-[13px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
@@ -681,6 +813,20 @@ export function SettingsDialog({
               setPrefsForm((prev) => ({ ...prev, summaryStyle: val as NoteSummaryStyle }))
             }
           />
+
+          <div className="flex flex-col gap-1.5">
+            <span
+              className="text-[12.5px] font-medium"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {t('noteLanguage.label')}
+            </span>
+            <NoteLanguageSelector
+              value={activeNoteLanguage}
+              onChange={handleNoteLanguageChange}
+              testIdPrefix="settings-note-language"
+            />
+          </div>
 
           {prefsForm.summaryStyle === 'custom' ? (
             <CustomTextarea

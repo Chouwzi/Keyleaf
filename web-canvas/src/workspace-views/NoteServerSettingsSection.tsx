@@ -19,10 +19,12 @@ import {
   CustomButton,
   CustomInput,
   CustomSelect,
+  CustomSwitch,
   Icon,
   SegmentedControl,
   type SelectOption,
 } from '../ui-primitives';
+import { useI18n } from '../i18n';
 import { sanitizePlainError } from './plainErrors';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 
@@ -75,6 +77,9 @@ export type NoteServerSettingsSectionProps = Readonly<{
     signal?: AbortSignal,
   ) => Promise<ProbePersonalModelsResult>;
   onServiceModeChange?: (mode: AiServiceMode) => void;
+  showRememberKeysToggle?: boolean;
+  rememberKeysOnDevice?: boolean;
+  onChangeRememberKeysOnDevice?: (remember: boolean) => void;
 }>;
 
 function formatHostedOptionLabel(model: CloudServerModel, isDefault: boolean): string {
@@ -111,7 +116,14 @@ export function NoteServerSettingsSection({
   fetchHostedCatalog,
   probePersonalModels,
   onServiceModeChange,
+  showRememberKeysToggle = false,
+  rememberKeysOnDevice = true,
+  onChangeRememberKeysOnDevice,
 }: NoteServerSettingsSectionProps) {
+  const { t } = useI18n();
+  const savedKeyStatusText = rememberKeysOnDevice
+    ? t('settings.savedOnDevice')
+    : t('settings.savedThisTabOnly');
   const cloudSyncAvailable = capabilities.cloudSync === true;
   const showModeSwitcher = cloudSyncAvailable && capabilities.byokMode === true;
   const hasPersonalCredentials =
@@ -540,7 +552,7 @@ export function NoteServerSettingsSection({
               monospace
               spellCheck={false}
               placeholder={
-                hasSavedApiKey && !clearApiKey ? 'Saved securely on this device' : undefined
+                hasSavedApiKey && !clearApiKey ? savedKeyStatusText : undefined
               }
               helperText={
                 hasSavedApiKey
@@ -566,7 +578,7 @@ export function NoteServerSettingsSection({
                     color: clearApiKey ? 'var(--danger-text)' : 'var(--success-text)',
                   }}
                 >
-                  {clearApiKey ? 'Marked for removal' : 'Saved securely on this device'}
+                  {clearApiKey ? t('settings.markedForRemoval') : savedKeyStatusText}
                 </span>
                 <CustomButton
                   variant="ghost"
@@ -786,7 +798,7 @@ export function NoteServerSettingsSection({
                     spellCheck={false}
                     placeholder={
                       hasSavedCfSecret && !clearCfAccessSecret
-                        ? 'Saved securely on this device'
+                        ? savedKeyStatusText
                         : undefined
                     }
                     helperText={
@@ -819,8 +831,8 @@ export function NoteServerSettingsSection({
                         }}
                       >
                         {clearCfAccessSecret
-                          ? 'Marked for removal'
-                          : 'Saved securely on this device'}
+                          ? t('settings.markedForRemoval')
+                          : savedKeyStatusText}
                       </span>
                       <CustomButton
                         variant="ghost"
@@ -840,6 +852,17 @@ export function NoteServerSettingsSection({
               </div>
             ) : null}
           </div>
+
+          {showRememberKeysToggle && onChangeRememberKeysOnDevice ? (
+            <CustomSwitch
+              id="settings-remember-keys-switch"
+              size="sm"
+              label={t('settings.rememberKeys')}
+              description={t('settings.rememberKeysDesc')}
+              checked={rememberKeysOnDevice}
+              onCheckedChange={onChangeRememberKeysOnDevice}
+            />
+          ) : null}
         </div>
       )}
 
