@@ -85,6 +85,7 @@ import {
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { PcAiChatStore } from './live-browser/pcAiChatStore';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
+import type { StudioScopeKind } from '../shared/studioArtifactTypes';
 import {
   buildCoursePromptContext,
   buildEmptyCourseQaResult,
@@ -94,6 +95,11 @@ import {
   subscribeCourseQaStream,
 } from './live-browser/pcCourseQa';
 import { runLiveStudioActionExtraction } from './live-browser/pcStudioArtifacts';
+import {
+  runLiveStudioMindmapBranchAction,
+  runLiveStudioMindmapGeneration,
+  type MindmapRunParams,
+} from './live-browser/pcStudioMindmap';
 import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
   buildStudioSourceContext,
@@ -452,6 +458,40 @@ export class BrowserLiveHostLink implements HostLink {
       },
       deleteScopeArtifacts: (scopeKind, scopeId) =>
         this.studioStore.deleteScope(scopeKind, scopeId),
+      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
+      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
+      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
+      generateMindmap: async (scope, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapGeneration({
+          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
+          language: genOptions?.language ?? readStoredNoteLanguage(),
+          useAi: genOptions?.useAi ?? true,
+          maskSensitive: genOptions?.maskSensitive ?? false,
+          layout: genOptions?.layout,
+          stylePreset: genOptions?.stylePreset,
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc: null, privacy: res.privacy, usedAi: false };
+        }
+        return res;
+      },
+      transformMindmapBranch: async (scope, doc, nodeId, action, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapBranchAction({
+          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
+          language: genOptions?.language ?? readStoredNoteLanguage(),
+          useAi: genOptions?.useAi ?? true,
+          maskSensitive: genOptions?.maskSensitive ?? false,
+          doc,
+          nodeId,
+          action,
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc, usedAi: false, changed: false };
+        }
+        return res;
+      },
     };
 
     this.aiClient = options.aiClient ?? new PcAiClient();
@@ -2225,6 +2265,20 @@ export class BrowserLiveHostLink implements HostLink {
       }
     }
     this.syncCoordinator.enqueueOps(ops, immediate);
+  }
+
+  private mindmapRunBase(scopeKind: StudioScopeKind, scopeId: string): MindmapRunParams {
+    return {
+      store: this.store,
+      scopeKind,
+      scopeId,
+      aiClient: this.aiClient,
+      hostedBridge: this.hostedBridge,
+      isHostedActive: this.isHostedModeActive(),
+      ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+      onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+      clock: this.clock,
+    };
   }
 
   private isHostedModeActive(): boolean {

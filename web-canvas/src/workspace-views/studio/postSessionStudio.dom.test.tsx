@@ -285,9 +285,16 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
     expect(statusOpt).toBeDefined();
     await clickEl(statusOpt!);
 
-    // Test upcoming tabs (Mindmap / Practice / Report)
+    // Test Mindmap Studio (lazy-loaded) and upcoming Practice / Report tabs
     await clickEl(queryTestId('studio-tool-tab-mindmap')!);
-    expect(queryTestId('studio-upcoming-mindmap')).not.toBeNull();
+    await vi.waitFor(
+      () => {
+        expect(
+          queryTestId('mindmap-studio-empty') ?? queryTestId('mindmap-studio-view'),
+        ).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
 
     await clickEl(queryTestId('studio-tool-tab-practice')!);
     expect(queryTestId('studio-upcoming-practice')).not.toBeNull();

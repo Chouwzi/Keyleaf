@@ -373,4 +373,49 @@ describe('StudioArtifactsStore — IndexedDB CRUD, memory fallback & cascade cle
     expect(store.getActiveDbName()).toBe('test_cross_account_studio');
     expect(await store.listActionItems({ scopeKind: 'lecture', scopeId: 'lec_shared' })).toEqual([]);
   });
+
+  it('persists Mindmap documents and purges them on deleteScope', async () => {
+    const store = new StudioArtifactsStore({ useMemoryOnly: true });
+    const scope = { scopeKind: 'lecture' as const, scopeId: 'lec_mm' };
+    await store.saveMindmap({
+      id: 'mm_1',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_mm',
+      title: 'Graphs',
+      layout: 'radial',
+      stylePreset: 'color-branches',
+      rootId: 'r',
+      nodes: { r: { id: 'r', parentId: null, order: 0, label: 'Graphs' } },
+      crossLinks: [],
+      createdAt: 1,
+      updatedAt: 1,
+      sourceSignature: 'sig_1',
+    });
+    expect(await store.listMindmaps(scope)).toHaveLength(1);
+    expect((await store.getScopeCounts(scope)).mindmapCount).toBe(1);
+    await store.deleteScope('lecture', 'lec_mm');
+    expect(await store.listMindmaps(scope)).toEqual([]);
+
+    // Switching cloud account clears in-memory mindmaps and advances scopeEpoch
+    await store.saveMindmap({
+      id: 'mm_user_a',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_mm',
+      title: 'User A Map',
+      layout: 'radial',
+      stylePreset: 'color-branches',
+      rootId: 'r',
+      nodes: { r: { id: 'r', parentId: null, order: 0, label: 'User A Map' } },
+      crossLinks: [],
+      createdAt: 2,
+      updatedAt: 2,
+      sourceSignature: 'sig_2',
+    });
+    const beforeEpoch = store.getScopeEpoch();
+    store.setUserScope('user_b');
+    expect(store.getScopeEpoch()).toBeGreaterThan(beforeEpoch);
+    expect(await store.listMindmaps(scope)).toEqual([]);
+  });
 });

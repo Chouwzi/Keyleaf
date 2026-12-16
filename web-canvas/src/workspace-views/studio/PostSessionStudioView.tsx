@@ -1,5 +1,6 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useMemo, useState, type ReactNode } from 'react';
 import type {
+  AppTheme,
   BlockType,
   IntentReply,
   Lecture,
@@ -11,6 +12,7 @@ import { RichInlineText, formatTimestampMs } from '../../living-editor';
 import type { NoteLanguage } from '../../shared/noteLanguage';
 import type {
   ArtifactSourceRef,
+  MindmapNode,
   StudioActionItem,
   StudioScopeKind,
 } from '../../shared/studioArtifactTypes';
@@ -19,11 +21,15 @@ import { CustomButton, Icon, SegmentedControl, Tooltip } from '../../ui-primitiv
 import { ActionHubView } from './ActionHubView';
 import { useStudioArtifacts } from './useStudioArtifacts';
 
+// Strictly lazy-loaded so @xyflow/react + @dagrejs/dagre add 0.0 KB to the initial bundle.
+const LazyMindmapStudio = lazy(() => import('./mindmap/MindmapStudio'));
+
 export type PostSessionStudioViewProps = Readonly<{
   scopeKind: StudioScopeKind;
   scopeId: string;
   scopeTitle: string;
   courseId: string | null;
+  theme?: AppTheme;
   isCompact: boolean;
   tool: PostSessionTool;
   onChangeTool: (tool: PostSessionTool) => void;
@@ -44,6 +50,7 @@ export type PostSessionStudioViewProps = Readonly<{
     lectureId: string;
     type: BlockType;
     contentMd: string;
+    codeLang?: string | null;
   }) => Promise<IntentReply>;
   onSeekAudio?: (lectureId: string, positionMs: number) => void;
   onJumpToNoteBlock?: (ref: ArtifactSourceRef) => void;
@@ -55,6 +62,7 @@ export function PostSessionStudioView({
   scopeId,
   scopeTitle,
   courseId,
+  theme = 'light',
   isCompact,
   tool,
   onChangeTool,
@@ -161,6 +169,14 @@ export function PostSessionStudioView({
     );
   };
 
+  const handleExploreNodeInAi = (node: MindmapNode) => {
+    if (!onExploreInAi) return;
+    const context = node.note ? ` (${node.note})` : '';
+    onExploreInAi(
+      buildAiIntent(`Explain and expand on the concept "${node.label}"${context} from my notes.`),
+    );
+  };
+
   const peekBlocks = useMemo(() => {
     if (!peekRef) return [];
     const blocks = studio.getPublicBlocksForLecture(peekRef.lectureId);
@@ -175,21 +191,10 @@ export function PostSessionStudioView({
       ? t('studio.privateExcludedOne')
       : t('studio.privateExcludedMany', { count: studio.privacy.excludedPrivateCount });
 
-  const renderUpcomingPlaceholder = (kind: 'mindmap' | 'practice' | 'report') => {
-    const labelKey =
-      kind === 'mindmap'
-        ? 'studio.tabMindmap'
-        : kind === 'practice'
-          ? 'studio.tabPractice'
-          : 'studio.tabReport';
-    const descKey =
-      kind === 'mindmap'
-        ? 'studio.upcomingMindmapDesc'
-        : kind === 'practice'
-          ? 'studio.upcomingPracticeDesc'
-          : 'studio.upcomingReportDesc';
-    const iconName =
-      kind === 'mindmap' ? 'git-branch' : kind === 'practice' ? 'layers' : 'file-text';
+  const renderUpcomingPlaceholder = (kind: 'practice' | 'report') => {
+    const labelKey = kind === 'practice' ? 'studio.tabPractice' : 'studio.tabReport';
+    const descKey = kind === 'practice' ? 'studio.upcomingPracticeDesc' : 'studio.upcomingReportDesc';
+    const iconName = kind === 'practice' ? 'layers' : 'file-text';
 
     return (
       <section
@@ -255,6 +260,88 @@ export function PostSessionStudioView({
     );
   };
 
+  const renderToolStage = () => {
+    if (tool === 'mindmap') {
+      return (
+        <Suspense
+          fallback={
+            <div
+              data-testid="mindmap-studio-loading"
+              className="flex min-h-[360px] flex-1 items-center justify-center rounded-[16px] border text-[13.5px]"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                borderColor: 'var(--border-hairline)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              {t('studio.mindmap.loading')}
+            </div>
+          }
+        >
+          <LazyMindmapStudio
+            scopeKind={scopeKind}
+            scopeId={scopeId}
+            scopeTitle={scopeTitle}
+            accountScopeKey={accountScopeKey}
+            theme={theme}
+            isCompact={isCompact}
+            privacy={studio.privacy}
+            studioArtifacts={studioArtifacts}
+            noteLanguage={noteLanguage}
+            fallbackPublicBlocks={
+              scopeKind === 'lecture'
+                ? studio.getPublicBlocksForLecture(scopeId)
+                : undefined
+            }
+            onCreateBlock={onCreateBlock}
+            onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
+            onPeekSource={handlePeekSource}
+            onExploreNodeInAi={onExploreInAi ? handleExploreNodeInAi : undefined}
+          />
+        </Suspense>
+      );
+    }
+    if (tool === 'tasks') {
+      return (
+        <ActionHubView
+          scopeKind={scopeKind}
+          scopeTitle={scopeTitle}
+          isCompact={isCompact}
+          items={studio.items}
+          detectedParticipants={studio.detectedParticipants}
+          privacy={studio.privacy}
+          loading={studio.loading}
+          extracting={studio.extracting}
+          userName={userName}
+          canAddToNotes={scopeKind === 'lecture' && Boolean(onCreateBlock)}
+          onExtract={() => studio.extractFromNotes(true)}
+          onAddManual={studio.addManualItem}
+          onToggleStatus={studio.toggleItemStatus}
+          onUpdateItem={studio.updateItem}
+          onDeleteItem={studio.deleteItem}
+          onRestoreItem={studio.restoreItem}
+          onAddOpenTasksToNotes={
+            scopeKind === 'lecture'
+              ? () => studio.addOpenTasksToNotes(scopeId)
+              : undefined
+          }
+          onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
+          onPeekSource={handlePeekSource}
+          onAskAiForItem={onExploreInAi ? handleAskAiForItem : undefined}
+        />
+      );
+    }
+    return renderUpcomingPlaceholder(tool);
+  };
+
+  let stageContainerClass = 'flex w-full flex-col gap-4';
+  if (scopeKind === 'lecture') {
+    stageContainerClass =
+      tool === 'mindmap'
+        ? 'mx-auto flex w-full max-w-[1280px] flex-1 flex-col gap-4'
+        : 'mx-auto flex w-full max-w-[840px] flex-col gap-4';
+  }
+
   return (
     <div
       data-testid="post-session-studio-view"
@@ -273,13 +360,7 @@ export function PostSessionStudioView({
               : 'pt-1 pb-10'
           }`}
         >
-          <div
-            className={
-              scopeKind === 'lecture'
-                ? 'mx-auto flex w-full max-w-[840px] flex-col gap-4'
-                : 'flex w-full flex-col gap-4'
-            }
-          >
+          <div className={stageContainerClass}>
             {headerSlot}
 
             {/* Calm Studio Sub-Bar */}
@@ -330,36 +411,7 @@ export function PostSessionStudioView({
             </div>
 
             {/* Tool Content Stage */}
-            {tool === 'tasks' ? (
-              <ActionHubView
-                scopeKind={scopeKind}
-                scopeTitle={scopeTitle}
-                isCompact={isCompact}
-                items={studio.items}
-                detectedParticipants={studio.detectedParticipants}
-                privacy={studio.privacy}
-                loading={studio.loading}
-                extracting={studio.extracting}
-                userName={userName}
-                canAddToNotes={scopeKind === 'lecture' && Boolean(onCreateBlock)}
-                onExtract={() => studio.extractFromNotes(true)}
-                onAddManual={studio.addManualItem}
-                onToggleStatus={studio.toggleItemStatus}
-                onUpdateItem={studio.updateItem}
-                onDeleteItem={studio.deleteItem}
-                onRestoreItem={studio.restoreItem}
-                onAddOpenTasksToNotes={
-                  scopeKind === 'lecture'
-                    ? () => studio.addOpenTasksToNotes(scopeId)
-                    : undefined
-                }
-                onSeekAudio={onSeekAudio ? handleSeekRef : undefined}
-                onPeekSource={handlePeekSource}
-                onAskAiForItem={onExploreInAi ? handleAskAiForItem : undefined}
-              />
-            ) : (
-              renderUpcomingPlaceholder(tool)
-            )}
+            {renderToolStage()}
           </div>
         </div>
 

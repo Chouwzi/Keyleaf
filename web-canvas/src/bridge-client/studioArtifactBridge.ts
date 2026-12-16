@@ -1,5 +1,8 @@
 import type { NoteLanguage } from '../shared/noteLanguage';
 import type {
+  MindmapDocument,
+  MindmapLayout,
+  MindmapStylePreset,
   StudioActionItem,
   StudioScopeKind,
   StudioScopePrivacyInfo,
@@ -48,4 +51,45 @@ export interface StudioArtifactsBridge {
     options?: StudioActionExtractOptions,
   ): Promise<StudioActionExtractResult>;
   deleteScopeArtifacts(scopeKind: StudioScopeKind, scopeId: string): Promise<void>;
+  // Mindmap Studio (Step 3)
+  listMindmaps(scope: StudioScopeRef): Promise<MindmapDocument[]>;
+  saveMindmap(doc: MindmapDocument): Promise<MindmapDocument>;
+  deleteMindmap(id: string, scope?: StudioScopeRef): Promise<void>;
+  generateMindmap(
+    scope: StudioScopeRef,
+    options?: StudioMindmapGenerateOptions,
+  ): Promise<StudioMindmapGenerateResult>;
+  transformMindmapBranch(
+    scope: StudioScopeRef,
+    doc: MindmapDocument,
+    nodeId: string,
+    action: MindmapBranchAction,
+    options?: StudioMindmapGenerateOptions,
+  ): Promise<StudioMindmapBranchResult>;
+}
+
+export type MindmapBranchAction = 'expand' | 'simplify' | 'flowchart';
+
+export interface StudioMindmapGenerateOptions {
+  language?: NoteLanguage;
+  /** false = deterministic "Build from Note Outline" (0 network calls). */
+  useAi?: boolean;
+  maskSensitive?: boolean;
+  layout?: MindmapLayout;
+  stylePreset?: MindmapStylePreset;
+}
+
+export interface StudioMindmapGenerateResult {
+  /** null when the scope has no public notes to map. */
+  doc: MindmapDocument | null;
+  privacy: StudioScopePrivacyInfo;
+  usedAi: boolean;
+  fallbackReason?: string;
+}
+
+export interface StudioMindmapBranchResult {
+  doc: MindmapDocument;
+  usedAi: boolean;
+  changed: boolean;
+  fallbackReason?: string;
 }

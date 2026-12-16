@@ -804,7 +804,9 @@ function sanitizeElement(
     attrs.set('xmlns', 'http://www.w3.org/2000/svg');
     attrs.set('viewBox', viewBox.text);
     attrs.set('width', '100%');
-    attrs.set('height', 'auto');
+    // Omit invalid SVG presentation attribute `height="auto"` (browser console error);
+    // `.vn-svg-stage svg { width: 100%; height: auto; }` scales height via viewBox cleanly.
+    attrs.delete('height');
     attrs.set('preserveAspectRatio', 'xMidYMid meet');
     attrs.set('role', 'img');
     if (state.title && !attrs.has('aria-label')) {
@@ -924,9 +926,12 @@ export function buildStandaloneSvgExport(
     if (!/(?:^|\s)color\s*=/i.test(nextAttrs)) {
       nextAttrs = `${nextAttrs} color="${defaultColor}"`;
     }
-    nextAttrs = nextAttrs
-      .replace(/\bwidth="100%"/i, `width="${vbW}"`)
-      .replace(/\bheight="auto"/i, `height="${vbH}"`);
+    nextAttrs = nextAttrs.replace(/\bwidth="100%"/i, `width="${vbW}"`);
+    if (/\bheight="[^"]*"/i.test(nextAttrs)) {
+      nextAttrs = nextAttrs.replace(/\bheight="[^"]*"/i, `height="${vbH}"`);
+    } else {
+      nextAttrs = `${nextAttrs} height="${vbH}"`;
+    }
     return `<svg${nextAttrs}><rect x="${vbX}" y="${vbY}" width="${vbW}" height="${vbH}" fill="${bgHex}" />`;
   });
 

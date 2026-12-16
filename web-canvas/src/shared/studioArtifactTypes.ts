@@ -42,6 +42,8 @@ export interface MindmapNode {
   branchColor?: BranchColorKey;
   nodeKind?: MindmapNodeKind;
   timeLabel?: string;
+  /** Optional connector caption from the parent (e.g. "Yes" / "No" in Flowchart). */
+  edgeLabel?: string;
   collapsed?: boolean;
   sourceRef?: ArtifactSourceRef;
   manualOffset?: { dx: number; dy: number };
