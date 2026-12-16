@@ -20,6 +20,7 @@ export type MobileFloatingDockProps = Readonly<{
   supportsLectureQa: boolean;
   captureBusy?: boolean;
   dockRef?: Ref<HTMLDivElement>;
+  transcriptSlot?: ReactNode;
   onOpenOutline: () => void;
   onOpenAsk: () => void;
   onStartLecture: (courseId: string) => void;
@@ -171,16 +172,16 @@ function renderDockCaptureControls({
     const continueWeightClass = isInterrupted ? 'font-semibold' : 'font-medium';
     const recordWeightClass = isInterrupted ? 'font-medium' : 'font-semibold';
     return (
-      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1 min-[420px]:gap-1.5">
         <button
           type="button"
           aria-label="Continue Recording"
           disabled={captureBusy}
           onClick={() => onResumeLecture(activeLecture.id)}
-          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${continueWeightClass}`}
+          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1 overflow-hidden rounded-full px-2.5 text-[12.5px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 min-[420px]:gap-1.5 min-[420px]:px-3 min-[420px]:text-[13px] ${continueWeightClass}`}
           style={isInterrupted ? PRIMARY_ACTION_STYLE : SUBTLE_ACTION_STYLE}
         >
-          <Icon name={isInterrupted ? 'play' : 'mic'} size={14} className="shrink-0" />
+          <Icon name={isInterrupted ? 'play' : 'mic'} size={13} className="shrink-0" />
           <span className="min-w-0 truncate">Continue</span>
         </button>
         <button
@@ -188,10 +189,10 @@ function renderDockCaptureControls({
           aria-label="Start Lecture"
           disabled={captureBusy}
           onClick={() => onStartLecture(activeCourse.id)}
-          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1.5 overflow-hidden rounded-full px-2.5 text-[13px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 ${recordWeightClass}`}
+          className={`inline-flex min-h-[44px] min-w-[44px] flex-1 cursor-pointer items-center justify-center gap-1 overflow-hidden rounded-full px-2.5 text-[12.5px] whitespace-nowrap transition-transform duration-150 ease-out active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-45 min-[420px]:gap-1.5 min-[420px]:px-3 min-[420px]:text-[13px] ${recordWeightClass}`}
           style={isInterrupted ? SUBTLE_ACTION_STYLE : PRIMARY_ACTION_STYLE}
         >
-          <Icon name="play" size={14} className="shrink-0" />
+          <Icon name="play" size={13} className="shrink-0" />
           <span className="min-w-0 truncate">Record</span>
         </button>
       </div>
@@ -222,6 +223,7 @@ export function MobileFloatingDock({
   supportsLectureQa,
   captureBusy = false,
   dockRef,
+  transcriptSlot,
   onOpenOutline,
   onOpenAsk,
   onStartLecture,
@@ -249,14 +251,23 @@ export function MobileFloatingDock({
 
   return (
     <div ref={dockRef} className="kl-floating-dock-shell pointer-events-none">
-      {isCapturing && onQuickMark ? (
-        <div data-testid="mobile-quick-mark-controls" className="pointer-events-auto mb-2 ml-auto mr-2 flex w-fit items-center">
-          <QuickMarkBar onMark={onQuickMark} />
+      {(transcriptSlot || (isCapturing && onQuickMark)) ? (
+        <div className="mx-auto mb-2 flex w-full max-w-[420px] items-center gap-2">
+          {transcriptSlot ? (
+            <div className="pointer-events-auto flex min-w-0 flex-1 items-center">
+              {transcriptSlot}
+            </div>
+          ) : null}
+          {isCapturing && onQuickMark ? (
+            <div data-testid="mobile-quick-mark-controls" className="pointer-events-auto ml-auto flex shrink-0 items-center">
+              <QuickMarkBar onMark={onQuickMark} align="end" />
+            </div>
+          ) : null}
         </div>
       ) : null}
       <nav
         aria-label="Lecture quick actions"
-        className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[420px] items-center justify-between gap-1.5 rounded-full p-1.5"
+        className="kl-floating-dock pointer-events-auto mx-auto flex w-full max-w-[420px] items-center justify-between gap-1 rounded-full p-1.5 min-[420px]:gap-1.5"
       >
         <button
           type="button"

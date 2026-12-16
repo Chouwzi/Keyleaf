@@ -19,6 +19,7 @@ import {
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
+import { RecordingNotice } from './NotePrivacyControls';
 
 export type MobileStudioControlsSheetProps = Readonly<{
   open: boolean;
@@ -26,6 +27,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   activeCourse: Course | null;
   activeLecture: Lecture | null;
   isCapturing: boolean;
+  showRecordingNotice?: boolean;
   canEditNotes?: boolean;
   editorMode: EditorMode;
   isStarred?: boolean;
@@ -47,6 +49,7 @@ export function MobileStudioControlsSheet({
   activeCourse,
   activeLecture,
   isCapturing,
+  showRecordingNotice = false,
   canEditNotes,
   editorMode,
   isStarred = false,
@@ -116,6 +119,15 @@ export function MobileStudioControlsSheet({
               className="w-full"
               options={captureSources.map((src) => ({ value: src.id, label: src.label }))}
             />
+          </div>
+        ) : null}
+
+        {showRecordingNotice ? (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Meeting Notice
+            </span>
+            <RecordingNotice className="w-full justify-center" />
           </div>
         ) : null}
 

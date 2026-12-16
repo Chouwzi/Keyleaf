@@ -623,10 +623,22 @@ export function ExportShareModal({
     }
   }, [lecture?.title, onClose, pushToast, shareAllowCopy, shareSummaryText, shareUrl]);
 
+  const exportTabRef = useRef<HTMLButtonElement | null>(null);
+  const shareTabRef = useRef<HTMLButtonElement | null>(null);
+
   const handleTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    let nextTab: 'export' | 'share' | null = null;
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      nextTab = activeTab === 'export' ? 'share' : 'export';
+    } else if (event.key === 'Home') {
+      nextTab = 'export';
+    } else if (event.key === 'End') {
+      nextTab = 'share';
+    }
+    if (nextTab !== null) {
       event.preventDefault();
-      setActiveTab((prev) => (prev === 'export' ? 'share' : 'export'));
+      setActiveTab(nextTab);
+      (nextTab === 'export' ? exportTabRef.current : shareTabRef.current)?.focus();
     }
   };
 
@@ -819,11 +831,13 @@ export function ExportShareModal({
             style={{ backgroundColor: 'var(--bg-subtle)' }}
           >
             <button
+              ref={exportTabRef}
               id={exportTabId}
               type="button"
               role="tab"
+              tabIndex={activeTab === 'export' ? 0 : -1}
               aria-selected={activeTab === 'export'}
-              aria-controls={exportPanelId}
+              aria-controls={activeTab === 'export' ? exportPanelId : undefined}
               onClick={() => setActiveTab('export')}
               onKeyDown={handleTabKeyDown}
               className={
@@ -849,11 +863,13 @@ export function ExportShareModal({
               </span>
             </button>
             <button
+              ref={shareTabRef}
               id={shareTabId}
               type="button"
               role="tab"
+              tabIndex={activeTab === 'share' ? 0 : -1}
               aria-selected={activeTab === 'share'}
-              aria-controls={sharePanelId}
+              aria-controls={activeTab === 'share' ? sharePanelId : undefined}
               onClick={() => setActiveTab('share')}
               onKeyDown={handleTabKeyDown}
               className={
@@ -912,8 +928,8 @@ export function ExportShareModal({
               <div className="flex flex-col gap-2">
                 {isCompact ? (
                   <span
-                    className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-                    style={{ color: 'var(--text-secondary)' }}
+                    className="text-[13px] font-semibold"
+                    style={{ color: 'var(--text-primary)' }}
                   >
                     Format
                   </span>

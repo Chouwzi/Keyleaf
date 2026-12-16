@@ -63,7 +63,7 @@ import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail, type StudioInspectorView } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
-import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
+import { NotePrivacyControls } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -600,6 +600,18 @@ function WorkspaceShellInner() {
     }
     return activeCourse ?? doc.state.courses[0] ?? null;
   }, [viewingCourseId, doc.state.courses, activeCourse]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const themeColor = vault.state.theme === 'dark' ? '#0b0d12' : '#ffffff';
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'theme-color';
+      document.head.appendChild(meta);
+    }
+    meta.content = themeColor;
+  }, [vault.state.theme]);
 
   // Fall back safely if the viewed course is deleted while on Course Detail
   useEffect(() => {
@@ -1926,6 +1938,11 @@ function WorkspaceShellInner() {
         paddingRight: 'env(safe-area-inset-right)',
       }}
     >
+      {activeView === 'lecture' ? (
+        <a href="#main-content" className="kl-skip-link">
+          Skip to notes
+        </a>
+      ) : null}
       {activeView === 'welcome' ? (
         <WelcomeSignInView
           isCompact={isCompact}
@@ -2223,10 +2240,7 @@ function WorkspaceShellInner() {
                   onInsertNote={runtime.addLectureVisualNote}
                 />
               )}
-              <main className="flex min-h-0 flex-1 flex-col">
-                {isCompact && showRecordingNotice && (
-                  <div className="flex shrink-0 justify-end px-4 py-2"><RecordingNotice /></div>
-                )}
+              <main id="main-content" tabIndex={-1} className="flex min-h-0 flex-1 flex-col outline-none">
                 {doc.state.courses.length === 0 ? (
                   <EmptyWorkspaceState
                     variant="no-courses"
@@ -2283,23 +2297,26 @@ function WorkspaceShellInner() {
                       className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
-                      <TaskOverview
-                        blocks={doc.state.blocks}
-                        allNoteSearch={allNoteSearch}
-                        activeLectureId={doc.state.activeLectureId}
-                        hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
-                        onLoadAllNotes={refreshAllNoteTaskHits}
-                        onCancelAllNotes={cancelAllNoteTasks}
-                        onToggle={(block, lineIndex) => {
-                          const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
-                          if (contentMd !== null) void doc.editBlock({
-                            lectureId: block.lectureId,
-                            blockId: block.id,
-                            contentMd,
-                          });
-                        }}
-                        onToggleRemote={handleRemoteTaskToggle}
-                      />
+                      {!showDesktopInspector ? (
+                        <TaskOverview
+                          variant="collapsible"
+                          blocks={doc.state.blocks}
+                          allNoteSearch={allNoteSearch}
+                          activeLectureId={doc.state.activeLectureId}
+                          hasOtherLectures={doc.state.lectures.some((lecture) => lecture.id !== doc.state.activeLectureId)}
+                          onLoadAllNotes={refreshAllNoteTaskHits}
+                          onCancelAllNotes={cancelAllNoteTasks}
+                          onToggle={(block, lineIndex) => {
+                            const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                            if (contentMd !== null) void doc.editBlock({
+                              lectureId: block.lectureId,
+                              blockId: block.id,
+                              contentMd,
+                            });
+                          }}
+                          onToggleRemote={handleRemoteTaskToggle}
+                        />
+                      ) : null}
                       <NotePrivacyControls lectureId={doc.state.activeLectureId} blocks={doc.state.blocks}>
                       <LivingEditor
                         lectureId={doc.state.activeLectureId}
@@ -2346,15 +2363,14 @@ function WorkspaceShellInner() {
                 )}
               </main>
 
-              {!isCompact && showRecordingNotice && (
-                <div className="flex justify-end px-4 pb-2"><RecordingNotice /></div>
-              )}
-              <TranscriptStrip
-                visible={isCapturing && !showPlayer}
-                lectureId={doc.state.activeLectureId}
-                active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
-                theme={vault.state.theme}
-              />
+              {(!isCompact || (activeLecture === null && activeCourse === null)) ? (
+                <TranscriptStrip
+                  visible={isCapturing && !showPlayer}
+                  lectureId={doc.state.activeLectureId}
+                  active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
+                  theme={vault.state.theme}
+                />
+              ) : null}
 
               {showPlayer ? (
                 <AudioPlayerBar
@@ -2373,6 +2389,17 @@ function WorkspaceShellInner() {
               {isCompact && (activeLecture !== null || activeCourse !== null) ? (
                 <MobileFloatingDock
                   dockRef={mobileDockRef}
+                  transcriptSlot={
+                    isCapturing && !showPlayer ? (
+                      <TranscriptStrip
+                        visible
+                        variant="pill"
+                        lectureId={doc.state.activeLectureId}
+                        active={capture.state.captureState === 'RECORDING' && !capture.state.isSilenced}
+                        theme={vault.state.theme}
+                      />
+                    ) : null
+                  }
                   activeCourse={activeCourse}
                   activeLecture={activeLecture}
                   audioStatus={dockAudioStatus}
@@ -2417,6 +2444,32 @@ function WorkspaceShellInner() {
                 blocks={doc.state.blocks}
                 audioStatus={capture.state}
                 playback={playback.state}
+                showRecordingNotice={showRecordingNotice}
+                taskOverviewSlot={
+                  activeLecture ? (
+                    <TaskOverview
+                      variant="rail"
+                      blocks={doc.state.blocks}
+                      allNoteSearch={allNoteSearch}
+                      activeLectureId={doc.state.activeLectureId}
+                      hasOtherLectures={doc.state.lectures.some(
+                        (lecture) => lecture.id !== doc.state.activeLectureId,
+                      )}
+                      onLoadAllNotes={refreshAllNoteTaskHits}
+                      onCancelAllNotes={cancelAllNoteTasks}
+                      onToggle={(block, lineIndex) => {
+                        const contentMd = toggleTaskLine(block.contentMd, block.type, lineIndex);
+                        if (contentMd !== null)
+                          void doc.editBlock({
+                            lectureId: block.lectureId,
+                            blockId: block.id,
+                            contentMd,
+                          });
+                      }}
+                      onToggleRemote={handleRemoteTaskToggle}
+                    />
+                  ) : null
+                }
                 highlightedBlockId={highlightedBlockId}
                 emptyMode={activeLecture === null}
                 captureBusy={captureBusy}
@@ -2470,6 +2523,7 @@ function WorkspaceShellInner() {
         activeCourse={activeCourse}
         activeLecture={activeLecture}
         isCapturing={isCapturing}
+        showRecordingNotice={showRecordingNotice}
         canEditNotes={canEditActiveLectureNotes}
         editorMode={editorMode}
         isStarred={activeLecture ? isStarred(activeLecture.id) : false}

@@ -217,7 +217,7 @@ export function CourseSidebar({
           Search notes
         </label>
         <div
-          className="flex min-h-[44px] items-center gap-2 rounded-xl pl-3 pr-1"
+          className="kl-focus-ring flex min-h-[44px] items-center gap-2 rounded-xl pl-3 pr-1"
           style={{
             backgroundColor: 'var(--bg-subtle)',
             border: '1px solid var(--border-hairline)',
@@ -244,7 +244,7 @@ export function CourseSidebar({
         </div>
       </div>
 
-      <div className="kl-scroll-subtle flex-1 overflow-y-auto px-3.5 py-3">
+      <div className="kl-scroll-subtle flex-1 overflow-y-auto overscroll-contain px-3.5 py-3">
         {isSearching ? (
           publicHits.length > 0 ? (
             <ul className="m-0 flex list-none flex-col gap-2 p-0">

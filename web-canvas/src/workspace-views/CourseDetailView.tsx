@@ -871,7 +871,7 @@ export function CourseDetailView({
                     <button
                       type="button"
                       onClick={() => onSelectLecture(lecture.id)}
-                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start gap-1 text-left"
+                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-1 text-left"
                     >
                       <div className="flex flex-wrap items-center gap-2">
                         <h2

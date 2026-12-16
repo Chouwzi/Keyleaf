@@ -1,10 +1,14 @@
 import {
+  cloneElement,
+  Fragment,
+  isValidElement,
   useCallback,
   useEffect,
   useId,
   useLayoutEffect,
   useRef,
   useState,
+  type ReactElement,
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -147,19 +151,28 @@ export function Tooltip({
     setCoords({ top, left });
   }, [isVisible, placement, trimmed]);
 
+  const canAttachToChild = isValidElement(children) && children.type !== Fragment;
+  const describedChild = (() => {
+    if (!isVisible || !canAttachToChild) return children;
+    const child = children as ReactElement<{ 'aria-describedby'?: string }>;
+    const existing = child.props['aria-describedby'];
+    const merged = [existing, tooltipId].filter(Boolean).join(' ');
+    return cloneElement(child, { 'aria-describedby': merged || undefined });
+  })();
+
   return (
     <>
       <span
         ref={triggerRef}
         className={cn('inline-flex max-w-full items-center', wrapperClassName)}
-        aria-describedby={isVisible ? tooltipId : undefined}
+        aria-describedby={!canAttachToChild && isVisible ? tooltipId : undefined}
         onMouseEnter={isActive ? () => scheduleShow(false) : undefined}
         onMouseLeave={hide}
         onFocus={isActive ? () => scheduleShow(true) : undefined}
         onBlur={hide}
         onPointerDown={hide}
       >
-        {children}
+        {describedChild}
       </span>
 
       {isVisible && typeof document !== 'undefined'

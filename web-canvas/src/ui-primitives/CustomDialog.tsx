@@ -30,6 +30,8 @@ export function CustomDialog({
   const titleId = useId();
   const descId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useFocusRestore(open);
 
@@ -40,6 +42,10 @@ export function CustomDialog({
       const target = initialFocusRef?.current ?? getFocusableElements(panel)[0] ?? panel;
       target.focus();
     }
+  }, [open, initialFocusRef]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const isTopmostModal = () => {
       if (!panelRef.current) return false;
@@ -55,14 +61,19 @@ export function CustomDialog({
         }
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
 
     const handleBubbleKeyDown = (event: KeyboardEvent) => {
       if (!isTopmostModal()) return;
       if (event.key === 'Tab' && panelRef.current) {
-        trapTabKey(event, panelRef.current);
+        const floatingDialogs = document.querySelectorAll<HTMLElement>(
+          '[data-vn-floating="true"][role="dialog"]',
+        );
+        const activeFloating =
+          floatingDialogs.length > 0 ? floatingDialogs[floatingDialogs.length - 1] : null;
+        trapTabKey(event, activeFloating ?? panelRef.current);
         event.stopPropagation();
         event.stopImmediatePropagation();
       }
@@ -74,7 +85,7 @@ export function CustomDialog({
       window.removeEventListener('keydown', handleCaptureKeyDown, true);
       window.removeEventListener('keydown', handleBubbleKeyDown);
     };
-  }, [open, onClose, initialFocusRef]);
+  }, [open]);
 
   if (!open || typeof document === 'undefined') return null;
 
