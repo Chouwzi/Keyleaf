@@ -22,6 +22,10 @@ const MAX_PULL_LIMIT = 500;
 const RESERVED_REBALANCE_OP_PREFIX = 'rebalance:';
 
 const VALID_CLIENT_SYNC_OP_KINDS: ReadonlySet<string> = new Set([
+  'upsert_course',
+  'delete_course',
+  'upsert_lecture',
+  'delete_lecture',
   'insert_block',
   'update_block',
   'retract_block',
@@ -29,7 +33,26 @@ const VALID_CLIENT_SYNC_OP_KINDS: ReadonlySet<string> = new Set([
   'delete_block',
   'user_edit_block',
   'unlock_block',
+  'update_preferences',
 ]);
+
+const ENTITY_ONLY_SYNC_OP_KINDS: ReadonlySet<string> = new Set([
+  'upsert_course',
+  'delete_course',
+  'update_preferences',
+]);
+
+/**
+ * Wraps `fetch` so calling `this.fetchFn(...)` on a class instance never loses the
+ * `globalThis` receiver in Chromium/WebKit (`TypeError: Illegal invocation`), while
+ * still resolving `globalThis.fetch` lazily for Vitest `vi.stubGlobal('fetch', ...)`.
+ */
+export function bindDefaultFetch(customFetch?: typeof fetch): typeof fetch {
+  if (customFetch) {
+    return (input, init) => customFetch(input, init);
+  }
+  return (input, init) => globalThis.fetch(input, init);
+}
 
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
 const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
@@ -285,6 +308,10 @@ export type CloudSyncActor = 'user' | 'ai_synthesis' | 'system_rebalance';
 export type CloudClientSyncActor = 'user' | 'ai_synthesis';
 
 export type CloudSyncOpKind =
+  | 'upsert_course'
+  | 'delete_course'
+  | 'upsert_lecture'
+  | 'delete_lecture'
   | 'insert_block'
   | 'update_block'
   | 'retract_block'
@@ -292,6 +319,7 @@ export type CloudSyncOpKind =
   | 'delete_block'
   | 'user_edit_block'
   | 'unlock_block'
+  | 'update_preferences'
   | 'rebalance_lecture_keys';
 
 export type CloudSyncOutcome = 'APPLIED' | 'DUPLICATE' | 'CONFLICT' | 'NOT_FOUND' | 'INVALID';
@@ -327,17 +355,33 @@ export interface CloudSyncOpPayload {
   calloutKind?: CalloutKind | null;
   audioStartMs?: number;
   audioEndMs?: number;
-  status?: BlockStatus;
+  status?: BlockStatus | 'RECORDING' | 'PAUSED' | 'COMPLETED';
   supersededBy?: string | null;
   updatedAt?: number;
   replacement?: CloudReplacementBlockPayload;
   keyMap?: Record<string, string>;
   rebalanceEpoch?: number;
+  title?: string;
+  colorHex?: string;
+  glossaryHint?: string;
+  courseId?: string;
+  startedAt?: number;
+  endedAt?: number | null;
+  durationMs?: number;
+  audioPath?: string;
+  summaryStyle?: StudioPreferences['summaryStyle'];
+  customSummaryPrompt?: string;
+  finalReviewDepth?: StudioPreferences['finalReviewDepth'];
+  capturePace?: StudioPreferences['capturePace'];
+  micSensitivity?: number;
+  noiseSuppression?: boolean;
+  autoRecordMeetings?: boolean;
+  saveLocalAudioBackup?: boolean;
 }
 
 export interface CloudSyncOpInput {
   clientOpId: string;
-  lectureId: string;
+  lectureId?: string;
   entityId: string;
   opKind: Exclude<CloudSyncOpKind, 'rebalance_lecture_keys'>;
   actor: CloudClientSyncActor;
@@ -350,7 +394,7 @@ export interface CloudSyncOpRecord {
   userId: string;
   clientOpId: string;
   lectureId: string;
-  entityType: 'note_block' | 'rebalance';
+  entityType: 'course' | 'lecture' | 'note_block' | 'studio_preferences' | 'rebalance';
   entityId: string;
   opKind: CloudSyncOpKind;
   actor: CloudSyncActor;
@@ -438,6 +482,7 @@ export interface CloudModelCatalog {
   models: CloudServerModel[];
   authenticated?: boolean;
   serverModeAvailable?: boolean;
+  serverModeReason?: 'disabled' | 'no_provider_keys';
   byokAllowed?: boolean;
 }
 
@@ -800,6 +845,9 @@ function sanitizeModelCatalogResponse(raw: unknown): CloudModelCatalog {
     ...(typeof obj['serverModeAvailable'] === 'boolean'
       ? { serverModeAvailable: obj['serverModeAvailable'] }
       : {}),
+    ...(obj['serverModeReason'] === 'disabled' || obj['serverModeReason'] === 'no_provider_keys'
+      ? { serverModeReason: obj['serverModeReason'] }
+      : {}),
     ...(typeof obj['byokAllowed'] === 'boolean' ? { byokAllowed: obj['byokAllowed'] } : {}),
   };
 }
@@ -934,16 +982,22 @@ function validatePushOpInput(op: unknown): op is CloudSyncOpInput {
     return false;
   }
   if (
-    typeof candidate['lectureId'] !== 'string' ||
-    !ENTITY_ID_REGEX.test(candidate['lectureId']) ||
-    typeof candidate['entityId'] !== 'string' ||
-    !ENTITY_ID_REGEX.test(candidate['entityId'])
+    typeof candidate['opKind'] !== 'string' ||
+    !VALID_CLIENT_SYNC_OP_KINDS.has(candidate['opKind'])
   ) {
     return false;
   }
+  const lectureOptional = ENTITY_ONLY_SYNC_OP_KINDS.has(candidate['opKind']);
+  const rawLectureId = candidate['lectureId'];
+  const lectureValid = lectureOptional
+    ? rawLectureId === undefined ||
+      rawLectureId === '' ||
+      (typeof rawLectureId === 'string' && ENTITY_ID_REGEX.test(rawLectureId))
+    : typeof rawLectureId === 'string' && ENTITY_ID_REGEX.test(rawLectureId);
   if (
-    typeof candidate['opKind'] !== 'string' ||
-    !VALID_CLIENT_SYNC_OP_KINDS.has(candidate['opKind'])
+    !lectureValid ||
+    typeof candidate['entityId'] !== 'string' ||
+    !ENTITY_ID_REGEX.test(candidate['entityId'])
   ) {
     return false;
   }
@@ -1005,7 +1059,7 @@ export class CloudSyncClient {
     this.baseUrl = validateCloudBaseUrl(options.baseUrl);
     this.getAuthToken = options.getAuthToken;
     this.useCookieAuth = options.useCookieAuth ?? false;
-    this.fetchFn = options.fetchFn ?? fetch;
+    this.fetchFn = bindDefaultFetch(options.fetchFn);
     this.maxAudioBytes = options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES;
     const rawSynthesisCap = options.maxSynthesisAudioBytes ?? DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES;
     this.maxSynthesisAudioBytes =
@@ -1100,10 +1154,15 @@ export class CloudSyncClient {
       }
     }
 
+    const normalizedOps = ops.map((op) => ({
+      ...op,
+      lectureId: op.lectureId ?? '',
+    }));
+
     const res = await this.authorizedFetch('/v1/sync/ops', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ops }),
+      body: JSON.stringify({ ops: normalizedOps }),
       signal,
     });
     const parsed = await this.parseJsonResponse<{
@@ -1192,6 +1251,29 @@ export class CloudSyncClient {
       signal,
     });
     return this.parseJsonResponse<CloudAudioUploadMetadata>(res);
+  }
+
+  async deleteAudio(
+    lectureId: string,
+    signal?: AbortSignal,
+  ): Promise<{ deleted: boolean; lectureId: string }> {
+    const safeId = assertValidLectureId(lectureId);
+    const res = await this.authorizedFetch(`/v1/audio/${safeId}`, {
+      method: 'DELETE',
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+    if (res.status === 204) {
+      return { deleted: true, lectureId: safeId };
+    }
+    const parsed = await this.parseJsonResponse<{ deleted?: unknown; lectureId?: unknown }>(
+      res,
+      MAX_HEALTH_RESPONSE_BYTES,
+    );
+    return {
+      deleted: parsed.deleted !== false,
+      lectureId: typeof parsed.lectureId === 'string' && parsed.lectureId ? parsed.lectureId : safeId,
+    };
   }
 
   async downloadAudio(
@@ -1454,7 +1536,7 @@ export class CloudSyncClient {
   private async fetchWithAuth(
     path: string,
     init: {
-      method: 'GET' | 'POST' | 'PUT';
+      method: 'GET' | 'POST' | 'PUT' | 'DELETE';
       headers?: Record<string, string>;
       body?: BodyInit;
       signal?: AbortSignal;
@@ -1497,7 +1579,7 @@ export class CloudSyncClient {
   private authorizedFetch(
     path: string,
     init: {
-      method: 'GET' | 'POST' | 'PUT';
+      method: 'GET' | 'POST' | 'PUT' | 'DELETE';
       headers?: Record<string, string>;
       body?: BodyInit;
       signal?: AbortSignal;

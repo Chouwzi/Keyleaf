@@ -63,6 +63,7 @@ export type NoteServerSettingsSectionProps = Readonly<{
   onTestConnection: () => void;
   onOpenAccount?: () => void;
   cloudBaseUrl?: string | null;
+  onChangeCloudBaseUrl?: (nextUrl: string | null) => void;
   hasCloudAuth?: boolean;
   serviceMode?: AiServiceMode;
   onChangeServiceMode?: (mode: AiServiceMode) => void;
@@ -102,6 +103,7 @@ export function NoteServerSettingsSection({
   onTestConnection,
   onOpenAccount,
   cloudBaseUrl,
+  onChangeCloudBaseUrl,
   hasCloudAuth,
   serviceMode: controlledServiceMode,
   onChangeServiceMode,
@@ -128,6 +130,9 @@ export function NoteServerSettingsSection({
   );
   const serviceMode = controlledServiceMode ?? uncontrolledServiceMode;
   const [privateOpen, setPrivateOpen] = useState(false);
+  const [cloudUrlOpen, setCloudUrlOpen] = useState(false);
+  const [cloudUrlInput, setCloudUrlInput] = useState(cloudBaseUrl ?? '');
+  const [cloudUrlMessage, setCloudUrlMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Hosted catalog state
   const [catalog, setCatalog] = useState<CloudModelCatalog | null>(null);
@@ -172,7 +177,9 @@ export function NoteServerSettingsSection({
     }
     setSelfHealNotice(null);
     setPersonalProbeStatus(null);
-  }, [open, cloudSyncAvailable, hasCloudAuth, serviceModeStorage, controlledServiceMode]);
+    setCloudUrlInput(cloudBaseUrl ?? '');
+    setCloudUrlMessage(null);
+  }, [open, cloudSyncAvailable, hasCloudAuth, serviceModeStorage, controlledServiceMode, cloudBaseUrl]);
 
   const loadHostedCatalog = useCallback(async () => {
     if (!cloudSyncAvailable) return;
@@ -409,6 +416,38 @@ export function NoteServerSettingsSection({
                   Sign in
                 </CustomButton>
               ) : null}
+            </div>
+          ) : hasCloudAuth ? (
+            <div
+              data-testid="note-server-connected-pill"
+              className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+                color: 'var(--success-text)',
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Icon name="check" size={14} />
+                <span>Connected to Keyleaf Server</span>
+              </span>
+            </div>
+          ) : null}
+
+          {catalog && catalog.serverModeAvailable === false ? (
+            <div
+              role="alert"
+              data-testid="note-server-unavailable-alert"
+              className="rounded-lg px-3 py-2.5 text-[12.5px] leading-[1.45]"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--warning)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {catalog.serverModeReason === 'no_provider_keys'
+                ? 'Keyleaf Server is connected, but no AI service keys are configured on this server yet. Switch to Personal Service or ask your administrator to add a key.'
+                : 'Keyleaf Server is temporarily unavailable. Switch to Personal Service or try again later.'}
             </div>
           ) : null}
 
@@ -864,6 +903,107 @@ export function NoteServerSettingsSection({
           </span>
         ) : null}
       </div>
+
+      {onChangeCloudBaseUrl ? (
+        <div className="pt-1">
+          <CustomButton
+            variant="ghost"
+            visualSize="xs"
+            aria-expanded={cloudUrlOpen}
+            onClick={() => setCloudUrlOpen((prev) => !prev)}
+          >
+            <Icon name={cloudUrlOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+            <span>Custom Keyleaf Server</span>
+          </CustomButton>
+
+          {cloudUrlOpen ? (
+            <div
+              className="mt-2 flex flex-col gap-2.5 rounded-lg p-3"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <CustomInput
+                id="settings-cloud-server-address"
+                label="Keyleaf Server Address"
+                placeholder="https://api.example.com"
+                monospace
+                spellCheck={false}
+                helperText="Connect to a self-hosted Keyleaf Server for account sync and hosted notes."
+                value={cloudUrlInput}
+                onChange={(e) => {
+                  setCloudUrlInput(e.target.value);
+                  setCloudUrlMessage(null);
+                }}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <CustomButton
+                  variant="secondary"
+                  visualSize="xs"
+                  onClick={() => {
+                    const trimmed = cloudUrlInput.trim();
+                    if (trimmed.length === 0) {
+                      onChangeCloudBaseUrl(null);
+                      setCloudUrlMessage({ ok: true, text: 'Cleared custom server address.' });
+                      return;
+                    }
+                    try {
+                      const parsed = new URL(trimmed);
+                      const isLocal =
+                        parsed.protocol === 'http:' &&
+                        (parsed.hostname === '127.0.0.1' ||
+                          parsed.hostname === 'localhost' ||
+                          parsed.hostname === '::1' ||
+                          parsed.hostname === '[::1]');
+                      if (parsed.protocol !== 'https:' && !isLocal) {
+                        setCloudUrlMessage({
+                          ok: false,
+                          text: 'Use an https:// address (or localhost for local testing).',
+                        });
+                        return;
+                      }
+                      onChangeCloudBaseUrl(trimmed);
+                      setCloudUrlMessage({ ok: true, text: 'Keyleaf Server address updated.' });
+                    } catch {
+                      setCloudUrlMessage({
+                        ok: false,
+                        text: 'Enter a valid server address starting with https://.',
+                      });
+                    }
+                  }}
+                >
+                  Apply address
+                </CustomButton>
+                {cloudBaseUrl ? (
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    onClick={() => {
+                      setCloudUrlInput('');
+                      onChangeCloudBaseUrl(null);
+                      setCloudUrlMessage({ ok: true, text: 'Reset to default server.' });
+                    }}
+                  >
+                    Reset
+                  </CustomButton>
+                ) : null}
+              </div>
+              {cloudUrlMessage ? (
+                <span
+                  role="status"
+                  className="text-[12px] font-medium"
+                  style={{
+                    color: cloudUrlMessage.ok ? 'var(--success-text)' : 'var(--danger-text)',
+                  }}
+                >
+                  {cloudUrlMessage.text}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

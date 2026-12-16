@@ -1114,7 +1114,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
 }
 .kl-pill-btn:hover:not(:disabled) { background-color: var(--bg-hover); color: var(--text-primary); }
 .kl-pill-btn:active:not(:disabled) { transform: scale(0.92); }
-.kl-pill-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.kl-pill-btn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
 .kl-pill-btn:disabled { opacity: 0.4; cursor: not-allowed; }
 .kl-pill-btn[data-tone='accent']:not(:disabled) { color: var(--record-dot); }
 .kl-pill-btn[data-tone='danger']:not(:disabled) { color: var(--danger); }
@@ -1136,7 +1136,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   transition: transform 150ms ease;
 }
 .kl-pill-orbbtn:active:not(:disabled) { transform: scale(0.94); }
-.kl-pill-orbbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kl-pill-orbbtn:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .kl-pill-orbbtn:disabled { cursor: not-allowed; }
 /* Bigger than the other buttons so the droplet pokes slightly past the pill border. */
 .kl-pill-orb {

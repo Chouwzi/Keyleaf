@@ -11,6 +11,7 @@ import {
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -78,6 +79,12 @@ export interface HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly getCloudBaseUrl?: () => string | null;
+  readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
+  readonly notifyCloudAuthChanged?: (authenticated: boolean, userId?: string | null) => void;
+  readonly triggerCloudSync?: () => Promise<void>;
+  readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
+  readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -121,6 +128,12 @@ export class DefaultHostRuntime implements HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly getCloudBaseUrl?: () => string | null;
+  readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
+  readonly notifyCloudAuthChanged?: (authenticated: boolean, userId?: string | null) => void;
+  readonly triggerCloudSync?: () => Promise<void>;
+  readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
+  readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -148,6 +161,24 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.hasCloudAuth) {
       this.hasCloudAuth = link.hasCloudAuth.bind(link);
+    }
+    if (link.getCloudBaseUrl) {
+      this.getCloudBaseUrl = link.getCloudBaseUrl.bind(link);
+    }
+    if (link.setCloudBaseUrl) {
+      this.setCloudBaseUrl = link.setCloudBaseUrl.bind(link);
+    }
+    if (link.notifyCloudAuthChanged) {
+      this.notifyCloudAuthChanged = link.notifyCloudAuthChanged.bind(link);
+    }
+    if (link.triggerCloudSync) {
+      this.triggerCloudSync = link.triggerCloudSync.bind(link);
+    }
+    if (link.getCloudSyncStatus) {
+      this.getCloudSyncStatus = link.getCloudSyncStatus.bind(link);
+    }
+    if (link.observeCloudSyncStatus) {
+      this.observeCloudSyncStatus = link.observeCloudSyncStatus.bind(link);
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

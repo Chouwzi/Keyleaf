@@ -102,10 +102,10 @@ import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
 import { useStudioPreferences } from './useStudioPreferences';
+import { CloudSessionContext, useCloudSession } from './useCloudSession';
 import {
   readWorkspaceUiPreferences,
   useStarredLectures,
-  useUserProfile,
   useWorkspaceUiPreferences,
   type UserProfile,
   type WorkspaceView,
@@ -304,7 +304,8 @@ function WorkspaceShellInner() {
   const vault = useVaultFacet();
   const capabilities = useHostCapabilities();
   const { preferences, savePreferences } = useStudioPreferences();
-  const { profile: userProfile, saveProfile, signOutToGuest } = useUserProfile();
+  const cloudSession = useCloudSession(runtime);
+  const { profile: userProfile, saveProfile, signOutToGuest } = cloudSession;
   const { starredIds, isStarred, toggleStarred } = useStarredLectures();
   const { saveUiPreferences } = useWorkspaceUiPreferences();
   const { pushToast } = useToast();
@@ -2379,6 +2380,7 @@ function WorkspaceShellInner() {
   };
 
   return (
+    <CloudSessionContext.Provider value={cloudSession}>
     <div
       ref={shellRootRef}
       data-workspace-view={activeView}
@@ -2477,6 +2479,7 @@ function WorkspaceShellInner() {
             void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
           }
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenAccount={openWelcomeView}
         />
       ) : (
         <>
@@ -3160,6 +3163,7 @@ function WorkspaceShellInner() {
 
       <ToastViewport isCompact={isCompact} />
     </div>
+    </CloudSessionContext.Provider>
   );
 }
 
