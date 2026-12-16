@@ -221,6 +221,9 @@ describe('Course-Wide Ask AI Sheet (#116) & Direct-Manipulation Private Notes (#
     const citations = sheet!.querySelectorAll<HTMLButtonElement>('[data-testid="course-ask-citation"]');
     expect(citations.length).toBeGreaterThanOrEqual(1);
     expect(citations[0]!.textContent).toContain('Session 1');
+    expect(citations[0]!.className).toContain('max-w-full');
+    expect(citations[0]!.className).toContain('min-w-0');
+    expect(citations[0]!.className).toContain('overflow-hidden');
 
     // Clicking the Session 1 citation closes sheet and switches directly to Session 1
     await act(async () => {

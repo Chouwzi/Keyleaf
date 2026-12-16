@@ -427,7 +427,7 @@ export function CourseAskSheet({
             ) : (
               <div
                 key={turn.id}
-                className="rounded-xl px-3.5 py-3"
+                className="min-w-0 max-w-full overflow-hidden rounded-xl px-3.5 py-3"
                 style={{
                   backgroundColor: 'var(--bg-rail)',
                   color: 'var(--text-primary)',
@@ -440,19 +440,32 @@ export function CourseAskSheet({
                   theme={theme}
                 />
                 {turn.citations && turn.citations.length > 0 ? (
-                  <div className="mt-2.5 flex flex-wrap gap-2">
-                    {turn.citations.map((cit) => (
-                      <CustomButton
-                        key={cit.key}
-                        variant="secondary"
-                        size="sm"
-                        data-testid="course-ask-citation"
-                        onClick={() => onSelectCitation(cit)}
-                      >
-                        <Icon name="arrow-right" size={13} />
-                        <span className="font-mono text-[12px] tabular-nums">{cit.label}</span>
-                      </CustomButton>
-                    ))}
+                  <div className="mt-2.5 flex min-w-0 max-w-full flex-wrap gap-2">
+                    {turn.citations.map((cit) => {
+                      const stampIdx = cit.label.lastIndexOf(' · ');
+                      const titlePart = stampIdx > 0 ? cit.label.slice(0, stampIdx) : cit.label;
+                      const stampPart = stampIdx > 0 ? cit.label.slice(stampIdx) : '';
+                      return (
+                        <CustomButton
+                          key={cit.key}
+                          variant="secondary"
+                          size="sm"
+                          data-testid="course-ask-citation"
+                          className="max-w-full min-w-0 shrink justify-start overflow-hidden"
+                          onClick={() => onSelectCitation(cit)}
+                        >
+                          <Icon name="arrow-right" size={13} className="shrink-0" />
+                          <span className="min-w-0 truncate text-[12.5px] font-medium">
+                            {titlePart}
+                          </span>
+                          {stampPart ? (
+                            <span className="shrink-0 font-mono text-[12px] tabular-nums">
+                              {stampPart}
+                            </span>
+                          ) : null}
+                        </CustomButton>
+                      );
+                    })}
                   </div>
                 ) : null}
               </div>

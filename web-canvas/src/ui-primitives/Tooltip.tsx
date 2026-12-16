@@ -138,6 +138,17 @@ export function Tooltip({
   useEffect(() => clearTimer, [clearTimer]);
 
   useEffect(() => {
+    const wrapper = triggerRef.current;
+    if (!wrapper) return;
+    const handleNativeClick = () => {
+      suppressedRef.current = true;
+      hide();
+    };
+    wrapper.addEventListener('click', handleNativeClick);
+    return () => wrapper.removeEventListener('click', handleNativeClick);
+  }, [hide]);
+
+  useEffect(() => {
     if (!isVisible) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -248,10 +259,6 @@ export function Tooltip({
           hide();
         }}
         onPointerDown={() => {
-          suppressedRef.current = true;
-          hide();
-        }}
-        onClick={() => {
           suppressedRef.current = true;
           hide();
         }}

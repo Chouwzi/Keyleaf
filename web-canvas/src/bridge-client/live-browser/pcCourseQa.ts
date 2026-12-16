@@ -509,7 +509,7 @@ function findClosestPublicBlock(
   return best ?? publicBlocks[0] ?? null;
 }
 
-const COURSE_CITATION_RE = /\[L(\d+)(?:\s*(?:@|·|:|-|,)?\s*(\d{1,2}:\d{2}(?::\d{2})?))?\]/g;
+const COURSE_CITATION_RE = /\[L(\d{1,4})(?:[ \t@·:,-]{1,3}(\d{1,2}:\d{2}(?::\d{2})?))?\]/g;
 
 /**
  * Extracts cross-lecture citations from raw `[L2 04:14]` / `[L2]` markers and rewrites
