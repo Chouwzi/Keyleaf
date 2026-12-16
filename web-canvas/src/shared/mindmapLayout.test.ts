@@ -129,7 +129,7 @@ describe('mindmapLayout zero-overlap across all 5 layouts', () => {
         sizes.set(id, { width: est.width * 1.18 + 7, height: est.height * 1.3 + 5 });
       }
       const result = computeMindmapLayout(doc, layout, { sizes, timelineOrientation: 'horizontal' });
-      expect(findMindmapBoxOverlaps(result.boxes)).toEqual([]);
+      expect(findMindmapBoxOverlaps(result.boxes, 14)).toEqual([]);
       for (const [id, box] of result.boxes) {
         expect(box.width).toBeCloseTo(sizes.get(id)!.width, 5);
         expect(box.height).toBeCloseTo(sizes.get(id)!.height, 5);

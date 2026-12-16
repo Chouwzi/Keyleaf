@@ -1055,7 +1055,8 @@ export interface MindmapOutlineLectureInput {
 
 const OUTLINE_MAX_BULLETS_PER_TOPIC = 6;
 const OUTLINE_MAX_SECTIONS_PER_LECTURE = 8;
-const OUTLINE_SHORT_LABEL_WORDS = 9;
+const OUTLINE_SHORT_LABEL_WORDS = 12;
+const OUTLINE_SHORT_LABEL_CHARS = 74;
 
 function stripOutlineMarkup(raw: string): string {
   let text = raw.trim();
@@ -1077,19 +1078,35 @@ function stripOutlineMarkup(raw: string): string {
 
 function splitLabelAndNote(text: string): { label: string; note?: string } {
   const words = text.split(' ').filter(Boolean);
-  if (words.length <= OUTLINE_SHORT_LABEL_WORDS && text.length <= 72) {
+  if (words.length <= OUTLINE_SHORT_LABEL_WORDS && text.length <= OUTLINE_SHORT_LABEL_CHARS) {
     return { label: clampMindmapLabel(text) };
   }
   const colon = text.indexOf(':');
-  if (colon > 2 && colon <= 60) {
+  if (colon > 2 && colon <= 64) {
     const head = text.slice(0, colon).trim();
     const tail = text.slice(colon + 1).trim();
     if (head.split(' ').length <= OUTLINE_SHORT_LABEL_WORDS && tail) {
       return { label: clampMindmapLabel(head), note: clampMindmapNote(tail) };
     }
   }
+  // Prefer a clean sentence/clause split before falling back to ellipsis truncation.
+  for (const sep of ['. ', '; ']) {
+    const idx = text.indexOf(sep);
+    if (idx >= 12 && idx <= OUTLINE_SHORT_LABEL_CHARS) {
+      const head = text.slice(0, idx).trim();
+      const tail = text.slice(idx + sep.length).trim();
+      if (head && tail) {
+        return { label: clampMindmapLabel(head), note: clampMindmapNote(tail) };
+      }
+    }
+  }
+  const cutWords = Math.max(6, OUTLINE_SHORT_LABEL_WORDS - 2);
+  let trimmedHead = words.slice(0, cutWords).join(' ');
+  while (trimmedHead.endsWith('.') || trimmedHead.endsWith(',') || trimmedHead.endsWith(';')) {
+    trimmedHead = trimmedHead.slice(0, -1).trimEnd();
+  }
   return {
-    label: clampMindmapLabel(`${words.slice(0, OUTLINE_SHORT_LABEL_WORDS - 2).join(' ')}...`),
+    label: clampMindmapLabel(`${trimmedHead}...`),
     note: clampMindmapNote(text),
   };
 }
@@ -1153,8 +1170,16 @@ export function buildMindmapFromOutline(params: Readonly<{
       (b) => b.status !== 'retracted' && b.type !== 'divider' && b.contentMd.trim().length > 0,
     );
     const levels = [...new Set(blocks.map((b) => headingLevel(b.type)).filter((l) => l > 0))].sort();
+    // When a lecture has a single top-level wrapper heading (e.g. one H1 followed by
+    // multiple H2 sections), promote it onto the anchor/root instead of creating a
+    // 1-child bottleneck neck that forces Radial to one side and Timeline to one stack.
+    const topLevel = levels[0];
+    const topHeadingBlocks =
+      topLevel !== undefined ? blocks.filter((b) => headingLevel(b.type) === topLevel) : [];
+    const promoteSingleTopHeading = levels.length >= 2 && topHeadingBlocks.length === 1;
+    const effectiveLevels = promoteSingleTopHeading ? levels.slice(1) : levels;
     // Heading level -> relative depth (1 = section under anchor)
-    const levelDepth = new Map(levels.map((lvl, i) => [lvl, i + 1]));
+    const levelDepth = new Map(effectiveLevels.map((lvl, i) => [lvl, i + 1]));
     const stack: Array<{ id: string; depth: number }> = [{ id: anchorId, depth: 0 }];
     let sections = 0;
     let looseCount = 0;
@@ -1162,6 +1187,19 @@ export function buildMindmapFromOutline(params: Readonly<{
     for (const block of blocks) {
       const lvl = headingLevel(block.type);
       if (lvl > 0) {
+        if (promoteSingleTopHeading && lvl === topLevel) {
+          if (anchorId === rootId) {
+            const { label, note } = splitLabelAndNote(stripOutlineMarkup(block.contentMd));
+            const currentRoot = nodes[rootId]!;
+            nodes[rootId] = {
+              ...currentRoot,
+              ...(label ? { label } : {}),
+              ...(note && !currentRoot.note ? { note } : {}),
+              sourceRef: blockSourceRef(entry, block),
+            };
+          }
+          continue;
+        }
         const depth = Math.min(levelDepth.get(lvl) ?? 1, maxDepth);
         while (stack.length > 1 && stack[stack.length - 1]!.depth >= depth) stack.pop();
         if (depth === 1) {
@@ -1181,10 +1219,10 @@ export function buildMindmapFromOutline(params: Readonly<{
       const isListy = block.type === 'bullet' || block.type === 'numbered';
       const isConcept =
         block.type === 'callout' && (block.calloutKind === 'definition' || block.calloutKind === 'exam_tip');
-      const isLoose = levels.length === 0 && (block.type === 'paragraph' || isListy || isConcept);
+      const isLoose = effectiveLevels.length === 0 && (block.type === 'paragraph' || isListy || isConcept);
       if (!isListy && !isConcept && !isLoose) continue;
       const parent = stack[stack.length - 1]!;
-      if (levels.length === 0) {
+      if (effectiveLevels.length === 0) {
         if (looseCount >= OUTLINE_MAX_SECTIONS_PER_LECTURE) continue;
         looseCount += 1;
       } else if ((childCounts.get(parent.id) ?? 0) >= OUTLINE_MAX_BULLETS_PER_TOPIC || parent.id === anchorId) {
@@ -1213,6 +1251,33 @@ export function buildMindmapFromOutline(params: Readonly<{
     });
   } else {
     for (const entry of params.lectures) addLectureSections(entry, rootId, 4);
+  }
+
+  // Collapse any remaining 1-child neck directly beneath Root when that single child
+  // itself fans out into >= 2 children, so Radial always balances bilaterally and
+  // Timeline always lays out horizontal milestones.
+  const directRootChildren = Object.values(nodes).filter((n) => n.parentId === rootId);
+  if (directRootChildren.length === 1) {
+    const neck = directRootChildren[0]!;
+    const grandChildren = Object.values(nodes).filter((n) => n.parentId === neck.id);
+    if (grandChildren.length >= 2) {
+      const rootNode = nodes[rootId]!;
+      const noteText =
+        neck.label !== rootNode.label
+          ? rootNode.note
+            ? `${neck.label} · ${rootNode.note}`
+            : neck.label
+          : rootNode.note;
+      nodes[rootId] = {
+        ...rootNode,
+        ...(noteText ? { note: clampMindmapNote(noteText) } : {}),
+        ...(rootNode.sourceRef ? {} : neck.sourceRef ? { sourceRef: neck.sourceRef } : {}),
+      };
+      delete nodes[neck.id];
+      grandChildren.forEach((child, i) => {
+        nodes[child.id] = { ...child, parentId: rootId, order: i };
+      });
+    }
   }
 
   return normalizeMindmapDocument({

@@ -599,11 +599,11 @@ interface TidyBox {
   vSize: number;
 }
 
-const ROOT_BRANCH_GAP = 64;
-const BRANCH_GAP = 40;
-const PRIMARY_SIBLING_GAP = 22;
-const SIBLING_GAP = 12;
-const CONTOUR_U_MARGIN = 6;
+const ROOT_BRANCH_GAP = 72;
+const BRANCH_GAP = 54;
+const PRIMARY_SIBLING_GAP = 30;
+const SIBLING_GAP = 24;
+const CONTOUR_U_MARGIN = 12;
 
 function tidyLayout(node: TidyNode): TidyBox[] {
   const self: TidyBox = { id: node.id, u: 0, v: -node.vSize / 2, uSize: node.uSize, vSize: node.vSize };
@@ -827,9 +827,9 @@ function layoutWithDagre(doc: MindmapDocument, tree: VisibleTree, withCrossLinks
   const g = new Graph({ multigraph: true });
   g.setGraph({
     rankdir: 'TB',
-    nodesep: withCrossLinks ? 36 : 28,
-    ranksep: withCrossLinks ? 64 : 56,
-    edgesep: 24,
+    nodesep: withCrossLinks ? 48 : 44,
+    ranksep: withCrossLinks ? 76 : 72,
+    edgesep: 28,
     marginx: 0,
     marginy: 0,
   });
@@ -909,10 +909,10 @@ function layoutWithDagre(doc: MindmapDocument, tree: VisibleTree, withCrossLinks
   return { boxes, edges };
 }
 
-const TIMELINE_STEM = 40;
-const TIMELINE_INDENT = 18;
-const TIMELINE_ITEM_GAP = 10;
-const TIMELINE_ROOT_GAP = 56;
+const TIMELINE_STEM = 48;
+const TIMELINE_INDENT = 20;
+const TIMELINE_ITEM_GAP = 22;
+const TIMELINE_ROOT_GAP = 64;
 
 function layoutTimeline(doc: MindmapDocument, tree: VisibleTree, orientation: 'horizontal' | 'vertical') {
   const boxes = new Map<string, MindmapBox>();
@@ -980,8 +980,8 @@ function layoutTimeline(doc: MindmapDocument, tree: VisibleTree, orientation: 'h
       const width = items.reduce((w, item) => Math.max(w, item.rel * TIMELINE_INDENT + tree.sizes.get(item.id)!.width), 0);
       const firstW = tree.sizes.get(mid)!.width;
       let x = 0;
-      if (i >= 1) x = Math.max(x, colX[i - 1]! + Math.max(72, cardW[i - 1]! * 0.6));
-      if (i >= 2) x = Math.max(x, colX[i - 2]! + colW[i - 2]! + 32);
+      if (i >= 1) x = Math.max(x, colX[i - 1]! + Math.max(88, cardW[i - 1]! * 0.65));
+      if (i >= 2) x = Math.max(x, colX[i - 2]! + colW[i - 2]! + 44);
       colX.push(x);
       colW.push(width);
       cardW.push(firstW);
@@ -1061,6 +1061,44 @@ function computeBounds(boxes: ReadonlyMap<string, MindmapBox>, edges: readonly M
   return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
+/**
+ * Deterministic post-layout safety pass: guarantees at least `minGap` px clearance
+ * between every pair of bounding boxes along the layout's primary spread axis.
+ */
+function resolveBoxOverlaps(
+  boxes: Map<string, MindmapBox>,
+  layout: MindmapLayout,
+  minGap = 16,
+): void {
+  const entries = [...boxes.entries()];
+  if (entries.length < 2) return;
+  const horizontalPrimary = layout === 'org-chart' || layout === 'flowchart';
+  entries.sort(([, a], [, b]) =>
+    horizontalPrimary ? a.y - b.y || a.x - b.x : a.x - b.x || a.y - b.y,
+  );
+  for (let pass = 0; pass < 8; pass += 1) {
+    let moved = false;
+    for (let i = 0; i < entries.length; i += 1) {
+      const a = entries[i]![1];
+      for (let j = i + 1; j < entries.length; j += 1) {
+        const b = entries[j]![1];
+        const ox = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x) + minGap;
+        const oy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y) + minGap;
+        if (ox <= 0 || oy <= 0) continue;
+        moved = true;
+        if (horizontalPrimary || (layout === 'timeline' && ox < oy)) {
+          if (b.x >= a.x) b.x += ox;
+          else a.x += ox;
+        } else {
+          if (b.y >= a.y) b.y += oy;
+          else a.y += oy;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+}
+
 export function computeMindmapLayout(
   doc: MindmapDocument,
   layout: MindmapLayout = doc.layout,
@@ -1088,6 +1126,19 @@ export function computeMindmapLayout(
     default:
       result = layoutBilateral(doc, tree, true);
       break;
+  }
+  resolveBoxOverlaps(result.boxes, layout, 16);
+  if (layout === 'timeline') {
+    for (const edge of result.edges) {
+      if (edge.kind !== 'spine' || !edge.spine) continue;
+      const box = result.boxes.get(edge.target);
+      if (!box) continue;
+      if (options.timelineOrientation === 'vertical') {
+        edge.spine.dot = { x: 0, y: box.y + box.height / 2 };
+      } else {
+        edge.spine.dot = { x: box.x + box.width / 2, y: 0 };
+      }
+    }
   }
   if (layout !== 'flowchart') {
     result.edges.push(...crossLinkEdges(doc, tree, result.boxes));

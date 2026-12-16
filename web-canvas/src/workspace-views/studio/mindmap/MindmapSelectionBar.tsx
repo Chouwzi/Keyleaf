@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import type { MindmapBranchAction } from '../../../bridge-client';
 import { useI18n, type TranslationKey } from '../../../i18n';
-import { formatTimestampMs } from '../../../living-editor';
+import { formatTimestampMs, RichInlineText } from '../../../living-editor';
 import {
   BRANCH_COLOR_SEQUENCE,
   listMindmapReparentTargets,
@@ -94,138 +94,195 @@ export function MindmapSelectionBar({
   const toggle = (name: 'style' | 'move' | 'ai') =>
     setOpenPopover((prev) => (prev === name ? null : name));
 
+  const popoverPlacement = isCompact ? 'top' : 'bottom';
+  const tooltipPlacement = isCompact ? 'top' : 'bottom';
+
   return (
-    <div
-      data-testid="mindmap-selection-bar"
-      role="toolbar"
-      aria-label={t('studio.mindmap.selectionBarAria')}
-      className={
-        isCompact
-          ? 'kl-mindmap-floating-bar flex w-full items-center gap-1 overflow-x-auto rounded-[14px] px-2 py-1 pb-[max(4px,env(safe-area-inset-bottom))]'
-          : 'kl-mindmap-floating-bar inline-flex max-w-[calc(100%-24px)] flex-wrap items-center justify-center gap-1 rounded-[14px] px-2 py-0.5'
-      }
-    >
-      <CustomButton
-        variant="ghost"
-        visualSize="xs"
-        data-testid="mindmap-sel-edit"
-        onClick={() => onStartEdit(node.id)}
+    <div className={isCompact ? 'flex w-full flex-col gap-1.5' : 'flex max-w-full flex-col items-center gap-1.5'}>
+      <div
+        data-testid="mindmap-selection-bar"
+        role="toolbar"
+        aria-label={t('studio.mindmap.selectionBarAria')}
+        className={
+          isCompact
+            ? 'kl-mindmap-floating-bar flex w-full flex-nowrap items-center gap-1 overflow-x-auto rounded-[14px] px-2 py-0.5 pb-[max(4px,env(safe-area-inset-bottom))]'
+            : 'kl-mindmap-floating-bar inline-flex max-w-full flex-nowrap items-center gap-0.5 overflow-x-auto rounded-[14px] px-2 py-0'
+        }
       >
-        <Icon name="pencil" size={13} />
-        <span>{t('studio.mindmap.editNode')}</span>
-      </CustomButton>
-
-      <CustomButton
-        variant="secondary"
-        visualSize="xs"
-        data-testid="mindmap-sel-add-child"
-        onClick={() => onAddChild(node.id)}
-      >
-        <Icon name="plus" size={13} />
-        <span>{t('studio.mindmap.addChild')}</span>
-      </CustomButton>
-
-      {!isRoot ? (
         <CustomButton
           variant="ghost"
           visualSize="xs"
-          data-testid="mindmap-sel-add-sibling"
-          onClick={() => onAddSibling(node.id)}
+          data-testid="mindmap-sel-edit"
+          onClick={() => onStartEdit(node.id)}
+        >
+          <Icon name="pencil" size={13} />
+          <span>{t('studio.mindmap.editNode')}</span>
+        </CustomButton>
+
+        <CustomButton
+          variant="secondary"
+          visualSize="xs"
+          data-testid="mindmap-sel-add-child"
+          onClick={() => onAddChild(node.id)}
         >
           <Icon name="plus" size={13} />
-          <span>{t('studio.mindmap.addSibling')}</span>
+          <span>{t('studio.mindmap.addChild')}</span>
         </CustomButton>
-      ) : null}
 
-      <CustomButton
-        ref={styleBtnRef}
-        variant="ghost"
-        visualSize="xs"
-        data-testid="mindmap-sel-style"
-        aria-expanded={openPopover === 'style'}
-        onClick={() => toggle('style')}
-      >
-        <Icon name="palette" size={13} />
-        {!isCompact ? <span>{t('studio.mindmap.nodeStyle')}</span> : null}
-      </CustomButton>
+        {!isRoot ? (
+          <CustomButton
+            variant="ghost"
+            visualSize="xs"
+            data-testid="mindmap-sel-add-sibling"
+            onClick={() => onAddSibling(node.id)}
+          >
+            <Icon name="plus" size={13} />
+            <span>{t('studio.mindmap.addSibling')}</span>
+          </CustomButton>
+        ) : null}
 
-      {!isRoot ? (
-        <CustomButton
-          ref={moveBtnRef}
-          variant="ghost"
-          visualSize="xs"
-          data-testid="mindmap-sel-move"
-          aria-expanded={openPopover === 'move'}
-          onClick={() => toggle('move')}
-        >
-          <Icon name="arrow-right" size={13} />
-          {!isCompact ? <span>{t('studio.mindmap.moveUnder')}</span> : null}
-        </CustomButton>
-      ) : null}
+        <span
+          aria-hidden="true"
+          className="mx-0.5 h-[18px] w-px shrink-0"
+          style={{ backgroundColor: 'var(--border-hairline)' }}
+        />
 
-      <CustomButton
-        ref={aiBtnRef}
-        variant="ghost"
-        visualSize="xs"
-        loading={busy}
-        data-testid="mindmap-sel-ai"
-        aria-expanded={openPopover === 'ai'}
-        onClick={() => toggle('ai')}
-      >
-        <Icon name="sparkles" size={13} />
-        <span>{t('studio.mindmap.aiMenu')}</span>
-      </CustomButton>
-
-      {hasTimestamp && onSeekAudio ? (
-        <CustomButton
-          variant="ghost"
-          visualSize="xs"
-          data-testid="mindmap-sel-audio"
-          onClick={() => node.sourceRef && onSeekAudio(node.sourceRef)}
-        >
-          <Icon name="play" size={11} />
-          <span className="font-mono tabular-nums">
-            {formatTimestampMs(node.sourceRef!.audioStartMs!)}
-          </span>
-        </CustomButton>
-      ) : null}
-
-      {node.sourceRef && onPeekSource ? (
-        <Tooltip content={t('studio.viewInNote')} placement="top">
+        <Tooltip content={t('studio.mindmap.nodeStyle')} placement={tooltipPlacement}>
           <button
+            ref={styleBtnRef}
             type="button"
-            data-testid="mindmap-sel-peek"
-            aria-label={t('studio.viewInNote')}
-            onClick={() => node.sourceRef && onPeekSource(node.sourceRef)}
-            className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+            data-testid="mindmap-sel-style"
+            aria-label={t('studio.mindmap.nodeStyle')}
+            aria-expanded={openPopover === 'style'}
+            onClick={() => toggle('style')}
+            className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+            style={{ touchAction: 'manipulation' }}
           >
             <span
               className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
-              style={{ color: 'var(--text-secondary)' }}
+              style={{
+                backgroundColor: openPopover === 'style' ? 'var(--accent-soft)' : 'transparent',
+                color: openPopover === 'style' ? 'var(--accent-text)' : 'var(--text-secondary)',
+              }}
             >
-              <Icon name="file-text" size={14} />
+              <Icon name="palette" size={14.5} />
             </span>
           </button>
         </Tooltip>
-      ) : null}
 
-      {!isRoot ? (
-        <Tooltip content={t('studio.mindmap.deleteBranch')} placement="top">
+        {!isRoot ? (
+          <Tooltip content={t('studio.mindmap.moveUnder')} placement={tooltipPlacement}>
+            <button
+              ref={moveBtnRef}
+              type="button"
+              data-testid="mindmap-sel-move"
+              aria-label={t('studio.mindmap.moveUnder')}
+              aria-expanded={openPopover === 'move'}
+              onClick={() => toggle('move')}
+              className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span
+                className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+                style={{
+                  backgroundColor: openPopover === 'move' ? 'var(--accent-soft)' : 'transparent',
+                  color: openPopover === 'move' ? 'var(--accent-text)' : 'var(--text-secondary)',
+                }}
+              >
+                <Icon name="arrow-right" size={14.5} />
+              </span>
+            </button>
+          </Tooltip>
+        ) : null}
+
+        <Tooltip content={t('studio.mindmap.aiMenu')} placement={tooltipPlacement}>
           <button
+            ref={aiBtnRef}
             type="button"
-            data-testid="mindmap-sel-delete"
-            aria-label={t('studio.mindmap.deleteBranch')}
-            onClick={() => onDelete(node.id)}
-            className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+            disabled={busy}
+            data-testid="mindmap-sel-ai"
+            aria-label={t('studio.mindmap.aiMenu')}
+            aria-expanded={openPopover === 'ai'}
+            onClick={() => toggle('ai')}
+            className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:opacity-45"
+            style={{ touchAction: 'manipulation' }}
           >
             <span
-              className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--danger-soft)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
-              style={{ color: 'var(--danger-text)' }}
+              className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+              style={{
+                backgroundColor: openPopover === 'ai' ? 'var(--accent-soft)' : 'transparent',
+                color: openPopover === 'ai' ? 'var(--accent-text)' : 'var(--accent-text)',
+              }}
             >
-              <Icon name="trash" size={14} />
+              <Icon name="sparkles" size={14.5} />
             </span>
           </button>
         </Tooltip>
+
+        {hasTimestamp && onSeekAudio ? (
+          <CustomButton
+            variant="ghost"
+            visualSize="xs"
+            data-testid="mindmap-sel-audio"
+            onClick={() => node.sourceRef && onSeekAudio(node.sourceRef)}
+          >
+            <Icon name="play" size={10.5} />
+            <span className="font-mono tabular-nums">
+              {formatTimestampMs(node.sourceRef!.audioStartMs!)}
+            </span>
+          </CustomButton>
+        ) : null}
+
+        {node.sourceRef && onPeekSource ? (
+          <Tooltip content={t('studio.viewInNote')} placement={tooltipPlacement}>
+            <button
+              type="button"
+              data-testid="mindmap-sel-peek"
+              aria-label={t('studio.viewInNote')}
+              onClick={() => node.sourceRef && onPeekSource(node.sourceRef)}
+              className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span
+                className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <Icon name="file-text" size={14} />
+              </span>
+            </button>
+          </Tooltip>
+        ) : null}
+
+        {!isRoot ? (
+          <Tooltip content={t('studio.mindmap.deleteBranch')} placement={tooltipPlacement}>
+            <button
+              type="button"
+              data-testid="mindmap-sel-delete"
+              aria-label={t('studio.mindmap.deleteBranch')}
+              onClick={() => onDelete(node.id)}
+              className="kl-hit-target-btn group -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+              style={{ touchAction: 'manipulation' }}
+            >
+              <span
+                className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--danger-soft)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+                style={{ color: 'var(--danger-text)' }}
+              >
+                <Icon name="trash" size={14} />
+              </span>
+            </button>
+          </Tooltip>
+        ) : null}
+      </div>
+
+      {/* Rendered detail note caption below the single-row pill (never alters canvas node height) */}
+      {!isCompact && node.note ? (
+        <div
+          data-testid={`mindmap-node-note-${node.id}`}
+          className="kl-mindmap-floating-bar max-w-[440px] truncate rounded-full px-3 py-1 text-[12px] leading-[1.4]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          <RichInlineText text={node.note} />
+        </div>
       ) : null}
 
       {/* Style, Shape & Note Popover */}
@@ -234,7 +291,7 @@ export function MindmapSelectionBar({
         onClose={() => setOpenPopover(null)}
         anchorRef={styleBtnRef}
         ariaLabel={t('studio.mindmap.nodeStyle')}
-        placement="top"
+        placement={popoverPlacement}
         align="center"
         className="w-[296px] p-3"
       >
@@ -347,7 +404,7 @@ export function MindmapSelectionBar({
         onClose={() => setOpenPopover(null)}
         anchorRef={moveBtnRef}
         ariaLabel={t('studio.mindmap.moveUnderTitle')}
-        placement="top"
+        placement={popoverPlacement}
         align="center"
         className="w-[260px] p-2"
       >
@@ -416,7 +473,7 @@ export function MindmapSelectionBar({
         onClose={() => setOpenPopover(null)}
         anchorRef={aiBtnRef}
         ariaLabel={t('studio.mindmap.aiMenu')}
-        placement="top"
+        placement={popoverPlacement}
         align="end"
         className="w-[236px] p-1.5"
       >

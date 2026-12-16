@@ -101,6 +101,7 @@ const EDGE_TYPES: EdgeTypes = {
 };
 
 const MINIMAP_AUTO_NODE_THRESHOLD = 14;
+const MINIMAP_AUTO_MIN_WIDTH_PX = 860;
 const DROP_TARGET_HALO_PX = 42;
 
 function usePrefersReducedMotion(): boolean {
@@ -173,6 +174,7 @@ interface InnerCanvasProps {
   minimapOpen: boolean;
   showMinimapToggle: boolean;
   onToggleMinimap: () => void;
+  onCanvasWidthChange: (width: number) => void;
   onMeasuredSizes: (updates: ReadonlyArray<{ id: string; width: number; height: number }>) => void;
   onClearSelection: () => void;
   onNodeSelect: (nodeId: string) => void;
@@ -198,6 +200,7 @@ function MindmapFlowCanvas({
   minimapOpen,
   showMinimapToggle,
   onToggleMinimap,
+  onCanvasWidthChange,
   onMeasuredSizes,
   onClearSelection,
   onNodeSelect,
@@ -209,9 +212,25 @@ function MindmapFlowCanvas({
   const { t } = useI18n();
   const { fitView, getNodes } = useReactFlow();
   const nodesInitialized = useNodesInitialized();
+  const stageRef = useRef<HTMLDivElement>(null);
   const draggingRef = useRef<string | null>(null);
   const dropTargetRef = useRef<string | null>(null);
   dropTargetRef.current = dropTargetId;
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const report = (width: number) => {
+      if (Number.isFinite(width) && width > 0) onCanvasWidthChange(width);
+    };
+    report(el.clientWidth);
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width ?? el.clientWidth;
+      report(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [onCanvasWidthChange]);
 
   const projected = useMemo(
     () =>
@@ -274,13 +293,26 @@ function MindmapFlowCanvas({
     [onMeasuredSizes],
   );
 
-  // Pass-2 settled measurement sweep once all DOM nodes report real dimensions.
-  const settledFitRef = useRef<string>('');
-  const layoutFitKey = `${doc.id}:${doc.layout}:${fitToken}:${isCompact ? 'c' : 'w'}`;
-  useEffect(() => {
-    if (!nodesInitialized) return;
+  const sweepMeasuredNodes = useCallback(() => {
     const measured: Array<{ id: string; width: number; height: number }> = [];
+    const seen = new Set<string>();
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      const domNodes = stageEl.querySelectorAll<HTMLElement>('[data-testid^="mindmap-node-"]');
+      for (const el of domNodes) {
+        const testId = el.getAttribute('data-testid') ?? '';
+        const id = testId.slice('mindmap-node-'.length);
+        if (!id || id.startsWith('input-') || id.startsWith('note-') || id.startsWith('ts-')) continue;
+        const w = Math.max(el.offsetWidth, el.scrollWidth);
+        const h = Math.max(el.offsetHeight, el.scrollHeight);
+        if (w > 0 && h > 0) {
+          measured.push({ id, width: w, height: h });
+          seen.add(id);
+        }
+      }
+    }
     for (const n of getNodes()) {
+      if (seen.has(n.id)) continue;
       const w = n.measured?.width;
       const h = n.measured?.height;
       if (typeof w === 'number' && typeof h === 'number' && w > 0 && h > 0) {
@@ -290,15 +322,38 @@ function MindmapFlowCanvas({
     if (measured.length > 0) {
       onMeasuredSizes(measured);
     }
+  }, [getNodes, onMeasuredSizes]);
+
+  // Pass-2 settled measurement sweep once all DOM nodes report real dimensions.
+  const settledFitRef = useRef<string>('');
+  const layoutFitKey = `${doc.id}:${doc.layout}:${fitToken}:${isCompact ? 'c' : 'w'}`;
+  useEffect(() => {
+    if (!nodesInitialized) return;
+    sweepMeasuredNodes();
     if (settledFitRef.current !== layoutFitKey) {
       settledFitRef.current = layoutFitKey;
       const frame = requestAnimationFrame(() => {
+        sweepMeasuredNodes();
         void fitView({ padding: '10%', duration: prefersReducedMotion ? 0 : 220 });
       });
       return () => cancelAnimationFrame(frame);
     }
     return undefined;
-  }, [fitView, getNodes, layoutFitKey, nodesInitialized, onMeasuredSizes, prefersReducedMotion]);
+  }, [fitView, layoutFitKey, nodesInitialized, prefersReducedMotion, sweepMeasuredNodes]);
+
+  // Re-sweep measured dimensions once IBM Plex Sans / KaTeX webfonts finish loading.
+  useEffect(() => {
+    if (!nodesInitialized || typeof document === 'undefined' || !document.fonts?.ready) {
+      return undefined;
+    }
+    let active = true;
+    void document.fonts.ready.then(() => {
+      if (active) sweepMeasuredNodes();
+    });
+    return () => {
+      active = false;
+    };
+  }, [nodesInitialized, sweepMeasuredNodes]);
 
   const findNearestDropTarget = useCallback(
     (dragged: MindmapRfNode): string | null => {
@@ -373,6 +428,7 @@ function MindmapFlowCanvas({
 
   return (
     <div
+      ref={stageRef}
       data-testid="mindmap-canvas-stage"
       data-mindmap-layout={doc.layout}
       data-mindmap-style={doc.stylePreset}
@@ -427,6 +483,7 @@ function MindmapFlowCanvas({
             position="bottom-right"
             pannable
             zoomable
+            style={{ width: 132, height: 84 }}
             bgColor={theme.canvas}
             maskColor={colorMode === 'dark' ? 'rgba(11, 13, 18, 0.55)' : 'rgba(241, 245, 249, 0.65)'}
             nodeColor={(n) => {
@@ -440,7 +497,7 @@ function MindmapFlowCanvas({
         ) : null}
 
         {!isCompact && selectionBar ? (
-          <Panel position="bottom-center" className="!mb-3">
+          <Panel position="top-center" className="!mt-2.5 !max-w-[calc(100%-24px)]">
             {selectionBar}
           </Panel>
         ) : null}
@@ -481,6 +538,7 @@ export function MindmapStudio({
   const [morphing, setMorphing] = useState(false);
   const [fitToken, setFitToken] = useState(0);
   const [minimapManual, setMinimapManual] = useState<boolean | null>(null);
+  const [canvasWidth, setCanvasWidth] = useState(0);
   const [liveStatus, setLiveStatus] = useState('');
   const [measuredSizes, setMeasuredSizes] = useState<Map<string, MindmapSize>>(() => new Map());
 
@@ -590,13 +648,15 @@ export function MindmapStudio({
         let changed = false;
         const next = new Map(prev);
         for (const u of updates) {
+          const nextW = Math.ceil(u.width + 2);
+          const nextH = Math.ceil(u.height + 2);
           const existing = prev.get(u.id);
           if (
             !existing ||
-            Math.abs(existing.width - u.width) >= 2 ||
-            Math.abs(existing.height - u.height) >= 2
+            Math.abs(existing.width - nextW) >= 1 ||
+            Math.abs(existing.height - nextH) >= 1
           ) {
-            next.set(u.id, { width: Math.ceil(u.width), height: Math.ceil(u.height) });
+            next.set(u.id, { width: nextW, height: nextH });
             changed = true;
           }
         }
@@ -668,7 +728,7 @@ export function MindmapStudio({
           setHistory(EMPTY_MINDMAP_HISTORY);
         }
         setMeasuredSizes(new Map());
-        setSelectedId(normalized.rootId);
+        setSelectedId(null);
         setEditingId(null);
         persistDoc(normalized);
         setFitToken((n) => n + 1);
@@ -709,7 +769,7 @@ export function MindmapStudio({
     });
     setMeasuredSizes(new Map());
     setHistory(EMPTY_MINDMAP_HISTORY);
-    setSelectedId(blank.rootId);
+    setSelectedId(null);
     setEditingId(null);
     persistDoc(blank);
     setFitToken((n) => n + 1);
@@ -1089,7 +1149,8 @@ export function MindmapStudio({
 
   const visibleCount = layoutResult?.boxes.size ?? 0;
   const showMinimapToggle = !isCompact && visibleCount >= MINIMAP_AUTO_NODE_THRESHOLD;
-  const minimapOpen = minimapManual ?? showMinimapToggle;
+  const minimapDefaultOpen = showMinimapToggle && canvasWidth >= MINIMAP_AUTO_MIN_WIDTH_PX;
+  const minimapOpen = minimapManual ?? minimapDefaultOpen;
   const selectedNode = doc && selectedId ? doc.nodes[selectedId] ?? null : null;
   const hasPublicNotes = privacy.publicBlockCount > 0 && !privacy.privacyUnavailable;
 
@@ -1259,6 +1320,7 @@ export function MindmapStudio({
           <MindmapOutlineView
             doc={doc}
             theme={mindmapTheme}
+            isCompact={isCompact}
             selectedId={selectedId}
             editingId={editingId}
             onSelect={(id) => {
@@ -1305,7 +1367,8 @@ export function MindmapStudio({
             fitToken={fitToken}
             minimapOpen={minimapOpen}
             showMinimapToggle={showMinimapToggle}
-            onToggleMinimap={() => setMinimapManual((prev) => !(prev ?? showMinimapToggle))}
+            onToggleMinimap={() => setMinimapManual((prev) => !(prev ?? minimapDefaultOpen))}
+            onCanvasWidthChange={setCanvasWidth}
             onMeasuredSizes={handleMeasuredSizes}
             onClearSelection={() => {
               setSelectedId(null);

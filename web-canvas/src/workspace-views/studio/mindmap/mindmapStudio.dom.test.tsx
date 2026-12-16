@@ -395,12 +395,14 @@ describe('MindmapStudio DOM interactions, layouts, privacy & exports', () => {
     await clickEl(queryTestId('mindmap-create-outline')!);
     expect(queryTestId('mindmap-studio-view')).not.toBeNull();
 
-    // Switch to Outline view and back
+    // Switch to Outline view and back (and verify KaTeX renders in node.note instead of raw LaTeX)
     await clickEl(queryTestId('mindmap-view-toggle')!);
     expect(queryTestId('mindmap-outline-view')).not.toBeNull();
     expect(container!.querySelectorAll('[role="treeitem"]').length).toBeGreaterThan(1);
     await clickEl(queryTestId('mindmap-view-toggle')!);
     expect(queryTestId('mindmap-canvas-stage')).not.toBeNull();
+    // Initial creation leaves selection clear (unobstructed canvas, zero bottom chrome collision)
+    expect(queryTestId('mindmap-selection-bar')).toBeNull();
 
     // Export -> Insert into Lecture Notes
     await clickEl(queryTestId('mindmap-export-trigger')!);

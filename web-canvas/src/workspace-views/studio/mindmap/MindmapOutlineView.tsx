@@ -13,6 +13,7 @@ import { Icon, Tooltip } from '../../../ui-primitives';
 export interface MindmapOutlineViewProps {
   doc: MindmapDocument;
   theme: MindmapTheme;
+  isCompact: boolean;
   selectedId: string | null;
   editingId: string | null;
   onSelect: (nodeId: string) => void;
@@ -36,6 +37,7 @@ interface FlatOutlineRow {
 export function MindmapOutlineView({
   doc,
   theme,
+  isCompact,
   selectedId,
   editingId,
   onSelect,
@@ -90,7 +92,8 @@ export function MindmapOutlineView({
         const isSelected = selectedId === node.id;
         const isEditing = editingId === node.id;
         const isRoot = depth === 0;
-        const indentPx = Math.min(depth, 5) * 20;
+        const indentPx = isCompact ? Math.min(depth, 3) * 14 : Math.min(depth, 5) * 20;
+        const hasTimestamp = typeof node.sourceRef?.audioStartMs === 'number' && Boolean(onSeekAudio);
 
         return (
           <div
@@ -102,14 +105,14 @@ export function MindmapOutlineView({
             data-testid={`mindmap-outline-row-${node.id}`}
             onClick={() => onSelect(node.id)}
             onDoubleClick={() => startInlineEdit(node)}
-            className="flex min-h-[44px] items-center justify-between gap-2 rounded-[10px] border px-2.5 py-1.5 transition-colors"
+            className="flex min-h-[44px] items-start justify-between gap-2 rounded-[10px] border px-2.5 py-2 transition-colors"
             style={{
               marginLeft: `${indentPx}px`,
               backgroundColor: isSelected ? 'var(--accent-soft)' : 'var(--bg-card)',
               borderColor: isSelected ? 'var(--accent-surface-border)' : 'var(--border-hairline)',
             }}
           >
-            <div className="flex min-w-0 flex-1 items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-start gap-2">
               {!isRoot && hasChildren ? (
                 <button
                   type="button"
@@ -134,7 +137,7 @@ export function MindmapOutlineView({
               ) : (
                 <span
                   aria-hidden="true"
-                  className="ml-1 size-2.5 shrink-0 rounded-full"
+                  className="mt-[7px] ml-1 size-2.5 shrink-0 rounded-full"
                   style={{ backgroundColor: dotColor }}
                 />
               )}
@@ -170,7 +173,7 @@ export function MindmapOutlineView({
                   />
                 ) : (
                   <div
-                    className={`break-words ${
+                    className={`leading-[1.45] [overflow-wrap:anywhere] break-words ${
                       isRoot
                         ? 'text-[15px] font-semibold'
                         : depth === 1
@@ -195,21 +198,50 @@ export function MindmapOutlineView({
                 )}
 
                 {node.note ? (
-                  <p className="m-0 mt-0.5 text-[12px] leading-[1.4]" style={{ color: 'var(--text-secondary)' }}>
-                    {node.note}
-                  </p>
+                  <div
+                    data-testid={`mindmap-outline-note-${node.id}`}
+                    className="mt-1 text-[12px] leading-[1.45] [overflow-wrap:anywhere] break-words"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <RichInlineText text={node.note} />
+                  </div>
+                ) : null}
+
+                {hasTimestamp && isCompact ? (
+                  <div className="mt-1 flex items-center">
+                    <button
+                      type="button"
+                      aria-label={`${t('playback.playSession')} ${formatTimestampMs(node.sourceRef!.audioStartMs!)}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (node.sourceRef) onSeekAudio?.(node.sourceRef);
+                      }}
+                      className="kl-hit-target-btn group -my-2 -ml-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-start border-0 bg-transparent px-1.5"
+                    >
+                      <span
+                        className="inline-flex h-[24px] items-center gap-1 rounded-full px-2 font-mono text-[11px] font-medium tabular-nums group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          color: 'var(--accent-text)',
+                        }}
+                      >
+                        <Icon name="play" size={9} />
+                        <span>{formatTimestampMs(node.sourceRef!.audioStartMs!)}</span>
+                      </span>
+                    </button>
+                  </div>
                 ) : null}
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5">
-              {typeof node.sourceRef?.audioStartMs === 'number' && onSeekAudio ? (
+            <div className="flex shrink-0 items-center gap-0">
+              {hasTimestamp && !isCompact ? (
                 <button
                   type="button"
-                  aria-label={`${t('playback.playSession')} ${formatTimestampMs(node.sourceRef.audioStartMs)}`}
+                  aria-label={`${t('playback.playSession')} ${formatTimestampMs(node.sourceRef!.audioStartMs!)}`}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (node.sourceRef) onSeekAudio(node.sourceRef);
+                    if (node.sourceRef) onSeekAudio?.(node.sourceRef);
                   }}
                   className="kl-hit-target-btn group -my-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
                 >
@@ -221,7 +253,7 @@ export function MindmapOutlineView({
                     }}
                   >
                     <Icon name="play" size={9} />
-                    <span>{formatTimestampMs(node.sourceRef.audioStartMs)}</span>
+                    <span>{formatTimestampMs(node.sourceRef!.audioStartMs!)}</span>
                   </span>
                 </button>
               ) : null}
@@ -234,7 +266,7 @@ export function MindmapOutlineView({
                     e.stopPropagation();
                     onAddChild(node.id);
                   }}
-                  className="kl-hit-target-btn group -my-2 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+                  className="kl-hit-target-btn group -my-2 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
                 >
                   <span
                     className="inline-flex size-[28px] items-center justify-center rounded-[7px] group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
@@ -254,7 +286,7 @@ export function MindmapOutlineView({
                       e.stopPropagation();
                       onDelete(node.id);
                     }}
-                    className="kl-hit-target-btn group -my-2 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+                    className="kl-hit-target-btn group -my-2 -mx-1 inline-flex size-[44px] min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
                   >
                     <span
                       className="inline-flex size-[28px] items-center justify-center rounded-[7px] group-hover:bg-[var(--danger-soft)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"

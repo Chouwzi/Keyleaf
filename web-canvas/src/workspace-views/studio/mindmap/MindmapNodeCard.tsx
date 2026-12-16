@@ -231,7 +231,7 @@ export const MindmapNodeCard = memo(function MindmapNodeCard({
               onClick={(e) => e.stopPropagation()}
             />
           ) : (
-            <span className="min-w-0 break-words">
+            <span className="min-w-0 [overflow-wrap:anywhere] break-words">
               <RichInlineText text={node.label} />
             </span>
           )}
@@ -248,17 +248,6 @@ export const MindmapNodeCard = memo(function MindmapNodeCard({
             </Tooltip>
           ) : null}
         </div>
-
-        {/* Inline detail note preview shown quietly when selected */}
-        {!isEditing && selected && node.note ? (
-          <p
-            data-testid={`mindmap-node-note-${id}`}
-            className={`relative z-10 m-0 mt-1 line-clamp-2 text-[11.5px] leading-[1.4] font-normal ${isRoot || isDecision ? 'text-center' : ''}`}
-            style={{ color: isRoot ? paint.ink : theme.secondaryInk, opacity: isRoot ? 0.88 : 1 }}
-          >
-            {node.note}
-          </p>
-        ) : null}
 
         {/* Source [mm:ss] audio timestamp chip */}
         {!isEditing && hasTimestamp ? (

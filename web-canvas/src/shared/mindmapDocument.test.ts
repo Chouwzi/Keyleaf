@@ -309,6 +309,13 @@ describe('deterministic outline builder and offline branch actions', () => {
       now: 5,
     });
     expect(Object.keys(again.nodes).sort()).toEqual(Object.keys(doc.nodes).sort());
+    // Single H1 is promoted onto Root so H2 sections become direct Level-1 branches (no 1-child neck)
+    expect(doc.nodes[doc.rootId]!.label).toBe('Thuật toán Dijkstra');
+    const directL1 = Object.values(doc.nodes).filter((n) => n.parentId === doc.rootId);
+    expect(directL1.map((n) => n.label)).toEqual(['Ý tưởng chính', 'Độ phức tạp']);
+    // Short bullets stay whole without redundant duplicate note
+    const bulletNode = Object.values(doc.nodes).find((n) => n.label === 'Chọn đỉnh có khoảng cách nhỏ nhất')!;
+    expect(bulletNode.note).toBeUndefined();
   });
 
   it('builds course-wide maps with one milestone per session', () => {
