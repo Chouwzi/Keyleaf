@@ -155,6 +155,39 @@ function isBlockedIpv4Host(ipv4: string): boolean {
   return false;
 }
 
+function stripBracketsAndTrailingDots(rawHostname: string): string {
+  let host = rawHostname.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+  }
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 0x2e) {
+    end -= 1;
+  }
+  return end === host.length ? host : host.slice(0, end);
+}
+
+function isLoopbackProxyHost(rawHostname: string): boolean {
+  const host = stripBracketsAndTrailingDots(rawHostname);
+  if (!host) return false;
+  if (host === 'localhost') return true;
+  if (/^127(?:\.\d{1,3}){3}$/.test(host)) {
+    return parseIpv4TailToGroups(host) !== null;
+  }
+  const ipv6Groups = expandIpv6Groups(host);
+  return Boolean(
+    ipv6Groups &&
+      ipv6Groups[0] === 0 &&
+      ipv6Groups[1] === 0 &&
+      ipv6Groups[2] === 0 &&
+      ipv6Groups[3] === 0 &&
+      ipv6Groups[4] === 0 &&
+      ipv6Groups[5] === 0 &&
+      ipv6Groups[6] === 0 &&
+      ipv6Groups[7] === 1,
+  );
+}
+
 function isBlockedMetadataOrLinkLocalHost(rawHostname: string): boolean {
   const host = rawHostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
@@ -244,6 +277,11 @@ const PRINTABLE_ASCII_HEADER_RE = /^[\x20-\x7e]{1,64}$/;
 const ALLOWED_PROXY_OUTBOUND_HEADERS = new Set([
   'content-type',
   'accept',
+  'authorization',
+  'cf-access-client-id',
+  'cf-access-client-secret',
+]);
+const SENSITIVE_PROXY_OUTBOUND_HEADERS = new Set([
   'authorization',
   'cf-access-client-id',
   'cf-access-client-secret',
@@ -666,6 +704,9 @@ export function handleAiProxyRequest(
           sendProxyJsonError(res, 400, 'Invalid proxy request headers');
           return;
         }
+        const parsedTargetUrl = new URL(validation.url);
+        const canForwardCredentials =
+          parsedTargetUrl.protocol === 'https:' || isLoopbackProxyHost(parsedTargetUrl.hostname);
         const upstreamHeaders = new Headers();
         if (parsed.headers !== undefined) {
           for (const [rawKey, rawVal] of Object.entries(parsed.headers)) {
@@ -675,6 +716,7 @@ export function handleAiProxyRequest(
             }
             const lowerKey = rawKey.toLowerCase();
             if (!ALLOWED_PROXY_OUTBOUND_HEADERS.has(lowerKey)) continue;
+            if (!canForwardCredentials && SENSITIVE_PROXY_OUTBOUND_HEADERS.has(lowerKey)) continue;
             try {
               upstreamHeaders.set(lowerKey, rawVal);
             } catch {

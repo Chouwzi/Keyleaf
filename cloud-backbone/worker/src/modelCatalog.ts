@@ -3,6 +3,7 @@ import {
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   isValidModelId,
+  VALID_MODEL_PROVIDERS,
   type AdminModelRecord,
   type ModelProvider,
   type ModelRole,
@@ -15,11 +16,6 @@ import {
 export const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
 export const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
 
-const VALID_PROVIDERS: ReadonlySet<string> = new Set<ModelProvider>([
-  'gemini',
-  'openai_transcriptions',
-  'openai_chat_input_audio',
-]);
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
 
@@ -132,7 +128,7 @@ export function resolveSeedModelsFromEnv(
           if (!isValidModelId(id) || seen.has(id)) continue;
           seen.add(id);
           const provider: ModelProvider =
-            typeof obj['provider'] === 'string' && VALID_PROVIDERS.has(obj['provider'])
+            typeof obj['provider'] === 'string' && VALID_MODEL_PROVIDERS.has(obj['provider'])
               ? (obj['provider'] as ModelProvider)
               : 'gemini';
           const tier: ModelTier =
@@ -251,7 +247,7 @@ export function validateCreateModelInput(raw: Record<string, unknown>): CreateMo
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
   const provider = raw['provider'];
-  if (typeof provider !== 'string' || !VALID_PROVIDERS.has(provider)) {
+  if (typeof provider !== 'string' || !VALID_MODEL_PROVIDERS.has(provider)) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
   const tier = raw['tier'] ?? 'fast';
@@ -361,7 +357,7 @@ export function validatePatchModelInput(raw: Record<string, unknown>): PatchMode
     patch.displayName = raw['displayName'].trim();
   }
   if (raw['provider'] !== undefined) {
-    if (typeof raw['provider'] !== 'string' || !VALID_PROVIDERS.has(raw['provider'])) {
+    if (typeof raw['provider'] !== 'string' || !VALID_MODEL_PROVIDERS.has(raw['provider'])) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
     patch.provider = raw['provider'] as ModelProvider;

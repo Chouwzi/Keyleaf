@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import { stripMarkdownForPreview } from '../shared/markdownText';
@@ -7,6 +7,7 @@ import {
 } from '../shared/notePrivacy';
 import { getVisualBlockKind } from '../shared/noteFormatting';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
+import { useDismissibleDisclosure } from './useDismissibleDisclosure';
 import './notePrivacy.css';
 
 const unreadable = Symbol('unreadable');
@@ -98,58 +99,15 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   const panelId = useId();
   const { pushToast } = useToast();
   const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
-  const [expanded, setExpanded] = useState(false);
   const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
   const showControls = Boolean(lectureId && visibleBlocks.length);
   const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
-
-  useEffect(() => {
-    setExpanded(false);
-  }, [lectureId]);
-
-  useEffect(() => {
-    if (!showControls) {
-      setExpanded(false);
-    }
-  }, [showControls]);
-
-  useEffect(() => {
-    if (!expanded || !showControls) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && !controlsRef.current?.contains(target)) {
-        setExpanded(false);
-      }
-    };
-    const handleFocusIn = (event: FocusEvent) => {
-      const target = event.target as Node | null;
-      if (target && !controlsRef.current?.contains(target)) {
-        setExpanded(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-vn-floating="true"]')) {
-        return;
-      }
-      const focusInside = Boolean(
-        document.activeElement && controlsRef.current?.contains(document.activeElement),
-      );
-      event.preventDefault();
-      setExpanded(false);
-      if (focusInside) {
-        toggleBtnRef.current?.focus();
-      }
-    };
-    window.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('focusin', handleFocusIn);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('focusin', handleFocusIn);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [expanded, showControls]);
+  const { expanded, setExpanded } = useDismissibleDisclosure({
+    containerRef: controlsRef,
+    toggleBtnRef,
+    enabled: showControls,
+    resetKey: lectureId,
+  });
 
   useEffect(() => {
     const root = host.current;

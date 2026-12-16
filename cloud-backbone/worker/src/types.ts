@@ -77,7 +77,7 @@ export const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
   'note',
 ]);
 
-export const VALID_SUMMARY_STYLES: ReadonlySet<NoteSummaryStyle> = new Set([
+export const VALID_SUMMARY_STYLES: ReadonlySet<string> = new Set<NoteSummaryStyle>([
   'auto',
   'study',
   'meeting',
@@ -85,15 +85,28 @@ export const VALID_SUMMARY_STYLES: ReadonlySet<NoteSummaryStyle> = new Set([
   'custom',
 ]);
 
-export const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<FinalReviewDepth> = new Set([
+export const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<string> = new Set<FinalReviewDepth>([
   'thorough',
   'standard',
   'off',
 ]);
 
-export const VALID_CAPTURE_PACES: ReadonlySet<CapturePace> = new Set([
+export const VALID_CAPTURE_PACES: ReadonlySet<string> = new Set<CapturePace>([
   'balanced',
   'fast',
+]);
+
+export const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set([
+  'chunk_synthesis',
+  'ask',
+  'polish',
+  'rebuild',
+]);
+
+export const VALID_MODEL_PROVIDERS: ReadonlySet<string> = new Set<ModelProvider>([
+  'gemini',
+  'openai_transcriptions',
+  'openai_chat_input_audio',
 ]);
 
 // ---------------------------------------------------------------------------
@@ -868,13 +881,32 @@ export function maskSecretHint(secret: string | undefined): {
   return { secretConfigured: true, secretHint: `****${trimmed.slice(-4)}` };
 }
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function validateCorsOriginEntry(entry: string): string | null {
   const trimmed = entry.trim();
-  if (!trimmed || trimmed === '*') {
+  if (!trimmed || trimmed === '*' || trimmed.includes('\\') || hasControlChar(trimmed)) {
     return null;
   }
   try {
     const url = new URL(trimmed);
+    if (
+      url.username !== '' ||
+      url.password !== '' ||
+      (url.pathname !== '' && url.pathname !== '/') ||
+      url.search !== '' ||
+      url.hash !== ''
+    ) {
+      return null;
+    }
     const isHttps = url.protocol === 'https:';
     const isLoopbackHttp =
       url.protocol === 'http:' && (url.hostname === '127.0.0.1' || url.hostname === 'localhost');
@@ -1012,6 +1044,174 @@ export function parseCsvAllowlist(raw: string | undefined, fallback: readonly st
     .filter((item) => item.length > 0);
 }
 
+export function jsonResponse(
+  body: unknown,
+  status: number = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      ...(extraHeaders ?? {}),
+    },
+  });
+}
+
+export function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+export function base64ToBytes(raw: string, stripWhitespace: boolean = false): Uint8Array | null {
+  const cleaned = stripWhitespace ? raw.replace(/\s+/g, '') : raw;
+  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    return null;
+  }
+  let binary: string;
+  try {
+    binary = atob(cleaned);
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message.toLowerCase();
+  return msg.includes('unique constraint') || msg.includes('primary key');
+}
+
+export class StreamBodyExceededError extends Error {
+  constructor(message = 'Stream body exceeded maximum allowed bytes') {
+    super(message);
+    this.name = 'StreamBodyExceededError';
+  }
+}
+
+function concatByteChunks(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  if (total === 0) {
+    return new Uint8Array(0);
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
+async function readStreamChunksStrict(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value || value.byteLength === 0) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new StreamBodyExceededError();
+    }
+    chunks.push(value);
+  }
+  return concatByteChunks(chunks, total);
+}
+
+async function readStreamChunksTruncated(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  maxBytes: number,
+): Promise<Uint8Array> {
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+  }
+  return concatByteChunks(chunks, total);
+}
+
+/**
+ * Shared byte-bounded ReadableStream reader supporting both strict rejection (default)
+ * and non-throwing prefix truncation (`truncate: true`, e.g. for upstream error snippets).
+ */
+export async function readStreamBytesLimited(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  options?: { truncate?: boolean },
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  try {
+    return options?.truncate === true
+      ? await readStreamChunksTruncated(reader, maxBytes)
+      : await readStreamChunksStrict(reader, maxBytes);
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Reader may already be released after cancel.
+    }
+  }
+}
+
+/**
+ * Reads an upstream Response body with Content-Length pre-check and streaming byte cap.
+ * Returns `null` when `response.body` is absent; throws `StreamBodyExceededError` on overflow.
+ */
+export async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  const contentLength = response.headers.get('content-length');
+  if (contentLength !== null && /^\d+$/.test(contentLength.trim())) {
+    const declared = Number.parseInt(contentLength.trim(), 10);
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new StreamBodyExceededError();
+    }
+  }
+  if (!response.body) {
+    return null;
+  }
+  return readStreamBytesLimited(response.body, maxBytes);
+}
+
 /**
  * Streaming byte-limited reader so chunked requests cannot bypass Content-Length caps.
  */
@@ -1027,6 +1227,7 @@ export async function readLimitedBytes(
     }
     const declaredLength = Number.parseInt(contentLengthHeader.trim(), 10);
     if (!Number.isSafeInteger(declaredLength) || declaredLength > maxBytes) {
+      await request.body?.cancel().catch(() => undefined);
       throw new CloudApiError(413, tooLargeCode);
     }
   }
@@ -1035,35 +1236,12 @@ export async function readLimitedBytes(
     return new Uint8Array(0);
   }
 
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value) {
-        continue;
-      }
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel();
-        throw new CloudApiError(413, tooLargeCode);
-      }
-      chunks.push(value);
+    return await readStreamBytesLimited(request.body, maxBytes);
+  } catch (err) {
+    if (err instanceof StreamBodyExceededError) {
+      throw new CloudApiError(413, tooLargeCode);
     }
-  } finally {
-    reader.releaseLock();
+    throw err;
   }
-
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return combined;
 }

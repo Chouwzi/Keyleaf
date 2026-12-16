@@ -1,9 +1,13 @@
 import type { ControlPlaneStore, UpdateProviderKeyStatsInput } from './adminStore';
 import { sha256HexString } from './auth';
 import {
+  base64ToBytes,
+  bytesToBase64,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  isUniqueConstraintError,
   isValidKeyPoolStrategy,
+  readStreamBytesLimited,
   validateUpstreamUrl,
   type AdminProviderKeyPoolResponse,
   type AdminProviderKeyPoolSummary,
@@ -64,22 +68,10 @@ const GEMINI_KEY_BLOCKED_400_RE =
 const GEMINI_KEY_INVALID_400_RE =
   /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_(?:invalid|expired)\b/i;
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  if (!b64 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+function decodeCiphertextSegment(b64: string): Uint8Array {
+  const bytes = base64ToBytes(b64);
+  if (!bytes) {
     throw new Error('Invalid base64 ciphertext segment');
-  }
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
 }
@@ -154,8 +146,8 @@ export async function decryptProviderKeySecret(
   if (parts.length !== 3 || parts[0] !== AES_GCM_VERSION) {
     throw new Error('Unsupported ciphertext format');
   }
-  const iv = base64ToBytes(parts[1]!);
-  const ct = base64ToBytes(parts[2]!);
+  const iv = decodeCiphertextSegment(parts[1]!);
+  const ct = decodeCiphertextSegment(parts[2]!);
   if (iv.byteLength !== AES_GCM_IV_BYTES || ct.byteLength < 16) {
     throw new Error('Malformed ciphertext envelope');
   }
@@ -255,41 +247,8 @@ async function readBoundedErrorSnippet(res: Response, maxBytes: number): Promise
       return '';
     }
   }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (total < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      const remaining = maxBytes - total;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        await reader.cancel().catch(() => undefined);
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } catch {
-    await reader.cancel().catch(() => undefined);
-  } finally {
-    try {
-      reader.releaseLock();
-    } catch {
-      // Reader may already be released after cancel.
-    }
-  }
-
-  if (total === 0) return '';
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  const combined = await readStreamBytesLimited(res.body, maxBytes, { truncate: true });
+  if (combined.byteLength === 0) return '';
   return new TextDecoder('utf-8', { fatal: false }).decode(combined);
 }
 
@@ -664,12 +623,6 @@ export interface GeminiKeyPoolConfig {
   fetchFn?: typeof fetch;
   allowedUpstreamHosts?: readonly string[];
   scheduleBackground?: (work: Promise<unknown>) => void;
-}
-
-function isUniqueConstraintError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = err.message.toLowerCase();
-  return msg.includes('unique constraint') || msg.includes('primary key');
 }
 
 function isRetriableServerStatus(status: number): boolean {
