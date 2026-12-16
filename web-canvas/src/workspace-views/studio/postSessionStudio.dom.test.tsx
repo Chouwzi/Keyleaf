@@ -161,11 +161,17 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
     const { link } = await mountWorkspace('?view=lecture&demo=1');
     const sendSpy = vi.spyOn(link, 'send');
 
-    // Notes | Studio switch appears inside LectureHeader (.kl-doc-meta-bar)
+    // Notes | Studio switch appears inside LectureHeader (.kl-doc-meta-bar) with non-overlapping wrap guards
     const studioSwitch = queryTestId('lecture-mode-studio');
     expect(studioSwitch).not.toBeNull();
     expect(queryTestId('edit-notes-toggle')).not.toBeNull();
     expect(queryTestId('lecture-find-trigger')).not.toBeNull();
+    const metaLeft = queryTestId('lecture-header-meta-left');
+    const metaRight = queryTestId('lecture-header-meta-right');
+    expect(metaLeft?.className).toContain('overflow-hidden');
+    expect(metaLeft?.className).toContain('min-w-[min(210px,100%)]');
+    expect(metaRight?.className).toContain('ml-auto');
+    expect(metaRight?.className).toContain('flex-wrap');
 
     // Switch to Studio mode
     await clickEl(studioSwitch!);

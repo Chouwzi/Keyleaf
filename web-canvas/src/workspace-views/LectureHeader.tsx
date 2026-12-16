@@ -667,8 +667,11 @@ export function LectureHeader({
 
   return (
     <>
-      <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 pb-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 flex-wrap gap-y-1.5 pb-3">
+        <div
+          data-testid="lecture-header-meta-left"
+          className="flex min-w-[min(210px,100%)] max-w-full flex-1 items-center gap-2 overflow-hidden"
+        >
           {renderDesktopHeaderLeft({
             activeCourse,
             activeLecture,
@@ -684,7 +687,10 @@ export function LectureHeader({
           })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+        <div
+          data-testid="lecture-header-meta-right"
+          className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 whitespace-nowrap"
+        >
           {showStudioSwitch && !isCapturing && onChangeStudioMode ? (
             <SegmentedControl<'notes' | 'studio'>
               ariaLabel={t('studio.modeAria')}
