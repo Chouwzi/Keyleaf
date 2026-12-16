@@ -1,3 +1,4 @@
+import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
@@ -497,6 +498,7 @@ export interface HostLink {
   getCloudSyncStatus?(): CloudSyncStatusSnapshot;
   observeCloudSyncStatus?(listener: () => void): () => void;
   observeCloudAuthUnauthorized?(listener: () => void): () => void;
+  readonly aiChat?: AiChatBridge;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

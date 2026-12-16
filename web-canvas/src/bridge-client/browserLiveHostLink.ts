@@ -75,12 +75,15 @@ import {
   readRememberKeysPreference,
   writeRememberKeysPreference,
 } from './live-browser/pcSecretVault';
+import type { AiChatBridge } from './aiChatTypes';
 import {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
   type CourseQaResult,
   type CourseQaTurn,
 } from './courseQaTypes';
+import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
+import type { PcAiChatStore } from './live-browser/pcAiChatStore';
 import {
   buildCoursePromptContext,
   buildEmptyCourseQaResult,
@@ -233,6 +236,7 @@ export interface BrowserLiveHostLinkOptions {
   useCloudCookieAuth?: boolean;
   serviceModeStorage?: Storage | null;
   secretVault?: PcSecretVault | null;
+  aiChatStore?: PcAiChatStore;
   rememberKeysStorage?: Storage | null;
   secretSessionStorage?: Storage | null;
   clock?: () => number;
@@ -293,6 +297,8 @@ export class BrowserLiveHostLink implements HostLink {
   private secretsHydrated = false;
   readonly secretPersistence: SecretPersistenceBridge;
   readonly courseQa: CourseQaBridge;
+  private readonly aiChatEngine: PcAiChatEngine;
+  readonly aiChat: AiChatBridge;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -364,6 +370,21 @@ export class BrowserLiveHostLink implements HostLink {
       ? options.cloudSyncClient.baseUrl
       : resolveHostedCloudBaseUrl(options.cloudBaseUrl);
     this.configureCloudClient(resolvedCloudBaseUrl, options.cloudSyncClient ?? null);
+    this.aiChatEngine = new PcAiChatEngine({
+      store: this.store,
+      chatStore: options.aiChatStore,
+      aiClient: this.aiClient,
+      hosted: {
+        isActive: () => this.isHostedModeActive() && this.hostedBridge !== null,
+        getBridge: () => this.hostedBridge,
+        getPreferences: () => this.getEffectiveCapturePreferences(),
+        getRevision: () => this.store.getRevision(),
+        onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+      },
+      ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+      clock: this.clock,
+    });
+    this.aiChat = this.aiChatEngine;
 
     this.player = new PcAudioPlayerController(
       (progress) => {
@@ -523,6 +544,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator = null;
     this.syncStatusListeners.clear();
     this.authUnauthorizedListeners.clear();
+    this.aiChatEngine.abortAll();
     this.sessionController.dispose();
     this.player.cleanup();
     this.listeners.clear();
@@ -823,6 +845,7 @@ export class BrowserLiveHostLink implements HostLink {
         // Guardrail S3: clear library-wide Q&A history when a course is deleted
         this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const deletedLectureIds = this.store.deleteCourse(courseId);
+        void this.aiChatEngine.handleCourseDeleted(courseId, deletedLectureIds);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
         this.enqueueCourseDelete(courseId, deletedLectureIds);
@@ -843,6 +866,7 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteLecture':
         this.store.deleteLecture(frame.payload.lectureId);
+        void this.aiChatEngine.handleLectureDeleted(frame.payload.lectureId);
         this.removeLectureAttachments([frame.payload.lectureId]);
         this.sessionController.cleanupDeletedLecture(frame.payload.lectureId);
         this.enqueueLectureDelete(frame.payload.lectureId);

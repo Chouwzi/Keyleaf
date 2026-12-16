@@ -18,7 +18,9 @@ import {
   type StatePatch,
   type TelemetryFrame,
 } from './hostLink';
+import type { AiChatBridge } from './aiChatTypes';
 import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
+import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import {
@@ -56,6 +58,8 @@ export interface InMemoryHostLinkOptions {
   captureSources?: CaptureSourceOption[];
   initialSourceId?: string;
   clock?: () => number;
+  aiChat?: AiChatBridge;
+  aiChatStreamDelayMs?: number;
 }
 
 const DEFAULT_MOCK_CAPTURE_SOURCES: CaptureSourceOption[] = [
@@ -108,6 +112,8 @@ export class InMemoryHostLink implements HostLink {
   private readonly importedAudioBlobs = new Map<string, Blob>();
   private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
   readonly courseQa: CourseQaBridge;
+  private readonly aiChatEngine: PcAiChatEngine;
+  readonly aiChat: AiChatBridge;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -205,6 +211,14 @@ export class InMemoryHostLink implements HostLink {
         return result;
       },
     };
+
+    this.aiChatEngine = new PcAiChatEngine({
+      store: this.store,
+      clock: this.clock,
+      mockMode: true,
+      mockStreamDelayMs: options.aiChatStreamDelayMs,
+    });
+    this.aiChat = options.aiChat ?? this.aiChatEngine;
   }
 
   start(): void {
@@ -220,6 +234,7 @@ export class InMemoryHostLink implements HostLink {
     this.stopPlaybackTimer();
     this.importedAudioBlobs.clear();
     this.courseQaTurns.clear();
+    this.aiChatEngine.abortAll();
     this.listeners.clear();
   }
 
@@ -319,6 +334,7 @@ export class InMemoryHostLink implements HostLink {
         // Guardrail S3: clear cross-course library history when a course is deleted
         this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const removed = this.store.deleteCourse(frame.payload.courseId);
+        void this.aiChatEngine.handleCourseDeleted(frame.payload.courseId, removed);
         for (const id of removed) {
           this.importedAudioBlobs.delete(id);
         }
@@ -373,6 +389,7 @@ export class InMemoryHostLink implements HostLink {
         }
         this.importedAudioBlobs.delete(lecId);
         this.store.deleteLecture(lecId);
+        void this.aiChatEngine.handleLectureDeleted(lecId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;

@@ -1,3 +1,4 @@
+import type { AiChatThinkingPreset } from '../../shared/workspaceIntents';
 import type { AppSettings, ThinkingEffortMode } from '../types';
 
 const VALID_MODES: ReadonlySet<string> = new Set([
@@ -7,6 +8,43 @@ const VALID_MODES: ReadonlySet<string> = new Set([
   'high',
   'custom',
 ]);
+
+function isGemini3FlashLiteModel(modelName: string): boolean {
+  const normalized = modelName.trim().toLowerCase().replace(/^models\//, '');
+  return normalized.startsWith('gemini-3') && normalized.includes('flash-lite');
+}
+
+/**
+ * Returns a shallow copy of `settings` with a per-request thinking preset override
+ * (`auto` leaves stored settings untouched; `fast` maps to `minimal` on Gemini 3.x Flash Lite
+ * or `low` elsewhere; `deep` maps to `high`). Never mutates the input object.
+ */
+export function applyThinkingPresetOverride(
+  settings: AppSettings,
+  preset: AiChatThinkingPreset | undefined,
+): AppSettings {
+  if (!preset || preset === 'auto') {
+    return settings;
+  }
+  if (preset === 'deep') {
+    return {
+      ...settings,
+      thinkingEffortMode: 'high',
+    };
+  }
+  const activeModel = settings.consolidatorModel.trim() || settings.liveModel.trim();
+  if (isGemini3FlashLiteModel(activeModel)) {
+    return {
+      ...settings,
+      thinkingEffortMode: 'custom',
+      customThinkingEffort: 'minimal',
+    };
+  }
+  return {
+    ...settings,
+    thinkingEffortMode: 'low',
+  };
+}
 
 export function resolveThinkingEffort(settings: AppSettings): string | null {
   const mode = typeof settings.thinkingEffortMode === 'string' && VALID_MODES.has(settings.thinkingEffortMode)

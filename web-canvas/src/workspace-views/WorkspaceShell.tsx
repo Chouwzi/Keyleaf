@@ -12,6 +12,7 @@ import {
   hasWebKitHostLink,
   HostRuntimeProvider,
   LIBRARY_QA_SCOPE_ID,
+  parseAiAnswerToNoteBlocks,
   planStudyRecapBlocks,
   useCaptureFacet,
   useCaptureTelemetry,
@@ -28,6 +29,7 @@ import {
   type CaptureSourceKind,
   type Course,
   type CourseQaCitation,
+  type CourseQaTurn,
   type EndpointConfigPatch,
   type ExportMode,
   type ExportResultPayload,
@@ -59,6 +61,7 @@ import { STUDY_RECAP_PROMPT, toSafeExportFilename } from '../shared/noteFormatti
 import { useNoteLanguage } from '../shared/noteLanguage';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
+import type { AiChatLaunchIntent } from '../shared/workspaceIntents';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   Icon,
@@ -68,6 +71,7 @@ import {
   useHasToastProvider,
   useToast,
 } from '../ui-primitives';
+import { AiChatView, type AiChatSaveTarget } from './AiChatView';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseAskSheet } from './CourseAskSheet';
@@ -175,7 +179,13 @@ function readInitialViewFromLocation(): WorkspaceView {
   if (typeof window === 'undefined') return 'lecture';
   const params = new URLSearchParams(window.location.search);
   const view = params.get('view');
-  if (view === 'home' || view === 'course' || view === 'welcome' || view === 'lecture') {
+  if (
+    view === 'home' ||
+    view === 'course' ||
+    view === 'welcome' ||
+    view === 'lecture' ||
+    view === 'ai-chat'
+  ) {
     return view;
   }
   const lectureParam = params.get('lecture')?.trim() ?? '';
@@ -311,6 +321,7 @@ function ListeningEmptySlot({
 const VIEW_DEPTH: Readonly<Record<WorkspaceView, number>> = {
   welcome: 0,
   home: 0,
+  'ai-chat': 0,
   course: 1,
   lecture: 2,
 };
@@ -396,6 +407,10 @@ function WorkspaceShellInner() {
     id: number;
     text: string;
   } | null>(null);
+  const [aiChatLaunchIntent, setAiChatLaunchIntent] = useState<{
+    nonce: number;
+    intent: AiChatLaunchIntent;
+  } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
   const [dismissedInterruptedIds, setDismissedInterruptedIds] = useState<ReadonlySet<string>>(
@@ -435,6 +450,7 @@ function WorkspaceShellInner() {
   const deepLinkAppliedRef = useRef<boolean>(false);
   const returnViewRef = useRef<Exclude<WorkspaceView, 'welcome'> | null>(null);
   const questionSeqRef = useRef<number>(0);
+  const aiChatIntentSeqRef = useRef<number>(0);
   const allNoteTaskSearchSeqRef = useRef<number>(0);
   const prevSilencedRef = useRef<boolean>(false);
   const pendingCaptureOpRef = useRef<'start' | 'resume' | null>(null);
@@ -632,6 +648,11 @@ function WorkspaceShellInner() {
 
     if (viewParam === 'home') {
       setActiveView('home');
+      return;
+    }
+
+    if (viewParam === 'ai-chat') {
+      setActiveView('ai-chat');
       return;
     }
 
@@ -1048,7 +1069,22 @@ function WorkspaceShellInner() {
     setStudioControlsOpen(false);
     setHomeLibraryTab('starred');
     setActiveView('home');
-  }, []);
+  }, [setActiveView]);
+
+  const openAiChatView = useCallback(
+    (intent?: AiChatLaunchIntent) => {
+      setSidebarOpen(false);
+      setStudioControlsOpen(false);
+      setHomeAskOpen(false);
+      setCourseAskCourseId(null);
+      if (intent) {
+        aiChatIntentSeqRef.current += 1;
+        setAiChatLaunchIntent({ nonce: aiChatIntentSeqRef.current, intent });
+      }
+      setActiveView('ai-chat');
+    },
+    [setActiveView],
+  );
 
   const openCourseDetail = useCallback(
     (courseId: string) => {
@@ -2137,6 +2173,155 @@ function WorkspaceShellInner() {
     ],
   );
 
+  const handleSelectAiChatCitation = useCallback(
+    (citation: CourseQaCitation) => {
+      const exists = runtime
+        .read()
+        .document.lectures.some((lecture) => lecture.id === citation.lectureId);
+      if (!exists) {
+        pushToast({
+          kind: 'info',
+          title: t('aiChat.citationNotFound'),
+        });
+        return;
+      }
+      handleSelectCourseCitation(citation);
+    },
+    [handleSelectCourseCitation, pushToast, runtime, t],
+  );
+
+  const handleReturnFromAiChat = useCallback(
+    (target: NonNullable<AiChatLaunchIntent['returnTo']>) => {
+      if (target.view === 'course' && target.courseId) {
+        const exists = runtime.read().document.courses.some((c) => c.id === target.courseId);
+        if (exists) {
+          openCourseDetail(target.courseId);
+          return;
+        }
+      }
+      if (target.view === 'lecture' && target.lectureId) {
+        const exists = runtime.read().document.lectures.some((l) => l.id === target.lectureId);
+        if (exists) {
+          handleSelectLecture(target.lectureId);
+          return;
+        }
+      }
+      openHomeView();
+    },
+    [handleSelectLecture, openCourseDetail, openHomeView, runtime],
+  );
+
+  const handleSaveAiAnswerToNote = useCallback(
+    async (params: {
+      answerMd: string;
+      target: AiChatSaveTarget;
+      mode: 'blocks' | 'callout';
+      titleHint?: string;
+    }): Promise<{ ok: boolean; lectureId?: string; lectureTitle?: string; blockCount?: number }> => {
+      const drafts = parseAiAnswerToNoteBlocks(params.answerMd, params.mode);
+      if (drafts.length === 0) return { ok: false };
+
+      let targetLectureId: string | null = null;
+      let targetLectureTitle = '';
+
+      if (params.target.kind === 'lecture') {
+        const requestedLectureId = params.target.lectureId;
+        const found = runtime
+          .read()
+          .document.lectures.find((l) => l.id === requestedLectureId);
+        if (!found) {
+          pushToast({ kind: 'error', title: t('aiChat.citationNotFound') });
+          return { ok: false };
+        }
+        targetLectureId = found.id;
+        targetLectureTitle = found.title;
+      } else {
+        const cleanTitle =
+          (params.titleHint ?? '').replace(/\s+/g, ' ').trim().slice(0, 64) || 'AI Study Notes';
+        const createdId = doc.createBlankLecture(params.target.courseId, cleanTitle);
+        if (!createdId) {
+          pushToast({ kind: 'error', title: t('aiChat.saveToNote') });
+          return { ok: false };
+        }
+        targetLectureId = createdId;
+        targetLectureTitle = cleanTitle;
+      }
+
+      let createdCount = 0;
+      for (const draft of drafts) {
+        const reply = await doc.createBlock({
+          lectureId: targetLectureId,
+          afterBlockId: null,
+          type: draft.type,
+          contentMd: draft.contentMd,
+          codeLang: draft.codeLang ?? null,
+          calloutKind: draft.calloutKind ?? null,
+        });
+        if (!reply.ok) {
+          pushToast({
+            kind: 'error',
+            title: t('aiChat.saveToNote'),
+            description: reply.error?.userMessage,
+          });
+          return { ok: false };
+        }
+        createdCount += 1;
+      }
+
+      const savedLectureId = targetLectureId;
+      pushToast({
+        kind: 'success',
+        icon: 'check',
+        title:
+          createdCount === 1
+            ? t('aiChat.savedBlockOneToLecture', { lecture: targetLectureTitle })
+            : t('aiChat.savedBlocksToLecture', {
+                count: createdCount,
+                lecture: targetLectureTitle,
+              }),
+        action: {
+          label: t('aiChat.openLecture'),
+          onClick: () => handleSelectLecture(savedLectureId),
+        },
+      });
+      return {
+        ok: true,
+        lectureId: savedLectureId,
+        lectureTitle: targetLectureTitle,
+        blockCount: createdCount,
+      };
+    },
+    [doc, handleSelectLecture, pushToast, runtime, t],
+  );
+
+  const handleExpandHomeAskToFullChat = useCallback(
+    (turns: readonly CourseQaTurn[]) => {
+      const scope =
+        homeAskScopeId === LIBRARY_QA_SCOPE_ID
+          ? ({ kind: 'library' } as const)
+          : ({ kind: 'course', courseId: homeAskScopeId } as const);
+      openAiChatView({
+        scope,
+        seedTurns: turns,
+        seedFromKey: `home:${homeAskScopeId}`,
+        returnTo: { view: 'home' },
+      });
+    },
+    [homeAskScopeId, openAiChatView],
+  );
+
+  const handleExpandCourseAskToFullChat = useCallback(
+    (courseId: string, turns: readonly CourseQaTurn[]) => {
+      openAiChatView({
+        scope: { kind: 'course', courseId },
+        seedTurns: turns,
+        seedFromKey: `course:${courseId}`,
+        returnTo: { view: 'course', courseId },
+      });
+    },
+    [openAiChatView],
+  );
+
   const handleSearchChange = useCallback(
     (query: string) => {
       if (query.trim().length === 0 && (doc.state.searchQuery ?? '').trim().length === 0) {
@@ -2963,11 +3148,13 @@ function WorkspaceShellInner() {
                 onInitialQuestionConsumed={() => setHomeAskInitialQuestion(null)}
                 onClose={() => setHomeAskOpen(false)}
                 onSelectCitation={handleSelectCourseCitation}
+                onExpandToFullChat={handleExpandHomeAskToFullChat}
               />
             ) : undefined
           }
           onSelectLecture={handleSelectLecture}
           onOpenCourseDetail={openCourseDetail}
+          onOpenAiChat={() => openAiChatView()}
           onNewCourse={() => {
             setEditingCourse(null);
             setCourseDialogOpen(true);
@@ -2985,6 +3172,33 @@ function WorkspaceShellInner() {
           }
           onOpenSettings={() => setSettingsOpen(true)}
           onOpenAccount={openWelcomeView}
+        />
+      ) : activeView === 'ai-chat' ? (
+        <AiChatView
+          isCompact={isCompact}
+          theme={vault.state.theme}
+          courses={doc.state.courses}
+          lectures={doc.state.lectures}
+          starredLectureIds={starredIds}
+          userProfile={userProfile}
+          aiChat={runtime.aiChat}
+          launchIntent={aiChatLaunchIntent}
+          onLaunchIntentConsumed={() => setAiChatLaunchIntent(null)}
+          onSelectAllLectures={openHomeView}
+          onSelectStarred={openStarredHomeView}
+          onSelectCourse={openCourseDetail}
+          onNewCourse={() => {
+            setEditingCourse(null);
+            setCourseDialogOpen(true);
+          }}
+          onSelectCitation={handleSelectAiChatCitation}
+          onOpenLecture={handleSelectLecture}
+          onReturnTo={handleReturnFromAiChat}
+          onSaveAnswerToNote={handleSaveAiAnswerToNote}
+          onToggleTheme={() =>
+            void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
+          }
+          onOpenSettings={() => setSettingsOpen(true)}
         />
       ) : activeView === 'course' && viewedCourse ? (
         <CourseDetailView
@@ -3007,11 +3221,15 @@ function WorkspaceShellInner() {
                 courseQa={runtime.courseQa}
                 onClose={() => setCourseAskCourseId(null)}
                 onSelectCitation={handleSelectCourseCitation}
+                onExpandToFullChat={(turns) =>
+                  handleExpandCourseAskToFullChat(viewedCourse.id, turns)
+                }
               />
             ) : undefined
           }
           onBackHome={openHomeView}
           onOpenStarred={openStarredHomeView}
+          onOpenAiChat={() => openAiChatView()}
           onSelectCourse={openCourseDetail}
           onNewCourse={() => {
             setEditingCourse(null);
@@ -3586,6 +3804,9 @@ function WorkspaceShellInner() {
           courseQa={runtime.courseQa}
           onClose={() => setCourseAskCourseId(null)}
           onSelectCitation={handleSelectCourseCitation}
+          onExpandToFullChat={(turns) =>
+            handleExpandCourseAskToFullChat(viewedCourse.id, turns)
+          }
         />
       ) : null}
 
@@ -3601,6 +3822,7 @@ function WorkspaceShellInner() {
           onInitialQuestionConsumed={() => setHomeAskInitialQuestion(null)}
           onClose={() => setHomeAskOpen(false)}
           onSelectCitation={handleSelectCourseCitation}
+          onExpandToFullChat={handleExpandHomeAskToFullChat}
         />
       ) : null}
 
