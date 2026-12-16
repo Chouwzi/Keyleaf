@@ -8,6 +8,7 @@ import {
   type ProbePersonalModelsResult,
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
+import type { AudioRecoveryBridge } from '../shared/audioRecoveryTypes';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import { readStoredNoteLanguage } from '../shared/noteLanguage';
@@ -50,6 +51,7 @@ import {
   type VaultIntentRequest,
   type WriteOnlySecrets,
 } from './hostLink';
+import type { AudioRecoveryStore } from './live-browser/audioRecoveryStore';
 import {
   type CaptureActionResult,
   LiveSessionController,
@@ -253,6 +255,7 @@ export interface BrowserLiveHostLinkOptions {
   rememberKeysStorage?: Storage | null;
   secretSessionStorage?: Storage | null;
   studioArtifactsStore?: StudioArtifactsStore;
+  audioRecoveryStore?: AudioRecoveryStore;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -314,6 +317,7 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly aiChatEngine: PcAiChatEngine;
   readonly aiChat: AiChatBridge;
   readonly studioArtifacts: StudioArtifactsBridge;
+  readonly audioRecovery: AudioRecoveryBridge;
   private readonly studioStore: StudioArtifactsStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
@@ -525,6 +529,8 @@ export class BrowserLiveHostLink implements HostLink {
       },
       {
         resolveLiveAudio: (lectureId) => this.sessionController.getLiveAudioSegments(lectureId),
+        resolveClipAudio: (lectureId, positionMs) =>
+          this.sessionController.loadClipAudioForPlayback(lectureId, positionMs),
       },
     );
 
@@ -533,6 +539,7 @@ export class BrowserLiveHostLink implements HostLink {
       store: this.store,
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
+      audioRecoveryStore: options.audioRecoveryStore,
       hosted: {
         isActive: () => self.isHostedModeActive(),
         getServiceFingerprintContext: () => {
@@ -540,6 +547,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             serviceMode: active ? 'hosted' : 'personal',
             cloudBaseUrl: active ? self.cloudBaseUrl ?? '' : '',
+            userScope: self.activeCloudUserId ?? '__local__',
           };
         },
         get bridge(): HostedSynthesisBridge {
@@ -598,8 +606,20 @@ export class BrowserLiveHostLink implements HostLink {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
+        onDeleteBookmarkBlock: (lectureId, blockId) => {
+          const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+          if (mutations.length === 0) return false;
+          this.enqueueUserBlockDelete(lectureId, blockId);
+          this.emitNotebookDelta({
+            lectureId,
+            revision: this.store.getRevision(),
+            mutations,
+          });
+          return true;
+        },
       },
     });
+    this.audioRecovery = this.sessionController.audioRecoveryBridge;
   }
 
   private get isSilenced(): boolean {
@@ -614,6 +634,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.disposed = false;
     this.sessionController.markStarted();
     void this.ensureSecretsHydrated();
+    void this.sessionController.hydrateAudioRecovery();
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
         this.unsubscribeMeetingWorkspace?.();
@@ -783,9 +804,28 @@ export class BrowserLiveHostLink implements HostLink {
     if (this.disposed) return Promise.resolve();
     if (!authenticated) {
       const hadCloudUser = this.activeCloudUserId !== null;
+      const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
       this.aiChatEngine.abortAll();
+      if (hadCloudUser) {
+        this.player.reset();
+      }
+      const purgePromise = hadCloudUser
+        ? this.sessionController
+            .handleUserScopeChange({
+              nextUserId: null,
+              isSignOut: true,
+              prevSaveLocalAudioBackup: prevKeepLocalAudio,
+            })
+            .then(() => {
+              if (!this.disposed && this.activeCloudUserId === null) {
+                return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
+              }
+              return undefined;
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
         setStarredLecturesUserScope(null);
@@ -800,15 +840,18 @@ export class BrowserLiveHostLink implements HostLink {
       }
       this.emitVaultReset();
       this.notifySyncStatusListeners();
-      return done;
+      return Promise.all([done, purgePromise]).then(() => undefined);
     }
 
+    const prevCloudUserId = this.activeCloudUserId;
     const nextUserId = userId?.trim() || 'default';
-    const userChanged = this.activeCloudUserId !== nextUserId;
+    const userChanged = prevCloudUserId !== nextUserId;
+    const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     this.cloudSyncActive = true;
     this.activeCloudUserId = nextUserId;
 
     if (userChanged) {
+      this.player.reset();
       setStarredLecturesUserScope(nextUserId);
       setPrivateNotesUserScope(nextUserId);
       this.store.setPersistenceUserScope(nextUserId);
@@ -816,8 +859,23 @@ export class BrowserLiveHostLink implements HostLink {
       this.courseQaTurns.clear();
       this.aiChatEngine.setUserScope(nextUserId);
       this.studioStore.setUserScope(nextUserId);
+      void this.sessionController
+        .handleUserScopeChange({
+          nextUserId,
+          isSignOut: prevCloudUserId !== null,
+          prevSaveLocalAudioBackup: prevKeepLocalAudio,
+        })
+        .then(() => {
+          if (!this.disposed && this.activeCloudUserId === nextUserId) {
+            return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
       this.emitNotebookReset();
       this.emitPlaybackReset();
+    } else {
+      this.sessionController.resetPipelineRecoveryState(true);
     }
 
     this.emitVaultReset();
@@ -1060,6 +1118,10 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.deleteBlock': {
+        this.sessionController.cleanupDeletedBookmark(
+          frame.payload.lectureId,
+          frame.payload.blockId,
+        );
         const mutations = this.store.applyUserDeleteBlock(
           frame.payload.lectureId,
           frame.payload.blockId,
@@ -1233,7 +1295,11 @@ export class BrowserLiveHostLink implements HostLink {
         return;
 
       case 'vault.updatePreferences': {
+        const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
         const nextPrefs = this.store.updatePreferences(frame.payload);
+        if (prevKeepLocalAudio && !nextPrefs.saveLocalAudioBackup) {
+          void this.sessionController.purgeExpiredAudioRecovery();
+        }
         this.enqueuePreferencesUpdate(nextPrefs);
         this.emit({
           frame: 'state_patch',
@@ -1605,13 +1671,20 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private readonly handleWindowOnline = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
-    void this.syncCoordinator.syncNow();
+    if (this.disposed) return;
+    this.sessionController.handleNetworkOnline();
+    if (this.cloudSyncActive && this.syncCoordinator) {
+      void this.syncCoordinator.syncNow();
+    }
   };
 
   private readonly handleVisibilityChange = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
+    if (this.disposed) return;
     const state = this.win?.document?.visibilityState;
+    if (state === 'visible') {
+      void this.sessionController.purgeExpiredAudioRecovery();
+    }
+    if (!this.cloudSyncActive || !this.syncCoordinator) return;
     if (state === 'visible') {
       void this.syncCoordinator.syncNow();
     } else if (state === 'hidden') {
@@ -2337,7 +2410,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'quota_exhausted',
             retryable: false,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: true,
             hostErrorCode: err.hostErrorCode,
@@ -2346,7 +2419,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'rate_limited',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,
@@ -2355,7 +2428,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'server_overloaded',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,

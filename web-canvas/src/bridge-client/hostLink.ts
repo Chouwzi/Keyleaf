@@ -1,3 +1,4 @@
+import type { AudioRecoveryBridge } from '../shared/audioRecoveryTypes';
 import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
@@ -501,6 +502,7 @@ export interface HostLink {
   observeCloudAuthUnauthorized?(listener: () => void): () => void;
   readonly aiChat?: AiChatBridge;
   readonly studioArtifacts?: StudioArtifactsBridge;
+  readonly audioRecovery?: AudioRecoveryBridge;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

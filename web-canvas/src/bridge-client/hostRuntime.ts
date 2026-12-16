@@ -8,6 +8,11 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import {
+  EMPTY_AUDIO_RECOVERY_SNAPSHOT,
+  type AudioRecoveryBridge,
+  type AudioRecoverySnapshot,
+} from '../shared/audioRecoveryTypes';
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiChatBridge } from './aiChatTypes';
@@ -99,6 +104,7 @@ export interface HostRuntime {
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   readonly aiChat?: AiChatBridge;
   readonly studioArtifacts?: StudioArtifactsBridge;
+  readonly audioRecovery?: AudioRecoveryBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -157,6 +163,7 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   readonly aiChat?: AiChatBridge;
   readonly studioArtifacts?: StudioArtifactsBridge;
+  readonly audioRecovery?: AudioRecoveryBridge;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -220,6 +227,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.studioArtifacts) {
       this.studioArtifacts = link.studioArtifacts;
+    }
+    if (link.audioRecovery) {
+      this.audioRecovery = link.audioRecovery;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;
@@ -785,5 +795,53 @@ export function useVaultFacet(): VaultFacet {
       ...methods,
     }),
     [state, generation, methods],
+  );
+}
+
+const NOOP_UNSUBSCRIBE = () => () => {};
+const EMPTY_RECOVERY_SNAPSHOT_GETTER = () => EMPTY_AUDIO_RECOVERY_SNAPSHOT;
+
+export interface AudioRecoveryFacet {
+  readonly snapshot: AudioRecoverySnapshot;
+  readonly supported: boolean;
+  getPendingCount: (lectureId?: string | null) => number;
+  retryClip: (lectureId: string, blockId: string) => Promise<boolean>;
+  retryLectureClips: (lectureId: string) => Promise<void>;
+  pauseBatch: () => void;
+  dismissClip: (lectureId: string, blockId: string) => Promise<boolean>;
+}
+
+export function useAudioRecovery(): AudioRecoveryFacet {
+  const runtime = useHostRuntime();
+  const bridge = runtime.audioRecovery;
+
+  const subscribe = useMemo(
+    () => (bridge ? (listener: () => void) => bridge.observe(listener) : NOOP_UNSUBSCRIBE),
+    [bridge],
+  );
+  const getSnapshot = useMemo(
+    () => (bridge ? () => bridge.getSnapshot() : EMPTY_RECOVERY_SNAPSHOT_GETTER),
+    [bridge],
+  );
+
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, EMPTY_RECOVERY_SNAPSHOT_GETTER);
+
+  return useMemo<AudioRecoveryFacet>(
+    () => ({
+      snapshot,
+      supported: Boolean(bridge),
+      getPendingCount: (lectureId?: string | null) =>
+        bridge ? bridge.getPendingRecoveryCount(lectureId) : 0,
+      retryClip: (lectureId: string, blockId: string) =>
+        bridge ? bridge.retryClip(lectureId, blockId) : Promise.resolve(false),
+      retryLectureClips: (lectureId: string) =>
+        bridge ? bridge.retryLectureClips(lectureId) : Promise.resolve(),
+      pauseBatch: () => {
+        bridge?.pauseBatch();
+      },
+      dismissClip: (lectureId: string, blockId: string) =>
+        bridge ? bridge.dismissClip(lectureId, blockId) : Promise.resolve(false),
+    }),
+    [snapshot, bridge],
   );
 }

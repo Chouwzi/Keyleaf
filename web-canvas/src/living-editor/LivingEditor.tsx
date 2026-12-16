@@ -6,16 +6,24 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, u
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
 import { useI18n } from '../i18n';
+import { computeOutageFoldMap, type AudioRecoveryView } from '../shared/audioRecoveryTypes';
 import { setPrivateNote } from '../shared/notePrivacy';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorPlaybackContext } from './extensions/useEditorPlayback';
+import {
+  EditorRecoveryContext,
+  type EditorRecoveryContextValue,
+} from './extensions/AudioBookmarkNode';
 import { EditorThemeContext } from './extensions/useEditorTheme';
 import { PrivateBlockIds } from './privateBlockIds';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
-import { ScrollAnchorController } from './scroll/scrollAnchor';
+import {
+  ScrollAnchorController,
+  type ViewportAnchorSnapshot,
+} from './scroll/scrollAnchor';
 import {
   deleteBlockFromEditor,
   extractBlockContentMd,
@@ -335,6 +343,12 @@ export function LivingEditor({
   onSaveAnchor,
   onPatchConsumed,
   onVisualBlocksChange,
+  audioRecoveryByBlockId,
+  onRetryAudioClip,
+  onRetryLectureAudioClips,
+  onDismissAudioClip,
+  onOpenSettings,
+  onAboveViewportRecovery,
 }: LivingEditorProps) {
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -408,6 +422,108 @@ export function LivingEditor({
 
   const onAnchorRestoredRef = useRef(onAnchorRestored);
   onAnchorRestoredRef.current = onAnchorRestored;
+
+  const onAboveViewportRecoveryRef = useRef(onAboveViewportRecovery);
+  onAboveViewportRecoveryRef.current = onAboveViewportRecovery;
+
+  const [expandedOutageGroups, setExpandedOutageGroups] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  useEffect(() => {
+    setExpandedOutageGroups(new Set());
+  }, [lectureId]);
+
+  const emptyRecoveryMap = useMemo<Readonly<Record<string, AudioRecoveryView>>>(() => ({}), []);
+  const effectiveRecoveryByBlockId = audioRecoveryByBlockId ?? emptyRecoveryMap;
+  const outageFoldMap = useMemo(
+    () => computeOutageFoldMap(blocks, effectiveRecoveryByBlockId, mode === 'edit'),
+    [blocks, effectiveRecoveryByBlockId, mode],
+  );
+  const outageFoldMapRef = useRef(outageFoldMap);
+  outageFoldMapRef.current = outageFoldMap;
+
+  // Track fold-state transitions (e.g., automatic 3 -> 2 unfold when a clip resolves,
+  // or user clicking Details/Collapse) so unpinned readers stay pixel-locked across
+  // React portal height changes above the viewport.
+  const foldTransitionSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const [id, entry] of outageFoldMap.entries()) {
+      parts.push(
+        entry.role === 'lead'
+          ? `L:${id}:${entry.group.count}:${expandedOutageGroups.has(entry.group.groupId) ? '1' : '0'}`
+          : `F:${id}:${entry.groupId}:${expandedOutageGroups.has(entry.groupId) ? '1' : '0'}`,
+      );
+    }
+    return `${lectureId ?? ''}::${parts.join('|')}`;
+  }, [lectureId, outageFoldMap, expandedOutageGroups]);
+  const prevFoldSignatureRef = useRef<string>('');
+  const prevFoldBlockIdsRef = useRef<string[]>([]);
+  const foldAnchorSnapshotRef = useRef<ViewportAnchorSnapshot | null>(null);
+  const currentFoldBlockIds = useMemo(() => Array.from(outageFoldMap.keys()), [outageFoldMap]);
+
+  if (
+    prevFoldSignatureRef.current !== '' &&
+    prevFoldSignatureRef.current !== foldTransitionSignature &&
+    !foldAnchorSnapshotRef.current &&
+    scrollAnchorRef.current &&
+    !scrollAnchorRef.current.isPinned()
+  ) {
+    const excludeIds = new Set<string>([...prevFoldBlockIdsRef.current, ...currentFoldBlockIds]);
+    foldAnchorSnapshotRef.current = scrollAnchorRef.current.captureViewportAnchor(excludeIds);
+  }
+
+  useLayoutEffect(() => {
+    const snapshot = foldAnchorSnapshotRef.current;
+    foldAnchorSnapshotRef.current = null;
+    prevFoldSignatureRef.current = foldTransitionSignature;
+    prevFoldBlockIdsRef.current = currentFoldBlockIds;
+    if (!snapshot || !scrollAnchorRef.current || scrollAnchorRef.current.isPinned()) return;
+    scrollAnchorRef.current.restoreViewportAnchor(snapshot);
+    scrollAnchorRef.current.schedulePostPortalAnchorRestore(snapshot);
+  }, [foldTransitionSignature, currentFoldBlockIds]);
+
+  const handleToggleOutageGroupExpanded = useCallback((groupId: string) => {
+    setExpandedOutageGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }, []);
+
+  const recoveryContextValue = useMemo<EditorRecoveryContextValue>(
+    () => ({
+      recoveryByBlockId: effectiveRecoveryByBlockId,
+      foldMap: outageFoldMap,
+      expandedGroupIds: expandedOutageGroups,
+      onToggleGroupExpanded: handleToggleOutageGroupExpanded,
+      onRetryClip:
+        lectureId && onRetryAudioClip
+          ? (blockId) => onRetryAudioClip(lectureId, blockId)
+          : undefined,
+      onRetryLectureClips:
+        lectureId && onRetryLectureAudioClips
+          ? () => onRetryLectureAudioClips(lectureId)
+          : undefined,
+      onDismissClip:
+        lectureId && onDismissAudioClip
+          ? (blockId) => onDismissAudioClip(lectureId, blockId)
+          : undefined,
+      onOpenSettings,
+    }),
+    [
+      effectiveRecoveryByBlockId,
+      outageFoldMap,
+      expandedOutageGroups,
+      handleToggleOutageGroupExpanded,
+      lectureId,
+      onRetryAudioClip,
+      onRetryLectureAudioClips,
+      onDismissAudioClip,
+      onOpenSettings,
+    ],
+  );
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -686,7 +802,19 @@ export function LivingEditor({
     pendingHydrateSyncRef.current = false;
     resetLivePipelineState();
     blocksSignatureRef.current = computeBlocksSignature(lectureIdRef.current, blocksRef.current);
-    targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+    const preserveUnpinnedSameLecture =
+      hydratedLectureRef.current === lectureIdRef.current &&
+      Boolean(scrollAnchorRef.current && !scrollAnchorRef.current.isPinned());
+    if (preserveUnpinnedSameLecture && scrollAnchorRef.current) {
+      const hydrateSnap = scrollAnchorRef.current.captureViewportAnchor();
+      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      if (hydrateSnap) {
+        scrollAnchorRef.current.restoreViewportAnchor(hydrateSnap);
+        scrollAnchorRef.current.schedulePostPortalAnchorRestore(hydrateSnap);
+      }
+    } else {
+      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+    }
     syncVisualBlocks(targetEditor);
     const hasHighlightTarget = Boolean(
       highlightedBlockIdRef.current && merged.some((block) => block.id === highlightedBlockIdRef.current),
@@ -1302,6 +1430,39 @@ export function LivingEditor({
       allowStaleComposition,
     );
 
+    // For off-screen above-viewport audio recovery while unpinned, skip invisible retract/insert
+    // animation timers and splice the entire recovery batch synchronously inside ONE
+    // ViewportAnchor lock so lower reading blocks never shift.
+    const offscreenRecoveryIds = new Set<string>();
+    const offscreenReplaceLeadIds = new Set<string>();
+    let batchHasOffscreenRecovery = false;
+    const batchScrollAnchor = scrollAnchorRef.current;
+    if (batchScrollAnchor && !batchScrollAnchor.isPinned()) {
+      for (const m of mutations) {
+        if (m.type === 'replace' && m.reason === 'audio_recovery') {
+          const foldEntry = outageFoldMapRef.current.get(m.retractedBlockId);
+          const fallbackLeadId = foldEntry?.role === 'follower' ? foldEntry.groupId : undefined;
+          if (batchScrollAnchor.isBlockAboveViewport(m.retractedBlockId, fallbackLeadId)) {
+            batchHasOffscreenRecovery = true;
+            offscreenReplaceLeadIds.add(m.retractedBlockId);
+            offscreenRecoveryIds.add(m.retractedBlockId);
+            offscreenRecoveryIds.add(m.replacement.id);
+          }
+        } else if (
+          m.type === 'insert' &&
+          batchHasOffscreenRecovery &&
+          m.afterBlockId &&
+          offscreenRecoveryIds.has(m.afterBlockId)
+        ) {
+          offscreenRecoveryIds.add(m.block.id);
+        }
+      }
+    }
+    const batchAnchorSnapshot =
+      batchHasOffscreenRecovery && batchScrollAnchor
+        ? batchScrollAnchor.captureViewportAnchor(offscreenRecoveryIds)
+        : null;
+
     for (const delta of mutations) {
       if (
         activeComposingBlockId !== null &&
@@ -1324,7 +1485,13 @@ export function LivingEditor({
             Boolean(firstSortKey) &&
             Boolean(delta.block.sortKey) &&
             delta.block.sortKey < firstSortKey;
-          if (engine) {
+          if (offscreenRecoveryIds.has(delta.block.id)) {
+            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, shouldPrepend);
+            insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
+              prependIfNull: resolved.prependIfNull,
+            });
+            scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
+          } else if (engine) {
             const deferredEntry: DeferredInsertEntry = {
               block: delta.block,
               blockId: delta.block.id,
@@ -1342,16 +1509,32 @@ export function LivingEditor({
                 targetEntry.afterBlockId,
                 targetEntry.prependIfNull,
               );
-              insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
-                prependIfNull: resolved.prependIfNull,
-              });
+              const insertExcludes = new Set<string>([targetEntry.block.id]);
+              const insertFn = () => {
+                insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
+                  prependIfNull: resolved.prependIfNull,
+                });
+              };
+              if (scrollAnchorRef.current) {
+                scrollAnchorRef.current.runPreservingViewportAnchor(insertFn, insertExcludes);
+              } else {
+                insertFn();
+              }
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
             const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, shouldPrepend);
-            insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
-              prependIfNull: resolved.prependIfNull,
-            });
+            const insertExcludes = new Set<string>([delta.block.id]);
+            const insertFn = () => {
+              insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
+                prependIfNull: resolved.prependIfNull,
+              });
+            };
+            if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(insertFn, insertExcludes);
+            } else {
+              insertFn();
+            }
             scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           }
           break;
@@ -1382,7 +1565,15 @@ export function LivingEditor({
             }
             pendingIns.block = delta.block;
           } else if (!replacedDeferredRef.current.has(delta.block.id)) {
-            updateBlockInEditor(targetEditor, delta.block);
+            const updateExcludes = new Set<string>([delta.block.id]);
+            if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(
+                () => updateBlockInEditor(targetEditor, delta.block),
+                updateExcludes,
+              );
+            } else {
+              updateBlockInEditor(targetEditor, delta.block);
+            }
             scrollAnchorRef.current?.refreshObservedBlocks();
           }
           break;
@@ -1443,7 +1634,15 @@ export function LivingEditor({
               blockId: delta.blockId,
               onCommitDelete: () => {
                 if (!targetEditor.isDestroyed) {
-                  deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+                  const retractExcludes = new Set<string>([delta.blockId]);
+                  if (scrollAnchorRef.current) {
+                    scrollAnchorRef.current.runPreservingViewportAnchor(
+                      () => deleteBlockFromEditor(targetEditor, delta.blockId, { force: true }),
+                      retractExcludes,
+                    );
+                  } else {
+                    deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+                  }
                   scrollAnchorRef.current?.refreshObservedBlocks();
                 }
                 editSync.unmarkRetracting(delta.blockId);
@@ -1499,7 +1698,16 @@ export function LivingEditor({
             targetEditor.state.doc,
             delta.retractedBlockId,
           );
-          if (engine && existing) {
+          const isOffscreenAudioRecovery = offscreenReplaceLeadIds.has(delta.retractedBlockId);
+          if (isOffscreenAudioRecovery) {
+            onAboveViewportRecoveryRef.current?.({
+              lectureId: targetLectureId,
+              blockId: delta.replacement.id,
+              startMs: delta.replacement.audioStartMs,
+              endMs: delta.replacement.audioEndMs,
+            });
+          }
+          if (engine && existing && !isOffscreenAudioRecovery) {
             editSync.markRetracting(delta.retractedBlockId);
             pendingReplacementsRef.current.set(delta.replacement.id, {
               block: delta.replacement,
@@ -1519,7 +1727,15 @@ export function LivingEditor({
               const { found, prevBlockId } = currentPreceding.found
                 ? currentPreceding
                 : initialPreceding;
-              deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              const replaceExcludes = new Set<string>([delta.retractedBlockId, delta.replacement.id]);
+              if (scrollAnchorRef.current) {
+                scrollAnchorRef.current.runPreservingViewportAnchor(
+                  () => deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true }),
+                  replaceExcludes,
+                );
+              } else {
+                deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              }
               editSync.unmarkRetracting(delta.retractedBlockId);
 
               const activeRepId = retractedSlotRef.current.get(delta.retractedBlockId);
@@ -1546,9 +1762,17 @@ export function LivingEditor({
                     targetEntry.afterBlockId,
                     targetEntry.prependIfNull,
                   );
-                  insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
-                    prependIfNull: resolved.prependIfNull,
-                  });
+                  const repInsertExcludes = new Set<string>([targetEntry.block.id]);
+                  const doRepInsert = () => {
+                    insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
+                      prependIfNull: resolved.prependIfNull,
+                    });
+                  };
+                  if (scrollAnchorRef.current) {
+                    scrollAnchorRef.current.runPreservingViewportAnchor(doRepInsert, repInsertExcludes);
+                  } else {
+                    doRepInsert();
+                  }
                   syncVisualBlocks(targetEditor);
                   scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
                 });
@@ -1563,11 +1787,21 @@ export function LivingEditor({
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
-            deleteBlockFromEditor(targetEditor, delta.retractedBlockId);
-            editSync.unmarkRetracting(delta.retractedBlockId);
-            insertBlockIntoEditor(targetEditor, delta.replacement, initialPreceding.prevBlockId, {
-              prependIfNull: initialPreceding.found && initialPreceding.prevBlockId === null,
-            });
+            const replaceExcludes = new Set<string>([delta.retractedBlockId, delta.replacement.id]);
+            const doSyncReplace = () => {
+              deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              editSync.unmarkRetracting(delta.retractedBlockId);
+              insertBlockIntoEditor(targetEditor, delta.replacement, initialPreceding.prevBlockId, {
+                prependIfNull: initialPreceding.found && initialPreceding.prevBlockId === null,
+              });
+            };
+            if (batchAnchorSnapshot) {
+              doSyncReplace();
+            } else if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(doSyncReplace, replaceExcludes);
+            } else {
+              doSyncReplace();
+            }
           }
           break;
         }
@@ -1575,6 +1809,10 @@ export function LivingEditor({
     }
     flushRetractBatch();
     syncVisualBlocks(targetEditor);
+    if (batchAnchorSnapshot && batchScrollAnchor && !batchScrollAnchor.isPinned()) {
+      batchScrollAnchor.restoreViewportAnchor(batchAnchorSnapshot);
+      batchScrollAnchor.schedulePostPortalAnchorRestore(batchAnchorSnapshot);
+    }
   };
   applyMutationsRef.current = applyPatchMutations;
 
@@ -1897,7 +2135,9 @@ export function LivingEditor({
             <EditorEditableContext.Provider value={mode === 'edit'}>
               <EditorThemeContext.Provider value={theme}>
                 <EditorPlaybackContext.Provider value={playbackContextValue}>
-                  <EditorContent editor={editor} />
+                  <EditorRecoveryContext.Provider value={recoveryContextValue}>
+                    <EditorContent editor={editor} />
+                  </EditorRecoveryContext.Provider>
                 </EditorPlaybackContext.Provider>
               </EditorThemeContext.Provider>
             </EditorEditableContext.Provider>

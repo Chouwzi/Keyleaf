@@ -1,4 +1,5 @@
 import { clearAskSuggestions, setAskSuggestions } from '../../shared/askSuggestionsStore';
+import type { AudioRecoveryBridge } from '../../shared/audioRecoveryTypes';
 import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
 import {
   parsePrivateNoteSettings,
@@ -19,6 +20,11 @@ import type {
   NoteBlock,
   PermissionStatus,
 } from '../types';
+import {
+  AudioRecoveryScheduler,
+  RECOVERY_STOP_DRAIN_CAP_MS,
+} from './audioRecoveryScheduler';
+import { AudioRecoveryStore } from './audioRecoveryStore';
 import { auditDocumentRedundancy } from './liveDedupEngine';
 import type { ConsolidateStreamEvent } from './pcAiClient';
 import {
@@ -50,6 +56,7 @@ import {
   handleQueuedChunkFailure,
   hasMutableLectureBlocks,
   isPass2ReadyForIdleSilence,
+  isPermanentBreakerKind,
   PipelineRecoveryTracker,
   resolveMidDrainPass2MinDrafts,
   runIdleConsolidationTask,
@@ -204,6 +211,8 @@ export interface LiveSessionHostDelegate {
   onAudioUpdated?(lectureId: string): void;
   onToast?(ok: boolean, message: string): void;
   onPipelineNotice?(code: HostErrorCode, userMessage: string): void;
+  onDeleteBookmarkBlock?(lectureId: string, blockId: string): boolean;
+  onManualSilenceNotice?(lectureId: string, startMs: number): void;
 }
 
 export interface HostedSessionAdapter {
@@ -219,6 +228,7 @@ export interface LiveSessionControllerOptions {
   audioSessionFactory: BrowserAudioSessionFactory;
   aiClient: PcAiClientLike;
   hosted?: HostedSessionAdapter;
+  audioRecoveryStore?: AudioRecoveryStore;
   enableWebSpeechPreview: boolean;
   clock: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -273,14 +283,19 @@ export class LiveSessionController {
   private readonly audioSessionFactory: BrowserAudioSessionFactory;
   private readonly aiClient: PcAiClientLike;
   private readonly hosted?: HostedSessionAdapter;
-  private readonly synthesis: LiveNoteSynthesisEngine;
+  private readonly synthesisAiClient: PcAiClientLike;
+  private synthesis: LiveNoteSynthesisEngine;
   private readonly hostedTranscriptsByLecture = new Map<string, string[]>();
   private readonly committedChunkWindows = new Map<string, Set<string>>();
+  private userScopeEpoch = 0;
   private readonly enableWebSpeechPreview: boolean;
   private readonly clock: () => number;
   private readonly sleeper: CancelableSleeper;
   private readonly delegate: LiveSessionHostDelegate;
   private readonly recovery: PipelineRecoveryTracker;
+  private readonly audioRecoveryStore: AudioRecoveryStore;
+  private readonly audioRecoveryScheduler: AudioRecoveryScheduler;
+  readonly audioRecoveryBridge: AudioRecoveryBridge;
 
   private activeSession: BrowserAudioSession | null = null;
   private pendingSession: BrowserAudioSession | null = null;
@@ -370,7 +385,86 @@ export class LiveSessionController {
           }
         : {}),
     };
+    this.synthesisAiClient = synthesisAiClient;
     this.synthesis = new LiveNoteSynthesisEngine({ aiClient: synthesisAiClient });
+    this.audioRecoveryStore =
+      options.audioRecoveryStore ?? new AudioRecoveryStore({ clock: this.clock });
+    this.audioRecoveryScheduler = new AudioRecoveryScheduler({
+      store: this.audioRecoveryStore,
+      aiClient: this.aiClient,
+      clock: this.clock,
+      sleep: options.sleep,
+      host: {
+        getActiveLectureId: () => this.store.getActiveLectureId(),
+        getCaptureState: () => this.captureState,
+        isLivePipelineBusy: () => this.drainingQueue || this.chunkQueue.length > 0 || this.consolidating,
+        hasLecture: (lectureId) => this.store.getLectures().some((l) => l.id === lectureId),
+        getLectureGlossary: (lectureId) => {
+          const lec = this.store.getLectures().find((l) => l.id === lectureId);
+          if (!lec) return '';
+          return this.store.getCourses().find((c) => c.id === lec.courseId)?.glossaryHint ?? '';
+        },
+        getBlocks: (lectureId) => this.store.getBlocks(lectureId),
+        getProtectedBlockIds: (lectureId) => this.getProtectedBlockIds(lectureId),
+        getInternalSettings: () => this.store.getInternalSettings(),
+        getCapturePreferences: () => this.delegate.getCapturePreferences(),
+        getNextRevision: () => this.store.getRevision() + 1,
+        isHostedModeActive: () => this.isHostedModeActive() && Boolean(this.hosted),
+        getServiceFingerprintContext: () => this.getServiceFingerprintContext(),
+        getHostedBridge: () => {
+          if (!this.hosted || !this.hosted.isActive()) return null;
+          try {
+            return this.hosted.bridge;
+          } catch {
+            return null;
+          }
+        },
+        onHostedFallbackModel: (slot, model) => this.hosted?.onFallbackModel(slot, model),
+        classifyError: (err) => this.classifyError(err),
+        getLiveAudioSegments: (lectureId) => this.getLiveAudioSegments(lectureId),
+        shouldKeepLocalAudio: () => this.delegate.shouldKeepLocalAudio?.() ?? true,
+        hasFallbackMasterAudio: (lectureId) =>
+          Boolean(this.store.getLectures().find((l) => l.id === lectureId)?.audioPath),
+        commitBlockDeltas: (lectureId, deltas) => {
+          const applied = this.store.applyBlockDeltas(lectureId, deltas);
+          if (applied.length > 0) {
+            this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), applied);
+          }
+          return applied;
+        },
+        deleteBookmarkBlock: (lectureId, blockId) => {
+          if (this.delegate.onDeleteBookmarkBlock) {
+            return this.delegate.onDeleteBookmarkBlock(lectureId, blockId);
+          }
+          const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+          if (mutations.length > 0) {
+            this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), mutations);
+            return true;
+          }
+          return false;
+        },
+        onManualSilenceNotice: (lectureId, startMs) => {
+          this.delegate.onManualSilenceNotice?.(lectureId, startMs);
+        },
+        onRefinementPhase: (lectureId, phase, label, progress) => {
+          this.setRefinementStatus(lectureId, phase, label, progress);
+        },
+      },
+    });
+    this.audioRecoveryBridge = {
+      getSnapshot: () => this.audioRecoveryScheduler.getSnapshot(),
+      observe: (listener) => this.audioRecoveryScheduler.observe(listener),
+      getPendingRecoveryCount: (lectureId) =>
+        this.audioRecoveryScheduler.getPendingRecoveryCount(lectureId),
+      retryClip: (lectureId, blockId) => this.audioRecoveryScheduler.retryClip(lectureId, blockId),
+      retryLectureClips: (lectureId) => this.audioRecoveryScheduler.retryLectureClips(lectureId),
+      pauseBatch: () => this.audioRecoveryScheduler.pauseBatch(),
+      dismissClip: (lectureId, blockId) =>
+        this.audioRecoveryScheduler.dismissClip(lectureId, blockId),
+      observeResolved: (listener) => this.audioRecoveryScheduler.observeResolved(listener),
+      setResolvedInterceptor: (interceptor) =>
+        this.audioRecoveryScheduler.setResolvedInterceptor(interceptor),
+    };
   }
 
   get isSilenced(): boolean {
@@ -400,9 +494,97 @@ export class LiveSessionController {
   resetPipelineRecoveryState(kickDrain: boolean): void {
     this.recovery.reset();
     this.sleeper.wake();
-    if (kickDrain && !this.disposed && this.chunkQueue.length > 0) {
+    if (kickDrain && !this.disposed) {
+      if (this.chunkQueue.length > 0) {
+        void this.drainChunkQueue();
+      }
+      const fp = buildAiConfigFingerprint(
+        this.store.getInternalSettings(),
+        this.getServiceFingerprintContext(),
+      );
+      this.audioRecoveryScheduler.onConfigChanged(fp);
+    }
+  }
+
+  handleNetworkOnline(): void {
+    if (this.disposed) return;
+    const breaker = this.getOpenCircuitBreaker(this.store.getInternalSettings());
+    if (breaker && !isPermanentBreakerKind(breaker.kind)) {
+      this.recovery.reset();
+    }
+    this.sleeper.wake();
+    if (this.chunkQueue.length > 0) {
       void this.drainChunkQueue();
     }
+    this.audioRecoveryScheduler.onNetworkOnline();
+  }
+
+  hydrateAudioRecovery(options?: { pruneOrphans?: boolean }): Promise<void> {
+    if (options?.pruneOrphans === false) {
+      return this.audioRecoveryScheduler.hydrateForCurrentScope(undefined);
+    }
+    const validBookmarkIds = new Set<string>();
+    for (const lecture of this.store.getLectures()) {
+      for (const block of this.store.getBlocks(lecture.id)) {
+        if (block.status !== 'retracted' && block.type === 'audio_bookmark') {
+          validBookmarkIds.add(block.id);
+        }
+      }
+    }
+    return this.audioRecoveryScheduler.hydrateForCurrentScope(validBookmarkIds);
+  }
+
+  cleanupDeletedBookmark(lectureId: string, blockId: string): void {
+    void this.audioRecoveryScheduler.cancelAndPurgeBookmark(lectureId, blockId);
+  }
+
+  purgeExpiredAudioRecovery(): Promise<number> {
+    return this.audioRecoveryScheduler.enforceTtlSweep();
+  }
+
+  handleUserScopeChange(options: {
+    nextUserId: string | null;
+    isSignOut: boolean;
+    prevSaveLocalAudioBackup?: boolean;
+  }): Promise<number> {
+    this.userScopeEpoch += 1;
+    this.captureStateEpoch += 1;
+    this.consolidationCancelToken += 1;
+    this.sleeper.cancel();
+    this.recovery.reset();
+    if (this.refinementResetTimer) {
+      clearTimeout(this.refinementResetTimer);
+      this.refinementResetTimer = null;
+    }
+    void this.pendingSession?.stop().catch(() => undefined);
+    this.pendingSession = null;
+    void this.activeSession?.stop().catch(() => undefined);
+    this.activeSession = null;
+
+    this.recordingLectureId = null;
+    this.captureState = 'IDLE';
+    this.elapsedMs = 0;
+    this.rmsDb = -60;
+    this.pendingChunksOverride = null;
+    this.pendingIdleConsolidationLectureId = null;
+    this.chunkQueue = [];
+    this.hostedTranscriptsByLecture.clear();
+    this.committedChunkWindows.clear();
+    this.lectureConsolidationTokens.clear();
+    this.synthesis = new LiveNoteSynthesisEngine({ aiClient: this.synthesisAiClient });
+
+    if (!this.disposed) {
+      this.delegate.onCapturePendingChange(0);
+      this.delegate.onCaptureTelemetry();
+    }
+    return this.audioRecoveryScheduler.handleUserScopeChange(options);
+  }
+
+  loadClipAudioForPlayback(
+    lectureId: string,
+    positionMs: number,
+  ): Promise<{ blob: Blob; startMs: number; durationMs: number } | null> {
+    return this.audioRecoveryScheduler.loadClipAudioForPlayback(lectureId, positionMs);
   }
 
   getPendingChunks(): number {
@@ -563,6 +745,7 @@ export class LiveSessionController {
     this.pendingSession = null;
     void this.activeSession?.stop().catch(() => undefined);
     this.activeSession = null;
+    this.audioRecoveryScheduler.dispose();
   }
 
   grantAllPermissions(): void {
@@ -591,6 +774,7 @@ export class LiveSessionController {
     this.hostedTranscriptsByLecture.delete(lectureId);
     this.clearCommittedChunkWindows(lectureId);
     clearAskSuggestions(lectureId);
+    void this.audioRecoveryScheduler.cancelAndPurgeLectures([lectureId]);
     if (this.recordingLectureId === lectureId) {
       void this.stopRecordingSession(lectureId, false, true);
       return;
@@ -1739,6 +1923,19 @@ export class LiveSessionController {
       return;
     }
 
+    // Trigger T4: bounded <= 12s pre-Master-Review drain so recovered clips enter Final Review
+    await this.audioRecoveryScheduler.drainBeforeFinalReview(lectureId, RECOVERY_STOP_DRAIN_CAP_MS);
+    if (this.isPostStopCancelled(lectureId, expectedToken)) {
+      if (
+        !this.disposed &&
+        this.refinementLectureId === lectureId &&
+        this.refinementPhase === 'finishing_audio'
+      ) {
+        this.setRefinementStatus(null, 'idle', '', 0);
+      }
+      return;
+    }
+
     const prefs = this.delegate.getCapturePreferences();
     if (prefs.finalReviewDepth !== 'off') {
       await this.runMasterReviewPass(lectureId, prefs, false, false);
@@ -1905,6 +2102,7 @@ export class LiveSessionController {
     this.activeConsolidation = null;
     this.pendingChunksOverride = null;
     this.delegate.onCapturePendingChange(this.getPendingChunks());
+    this.audioRecoveryScheduler.notifyLivePipelineIdle();
   }
 
   private reportMasterReviewProgress(
@@ -2158,12 +2356,64 @@ export class LiveSessionController {
     }
   }
 
-  private bookmarkAndDropChunk(chunk: QueuedAudioChunk, consumedCount: number): void {
+  private bookmarkAndDropChunk(
+    chunk: QueuedAudioChunk,
+    consumedCount: number,
+    classified?: ClassifiedPipelineError,
+    configFingerprint?: string,
+    expectedScopeEpoch?: number,
+  ): void {
+    if (
+      this.disposed ||
+      (expectedScopeEpoch !== undefined && this.userScopeEpoch !== expectedScopeEpoch) ||
+      !this.store.getLectures().some((l) => l.id === chunk.lectureId)
+    ) {
+      if (this.chunkQueue.length > 0 && this.chunkQueue[0]?.lectureId === chunk.lectureId) {
+        this.chunkQueue.splice(0, consumedCount);
+      }
+      if (!this.disposed) {
+        this.delegate.onCapturePendingChange(this.getPendingChunks());
+        this.delegate.onCaptureTelemetry();
+      }
+      return;
+    }
     const mutations = this.store.insertAudioBookmark(
       chunk.lectureId,
       chunk.startMs,
       chunk.endMs,
     );
+    const insertedBookmark = mutations.find(
+      (delta): delta is Extract<BlockDelta, { type: 'insert' }> =>
+        delta.type === 'insert' && delta.block.type === 'audio_bookmark',
+    );
+    if (insertedBookmark) {
+      const effectiveClassified: ClassifiedPipelineError = classified ?? {
+        kind: 'network',
+        retryable: true,
+        retryAfterMs: null,
+        userMessage: 'Could not create notes for this clip.',
+        openSettingsSuggested: false,
+        hostErrorCode: 'NETWORK_ERROR',
+      };
+      const effectiveFp =
+        configFingerprint ??
+        buildAiConfigFingerprint(
+          this.store.getInternalSettings(),
+          this.getServiceFingerprintContext(),
+        );
+      void this.audioRecoveryScheduler
+        .recordDroppedChunk({
+          bookmarkBlockId: insertedBookmark.block.id,
+          lectureId: chunk.lectureId,
+          startMs: chunk.startMs,
+          endMs: chunk.endMs,
+          wavBytes: chunk.wavBytes,
+          classified: effectiveClassified,
+          configFingerprint: effectiveFp,
+          originServiceMode: this.isHostedModeActive() ? 'hosted' : 'personal',
+        })
+        .catch(() => undefined);
+    }
     this.delegate.onBlockDeltas(chunk.lectureId, this.store.getRevision(), mutations);
     this.chunkQueue.splice(0, consumedCount);
     this.delegate.onCapturePendingChange(this.getPendingChunks());
@@ -2180,6 +2430,7 @@ export class LiveSessionController {
   private async runDrainLoop(): Promise<void> {
     let lastProcessedLectureId: string | null = null;
     while (this.chunkQueue.length > 0 && !this.disposed) {
+      const drainScopeEpoch = this.userScopeEpoch;
       const headRef = this.chunkQueue[0]!;
       const { merged: chunk, consumedCount } = coalesceQueuedWavChunks(this.chunkQueue);
       lastProcessedLectureId = chunk.lectureId;
@@ -2193,8 +2444,26 @@ export class LiveSessionController {
       const settings = this.store.getInternalSettings();
       const serviceContext = this.getServiceFingerprintContext();
       const configFingerprint = buildAiConfigFingerprint(settings, serviceContext);
-      if (this.getOpenCircuitBreaker(settings)) {
-        this.bookmarkAndDropChunk(chunk, consumedCount);
+      const openBreaker = this.getOpenCircuitBreaker(settings);
+      if (openBreaker) {
+        const breakerClassified: ClassifiedPipelineError = {
+          kind: openBreaker.kind,
+          retryable: !isPermanentBreakerKind(openBreaker.kind),
+          retryAfterMs:
+            openBreaker.openUntilMs !== Number.POSITIVE_INFINITY
+              ? Math.max(0, openBreaker.openUntilMs - this.clock())
+              : null,
+          userMessage: openBreaker.userMessage,
+          openSettingsSuggested: isPermanentBreakerKind(openBreaker.kind),
+          hostErrorCode: openBreaker.hostErrorCode,
+        };
+        this.bookmarkAndDropChunk(
+          chunk,
+          consumedCount,
+          breakerClassified,
+          configFingerprint,
+          drainScopeEpoch,
+        );
         continue;
       }
 
@@ -2220,8 +2489,14 @@ export class LiveSessionController {
             protectedBlockIds,
             nextRevision: this.store.getRevision() + 1,
           });
+          if (this.disposed || this.userScopeEpoch !== drainScopeEpoch) {
+            break;
+          }
           this.hosted.onFallbackModel('fast', hostedResult.fallbackModelUsed);
-          if (this.disposed || this.chunkQueue[0] !== headRef) {
+          if (
+            this.chunkQueue[0] !== headRef ||
+            !this.store.getLectures().some((l) => l.id === chunk.lectureId)
+          ) {
             this.delegate.onCapturePendingChange(this.getPendingChunks());
             continue;
           }
@@ -2244,6 +2519,7 @@ export class LiveSessionController {
 
           this.recordCommittedChunkWindow(chunk.lectureId, chunk.startMs, chunk.endMs);
           this.finishProcessedChunk(chunk.lectureId, headRef, consumedCount);
+          this.audioRecoveryScheduler.onLiveServiceHealthy(chunk.lectureId, configFingerprint);
           continue;
         }
 
@@ -2257,13 +2533,21 @@ export class LiveSessionController {
           wavBytes: chunk.wavBytes,
           startMs: chunk.startMs,
           endMs: chunk.endMs,
-          shouldCommit: () => !this.disposed && this.chunkQueue[0] === headRef,
+          shouldCommit: () =>
+            !this.disposed &&
+            this.userScopeEpoch === drainScopeEpoch &&
+            this.chunkQueue[0] === headRef &&
+            this.store.getLectures().some((l) => l.id === chunk.lectureId),
           onPartialTranscript: (display) => {
+            if (this.userScopeEpoch !== drainScopeEpoch) return;
             this.sseCaptionLockUntilMs = this.clock() + 1800;
             this.delegate.onLiveCaption(chunk.lectureId, display, chunk.endMs);
           },
         });
 
+        if (this.disposed || this.userScopeEpoch !== drainScopeEpoch) {
+          break;
+        }
         if (!result.committed) {
           this.delegate.onCapturePendingChange(this.getPendingChunks());
           continue;
@@ -2282,10 +2566,14 @@ export class LiveSessionController {
 
         this.recordCommittedChunkWindow(chunk.lectureId, chunk.startMs, chunk.endMs);
         this.finishProcessedChunk(chunk.lectureId, headRef, consumedCount);
+        this.audioRecoveryScheduler.onLiveServiceHealthy(chunk.lectureId, configFingerprint);
       } catch (err) {
+        if (this.disposed || this.userScopeEpoch !== drainScopeEpoch) {
+          break;
+        }
         const outcome = await handleQueuedChunkFailure({
           err,
-          isDisposed: () => this.disposed,
+          isDisposed: () => this.disposed || this.userScopeEpoch !== drainScopeEpoch,
           chunkQueue: this.chunkQueue,
           headRef,
           chunk,
@@ -2303,7 +2591,8 @@ export class LiveSessionController {
             this.delegate.onCapturePendingChange(this.getPendingChunks());
             this.delegate.onCaptureTelemetry();
           },
-          onBookmarkAndDrop: (item, count) => this.bookmarkAndDropChunk(item, count),
+          onBookmarkAndDrop: (item, count, classified) =>
+            this.bookmarkAndDropChunk(item, count, classified, configFingerprint, drainScopeEpoch),
           onEmitNotice: (classified, fp) => this.emitPipelineNoticeOnce(classified, fp),
         });
         if (outcome === 'break') break;
@@ -2325,6 +2614,8 @@ export class LiveSessionController {
           followUp.minDrafts,
           followUp.excludeTrailingCount,
         );
+      } else {
+        this.audioRecoveryScheduler.notifyLivePipelineIdle();
       }
     }
   }

@@ -277,6 +277,7 @@ export class CloudSyncError extends Error {
   readonly reason: CloudSyncErrorReason;
   readonly userMessage: string;
   readonly isUserLocked: boolean;
+  readonly retryAfterMs: number | null;
 
   constructor(params: {
     status: number;
@@ -284,6 +285,7 @@ export class CloudSyncError extends Error {
     reason: CloudSyncErrorReason;
     userMessage: string;
     isUserLocked?: boolean;
+    retryAfterMs?: number | null;
   }) {
     super(params.userMessage);
     this.name = 'CloudSyncError';
@@ -292,6 +294,12 @@ export class CloudSyncError extends Error {
     this.reason = params.reason;
     this.userMessage = params.userMessage;
     this.isUserLocked = params.isUserLocked ?? params.reason === 'USER_LOCKED';
+    this.retryAfterMs =
+      typeof params.retryAfterMs === 'number' &&
+      Number.isFinite(params.retryAfterMs) &&
+      params.retryAfterMs > 0
+        ? Math.ceil(params.retryAfterMs)
+        : null;
   }
 
   toHostError(): HostError {
@@ -300,6 +308,29 @@ export class CloudSyncError extends Error {
       userMessage: this.userMessage,
     };
   }
+}
+
+export function parseCloudRetryAfterMs(
+  retryAfterHeader: string | null | undefined,
+  nowMs: number = Date.now(),
+): number | null {
+  if (typeof retryAfterHeader !== 'string') return null;
+  const trimmed = retryAfterHeader.trim();
+  if (trimmed.length === 0 || trimmed.length > 64) return null;
+
+  if (/^\d{1,7}(?:\.\d{1,3})?$/.test(trimmed)) {
+    const secs = Number.parseFloat(trimmed);
+    const ms = secs * 1000;
+    if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms);
+    return null;
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const diff = parsedDateMs - nowMs;
+    if (Number.isFinite(diff) && diff > 0) return Math.ceil(diff);
+  }
+  return null;
 }
 
 // ─── Wire Types Mirroring cloud-backbone/worker/src/ ─────────────────────────
@@ -1632,6 +1663,7 @@ export class CloudSyncClient {
   }
 
   private async mapHttpErrorResponse(response: Response): Promise<CloudSyncError> {
+    const retryAfterMs = parseCloudRetryAfterMs(response.headers?.get?.('retry-after'));
     const remoteCodes: string[] = [];
     try {
       const bytes = await readResponseBytesLimited(
@@ -1693,6 +1725,7 @@ export class CloudSyncClient {
         hostErrorCode: 'NETWORK_ERROR',
         reason: 'QUOTA_EXCEEDED',
         userMessage: CLOUD_SYNC_USER_MESSAGES.QUOTA_EXCEEDED,
+        retryAfterMs,
       });
     }
 
@@ -1702,6 +1735,7 @@ export class CloudSyncClient {
         hostErrorCode: 'NETWORK_ERROR',
         reason: 'RATE_LIMITED',
         userMessage: CLOUD_SYNC_USER_MESSAGES.RATE_LIMITED,
+        retryAfterMs,
       });
     }
 
@@ -1777,6 +1811,7 @@ export class CloudSyncClient {
         hostErrorCode: 'NETWORK_ERROR',
         reason: 'SERVICE_UNAVAILABLE',
         userMessage: CLOUD_SYNC_USER_MESSAGES.SERVICE_UNAVAILABLE,
+        retryAfterMs,
       });
     }
 
