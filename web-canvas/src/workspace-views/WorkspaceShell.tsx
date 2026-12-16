@@ -18,7 +18,6 @@ import {
   useHostCapabilities,
   useHostRuntime,
   useOptionalHostRuntime,
-  hasAndroidHostLink,
   usePlaybackFacet,
   useVaultFacet,
   type AiServiceMode,
@@ -77,7 +76,7 @@ import {
 } from './DesktopStudioRail';
 import { EmptyWorkspaceState } from './EmptyWorkspaceState';
 import { ExportShareModal } from './ExportShareModal';
-import { NotePrivacyControls } from './NotePrivacyControls';
+import { NotePrivacyControls, RecordingNotice } from './NotePrivacyControls';
 import { FileSummaryDialog } from './FileSummaryDialog';
 import { GlobalSearchModal } from './GlobalSearchModal';
 import { HomeView } from './HomeView';
@@ -2275,7 +2274,7 @@ function WorkspaceShellInner() {
       courseLectures={courseLectures}
       blocks={doc.state.blocks}
       audioStatus={capture.state}
-      playback={playback.state}
+      playback={lecturePlayback}
       showRecordingNotice={showRecordingNotice}
       taskOverviewSlot={
         activeLecture ? (
