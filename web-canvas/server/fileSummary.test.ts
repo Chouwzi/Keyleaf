@@ -11,14 +11,14 @@ import {
   FILE_SUMMARY_PATH,
   FILE_SUMMARY_STREAM,
   MAX_SUMMARY_FILE_BYTES,
+  MAX_SUMMARY_PDF_BYTES,
   MAX_SUMMARY_VIDEO_BYTES,
-  MAX_SUMMARY_WORD_BYTES,
   MAX_VISUAL_IMAGE_BYTES,
   VIDEO_AUDIO_DURATION_HEADER,
   VIDEO_AUDIO_IMPORT_PATH,
 } from '../src/shared/fileSummary.ts';
-import { createFileSummaryMiddleware } from './fileSummary.ts';
-import type { VideoAudioTools } from './videoAudio.ts';
+import { createFileSummaryMiddleware, MAX_INLINE_SUMMARY_BYTES } from './fileSummary.ts';
+import { MAX_EXTRACTED_VIDEO_AUDIO_BYTES, type VideoAudioTools } from './videoAudio.ts';
 
 const summary = { overview: 'Sample lecture', points: ['First takeaway'] };
 const PDF_HEADERS = { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' };
@@ -166,7 +166,7 @@ describe('file summary middleware', () => {
       const req = request(url, { method: 'POST', headers: { ...PDF_HEADERS, 'Transfer-Encoding': 'chunked' } },
         (res) => { res.resume(); res.once('end', () => resolve(res.statusCode)); });
       req.once('error', reject);
-      req.end(Buffer.alloc(MAX_SUMMARY_FILE_BYTES + 1));
+      req.end(Buffer.alloc(MAX_SUMMARY_PDF_BYTES + 1));
     });
     expect(code).toBe(413);
     expect(upstream).not.toHaveBeenCalled();
@@ -183,7 +183,7 @@ describe('file summary middleware', () => {
       const closed = once(socket, 'close', { signal: deadline });
       const chunks: Buffer[] = [];
       socket.on('data', (chunk: Buffer) => chunks.push(chunk));
-      const size = MAX_SUMMARY_FILE_BYTES + 1;
+      const size = MAX_SUMMARY_PDF_BYTES + 1;
       socket.write([
         'POST ' + address.pathname + ' HTTP/1.1',
         'Host: ' + address.host,
@@ -430,11 +430,12 @@ describe('file summary middleware', () => {
     expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({ type: 'result', summary });
   });
 
-  it('rejects oversized PDF, Word, and video files from their declared sizes', async () => {
+  it('rejects oversized PDF, Word, audio, and video files from their declared sizes', async () => {
     const upstream = vi.fn<typeof fetch>();
     const url = await listen(upstream);
     for (const [extension, limit] of [
-      ['pdf', MAX_SUMMARY_FILE_BYTES], ['docx', MAX_SUMMARY_WORD_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES],
+      ['pdf', MAX_SUMMARY_PDF_BYTES], ['docx', MAX_SUMMARY_FILE_BYTES],
+      ['mp3', MAX_SUMMARY_FILE_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES],
     ] as const) {
       const status = await new Promise<number | undefined>((resolve, reject) => {
         const req = request(url, {
@@ -454,12 +455,15 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('uploads a large Word file without base64, uses its file reference, and deletes it', { timeout: 20_000 }, async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-large-word-test-'));
+  it.each([
+    ['docx', 'document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['mp3', 'audio', 'audio/mp3'],
+  ])('uploads a large %s file without base64 and deletes it after summarizing', { timeout: 30_000 }, async (extension, type, mimeType) => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-large-file-test-'));
     try {
-      const input = join(dir, 'word.docx');
+      const input = join(dir, 'sample.' + extension);
       const source = await open(input, 'w');
-      const size = MAX_SUMMARY_FILE_BYTES + 1024;
+      const size = MAX_INLINE_SUMMARY_BYTES + 1024;
       try {
         await source.truncate(size);
       } finally {
@@ -484,7 +488,7 @@ describe('file summary middleware', () => {
           Origin: new URL(url).origin,
           Accept: FILE_SUMMARY_STREAM,
           'Content-Type': 'application/octet-stream',
-          'X-Keyleaf-File-Extension': 'docx',
+          'X-Keyleaf-File-Extension': extension,
         },
         body: await openAsBlob(input),
       });
@@ -503,7 +507,7 @@ describe('file summary middleware', () => {
       expect(poll?.[0]).toBe(resource);
       const request = JSON.parse(String(generate?.[1]?.body));
       expect(request.input[1]).toEqual({
-        type: 'document', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        type, mime_type: mimeType,
         uri: resource,
       });
       expect(remove?.[0]).toBe(resource);
@@ -538,10 +542,10 @@ describe('file summary middleware', () => {
       try {
         const { size } = await padded.stat();
         const box = Buffer.alloc(8);
-        box.writeUInt32BE(MAX_SUMMARY_FILE_BYTES);
+        box.writeUInt32BE(MAX_EXTRACTED_VIDEO_AUDIO_BYTES);
         box.write('free', 4);
         await padded.write(box, 0, box.length, size);
-        await padded.truncate(size + MAX_SUMMARY_FILE_BYTES);
+        await padded.truncate(size + MAX_EXTRACTED_VIDEO_AUDIO_BYTES);
       } finally {
         await padded.close();
       }

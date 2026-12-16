@@ -1,21 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_SUMMARY_FILE_BYTES,
+  MAX_SUMMARY_PDF_BYTES,
   MAX_SUMMARY_VIDEO_BYTES,
-  MAX_SUMMARY_WORD_BYTES,
   readFileSummary,
   readFileSummaryProgress,
   SUMMARY_FILE_SIZE_MESSAGE,
+  SUMMARY_PDF_SIZE_MESSAGE,
   SUMMARY_VIDEO_SIZE_MESSAGE,
-  SUMMARY_WORD_SIZE_MESSAGE,
   summaryFileFormat,
   validateSummaryFile,
 } from './fileSummary';
 
 describe('validateSummaryFile', () => {
   it.each([
-    ['lecture.PDF', '', MAX_SUMMARY_FILE_BYTES, SUMMARY_FILE_SIZE_MESSAGE],
-    ['lecture.DOCX', '', MAX_SUMMARY_WORD_BYTES, SUMMARY_WORD_SIZE_MESSAGE],
+    ['lecture.PDF', '', MAX_SUMMARY_PDF_BYTES, SUMMARY_PDF_SIZE_MESSAGE],
+    ['lecture.DOCX', '', MAX_SUMMARY_FILE_BYTES, SUMMARY_FILE_SIZE_MESSAGE],
+    ['lecture.mp3', 'audio/mpeg', MAX_SUMMARY_FILE_BYTES, SUMMARY_FILE_SIZE_MESSAGE],
     ['meeting.webm', 'video/webm', MAX_SUMMARY_VIDEO_BYTES, SUMMARY_VIDEO_SIZE_MESSAGE],
     ['recording.webm', 'audio/webm', MAX_SUMMARY_FILE_BYTES, SUMMARY_FILE_SIZE_MESSAGE],
   ])('enforces the size boundary for %s', (name, type, size, message) => {

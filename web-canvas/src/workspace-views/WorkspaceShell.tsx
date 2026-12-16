@@ -335,6 +335,8 @@ function WorkspaceShellInner() {
   );
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
+  const [fileImportCourseId, setFileImportCourseId] = useState<string | null>(null);
+  const fileImportCourse = doc.state.courses.find(({ id }) => id === fileImportCourseId);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
   const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
@@ -2432,6 +2434,13 @@ function WorkspaceShellInner() {
           }}
           onStartNewLecture={(courseId) => handleRequestNewLecture(courseId, true)}
           onNewBlankNote={handleCreateBlankNote}
+          onOpenFileImport={runtime.importCourseFile ? (courseId) => {
+            if (isCapturing) {
+              pushToast({ kind: 'info', title: 'Finish recording before importing files.' });
+              return;
+            }
+            setFileImportCourseId(courseId);
+          } : undefined}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
           }}
@@ -3069,6 +3078,14 @@ function WorkspaceShellInner() {
           importLectureFile={runtime.importLectureFile}
           lecture={fileSummaryLecture}
           onClose={() => setFileSummaryLecture(null)}
+        />
+      ) : null}
+
+      {fileImportCourse && runtime.importCourseFile ? (
+        <FileSummaryDialog
+          importCourseFile={runtime.importCourseFile}
+          course={fileImportCourse}
+          onClose={() => setFileImportCourseId(null)}
         />
       ) : null}
 

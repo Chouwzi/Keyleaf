@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { withGeminiWordFile } from './geminiWordFile.ts';
+import { withGeminiUploadedFile } from './geminiUploadedFile.ts';
 
 const mimeType = 'application/msword';
 async function* documentBytes() {
@@ -10,7 +10,8 @@ describe('Gemini Word file sessions', () => {
   it.each([401, 403])('reports a denied upload as a local Gemini settings error (%i)', async (status) => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status }));
     const useFile = vi.fn();
-    await expect(withGeminiWordFile({
+    await expect(withGeminiUploadedFile({
+      label: 'Word file',
       source: documentBytes(), mimeType, apiKey: 'test-key',
       signal: new AbortController().signal, fetchImpl, onUpload() {},
     }, useFile)).rejects.toMatchObject({
@@ -28,10 +29,11 @@ describe('Gemini Word file sessions', () => {
       headers: { 'X-Goog-Upload-URL': url },
     }));
     const useFile = vi.fn();
-    await expect(withGeminiWordFile({
+    await expect(withGeminiUploadedFile({
+      label: 'Word file',
       source: documentBytes(), mimeType, apiKey: 'test-key',
       signal: AbortSignal.timeout(10_000), fetchImpl, onUpload() {},
-    }, useFile)).rejects.toThrow('invalid Word upload session');
+    }, useFile)).rejects.toThrow('invalid upload session');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(useFile).not.toHaveBeenCalled();
   });
@@ -44,7 +46,8 @@ describe('Gemini Word file sessions', () => {
       .mockResolvedValueOnce(Response.json({ file: { name: 'files/keyleaf-test', state: 'ACTIVE' } }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
     const useFile = vi.fn().mockRejectedValueOnce(new Error('generation failed'));
-    await expect(withGeminiWordFile({
+    await expect(withGeminiUploadedFile({
+      label: 'Word file',
       source: documentBytes(), mimeType, apiKey: 'test-key',
       signal: AbortSignal.timeout(10_000), fetchImpl, onUpload() {},
     }, useFile)).rejects.toThrow('generation failed');

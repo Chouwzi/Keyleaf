@@ -2,7 +2,7 @@ import { VIDEO_AUDIO_DURATION_HEADER, VIDEO_AUDIO_IMPORT_PATH } from '../../shar
 
 export async function importVideoAudio(
   file: File,
-  extension: 'mp4' | 'webm',
+  extension: string,
   signal: AbortSignal,
 ): Promise<{ audio: Blob; durationMs: number }> {
   const response = await fetch(VIDEO_AUDIO_IMPORT_PATH, {
@@ -22,7 +22,7 @@ export async function importVideoAudio(
   }
   if (!response.ok || type !== 'audio/mpeg') {
     await response.body?.cancel();
-    throw new Error('Open the local Keyleaf web app to import videos larger than 100 MB.');
+    throw new Error('Open the local Keyleaf web app to import this video.');
   }
 
   const durationMs = Number(response.headers.get(VIDEO_AUDIO_DURATION_HEADER));

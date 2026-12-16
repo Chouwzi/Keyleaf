@@ -33,6 +33,7 @@ export type HomeViewProps = Readonly<{
   onNewCourse: () => void;
   onStartNewLecture: (courseId: string) => void;
   onImportAudioFile: (courseId: string, file: File) => void;
+  onOpenFileImport?: (courseId: string) => void;
   onToggleStarred: (lectureId: string) => void;
   onOpenGlobalSearch: (initialQuery?: string) => void;
   onToggleTheme: () => void;
@@ -107,6 +108,7 @@ export function HomeView({
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
+  onOpenFileImport,
   onToggleStarred,
   onOpenGlobalSearch,
   onToggleTheme,
@@ -200,12 +202,13 @@ export function HomeView({
       pushToast({
         kind: 'info',
         title: 'Create a course first',
-        description: 'Select or create a course before importing audio.',
+        description: 'Select or create a course before importing files.',
       });
       onNewCourse();
       return;
     }
-    fileInputRef.current?.click();
+    if (onOpenFileImport) onOpenFileImport(targetCourseId);
+    else fileInputRef.current?.click();
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -254,7 +257,7 @@ export function HomeView({
         color: 'var(--text-primary)',
       }}
     >
-      <input
+      {!onOpenFileImport ? <input
         ref={fileInputRef}
         type="file"
         accept="audio/*,.mp4,.webm"
@@ -262,7 +265,7 @@ export function HomeView({
         data-testid="home-import-audio-input"
         style={{ display: 'none' }}
         onChange={handleFileChange}
-      />
+      /> : null}
 
       {/* Top Bar */}
       <header

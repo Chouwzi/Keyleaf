@@ -11,7 +11,7 @@ const UPLOAD_URL = GEMINI_ORIGIN + UPLOAD_PATH;
 const FILE_NAME = /^files\/[a-z0-9-]{1,128}$/i;
 const UPLOAD_ID = /^[A-Za-z0-9_-]{1,4096}$/;
 
-export class GeminiWordFileError extends Error {
+export class GeminiUploadedFileError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
@@ -31,28 +31,28 @@ function parseUploadId(header: string | null): string | null {
   }
 }
 
-async function checkResponse(response: Response): Promise<void> {
+async function checkResponse(response: Response, label: string): Promise<void> {
   if (response.ok) return;
   await response.body?.cancel().catch(() => {});
   if (response.status === 401 || response.status === 403) {
-    throw new GeminiWordFileError(503, 'Gemini access was denied. Check your local server settings.');
+    throw new GeminiUploadedFileError(503, 'Gemini access was denied. Check your local server settings.');
   }
-  if (response.status === 413) throw new GeminiWordFileError(422, 'Gemini could not accept a Word file this large.');
+  if (response.status === 413) throw new GeminiUploadedFileError(422, `Gemini could not accept this ${label} at its current size.`);
   if (response.status === 400 || response.status === 415) {
-    throw new GeminiWordFileError(422, 'Gemini could not read this Word file. Try another copy.');
+    throw new GeminiUploadedFileError(422, `Gemini could not read this ${label}. Try another copy.`);
   }
   if (response.status === 429) {
-    throw new GeminiWordFileError(429, 'Gemini has reached its file upload limit. Try again later.');
+    throw new GeminiUploadedFileError(429, 'Gemini has reached its file upload limit. Try again later.');
   }
   if (response.status === 503) {
-    throw new GeminiWordFileError(503, 'Gemini file uploads are temporarily unavailable. Try again shortly.');
+    throw new GeminiUploadedFileError(503, 'Gemini file uploads are temporarily unavailable. Try again shortly.');
   }
-  throw new GeminiWordFileError(502, 'Could not send the Word file to Gemini. Please try again.');
+  throw new GeminiUploadedFileError(502, `Could not send the ${label} to Gemini. Please try again.`);
 }
 
-interface GeminiWordFileOptions {
-  displayName?: string;
-  source: AsyncIterable<Buffer>;
+interface GeminiUploadedFileOptions {
+  label: 'Word file' | 'PDF' | 'audio file';
+  source: AsyncIterable<Buffer> | Blob;
   mimeType: string;
   apiKey: string;
   signal: AbortSignal;
@@ -60,17 +60,23 @@ interface GeminiWordFileOptions {
   onUpload: () => void;
 }
 
-export async function withGeminiWordFile<T>(
-  { source, mimeType, apiKey, signal, fetchImpl, onUpload, displayName = 'Keyleaf Word document' }: GeminiWordFileOptions,
+export async function withGeminiUploadedFile<T>(
+  { source, mimeType, apiKey, signal, fetchImpl, onUpload, label }: GeminiUploadedFileOptions,
   useFile: (uri: string) => Promise<T>,
 ): Promise<T> {
-  const directory = await mkdtemp(join(tmpdir(), 'keyleaf-word-'));
-  const path = join(directory, 'document');
+  let directory: string | undefined;
   const auth = { 'x-goog-api-key': apiKey };
   let resourceUrl: string | undefined;
   try {
-    await pipeline(source, createWriteStream(path), { signal });
-    const file = await openAsBlob(path);
+    let file: Blob;
+    if (source instanceof Blob) {
+      file = source;
+    } else {
+      directory = await mkdtemp(join(tmpdir(), 'keyleaf-upload-'));
+      const path = join(directory, 'source');
+      await pipeline(source, createWriteStream(path), { signal });
+      file = await openAsBlob(path);
+    }
     onUpload();
     const session = await fetchImpl(UPLOAD_URL, {
       method: 'POST',
@@ -82,14 +88,14 @@ export async function withGeminiWordFile<T>(
         'X-Goog-Upload-Header-Content-Length': String(file.size),
         'X-Goog-Upload-Header-Content-Type': mimeType,
       },
-      body: JSON.stringify({ file: { display_name: displayName } }),
+      body: JSON.stringify({ file: { display_name: label === 'PDF' ? 'Keyleaf slide PDF' : 'Keyleaf ' + label } }),
       redirect: 'error',
       signal,
     });
-    await checkResponse(session);
+    await checkResponse(session, label);
     const uploadId = parseUploadId(session.headers.get('X-Goog-Upload-URL'));
     await session.body?.cancel();
-    if (!uploadId) throw new GeminiWordFileError(502, 'Gemini returned an invalid Word upload session.');
+    if (!uploadId) throw new GeminiUploadedFileError(502, 'Gemini returned an invalid upload session.');
     const uploadTarget = new URL(UPLOAD_URL);
     uploadTarget.searchParams.set('upload_id', uploadId);
     uploadTarget.searchParams.set('upload_protocol', 'resumable');
@@ -105,22 +111,22 @@ export async function withGeminiWordFile<T>(
       redirect: 'error',
       signal,
     });
-    await checkResponse(upload);
+    await checkResponse(upload, label);
     const registration = await upload.json() as { file?: { name?: unknown; state?: string } };
     const name = registration.file?.name;
     if (typeof name !== 'string' || !FILE_NAME.test(name)) {
-      throw new GeminiWordFileError(502, 'Gemini did not return a valid Word file reference.');
+      throw new GeminiUploadedFileError(502, `Gemini did not return a valid ${label} reference.`);
     }
     resourceUrl = GEMINI_ORIGIN + '/v1beta/' + name;
     let state = registration.file?.state;
     while (state === 'PROCESSING') {
       await delay(2_000, undefined, { signal });
       const status = await fetchImpl(resourceUrl, { headers: auth, redirect: 'error', signal });
-      await checkResponse(status);
+      await checkResponse(status, label);
       state = ((await status.json()) as { state?: string }).state;
     }
     if (state !== 'ACTIVE') {
-      throw new GeminiWordFileError(422, 'Gemini could not prepare this Word file. Try another copy.');
+      throw new GeminiUploadedFileError(422, `Gemini could not prepare this ${label}. Try another copy.`);
     }
     return await useFile(resourceUrl);
   } finally {
@@ -135,7 +141,7 @@ export async function withGeminiWordFile<T>(
         await cleanup?.body?.cancel().catch(() => {});
       }
     } finally {
-      await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      if (directory) await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
   }
 }

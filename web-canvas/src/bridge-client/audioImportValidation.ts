@@ -1,7 +1,13 @@
-import { MAX_SUMMARY_VIDEO_BYTES, SUMMARY_VIDEO_SIZE_MESSAGE } from '../shared/fileSummary';
+import {
+  MAX_SUMMARY_FILE_BYTES,
+  MAX_SUMMARY_VIDEO_BYTES,
+  SUMMARY_FILE_SIZE_MESSAGE,
+  SUMMARY_VIDEO_SIZE_MESSAGE,
+  summaryFileExtension,
+  summaryFileFormat,
+} from '../shared/fileSummary';
 
-export const MAX_IMPORT_AUDIO_BYTES = 100 * 1024 * 1024;
-export const IMPORT_AUDIO_SIZE_MESSAGE = 'Choose an audio file that is 100 MB or smaller.';
+export const MAX_IMPORT_AUDIO_BYTES = MAX_SUMMARY_FILE_BYTES;
 export const MAX_IMPORT_TITLE_LENGTH = 120;
 const MAX_IMPORT_FILENAME_LENGTH = 160;
 
@@ -21,7 +27,7 @@ const AUDIO_MIME_RE = /^audio\/[a-z0-9.+-]+$/i;
 const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 export type AudioImportValidationResult =
-  | { ok: true; title: string; filename: string; videoExtension: 'mp4' | 'webm' | null }
+  | { ok: true; title: string; filename: string; videoExtension: string | null }
   | { ok: false; reason: string };
 
 export function sanitizeImportedAudioFilename(rawName: string | undefined): string {
@@ -60,17 +66,19 @@ export function validateImportedAudioFile(
     ?.trim()
     .toLowerCase() ?? '';
 
-  const dotIdx = filename.lastIndexOf('.');
-  const extension = dotIdx >= 0 ? filename.slice(dotIdx + 1).toLowerCase() : '';
-  const videoFormat = baseMime ? baseMime.replace(/^video\//, '') : extension;
-  const videoExtension = (baseMime.startsWith('video/') || !baseMime) &&
-    (videoFormat === 'mp4' || videoFormat === 'webm') ? videoFormat : null;
-  const isAudio = baseMime ? AUDIO_MIME_RE.test(baseMime) : ALLOWED_AUDIO_EXTENSIONS.has(extension);
+  const extension = summaryFileExtension(file.name);
+  const format = summaryFileFormat(extension, AUDIO_MIME_RE.test(baseMime));
+  const genericMime = !baseMime || baseMime === 'application/octet-stream';
+  const videoExtension = format?.type === 'video' &&
+    (genericMime || baseMime.startsWith('video/') || baseMime.startsWith('audio/')) ? extension : null;
+  const isAudio = AUDIO_MIME_RE.test(baseMime) ||
+    ((genericMime || baseMime === 'application/ogg') &&
+      (format?.type === 'audio' || ALLOWED_AUDIO_EXTENSIONS.has(extension)));
   if (!videoExtension && !isAudio) {
-    return { ok: false, reason: 'Choose an audio file or an MP4 or WebM video.' };
+    return { ok: false, reason: 'Choose a supported audio or video file.' };
   }
   if (file.size > (videoExtension ? MAX_SUMMARY_VIDEO_BYTES : MAX_IMPORT_AUDIO_BYTES)) {
-    return { ok: false, reason: videoExtension ? SUMMARY_VIDEO_SIZE_MESSAGE : IMPORT_AUDIO_SIZE_MESSAGE };
+    return { ok: false, reason: videoExtension ? SUMMARY_VIDEO_SIZE_MESSAGE : SUMMARY_FILE_SIZE_MESSAGE };
   }
 
   return {
