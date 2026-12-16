@@ -8,6 +8,12 @@ import {
   type ProbePersonalModelsResult,
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
+import {
+  parseMeetCallStatusMessage,
+  parseMeetStageFrameMessage,
+  parseMeetStageHeartbeatMessage,
+  parseMeetStagePurgeMessage,
+} from './meetStageRelay';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import {
@@ -23,7 +29,12 @@ import {
   type StarredLecturesChangeDetail,
 } from '../shared/starredLectures';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
-import { deleteLectureVisuals } from '../shared/lectureVisualStorage';
+import * as lectureVisualStorage from '../shared/lectureVisualStorage';
+import {
+  isScreenCaptureBlock,
+  parseScreenCapturePayload,
+  type SmartCaptureStatusSnapshot,
+} from '../shared/screenCapturePayload';
 import {
   type BlockDelta,
   type CaptureIntentRequest,
@@ -803,6 +814,18 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.deleteBlock': {
+        const existing = this.store
+          .getBlocks(frame.payload.lectureId)
+          .find((b) => b.id === frame.payload.blockId);
+        const wasUserLocked = existing?.status === 'user_locked';
+        const cleanup = this.extractScreenCaptureCleanup(existing);
+        if (cleanup) {
+          this.sessionController.dismissScreenCapture(
+            frame.payload.blockId,
+            cleanup.dHash,
+            cleanup.entityId,
+          );
+        }
         const mutations = this.store.applyUserDeleteBlock(
           frame.payload.lectureId,
           frame.payload.blockId,
@@ -810,7 +833,15 @@ export class BrowserLiveHostLink implements HostLink {
         if (mutations.length > 0) {
           this.enqueueUserBlockDelete(frame.payload.lectureId, frame.payload.blockId);
         }
-        this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        if (wasUserLocked && mutations.length > 0) {
+          this.emitNotebookReset();
+          this.replyOk(frame.intentId, { revision: this.store.getRevision() });
+        } else {
+          this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        }
+        if (cleanup && cleanup.assetIds.length > 0) {
+          void this.removeScreenCaptureAssets(cleanup.assetIds);
+        }
         return;
       }
 
@@ -972,6 +1003,90 @@ export class BrowserLiveHostLink implements HostLink {
 
   // ─── Intent Sub-Handlers ──────────────────────────────────────────────────
 
+  triggerManualScreenCapture(lectureId?: string): Promise<boolean> {
+    if (this.disposed) return Promise.resolve(false);
+    return this.sessionController.triggerManualScreenCapture(lectureId);
+  }
+
+  setSmartCapturePaused(paused: boolean): void {
+    if (this.disposed) return;
+    this.sessionController.setSmartCapturePaused(paused);
+  }
+
+  getSmartCaptureStatus(): SmartCaptureStatusSnapshot {
+    return this.sessionController.getSmartCaptureStatus();
+  }
+
+  subscribeSmartCaptureStatus(
+    listener: (status: SmartCaptureStatusSnapshot) => void,
+  ): () => void {
+    return this.sessionController.subscribeSmartCaptureStatus(listener);
+  }
+
+  async dismissScreenCapture(
+    lectureId: string,
+    blockId: string,
+    dHash: string,
+    entityId?: string,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const existing = this.store.getBlocks(lectureId).find((b) => b.id === blockId);
+    const wasUserLocked = existing?.status === 'user_locked';
+    const cleanup = this.extractScreenCaptureCleanup(existing);
+    const resolvedHash = dHash.trim() || cleanup?.dHash || '';
+    const resolvedEntityId = entityId?.trim() || cleanup?.entityId || undefined;
+
+    this.sessionController.dismissScreenCapture(blockId, resolvedHash, resolvedEntityId);
+
+    const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+    if (mutations.length > 0) {
+      if (wasUserLocked) {
+        this.emitNotebookReset();
+      } else {
+        this.emitNotebookDelta({
+          lectureId,
+          revision: this.store.getRevision(),
+          mutations,
+        });
+      }
+    }
+
+    if (cleanup && cleanup.assetIds.length > 0) {
+      await this.removeScreenCaptureAssets(cleanup.assetIds);
+    }
+  }
+
+  private async removeScreenCaptureAssets(assetIds: readonly string[]): Promise<void> {
+    if (assetIds.length === 0 || typeof indexedDB === 'undefined') return;
+    const fn = (
+      lectureVisualStorage as {
+        deleteScreenCaptureAssets?: (ids: readonly string[]) => Promise<void>;
+      }
+    ).deleteScreenCaptureAssets;
+    if (typeof fn !== 'function') return;
+    await fn(assetIds).catch(() => undefined);
+  }
+
+  private extractScreenCaptureCleanup(
+    block: NoteBlock | undefined,
+  ): { entityId: string; dHash: string; assetIds: string[] } | null {
+    if (!block || !isScreenCaptureBlock(block)) return null;
+    const payload = parseScreenCapturePayload(block.contentMd);
+    if (!payload) return null;
+    const assetIds: string[] = [];
+    let latestHash = '';
+    for (const rev of payload.revisions) {
+      assetIds.push(rev.cropAssetRef);
+      if (rev.fullStageAssetRef) assetIds.push(rev.fullStageAssetRef);
+      latestHash = rev.dHash;
+    }
+    return {
+      entityId: payload.entityId,
+      dHash: latestHash,
+      assetIds,
+    };
+  }
+
   addLectureVisualNote: VisualNoteWriter = (lectureId, type, source, atMs, language) => {
     if (this.disposed || !this.store.getLectures().some((lecture) => lecture.id === lectureId)) {
       throw new Error('This session is no longer available.');
@@ -1008,7 +1123,7 @@ export class BrowserLiveHostLink implements HostLink {
 
   private removeLectureAttachments(collections: string[]): void {
     if (typeof indexedDB === 'undefined') return;
-    void deleteLectureVisuals(collections).catch((error: unknown) => {
+    void lectureVisualStorage.deleteLectureVisuals(collections).catch((error: unknown) => {
       console.warn('Could not remove local attachments.', error);
     });
   }
@@ -1204,6 +1319,31 @@ export class BrowserLiveHostLink implements HostLink {
 
   private readonly handleWindowMessage = (event: MeetingWorkspaceMessage): void => {
     if (this.disposed) return;
+
+    const callStatus = parseMeetCallStatusMessage(event, this.allowedMeetOrigins);
+    if (callStatus) {
+      this.sessionController.handleExternalStageStatus(callStatus);
+      return;
+    }
+
+    const stageFrame = parseMeetStageFrameMessage(event, this.allowedMeetOrigins, this.clock);
+    if (stageFrame) {
+      this.sessionController.handleExternalStageFrame(stageFrame);
+      return;
+    }
+
+    const stageHeartbeat = parseMeetStageHeartbeatMessage(event, this.allowedMeetOrigins, this.clock);
+    if (stageHeartbeat) {
+      this.sessionController.handleExternalStageHeartbeat(stageHeartbeat);
+      return;
+    }
+
+    const stagePurge = parseMeetStagePurgeMessage(event, this.allowedMeetOrigins, this.clock);
+    if (stagePurge) {
+      this.sessionController.handleExternalStagePurge(stagePurge);
+      return;
+    }
+
     const parsed = parseMeetCaptionMessage(event, this.allowedMeetOrigins, this.clock);
     if (!parsed) return;
 
@@ -1229,6 +1369,7 @@ export class BrowserLiveHostLink implements HostLink {
         speaker: parsed.speaker,
         text: parsed.text,
         lineId: parsed.lineId,
+        timestampMs: parsed.timestampMs,
       });
     }
   };

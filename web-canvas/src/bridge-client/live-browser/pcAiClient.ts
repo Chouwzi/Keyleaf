@@ -1,4 +1,26 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
+import {
+  decodeBase64ToBytes,
+  hasValidCaptureImageMagic,
+  normalizeBox2d,
+  sanitizeCaptureInlineText,
+  SCREEN_CAPTURE_MAX_OCR_SUMMARY_CHARS,
+  SCREEN_CAPTURE_MAX_TITLE_CHARS,
+  VALID_SCREEN_CAPTURE_ARTIFACT_TYPES,
+  VALID_SCREEN_CAPTURE_REVISION_STATES,
+  VALID_VISUAL_GROUNDING_ENTITY_ACTIONS,
+  type ScreenCaptureArtifactType,
+  type ScreenCaptureBox2d,
+  type ScreenCaptureRevisionState,
+  type ScreenCaptureVlmArtifactType,
+  type VisualGroundingActiveEntityInput,
+  type VisualGroundingCueInput,
+  type VisualGroundingEntityAction,
+  type VisualGroundingFrameInput,
+  type VisualGroundingMode,
+  type VisualGroundingRequestBase,
+  type VisualGroundingResultBase,
+} from '../../shared/screenCapturePayload';
 import { isBlockedMetadataHost, isLoopbackHost } from '../pwa/cloudSyncClient';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
@@ -62,6 +84,12 @@ export interface PcAiTimeouts {
   ask: { headerMs: number; idleMs: number; totalMs: number };
 }
 
+export interface PcAiVisionTimeouts {
+  triageMs: number;
+  groundMs: number;
+  zoomMs: number;
+}
+
 export type PcAiTimeoutsOverrides = {
   health?: Partial<PcAiTimeouts['health']>;
   live?: Partial<PcAiTimeouts['live']>;
@@ -75,6 +103,30 @@ export const DEFAULT_PC_AI_TIMEOUTS: PcAiTimeouts = {
   consolidate: { headerMs: 45_000, idleMs: 30_000, totalMs: 120_000 },
   ask: { headerMs: 30_000, idleMs: 25_000, totalMs: 90_000 },
 };
+
+export const DEFAULT_PC_VISION_TIMEOUTS: PcAiVisionTimeouts = {
+  triageMs: 10_000,
+  groundMs: 18_000,
+  zoomMs: 15_000,
+};
+
+export type {
+  VisualGroundingActiveEntityInput,
+  VisualGroundingCueInput,
+  VisualGroundingEntityAction,
+  VisualGroundingFrameInput,
+  VisualGroundingMode,
+};
+
+export interface VisualGroundingRequestInput extends VisualGroundingRequestBase {
+  isZoomRefine?: boolean;
+  modelOverride?: string;
+}
+
+export interface VisualGroundingResponse extends VisualGroundingResultBase {
+  model: string;
+  latencyMs: number;
+}
 
 const REASONING_REJECT_RE =
   /reasoning_effort|thinking_(?:level|budget|config)|extra_body|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
@@ -1155,20 +1207,38 @@ export interface PcAiClientLike {
     messages: readonly TutorChatMessage[],
     onStreamEvent?: (ev: AskStreamEvent) => void,
   ): Promise<{ answerMd: string; latencyMs: number }>;
+  completeVisualGrounding?(
+    settings: AppSettings,
+    request: VisualGroundingRequestInput,
+    signal?: AbortSignal,
+  ): Promise<VisualGroundingResponse>;
 }
 
 export class PcAiClient implements PcAiClientLike {
   private readonly fetchImpl: typeof fetch;
   private readonly timeouts: PcAiTimeouts;
+  private readonly visionTimeouts: PcAiVisionTimeouts;
   private readonly unsupportedReasoningModels = new Set<string>();
+  private visionProxyUnavailable = false;
 
-  constructor(options: { fetchImpl?: typeof fetch; timeouts?: PcAiTimeoutsOverrides } = {}) {
+  constructor(
+    options: {
+      fetchImpl?: typeof fetch;
+      timeouts?: PcAiTimeoutsOverrides;
+      visionTimeouts?: Partial<PcAiVisionTimeouts>;
+    } = {},
+  ) {
     this.fetchImpl = options.fetchImpl ?? ((...args) => fetch(...args));
     this.timeouts = {
       health: { ...DEFAULT_PC_AI_TIMEOUTS.health, ...options.timeouts?.health },
       live: { ...DEFAULT_PC_AI_TIMEOUTS.live, ...options.timeouts?.live },
       consolidate: { ...DEFAULT_PC_AI_TIMEOUTS.consolidate, ...options.timeouts?.consolidate },
       ask: { ...DEFAULT_PC_AI_TIMEOUTS.ask, ...options.timeouts?.ask },
+    };
+    this.visionTimeouts = {
+      triageMs: options.visionTimeouts?.triageMs ?? DEFAULT_PC_VISION_TIMEOUTS.triageMs,
+      groundMs: options.visionTimeouts?.groundMs ?? DEFAULT_PC_VISION_TIMEOUTS.groundMs,
+      zoomMs: options.visionTimeouts?.zoomMs ?? DEFAULT_PC_VISION_TIMEOUTS.zoomMs,
     };
   }
 
@@ -1191,23 +1261,31 @@ export class PcAiClient implements PcAiClientLike {
     this.unsupportedReasoningModels.add(key);
   }
 
-  private async sendViaProxyOrDirect(
+  private buildRequestHeaders(
     targetUrl: string,
     settings: AppSettings,
-    payload: Record<string, unknown>,
-    acceptStream: boolean,
-    signal: AbortSignal,
-    suppressThinking = false,
-  ): Promise<Response> {
+    options: {
+      accept: string;
+      authScheme: 'bearer' | 'x-goog-api-key';
+      includeCfAccess: boolean;
+    },
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      Accept: acceptStream ? 'text/event-stream, application/json' : 'application/json',
+      Accept: options.accept,
     };
-    if (canTransmitCredentialsToUrl(targetUrl)) {
-      const apiKey = settings.apiKey.trim();
-      if (apiKey && VALID_CREDENTIAL_HEADER_VALUE_RE.test(apiKey)) {
+    if (!canTransmitCredentialsToUrl(targetUrl)) {
+      return headers;
+    }
+    const apiKey = settings.apiKey.trim();
+    if (apiKey && VALID_CREDENTIAL_HEADER_VALUE_RE.test(apiKey)) {
+      if (options.authScheme === 'x-goog-api-key') {
+        headers['x-goog-api-key'] = apiKey;
+      } else {
         headers.Authorization = `Bearer ${apiKey}`;
       }
+    }
+    if (options.includeCfAccess) {
       const cfClientId = settings.cfAccessClientId.trim();
       if (cfClientId && VALID_CREDENTIAL_HEADER_VALUE_RE.test(cfClientId)) {
         headers['CF-Access-Client-Id'] = cfClientId;
@@ -1217,54 +1295,87 @@ export class PcAiClient implements PcAiClientLike {
         headers['CF-Access-Client-Secret'] = cfClientSecret;
       }
     }
+    return headers;
+  }
+
+  private async postJsonViaProxyOrDirect(
+    targetUrl: string,
+    headers: Record<string, string>,
+    bodyStr: string,
+    signal: AbortSignal,
+    options: { allowProxy: boolean; onProxy404?: () => void },
+  ): Promise<Response> {
+    if (
+      options.allowProxy &&
+      typeof window !== 'undefined' &&
+      window.location?.protocol?.startsWith('http')
+    ) {
+      let proxyRes: Response | null = null;
+      try {
+        proxyRes = await this.fetchImpl('/__ai_proxy', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
+          signal,
+        });
+      } catch (err) {
+        if (signal.aborted) throw err;
+        proxyRes = null;
+      }
+      if (signal.aborted) {
+        cancelResponseBody(proxyRes);
+        throw createTimeoutError();
+      }
+      if (
+        proxyRes &&
+        (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
+      ) {
+        return proxyRes;
+      }
+      if (proxyRes && proxyRes.status === 404) {
+        options.onProxy404?.();
+      }
+      cancelResponseBody(proxyRes);
+    }
+
+    if (signal.aborted) {
+      throw createTimeoutError();
+    }
+
+    return this.fetchImpl(targetUrl, {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+      redirect: 'error',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal,
+    });
+  }
+
+  private async sendViaProxyOrDirect(
+    targetUrl: string,
+    settings: AppSettings,
+    payload: Record<string, unknown>,
+    acceptStream: boolean,
+    signal: AbortSignal,
+    suppressThinking = false,
+  ): Promise<Response> {
+    const headers = this.buildRequestHeaders(targetUrl, settings, {
+      accept: acceptStream ? 'text/event-stream, application/json' : 'application/json',
+      authScheme: 'bearer',
+      includeCfAccess: true,
+    });
 
     const model = String(payload.model ?? '');
     const effort = resolveThinkingEffort(settings) ?? 'auto-low';
     const requestPayload = (suppressThinking || this.unsupportedReasoningModels.has(reasoningCacheKey(targetUrl, model, effort)))
       ? withoutThinkingOptions(payload)
       : withThinkingEffort(settings, payload);
-    const fetchRequest = async (bodyPayload: Record<string, unknown>): Promise<Response> => {
-      const bodyStr = JSON.stringify(bodyPayload);
-      if (typeof window !== 'undefined' && window.location?.protocol?.startsWith('http')) {
-        let proxyRes: Response | null = null;
-        try {
-          proxyRes = await this.fetchImpl('/__ai_proxy', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ targetUrl, headers, body: bodyStr }),
-            signal,
-          });
-        } catch (err) {
-          if (signal.aborted) throw err;
-          proxyRes = null;
-        }
-        if (signal.aborted) {
-          cancelResponseBody(proxyRes);
-          throw createTimeoutError();
-        }
-        if (
-          proxyRes &&
-          (proxyRes.status !== 404 || proxyRes.headers?.get?.('x-keyleaf-proxy') === '1')
-        ) {
-          return proxyRes;
-        }
-        cancelResponseBody(proxyRes);
-      }
-
-      if (signal.aborted) {
-        throw createTimeoutError();
-      }
-
-      return this.fetchImpl(targetUrl, {
-        method: 'POST',
-        headers,
-        body: bodyStr,
-        redirect: 'error',
-        credentials: 'omit',
-        cache: 'no-store',
-        signal,
+    const fetchRequest = (bodyPayload: Record<string, unknown>): Promise<Response> =>
+      this.postJsonViaProxyOrDirect(targetUrl, headers, JSON.stringify(bodyPayload), signal, {
+        allowProxy: true,
       });
-    };
 
     const response = await fetchRequest(requestPayload);
     const extraBody = isRecord(requestPayload.extra_body) ? requestPayload.extra_body : null;
@@ -1910,4 +2021,790 @@ export class PcAiClient implements PcAiClientLike {
       throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
   }
+
+  private resolveVisionTimeoutMs(request: VisualGroundingRequestInput): number {
+    if (request.isZoomRefine === true) {
+      return this.visionTimeouts.zoomMs;
+    }
+    return request.mode === 'triage'
+      ? this.visionTimeouts.triageMs
+      : this.visionTimeouts.groundMs;
+  }
+
+  private async executeNativeGeminiVision(params: {
+    nativeGeminiUrl: string;
+    settings: AppSettings;
+    mode: VisualGroundingMode;
+    systemText: string;
+    contextJson: string;
+    validatedFrames: readonly PreparedVisionFrame[];
+    controller: AbortController;
+    deadlineAt: number;
+  }): Promise<string> {
+    const {
+      nativeGeminiUrl,
+      settings,
+      mode,
+      systemText,
+      contextJson,
+      validatedFrames,
+      controller,
+      deadlineAt,
+    } = params;
+    // Never attach Cloudflare Access service tokens to Google's public Gemini endpoint.
+    const headers = this.buildRequestHeaders(nativeGeminiUrl, settings, {
+      accept: 'application/json',
+      authScheme: 'x-goog-api-key',
+      includeCfAccess: false,
+    });
+
+    const parts: Array<Record<string, unknown>> = [{ text: contextJson }];
+    for (const frame of validatedFrames) {
+      parts.push({
+        inline_data: {
+          mime_type: frame.mimeType,
+          data: frame.base64,
+        },
+      });
+    }
+
+    const responseSchema =
+      mode === 'triage' ? BYOK_VISION_TRIAGE_SCHEMA : BYOK_VISION_GROUNDING_SCHEMA;
+    const buildGeminiPayload = (
+      includeThinkingZero: boolean,
+      includeSchema: boolean,
+    ): Record<string, unknown> => ({
+      system_instruction: { parts: [{ text: systemText }] },
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+        ...(includeSchema ? { responseSchema } : {}),
+        ...(includeThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+      },
+    });
+
+    let includeThinkingZero = true;
+    let includeSchema = true;
+    let res = await this.sendRawVisionWithTimeout(
+      nativeGeminiUrl,
+      headers,
+      buildGeminiPayload(includeThinkingZero, includeSchema),
+      controller,
+      deadlineAt,
+    );
+    let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+
+    for (let attempt = 0; attempt < 2 && (res.status === 400 || res.status === 422); attempt += 1) {
+      const rejectThinking = includeThinkingZero && REASONING_REJECT_RE.test(bodyText);
+      const rejectSchema = includeSchema && /responseSchema|response_schema/i.test(bodyText);
+      if (!rejectThinking && !rejectSchema) break;
+      if (rejectThinking) includeThinkingZero = false;
+      if (rejectSchema) includeSchema = false;
+      res = await this.sendRawVisionWithTimeout(
+        nativeGeminiUrl,
+        headers,
+        buildGeminiPayload(includeThinkingZero, includeSchema),
+        controller,
+        deadlineAt,
+      );
+      bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      throw classifyHttpErrorPayload(res.status, bodyText, res.headers?.get?.('retry-after'));
+    }
+    return extractNativeGeminiText(bodyText);
+  }
+
+  private async executeOpenAiVision(params: {
+    targetUrl: string;
+    settings: AppSettings;
+    model: string;
+    systemText: string;
+    contextJson: string;
+    validatedFrames: readonly PreparedVisionFrame[];
+    controller: AbortController;
+    deadlineAt: number;
+  }): Promise<string> {
+    const {
+      targetUrl,
+      settings,
+      model,
+      systemText,
+      contextJson,
+      validatedFrames,
+      controller,
+      deadlineAt,
+    } = params;
+    const headers = this.buildRequestHeaders(targetUrl, settings, {
+      accept: 'application/json',
+      authScheme: 'bearer',
+      includeCfAccess: true,
+    });
+
+    const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: contextJson }];
+    for (const frame of validatedFrames) {
+      userContent.push({
+        type: 'image_url',
+        image_url: {
+          url: `data:${frame.mimeType};base64,${frame.base64}`,
+        },
+      });
+    }
+
+    const supportsGoogleThinkingExtra =
+      isGoogleOpenAiUrl(targetUrl) || /^gemini-/i.test(model);
+
+    const buildOpenAiPayload = (
+      includeFormat: boolean,
+      includeGoogleThinkingZero: boolean,
+    ): Record<string, unknown> => ({
+      model,
+      temperature: 0.1,
+      ...(includeFormat ? { response_format: { type: 'json_object' } } : {}),
+      ...(includeGoogleThinkingZero
+        ? { extra_body: { google: { thinking_config: { thinking_budget: 0 } } } }
+        : {}),
+      messages: [
+        { role: 'system', content: systemText },
+        { role: 'user', content: userContent },
+      ],
+    });
+
+    let includeFormat = true;
+    let includeGoogleThinkingZero = supportsGoogleThinkingExtra;
+    let res = await this.sendRawVisionWithTimeout(
+      targetUrl,
+      headers,
+      buildOpenAiPayload(includeFormat, includeGoogleThinkingZero),
+      controller,
+      deadlineAt,
+    );
+    let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+
+    for (let attempt = 0; attempt < 2 && (res.status === 400 || res.status === 422); attempt += 1) {
+      const rejectFormat = includeFormat && /response_format/i.test(bodyText);
+      const rejectThinking =
+        includeGoogleThinkingZero &&
+        (res.status === 422 || REASONING_REJECT_RE.test(bodyText));
+      if (!rejectFormat && !rejectThinking) break;
+      if (rejectFormat) includeFormat = false;
+      if (rejectThinking) includeGoogleThinkingZero = false;
+      res = await this.sendRawVisionWithTimeout(
+        targetUrl,
+        headers,
+        buildOpenAiPayload(includeFormat, includeGoogleThinkingZero),
+        controller,
+        deadlineAt,
+      );
+      bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      throw classifyHttpErrorPayload(res.status, bodyText, res.headers?.get?.('retry-after'));
+    }
+    return parseJsonCompletionBody(bodyText, true);
+  }
+
+  /**
+   * Executes BYOK vision triage or grounding (`'triage' | 'ground'`).
+   * Strictly bypasses `withThinkingEffort(settings, payload)` and explicitly enforces
+   * `thinkingBudget: 0` (native Gemini REST `thinkingConfig` + `responseSchema`, OR
+   * OpenAI-compat `data:image/...;base64,...` with `extra_body.google.thinking_config`
+   * and 400/422 fallback for non-thinking models).
+   */
+  async completeVisualGrounding(
+    settings: AppSettings,
+    request: VisualGroundingRequestInput,
+    signal?: AbortSignal,
+  ): Promise<VisualGroundingResponse> {
+    if (signal?.aborted) {
+      throw createTimeoutError(signal.reason);
+    }
+    const model =
+      request.modelOverride?.trim() ||
+      settings.liveModel.trim() ||
+      settings.consolidatorModel.trim();
+    if (!model) {
+      throw new PcAiError('config', 'Enter a fast note mode name.', { retryable: false });
+    }
+    if (!Array.isArray(request.frames) || request.frames.length < 1 || request.frames.length > 3) {
+      throw new PcAiError('bad_request', 'Invalid visual capture frames.', { retryable: false });
+    }
+
+    const validatedFrames = prepareVisionFrames(request.frames);
+    const activeEntities = (request.activeEntities ?? []).slice(0, 8);
+    const validEntityIds = new Set(activeEntities.map((entity) => entity.entityId));
+    const pointerHintBox2d = request.pointerHintBox2d
+      ? normalizeBox2d(request.pointerHintBox2d)
+      : null;
+
+    const nativeGeminiUrl = resolveNativeGeminiVisionUrl(settings.baseUrl, model);
+    const openAiUrl = nativeGeminiUrl ? null : normalizeCompletionsUrl(settings.baseUrl);
+    if (!nativeGeminiUrl && !openAiUrl) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
+
+    const systemText = buildVisionSystemPrompt(request.mode);
+    const contextJson = JSON.stringify({
+      mode: request.mode,
+      lectureId: request.lectureId,
+      frameCount: validatedFrames.length,
+      framesMeta: validatedFrames.map((f, index) => ({
+        index,
+        capturedAtMs: f.capturedAtMs,
+      })),
+      cue: request.cue ?? null,
+      activeEntities,
+      pointerHintBox2d,
+    });
+
+    const budget = createRequestBudget(this.resolveVisionTimeoutMs(request));
+    const { t0, deadlineAt, controller } = budget;
+    const onExternalAbort = () => {
+      controller.abort(signal?.reason ?? createTimeoutError());
+    };
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    try {
+      const rawText = nativeGeminiUrl
+        ? await this.executeNativeGeminiVision({
+            nativeGeminiUrl,
+            settings,
+            mode: request.mode,
+            systemText,
+            contextJson,
+            validatedFrames,
+            controller,
+            deadlineAt,
+          })
+        : await this.executeOpenAiVision({
+            targetUrl: openAiUrl!,
+            settings,
+            model,
+            systemText,
+            contextJson,
+            validatedFrames,
+            controller,
+            deadlineAt,
+          });
+
+      const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      return parseAndSanitizeVisionResponse({
+        rawText,
+        frameCount: validatedFrames.length,
+        validEntityIds,
+        model,
+        latencyMs,
+      });
+    } catch (err) {
+      if (isPcAiError(err)) throw err;
+      if (controller.signal.aborted || isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
+    } finally {
+      signal?.removeEventListener('abort', onExternalAbort);
+      budget.clear();
+    }
+  }
+
+  private async sendRawVisionWithTimeout(
+    targetUrl: string,
+    headers: Record<string, string>,
+    payload: Record<string, unknown>,
+    controller: AbortController,
+    deadlineAt: number,
+  ): Promise<Response> {
+    const remaining = deadlineAt - Date.now();
+    const isDevProxyEligible = Boolean(
+      (import.meta as { env?: { DEV?: boolean } }).env?.DEV,
+    );
+    const doFetch = (): Promise<Response> =>
+      this.postJsonViaProxyOrDirect(targetUrl, headers, JSON.stringify(payload), controller.signal, {
+        allowProxy: isDevProxyEligible && !this.visionProxyUnavailable,
+        onProxy404: () => {
+          this.visionProxyUnavailable = true;
+        },
+      });
+
+    try {
+      return await raceWithTimer(
+        doFetch(),
+        remaining,
+        () => controller.abort(createTimeoutError()),
+        (lateRes) => cancelResponseBody(lateRes),
+      );
+    } catch (err) {
+      if (isPcAiError(err)) throw err;
+      if (controller.signal.aborted || isAbortLikeError(err)) {
+        throw createTimeoutError(err);
+      }
+      throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
+    }
+  }
+}
+
+interface PreparedVisionFrame {
+  mimeType: 'image/webp' | 'image/jpeg';
+  base64: string;
+  capturedAtMs: number;
+}
+
+const MAX_BYOK_VISION_FRAME_BYTES = 600 * 1024;
+const NATIVE_GEMINI_MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+const FULL_VISION_STAGE_BOX: ScreenCaptureBox2d = [0, 0, 1000, 1000];
+
+const BYOK_VISION_TRIAGE_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  properties: {
+    selected_frame_index: { type: 'INTEGER' },
+    is_capturable_artifact: { type: 'BOOLEAN' },
+    visual_adds_value: { type: 'BOOLEAN' },
+    artifact_type: {
+      type: 'STRING',
+      enum: [
+        'question_exercise',
+        'quiz_poll',
+        'diagram_chart',
+        'code_block',
+        'math_derivation',
+        'table_data',
+        'slide_summary',
+        'none_noise',
+      ],
+    },
+    canonical_label: { type: 'STRING' },
+    confidence: { type: 'NUMBER' },
+  },
+  required: [
+    'selected_frame_index',
+    'is_capturable_artifact',
+    'visual_adds_value',
+    'artifact_type',
+    'canonical_label',
+    'confidence',
+  ],
+};
+
+const BYOK_VISION_GROUNDING_SCHEMA: Record<string, unknown> = {
+  type: 'OBJECT',
+  properties: {
+    selected_frame_index: { type: 'INTEGER' },
+    is_capturable_artifact: { type: 'BOOLEAN' },
+    visual_adds_value: { type: 'BOOLEAN' },
+    artifact_type: {
+      type: 'STRING',
+      enum: [
+        'question_exercise',
+        'quiz_poll',
+        'diagram_chart',
+        'code_block',
+        'math_derivation',
+        'table_data',
+        'slide_summary',
+        'none_noise',
+      ],
+    },
+    entity_action: {
+      type: 'STRING',
+      enum: ['create_new', 'noop_duplicate', 'upgrade_inplace', 'append_revision'],
+    },
+    matched_entity_id: { type: 'STRING', nullable: true },
+    canonical_label: { type: 'STRING' },
+    content_state: {
+      type: 'STRING',
+      enum: ['prompt', 'partial', 'solved_annotated', 'corrected', 'reference'],
+    },
+    stage_box_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
+    target_box_2d: { type: 'ARRAY', items: { type: 'INTEGER' } },
+    visible_items_count: { type: 'INTEGER' },
+    multi_item_disambiguation: { type: 'STRING', nullable: true },
+    ocr_summary: { type: 'STRING' },
+    needs_zoom_refine: { type: 'BOOLEAN' },
+    confidence: { type: 'NUMBER' },
+  },
+  required: [
+    'selected_frame_index',
+    'is_capturable_artifact',
+    'visual_adds_value',
+    'artifact_type',
+    'entity_action',
+    'canonical_label',
+    'content_state',
+    'stage_box_2d',
+    'target_box_2d',
+    'visible_items_count',
+    'ocr_summary',
+    'needs_zoom_refine',
+    'confidence',
+  ],
+};
+
+function resolveNativeGeminiVisionUrl(rawBaseUrl: string, model: string): string | null {
+  const trimmed = rawBaseUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
+  const host = stripTrailingChar(parsed.hostname.toLowerCase(), 0x2e);
+  if (host !== 'generativelanguage.googleapis.com') return null;
+  const cleanPath = stripTrailingChar(parsed.pathname, 0x2f);
+  if (cleanPath.includes('/openai')) return null;
+  if (cleanPath !== '' && !/^\/v\d+(?:beta\d*|alpha\d*)?$/i.test(cleanPath)) return null;
+  const normalizedModel = model.trim().replace(/^models\//i, '');
+  if (!NATIVE_GEMINI_MODEL_ID_RE.test(normalizedModel)) {
+    throw new PcAiError('bad_request', 'Enter a valid note mode name.', { retryable: false });
+  }
+  const versionPrefix = cleanPath || '/v1beta';
+  return `https://generativelanguage.googleapis.com${versionPrefix}/models/${encodeURIComponent(normalizedModel)}:generateContent`;
+}
+
+function prepareVisionFrames(
+  frames: readonly VisualGroundingFrameInput[],
+): PreparedVisionFrame[] {
+  const out: PreparedVisionFrame[] = [];
+  for (const frame of frames) {
+    if (frame.mimeType !== 'image/webp' && frame.mimeType !== 'image/jpeg') {
+      throw new PcAiError('bad_request', 'Unsupported image format for screen capture.', {
+        retryable: false,
+      });
+    }
+    let bytes = frame.bytes;
+    let base64 = frame.base64 ? frame.base64.replace(/\s+/g, '') : '';
+    if (bytes) {
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_BYOK_VISION_FRAME_BYTES) {
+        throw new PcAiError('bad_request', 'Screen image exceeds maximum allowed size.', {
+          retryable: false,
+        });
+      }
+      base64 = uint8ToBase64(bytes);
+    } else if (base64) {
+      const maxEncodedChars = Math.ceil((MAX_BYOK_VISION_FRAME_BYTES * 4) / 3) + 16;
+      if (base64.length > maxEncodedChars) {
+        throw new PcAiError('bad_request', 'Screen image exceeds maximum allowed size.', {
+          retryable: false,
+        });
+      }
+      const decoded = decodeBase64ToBytes(base64, MAX_BYOK_VISION_FRAME_BYTES);
+      if (!decoded || decoded.byteLength === 0 || decoded.byteLength > MAX_BYOK_VISION_FRAME_BYTES) {
+        throw new PcAiError('bad_request', 'Screen image could not be read.', { retryable: false });
+      }
+      bytes = decoded;
+    } else {
+      throw new PcAiError('bad_request', 'Screen image data is missing.', { retryable: false });
+    }
+
+    if (!hasValidCaptureImageMagic(bytes, frame.mimeType)) {
+      throw new PcAiError('bad_request', 'Screen image format is invalid.', { retryable: false });
+    }
+    out.push({
+      mimeType: frame.mimeType,
+      base64,
+      capturedAtMs: Math.max(0, Math.floor(frame.capturedAtMs)),
+    });
+  }
+  return out;
+}
+
+function buildVisionSystemPrompt(mode: VisualGroundingMode): string {
+  if (mode === 'triage') {
+    return [
+      'Keyleaf visual triage for live meeting and video screen capture.',
+      'Determine whether the screen contains a meaningful study/reference artifact (question, exercise, quiz, diagram, code, math derivation, data table, or key slide).',
+      'Set visual_adds_value=false, is_capturable_artifact=false, and artifact_type="none_noise" for webcam grids, empty desktops, notification toasts, Meet/Zoom/Teams chrome, YouTube video ads, overlay ad banners, sponsor overlays, end-screen cards, homepage/feed/search/recommended video thumbnails, and comment sections.',
+      'Return strict JSON only.',
+    ].join('\n');
+  }
+  return [
+    'Keyleaf visual grounding for live meeting and video screen capture.',
+    'Select the clearest frame index (0-based) matching the speech cue if provided.',
+    'Set visual_adds_value=false and artifact_type="none_noise" when the screen adds no study value beyond speech (webcam-only, Meet/Zoom/Teams chrome, YouTube video ads, sponsor overlays, end-screen cards, homepage/feed/search/recommendation thumbnails, or comments).',
+    'Return normalized [ymin, xmin, ymax, xmax] integer coordinates on a 0..1000 scale: stage_box_2d encloses ONLY the shared presentation or video content stage, strictly excluding Meet/Zoom/Teams toolbars and participant tiles as well as YouTube UI chrome (ads/banners, top search header, recommended video sidebar, comment section, player controls/scrubber, and overlay captions); target_box_2d tightly encloses the referenced question, diagram, code, math, or table inside stage_box_2d.',
+    'Only set matched_entity_id to an exact entityId present in activeEntities; otherwise null.',
+    'Keep ocr_summary concise (<= 320 chars). Return strict JSON only.',
+  ].join('\n');
+}
+
+function extractNativeGeminiText(rawBody: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody.replace(/^\uFEFF/, ''));
+  } catch {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  const root = isRecord(parsed) ? parsed : null;
+  if (!root) {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  if (root.error) {
+    throw classifyHttpErrorPayload(0, parsed, null);
+  }
+  const candidates = Array.isArray(root.candidates) ? root.candidates : [];
+  const first = isRecord(candidates[0]) ? candidates[0] : null;
+  const content = first && isRecord(first.content) ? first.content : null;
+  const parts = content && Array.isArray(content.parts) ? content.parts : [];
+  const textParts: string[] = [];
+  for (const part of parts) {
+    if (isRecord(part) && part.thought !== true && typeof part.text === 'string') {
+      textParts.push(part.text);
+    }
+  }
+  const joined = textParts.join('').trim();
+  if (!joined) {
+    throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
+      retryable: true,
+    });
+  }
+  return joined;
+}
+
+function stripThinkBlocksLinear(input: string): string {
+  const lower = input.toLowerCase();
+  if (!lower.includes('<think>')) return input;
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < input.length) {
+    const openIdx = lower.indexOf('<think>', cursor);
+    if (openIdx < 0) {
+      parts.push(input.slice(cursor));
+      break;
+    }
+    const closeIdx = lower.indexOf('</think>', openIdx + 7);
+    if (closeIdx < 0) {
+      parts.push(input.slice(cursor));
+      break;
+    }
+    if (openIdx > cursor) {
+      parts.push(input.slice(cursor, openIdx));
+    }
+    cursor = closeIdx + 8;
+  }
+  return parts.join('');
+}
+
+function stripMarkdownFenceLinear(input: string): string {
+  let cleaned = input.trim();
+  if (!cleaned.startsWith('```')) return cleaned;
+  const firstNl = cleaned.indexOf('\n');
+  cleaned = firstNl >= 0 ? cleaned.slice(firstNl + 1) : cleaned.slice(3);
+  cleaned = cleaned.trimEnd();
+  if (cleaned.endsWith('```')) {
+    cleaned = cleaned.slice(0, -3);
+  }
+  return cleaned.trim();
+}
+
+function extractVisionJsonObject(rawText: string): Record<string, unknown> {
+  const withoutBom = rawText.startsWith('\uFEFF') ? rawText.slice(1) : rawText;
+  const cleaned = stripMarkdownFenceLinear(stripThinkBlocksLinear(withoutBom));
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace < 0 || lastBrace <= firstBrace) return {};
+  try {
+    const parsed: unknown = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function clampVisionTargetToStage(
+  rawTarget: unknown,
+  stageBox: ScreenCaptureBox2d,
+  visibleItemsCount: number,
+): { targetBox2d: ScreenCaptureBox2d; fellBackGiant: boolean } {
+  const normalized = normalizeBox2d(rawTarget);
+  if (!normalized) {
+    return { targetBox2d: [...stageBox], fellBackGiant: false };
+  }
+  const rawArea = Math.max(1, (normalized[2] - normalized[0]) * (normalized[3] - normalized[1]));
+  const y0 = Math.max(normalized[0], stageBox[0]);
+  const x0 = Math.max(normalized[1], stageBox[1]);
+  const y1 = Math.min(normalized[2], stageBox[2]);
+  const x1 = Math.min(normalized[3], stageBox[3]);
+  if (y0 >= y1 || x0 >= x1) {
+    return { targetBox2d: [...stageBox], fellBackGiant: false };
+  }
+  const interArea = (y1 - y0) * (x1 - x0);
+  if (interArea / rawArea < 0.5) {
+    return { targetBox2d: [...stageBox], fellBackGiant: false };
+  }
+  const w = x1 - x0;
+  const h = y1 - y0;
+  const aspect = h > 0 ? w / h : 0;
+  if (w < 60 || h < 35 || aspect < 0.12 || aspect > 9.0) {
+    return { targetBox2d: [...stageBox], fellBackGiant: false };
+  }
+  const stageArea = Math.max(1, (stageBox[2] - stageBox[0]) * (stageBox[3] - stageBox[1]));
+  if (visibleItemsCount >= 2 && interArea / stageArea > 0.92) {
+    return { targetBox2d: [...stageBox], fellBackGiant: true };
+  }
+  return { targetBox2d: [y0, x0, y1, x1], fellBackGiant: false };
+}
+
+function resolveVisionArtifactDecision(parsed: Record<string, unknown>): {
+  visualAddsValue: boolean;
+  artifactType: ScreenCaptureVlmArtifactType;
+} {
+  const rawVisualAddsValue = parsed.visual_adds_value ?? parsed.visualAddsValue;
+  const rawIsCapturable = parsed.is_capturable_artifact ?? parsed.isCapturableArtifact;
+  const rawArtifact = parsed.artifact_type ?? parsed.artifactType;
+
+  let visualAddsValue = false;
+  if (rawVisualAddsValue === false || rawIsCapturable === false || rawArtifact === 'none_noise') {
+    return { visualAddsValue: false, artifactType: 'none_noise' };
+  }
+  if (typeof rawVisualAddsValue === 'boolean') {
+    visualAddsValue = rawVisualAddsValue;
+  } else if (typeof rawIsCapturable === 'boolean') {
+    visualAddsValue = rawIsCapturable;
+  }
+
+  if (
+    visualAddsValue &&
+    typeof rawArtifact === 'string' &&
+    VALID_SCREEN_CAPTURE_ARTIFACT_TYPES.has(rawArtifact as ScreenCaptureArtifactType)
+  ) {
+    return { visualAddsValue: true, artifactType: rawArtifact as ScreenCaptureArtifactType };
+  }
+  return { visualAddsValue: false, artifactType: 'none_noise' };
+}
+
+function resolveVisionEntityAction(
+  visualAddsValue: boolean,
+  rawAction: unknown,
+  matchedEntityId: string | null,
+): VisualGroundingEntityAction {
+  if (!visualAddsValue) return 'noop_duplicate';
+  let entityAction: VisualGroundingEntityAction = 'create_new';
+  if (
+    typeof rawAction === 'string' &&
+    VALID_VISUAL_GROUNDING_ENTITY_ACTIONS.has(rawAction as VisualGroundingEntityAction)
+  ) {
+    entityAction = rawAction as VisualGroundingEntityAction;
+  }
+  if (
+    (entityAction === 'upgrade_inplace' || entityAction === 'append_revision') &&
+    matchedEntityId === null
+  ) {
+    return 'create_new';
+  }
+  return entityAction;
+}
+
+function resolveVisionVisibleItemsCount(rawCount: unknown, visualAddsValue: boolean): number {
+  if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0) {
+    return Math.min(50, Math.floor(rawCount));
+  }
+  return visualAddsValue ? 1 : 0;
+}
+
+function parseAndSanitizeVisionResponse(params: {
+  rawText: string;
+  frameCount: number;
+  validEntityIds: ReadonlySet<string>;
+  model: string;
+  latencyMs: number;
+}): VisualGroundingResponse {
+  const parsed = extractVisionJsonObject(params.rawText);
+
+  const rawIdx = parsed.selected_frame_index ?? parsed.selectedFrameIndex;
+  const selectedFrameIndex =
+    typeof rawIdx === 'number' && Number.isFinite(rawIdx)
+      ? Math.max(0, Math.min(params.frameCount - 1, Math.floor(rawIdx)))
+      : 0;
+
+  const { visualAddsValue, artifactType } = resolveVisionArtifactDecision(parsed);
+
+  const rawMatched = parsed.matched_entity_id ?? parsed.matchedEntityId;
+  const matchedEntityId =
+    visualAddsValue && typeof rawMatched === 'string' && params.validEntityIds.has(rawMatched)
+      ? rawMatched
+      : null;
+
+  const entityAction = resolveVisionEntityAction(
+    visualAddsValue,
+    parsed.entity_action ?? parsed.entityAction,
+    matchedEntityId,
+  );
+
+  const rawState = parsed.content_state ?? parsed.contentState;
+  const contentState: ScreenCaptureRevisionState =
+    typeof rawState === 'string' &&
+    VALID_SCREEN_CAPTURE_REVISION_STATES.has(rawState as ScreenCaptureRevisionState)
+      ? (rawState as ScreenCaptureRevisionState)
+      : 'reference';
+
+  const visibleItemsCount = resolveVisionVisibleItemsCount(
+    parsed.visible_items_count ?? parsed.visibleItemsCount,
+    visualAddsValue,
+  );
+
+  const parsedStage = normalizeBox2d(parsed.stage_box_2d ?? parsed.stageBox2d);
+  const stageBox2d: ScreenCaptureBox2d =
+    parsedStage && parsedStage[2] - parsedStage[0] >= 60 && parsedStage[3] - parsedStage[1] >= 60
+      ? parsedStage
+      : [...FULL_VISION_STAGE_BOX];
+
+  const { targetBox2d, fellBackGiant } = clampVisionTargetToStage(
+    parsed.target_box_2d ?? parsed.targetBox2d,
+    stageBox2d,
+    visibleItemsCount,
+  );
+
+  const rawLabel = parsed.canonical_label ?? parsed.canonicalLabel;
+  const canonicalLabel =
+    typeof rawLabel === 'string'
+      ? sanitizeCaptureInlineText(rawLabel, SCREEN_CAPTURE_MAX_TITLE_CHARS)
+      : '';
+
+  const rawOcr = parsed.ocr_summary ?? parsed.ocrSummary;
+  const ocrSummary =
+    typeof rawOcr === 'string'
+      ? sanitizeCaptureInlineText(rawOcr, SCREEN_CAPTURE_MAX_OCR_SUMMARY_CHARS)
+      : '';
+
+  const rawDisambig = parsed.multi_item_disambiguation ?? parsed.multiItemDisambiguation;
+  const cleanDisambig =
+    typeof rawDisambig === 'string' ? sanitizeCaptureInlineText(rawDisambig, 160) : '';
+  const multiItemDisambiguation = cleanDisambig.length > 0 ? cleanDisambig : null;
+
+  const rawZoom = parsed.needs_zoom_refine ?? parsed.needsZoomRefine;
+  const needsZoomRefine = rawZoom === true || fellBackGiant;
+
+  const rawConf = parsed.confidence;
+  const confidence =
+    typeof rawConf === 'number' && Number.isFinite(rawConf)
+      ? Math.max(0, Math.min(1, rawConf))
+      : 0;
+
+  return {
+    selectedFrameIndex,
+    isCapturableArtifact: visualAddsValue,
+    visualAddsValue,
+    artifactType,
+    entityAction,
+    matchedEntityId,
+    canonicalLabel: canonicalLabel || 'Captured screen',
+    contentState,
+    stageBox2d: visualAddsValue ? stageBox2d : null,
+    targetBox2d: visualAddsValue ? targetBox2d : null,
+    visibleItemsCount,
+    multiItemDisambiguation,
+    ocrSummary,
+    needsZoomRefine,
+    confidence,
+    model: params.model,
+    latencyMs: params.latencyMs,
+  };
 }

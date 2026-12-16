@@ -6,9 +6,21 @@ import {
   type StoredUserRecord,
 } from './types';
 
-export type RateLimitGroup = 'synthesis' | 'sync' | 'audio' | 'auth' | 'admin' | 'public';
+export type RateLimitGroup =
+  | 'synthesis'
+  | 'vision'
+  | 'sync'
+  | 'audio'
+  | 'auth'
+  | 'admin'
+  | 'public';
 
-const MONTHLY_QUOTA_PERIOD_MS = 30 * 86_400_000; // 30-day rolling monthly allowance
+export const MONTHLY_QUOTA_PERIOD_MS = 30 * 86_400_000; // 30-day rolling monthly allowance
+export const VISION_RATE_LIMITS = {
+  perMin: 15,
+  perHour: 90,
+  per30Days: 1200,
+} as const;
 
 export function extractClientIp(
   request: Request,
@@ -57,6 +69,16 @@ function buildLimitSpecs(
         { key: `rl:syn:1m:${subjectKey}`, limit: limits.synthesisPerMin, windowMs: 60_000 },
         { key: `rl:syn:1d:${subjectKey}`, limit: limits.synthesisPerDay, windowMs: 86_400_000 },
       ];
+    case 'vision':
+      return [
+        { key: `rl:vis:1m:${subjectKey}`, limit: VISION_RATE_LIMITS.perMin, windowMs: 60_000 },
+        { key: `rl:vis:1h:${subjectKey}`, limit: VISION_RATE_LIMITS.perHour, windowMs: 3_600_000 },
+        {
+          key: `rl:vis:30d:${subjectKey}`,
+          limit: VISION_RATE_LIMITS.per30Days,
+          windowMs: MONTHLY_QUOTA_PERIOD_MS,
+        },
+      ];
     case 'sync':
       return [{ key: `rl:sync:1m:${subjectKey}`, limit: limits.syncOpsPerMin, windowMs: 60_000 }];
     case 'audio':
@@ -69,6 +91,37 @@ function buildLimitSpecs(
       return [{ key: `rl:admin:1m:${subjectKey}`, limit: limits.adminPerMin, windowMs: 60_000 }];
     case 'public':
       return [{ key: `rl:pub:1m:${subjectKey}`, limit: limits.globalPerMin, windowMs: 60_000 }];
+  }
+}
+
+/**
+ * Enforces Cloudflare native edge `RateLimitLike` checks BEFORE any D1 reads or writes.
+ * For `'vision'`, checks both per-user and per-IP keys so multi-account bursts from a single IP
+ * are throttled at the edge before touching D1.
+ */
+export async function enforceEdgeRateLimit(params: {
+  group: RateLimitGroup;
+  userId?: string | null;
+  clientIp: string;
+  cfRateLimiter?: RateLimitLike;
+}): Promise<void> {
+  if (!params.cfRateLimiter) {
+    return;
+  }
+  const subjectKey = params.userId ? `u:${params.userId}` : `ip:${params.clientIp}`;
+  const outcome = await params.cfRateLimiter.limit({
+    key: `${params.group}:${subjectKey}`,
+  });
+  if (!outcome.success) {
+    throw new CloudApiError(429, 'RATE_LIMITED', undefined, 60);
+  }
+  if (params.group === 'vision' && params.userId) {
+    const ipOutcome = await params.cfRateLimiter.limit({
+      key: `${params.group}:ip:${params.clientIp}`,
+    });
+    if (!ipOutcome.success) {
+      throw new CloudApiError(429, 'RATE_LIMITED', undefined, 60);
+    }
   }
 }
 
@@ -89,14 +142,12 @@ export async function enforceRateLimit(params: {
   const nowMs = params.nowMs ?? Date.now();
   const subjectKey = params.userId ? `u:${params.userId}` : `ip:${params.clientIp}`;
 
-  if (params.cfRateLimiter) {
-    const outcome = await params.cfRateLimiter.limit({
-      key: `${params.group}:${subjectKey}`,
-    });
-    if (!outcome.success) {
-      throw new CloudApiError(429, 'RATE_LIMITED', undefined, 60);
-    }
-  }
+  await enforceEdgeRateLimit({
+    group: params.group,
+    userId: params.userId,
+    clientIp: params.clientIp,
+    cfRateLimiter: params.cfRateLimiter,
+  });
 
   const specs = buildLimitSpecs(params.group, subjectKey, params.rateLimits);
   for (const spec of specs) {

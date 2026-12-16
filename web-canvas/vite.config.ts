@@ -278,11 +278,13 @@ const ALLOWED_PROXY_OUTBOUND_HEADERS = new Set([
   'content-type',
   'accept',
   'authorization',
+  'x-goog-api-key',
   'cf-access-client-id',
   'cf-access-client-secret',
 ]);
 const SENSITIVE_PROXY_OUTBOUND_HEADERS = new Set([
   'authorization',
+  'x-goog-api-key',
   'cf-access-client-id',
   'cf-access-client-secret',
 ]);

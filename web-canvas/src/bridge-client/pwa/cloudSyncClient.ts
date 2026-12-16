@@ -7,6 +7,32 @@ import type {
   StudioPreferences,
 } from '../hostLink';
 import { DEFAULT_AI_MODEL } from '../types';
+import {
+  decodeBase64ToBytes,
+  hasJpegMagicBytes,
+  hasValidCaptureImageMagic,
+  hasWebpMagicBytes,
+  normalizeBox2d,
+  sanitizeCaptureInlineText,
+  sanitizeVisualCues,
+  SCREEN_CAPTURE_MAX_OCR_SUMMARY_CHARS,
+  SCREEN_CAPTURE_MAX_TITLE_CHARS,
+  VALID_SCREEN_CAPTURE_ARTIFACT_TYPES,
+  VALID_SCREEN_CAPTURE_REVISION_STATES,
+  VALID_VISUAL_GROUNDING_ENTITY_ACTIONS,
+  type ScreenCaptureArtifactType,
+  type ScreenCaptureBox2d,
+  type ScreenCaptureRevisionState,
+  type ScreenCaptureVlmArtifactType,
+  type VisualCue,
+  type VisualGroundingActiveEntityInput,
+  type VisualGroundingCueInput,
+  type VisualGroundingEntityAction,
+  type VisualGroundingFrameInput,
+  type VisualGroundingMode,
+  type VisualGroundingRequestBase,
+  type VisualGroundingResultBase,
+} from '../../shared/screenCapturePayload';
 
 const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const CLOUD_MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
@@ -14,6 +40,9 @@ const MIN_OGG_PAGE_HEADER_BYTES = 28;
 const MIN_WAV_HEADER_BYTES = 44;
 const DEFAULT_MAX_AUDIO_BYTES = 50 * 1024 * 1024; // 50 MiB matching cloud-backbone r2Audio.ts
 export const DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB raw -> < 8 MiB Base64/JSON Worker cap
+export const MAX_VISUAL_GROUNDING_FRAME_BYTES = 600 * 1024; // 600 KiB per frame matching cloud-backbone worker
+export const MAX_VISUAL_GROUNDING_FRAMES = 3;
+export const MAX_VISUAL_GROUNDING_ACTIVE_ENTITIES = 8;
 const DEFAULT_MAX_JSON_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB bounded JSON response cap
 const MAX_MODEL_CATALOG_RESPONSE_BYTES = 256 * 1024; // 256 KiB bounded model catalog cap
 const MAX_HEALTH_RESPONSE_BYTES = 64 * 1024; // 64 KiB bounded health response cap
@@ -57,6 +86,7 @@ export function bindDefaultFetch(customFetch?: typeof fetch): typeof fetch {
 const OGG_MAGIC = [0x4f, 0x67, 0x67, 0x53] as const;
 const RIFF_MAGIC = [0x52, 0x49, 0x46, 0x46] as const;
 const WAVE_MAGIC = [0x57, 0x41, 0x56, 0x45] as const;
+const MAX_SSE_VISUAL_CUES = 12;
 
 const BLOCKED_METADATA_HOSTNAMES: ReadonlySet<string> = new Set([
   'metadata',
@@ -244,6 +274,8 @@ export const CLOUD_SYNC_USER_MESSAGES = {
   QUOTA_EXCEEDED: 'Usage limit reached for this note mode. Switch modes or try again later.',
   INVALID_AUDIO: 'This recording file could not be read. Please record again.',
   AUDIO_TOO_LARGE: 'This recording is too large to upload.',
+  INVALID_IMAGE: 'This screen image could not be read.',
+  IMAGE_TOO_LARGE: 'This screen image is too large to send.',
   AUDIO_RANGE_INVALID: 'The requested audio position is outside this recording.',
   INVALID_SERVER_ADDRESS: 'This server address is not allowed. Use a secure web address.',
   INVALID_INPUT: 'The request could not be processed. Please try again.',
@@ -264,6 +296,8 @@ export type CloudSyncErrorReason =
   | 'QUOTA_EXCEEDED'
   | 'INVALID_AUDIO'
   | 'AUDIO_TOO_LARGE'
+  | 'INVALID_IMAGE'
+  | 'IMAGE_TOO_LARGE'
   | 'AUDIO_RANGE_INVALID'
   | 'INVALID_SERVER_ADDRESS'
   | 'INVALID_INPUT'
@@ -529,6 +563,10 @@ export interface CloudSynthesisRequest {
   courseGlossary?: string;
   preferences?: Partial<StudioPreferences>;
   existingBlocks: readonly CloudSynthesisContextBlock[];
+  /** Opt-in Stage 1A visual cues piggyback (Meeting Mode with active screen tap only). */
+  enableVisualCues?: boolean;
+  /** Opt-in Server-Sent Events streaming response parsing (`Accept: text/event-stream`). */
+  stream?: boolean;
 }
 
 export interface CloudSanitizedBlockPayload {
@@ -571,6 +609,30 @@ export interface CloudSynthesisResult {
   citations: CloudSynthesisCitation[];
   mutations: CloudSanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  visualCues?: VisualCue[];
+}
+
+export type CloudVisualGroundingMode = VisualGroundingMode;
+export type CloudVisualGroundingEntityAction = VisualGroundingEntityAction;
+export type CloudVisualGroundingFrameInput = VisualGroundingFrameInput;
+export type CloudVisualGroundingCueInput = VisualGroundingCueInput;
+export type CloudVisualGroundingActiveEntityInput = VisualGroundingActiveEntityInput;
+export type CloudVisualGroundingRequest = VisualGroundingRequestBase;
+
+export interface CloudVisualGroundingUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  latencyMs?: number;
+}
+
+export interface CloudVisualGroundingResult extends VisualGroundingResultBase {
+  action: 'visual_grounding';
+  lectureId: string;
+  mode: CloudVisualGroundingMode;
+  provider: 'gemini';
+  model: string;
+  usage?: CloudVisualGroundingUsage;
 }
 
 const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CloudSynthesisAction>([
@@ -686,6 +748,347 @@ export function isValidWavBlob(bytes: Uint8Array): boolean {
     if (bytes[8 + i] !== WAVE_MAGIC[i]) return false;
   }
   return true;
+}
+
+export function isValidWebpBlob(bytes: Uint8Array): boolean {
+  return hasWebpMagicBytes(bytes);
+}
+
+export function isValidJpegBlob(bytes: Uint8Array): boolean {
+  return hasJpegMagicBytes(bytes);
+}
+
+interface ParsedSseEvent {
+  eventName: string;
+  parsed: unknown;
+}
+
+function parseSseEventBlock(rawBlock: string): ParsedSseEvent | null {
+  if (!rawBlock.trim()) return null;
+  let eventName = 'message';
+  const dataLines: string[] = [];
+  for (const line of rawBlock.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) continue;
+    if (line.startsWith('event:')) {
+      eventName = line.slice('event:'.length).trim();
+    } else if (line.startsWith('data:')) {
+      const afterColon = line.slice('data:'.length);
+      dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon);
+    }
+  }
+  if (dataLines.length === 0) return null;
+  const rawData = dataLines.join('\n').trim();
+  if (!rawData) return null;
+  try {
+    return { eventName, parsed: JSON.parse(rawData) };
+  } catch {
+    return null;
+  }
+}
+
+function extractSseVisualCueSource(parsed: unknown): unknown {
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === 'object') {
+    const record = parsed as Record<string, unknown>;
+    return record['visualCues'] ?? record['visual_cues'];
+  }
+  return undefined;
+}
+
+function applyDoneSseEvent(
+  state: CloudSynthesisResult,
+  obj: Record<string, unknown>,
+): void {
+  if (typeof obj['action'] === 'string' && VALID_SYNTHESIS_ACTIONS.has(obj['action'])) {
+    state.action = obj['action'] as CloudSynthesisAction;
+  }
+  if (typeof obj['model'] === 'string' && obj['model'].trim().length > 0) {
+    state.model = obj['model'];
+  }
+  if (
+    obj['provider'] === 'gemini' ||
+    obj['provider'] === 'openai_transcriptions' ||
+    obj['provider'] === 'openai_chat_input_audio'
+  ) {
+    state.provider = obj['provider'];
+  }
+  if (
+    obj['audioDeliveryMode'] === 'ogg_passthrough' ||
+    obj['audioDeliveryMode'] === 'wav_passthrough' ||
+    obj['audioDeliveryMode'] === 'wav_transcode' ||
+    obj['audioDeliveryMode'] === 'text_only'
+  ) {
+    state.audioDeliveryMode = obj['audioDeliveryMode'];
+  }
+}
+
+function applySynthesisSseEvent(
+  state: CloudSynthesisResult,
+  eventName: string,
+  obj: Record<string, unknown>,
+): void {
+  if (eventName === 'transcript') {
+    if (typeof obj['text'] === 'string') {
+      state.verbatimTranscript = obj['text'];
+    }
+    return;
+  }
+  if (eventName === 'answer') {
+    state.answerMd = typeof obj['answerMd'] === 'string' ? obj['answerMd'] : null;
+    if (Array.isArray(obj['citations'])) {
+      state.citations = obj['citations'] as CloudSynthesisCitation[];
+    }
+    return;
+  }
+  if (eventName === 'mutations') {
+    if (typeof obj['lectureId'] === 'string' && obj['lectureId'].trim().length > 0) {
+      state.lectureId = obj['lectureId'];
+    }
+    if (Array.isArray(obj['mutations'])) {
+      state.mutations = obj['mutations'] as CloudSanitizedBlockMutation[];
+    }
+    if (Array.isArray(obj['skippedLockedBlockIds'])) {
+      state.skippedLockedBlockIds = obj['skippedLockedBlockIds'].filter(
+        (id): id is string => typeof id === 'string',
+      );
+    }
+    return;
+  }
+  if (eventName === 'done') {
+    applyDoneSseEvent(state, obj);
+  }
+}
+
+export function parseSynthesisSseText(
+  sseText: string,
+  defaults: {
+    action: CloudSynthesisAction;
+    lectureId: string;
+    provider: CloudSynthesisProvider;
+    model: string;
+  },
+): CloudSynthesisResult {
+  const state: CloudSynthesisResult = {
+    action: defaults.action,
+    lectureId: defaults.lectureId,
+    provider: defaults.provider,
+    model: defaults.model,
+    audioDeliveryMode: 'text_only',
+    verbatimTranscript: '',
+    answerMd: null,
+    citations: [],
+    mutations: [],
+    skippedLockedBlockIds: [],
+  };
+  let visualCues: VisualCue[] | undefined;
+
+  for (const rawBlock of sseText.split(/\r?\n\r?\n/)) {
+    const ev = parseSseEventBlock(rawBlock);
+    if (!ev) continue;
+    if (ev.eventName === 'visual_cues') {
+      const sanitized = sanitizeVisualCues(extractSseVisualCueSource(ev.parsed));
+      const existing = visualCues ?? [];
+      const remaining = Math.max(0, MAX_SSE_VISUAL_CUES - existing.length);
+      visualCues = remaining > 0 ? [...existing, ...sanitized.slice(0, remaining)] : existing;
+      continue;
+    }
+    if (!ev.parsed || typeof ev.parsed !== 'object' || Array.isArray(ev.parsed)) continue;
+    applySynthesisSseEvent(state, ev.eventName, ev.parsed as Record<string, unknown>);
+  }
+
+  return visualCues !== undefined ? { ...state, visualCues } : state;
+}
+
+function parseNonNegTruncatedInt(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
+
+function parseCloudVisualUsage(rawUsage: unknown): CloudVisualGroundingUsage | undefined {
+  if (!rawUsage || typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return undefined;
+  const u = rawUsage as Record<string, unknown>;
+  const inputTokens = parseNonNegTruncatedInt(u['inputTokens'], 0);
+  const outputTokens = parseNonNegTruncatedInt(u['outputTokens'], 0);
+  const totalTokens = parseNonNegTruncatedInt(u['totalTokens'], inputTokens + outputTokens);
+  const latencyMs =
+    typeof u['latencyMs'] === 'number' && Number.isFinite(u['latencyMs']) && u['latencyMs'] >= 0
+      ? Math.trunc(u['latencyMs'])
+      : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
+  };
+}
+
+function resolveCloudVisualArtifactAndAction(
+  obj: Record<string, unknown>,
+  mode: CloudVisualGroundingMode,
+  visualAddsValue: boolean,
+  validEntityIds: ReadonlySet<string>,
+): {
+  artifactType: ScreenCaptureVlmArtifactType;
+  entityAction: CloudVisualGroundingEntityAction;
+  matchedEntityId: string | null;
+} {
+  const rawArtifactType = obj['artifactType'] ?? obj['artifact_type'];
+  let artifactType: ScreenCaptureVlmArtifactType = 'none_noise';
+  if (
+    typeof rawArtifactType === 'string' &&
+    (rawArtifactType === 'none_noise' ||
+      VALID_SCREEN_CAPTURE_ARTIFACT_TYPES.has(rawArtifactType as ScreenCaptureArtifactType))
+  ) {
+    artifactType = rawArtifactType as ScreenCaptureVlmArtifactType;
+  }
+  if (mode === 'ground' && !visualAddsValue) {
+    artifactType = 'none_noise';
+  }
+
+  const rawMatchedEntityId = obj['matchedEntityId'] ?? obj['matched_entity_id'];
+  const trimmedMatched =
+    typeof rawMatchedEntityId === 'string' ? rawMatchedEntityId.trim() : '';
+  const matchedEntityId =
+    artifactType !== 'none_noise' && trimmedMatched.length > 0 && validEntityIds.has(trimmedMatched)
+      ? trimmedMatched
+      : null;
+
+  const rawEntityAction = obj['entityAction'] ?? obj['entity_action'];
+  let entityAction: CloudVisualGroundingEntityAction = 'noop_duplicate';
+  if (
+    artifactType !== 'none_noise' &&
+    typeof rawEntityAction === 'string' &&
+    VALID_VISUAL_GROUNDING_ENTITY_ACTIONS.has(rawEntityAction as CloudVisualGroundingEntityAction)
+  ) {
+    entityAction = rawEntityAction as CloudVisualGroundingEntityAction;
+  }
+  if (
+    (entityAction === 'upgrade_inplace' || entityAction === 'append_revision') &&
+    matchedEntityId === null
+  ) {
+    entityAction = 'create_new';
+  }
+
+  return { artifactType, entityAction, matchedEntityId };
+}
+
+function sanitizeVisualGroundingResponse(
+  raw: unknown,
+  fallback: {
+    lectureId: string;
+    mode: CloudVisualGroundingMode;
+    frameCount: number;
+    validEntityIds: ReadonlySet<string>;
+  },
+): CloudVisualGroundingResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new CloudSyncError({
+      status: 502,
+      hostErrorCode: 'INTERNAL_ERROR',
+      reason: 'INTERNAL_ERROR',
+      userMessage: CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+    });
+  }
+  const obj = raw as Record<string, unknown>;
+  const lectureId =
+    typeof obj['lectureId'] === 'string' && obj['lectureId'].trim().length > 0
+      ? obj['lectureId'].trim()
+      : fallback.lectureId;
+  const mode: CloudVisualGroundingMode =
+    obj['mode'] === 'triage' || obj['mode'] === 'ground' ? obj['mode'] : fallback.mode;
+  const model =
+    typeof obj['model'] === 'string' && obj['model'].trim().length > 0
+      ? obj['model'].trim()
+      : DEFAULT_AI_MODEL;
+
+  const rawFrameIdx = obj['selectedFrameIndex'] ?? obj['selected_frame_index'];
+  const maxFrameIdx = Math.max(0, fallback.frameCount - 1);
+  const selectedFrameIndex =
+    typeof rawFrameIdx === 'number' && Number.isFinite(rawFrameIdx)
+      ? Math.max(0, Math.min(maxFrameIdx, Math.trunc(rawFrameIdx)))
+      : 0;
+
+  const visualAddsValue = (obj['visualAddsValue'] ?? obj['visual_adds_value']) === true;
+  const isCapturableArtifact =
+    (obj['isCapturableArtifact'] ?? obj['is_capturable_artifact']) === true &&
+    (mode === 'triage' || visualAddsValue);
+
+  const { artifactType, entityAction, matchedEntityId } = resolveCloudVisualArtifactAndAction(
+    obj,
+    mode,
+    visualAddsValue,
+    fallback.validEntityIds,
+  );
+
+  const rawCanonicalLabel = obj['canonicalLabel'] ?? obj['canonical_label'];
+  const canonicalLabel =
+    typeof rawCanonicalLabel === 'string'
+      ? sanitizeCaptureInlineText(rawCanonicalLabel, SCREEN_CAPTURE_MAX_TITLE_CHARS)
+      : '';
+
+  const rawContentState = obj['contentState'] ?? obj['content_state'];
+  const contentState: ScreenCaptureRevisionState =
+    typeof rawContentState === 'string' &&
+    VALID_SCREEN_CAPTURE_REVISION_STATES.has(rawContentState as ScreenCaptureRevisionState)
+      ? (rawContentState as ScreenCaptureRevisionState)
+      : 'reference';
+
+  const stageBox2d = normalizeBox2d(obj['stageBox2d'] ?? obj['stage_box_2d']);
+  const targetBox2d = normalizeBox2d(obj['targetBox2d'] ?? obj['target_box_2d']);
+
+  const visibleItemsCount = parseNonNegTruncatedInt(
+    obj['visibleItemsCount'] ?? obj['visible_items_count'],
+    0,
+  );
+
+  const rawDisambiguation = obj['multiItemDisambiguation'] ?? obj['multi_item_disambiguation'];
+  const cleanDisambig =
+    typeof rawDisambiguation === 'string'
+      ? sanitizeCaptureInlineText(rawDisambiguation, 200)
+      : '';
+  const multiItemDisambiguation = cleanDisambig.length > 0 ? cleanDisambig : null;
+
+  const rawOcrSummary = obj['ocrSummary'] ?? obj['ocr_summary'];
+  const ocrSummary =
+    typeof rawOcrSummary === 'string'
+      ? sanitizeCaptureInlineText(rawOcrSummary, SCREEN_CAPTURE_MAX_OCR_SUMMARY_CHARS)
+      : '';
+
+  const needsZoomRefine = (obj['needsZoomRefine'] ?? obj['needs_zoom_refine']) === true;
+
+  const rawConfidence = obj['confidence'];
+  const confidence =
+    typeof rawConfidence === 'number' && Number.isFinite(rawConfidence)
+      ? Math.max(0, Math.min(1, rawConfidence))
+      : 0;
+
+  const usage = parseCloudVisualUsage(obj['usage']);
+
+  return {
+    action: 'visual_grounding',
+    lectureId,
+    mode,
+    provider: 'gemini',
+    model,
+    selectedFrameIndex,
+    isCapturableArtifact,
+    visualAddsValue,
+    artifactType,
+    entityAction,
+    matchedEntityId,
+    canonicalLabel,
+    contentState,
+    stageBox2d,
+    targetBox2d,
+    visibleItemsCount,
+    multiItemDisambiguation,
+    ocrSummary,
+    needsZoomRefine,
+    confidence,
+    ...(usage !== undefined ? { usage } : {}),
+  };
 }
 
 function nowMonotonicMs(): number {
@@ -1476,7 +1879,7 @@ export class CloudSyncClient {
     }
 
     // Never forward upstreamUrl from the client (server pins upstream provider hosts).
-    const payload = {
+    const payload: Record<string, unknown> = {
       lectureId: safeLectureId,
       provider: request.provider,
       model: request.model,
@@ -1487,16 +1890,220 @@ export class CloudSyncClient {
       question: request.question,
       courseGlossary: request.courseGlossary,
       preferences: request.preferences,
-      existingBlocks: request.existingBlocks,
+      existingBlocks: request.existingBlocks.map((block) => ({
+        ...block,
+        ...(block.codeLang !== undefined ? { codeLang: block.codeLang } : {}),
+      })),
+      ...(request.enableVisualCues === true ? { enableVisualCues: true } : {}),
+    };
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(request.stream === true ? { Accept: 'text/event-stream' } : {}),
     };
 
     const res = await this.authorizedFetch(`/v1/synthesis/${action}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/event-stream')) {
+      const bytes = await readResponseBytesLimited(
+        res,
+        DEFAULT_MAX_JSON_RESPONSE_BYTES,
+        'INTERNAL_ERROR',
+        CLOUD_SYNC_USER_MESSAGES.INTERNAL_ERROR,
+      );
+      const sseText = new TextDecoder('utf-8').decode(bytes);
+      return parseSynthesisSseText(sseText, {
+        action,
+        lectureId: safeLectureId,
+        provider: request.provider ?? 'gemini',
+        model: request.model ?? DEFAULT_AI_MODEL,
+      });
+    }
+
+    const parsed = await this.parseJsonResponse<
+      CloudSynthesisResult & { visual_cues?: unknown }
+    >(res);
+    const rawVisualCues = parsed.visualCues ?? parsed.visual_cues;
+    if (rawVisualCues !== undefined) {
+      const { visual_cues: _ignoredSnakeCues, ...rest } = parsed;
+      return {
+        ...rest,
+        visualCues: sanitizeVisualCues(rawVisualCues),
+      };
+    }
+    return parsed;
+  }
+
+  private serializeVisualGroundingFrame(frame: CloudVisualGroundingFrameInput): {
+    mimeType: 'image/webp' | 'image/jpeg';
+    base64: string;
+    capturedAtMs: number;
+  } {
+    if (
+      !frame ||
+      (frame.mimeType !== 'image/webp' && frame.mimeType !== 'image/jpeg') ||
+      typeof frame.capturedAtMs !== 'number' ||
+      !Number.isFinite(frame.capturedAtMs) ||
+      frame.capturedAtMs < 0
+    ) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_IMAGE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_IMAGE,
+      });
+    }
+
+    let rawBytes: Uint8Array;
+    let base64: string;
+    if (frame.bytes !== undefined) {
+      if (frame.bytes.byteLength > MAX_VISUAL_GROUNDING_FRAME_BYTES) {
+        throw new CloudSyncError({
+          status: 413,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'IMAGE_TOO_LARGE',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.IMAGE_TOO_LARGE,
+        });
+      }
+      rawBytes = frame.bytes;
+      base64 = encodeBytesToBase64(frame.bytes);
+    } else if (typeof frame.base64 === 'string' && frame.base64.trim().length > 0) {
+      const trimmed = frame.base64.replace(/\s+/g, '');
+      const maxEncodedChars = Math.ceil((MAX_VISUAL_GROUNDING_FRAME_BYTES * 4) / 3) + 16;
+      if (trimmed.length > maxEncodedChars) {
+        throw new CloudSyncError({
+          status: 413,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'IMAGE_TOO_LARGE',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.IMAGE_TOO_LARGE,
+        });
+      }
+      const decoded = decodeBase64ToBytes(trimmed, MAX_VISUAL_GROUNDING_FRAME_BYTES);
+      if (!decoded) {
+        throw new CloudSyncError({
+          status: 400,
+          hostErrorCode: 'VALIDATION_ERROR',
+          reason: 'INVALID_IMAGE',
+          userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_IMAGE,
+        });
+      }
+      rawBytes = decoded;
+      base64 = trimmed;
+    } else {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_IMAGE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_IMAGE,
+      });
+    }
+
+    if (!hasValidCaptureImageMagic(rawBytes, frame.mimeType)) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_IMAGE',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_IMAGE,
+      });
+    }
+
+    return {
+      mimeType: frame.mimeType,
+      base64,
+      capturedAtMs: Math.floor(frame.capturedAtMs),
+    };
+  }
+
+  private normalizeVisualGroundingEntities(
+    rawEntities: readonly CloudVisualGroundingActiveEntityInput[] | undefined,
+  ): CloudVisualGroundingActiveEntityInput[] | undefined {
+    if (rawEntities === undefined) return undefined;
+    if (!Array.isArray(rawEntities) || rawEntities.length > MAX_VISUAL_GROUNDING_ACTIVE_ENTITIES) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+    return rawEntities.map((entity) => ({
+      entityId: entity.entityId,
+      artifactType: entity.artifactType,
+      canonicalLabel: entity.canonicalLabel,
+    }));
+  }
+
+  private normalizeVisualGroundingPointerHint(
+    rawHint: ScreenCaptureBox2d | null | undefined,
+  ): ScreenCaptureBox2d | null | undefined {
+    if (rawHint === undefined || rawHint === null) return rawHint;
+    const normalized = normalizeBox2d(rawHint);
+    if (!normalized) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+    return normalized;
+  }
+
+  async requestVisualGrounding(
+    request: CloudVisualGroundingRequest,
+    signal?: AbortSignal,
+  ): Promise<CloudVisualGroundingResult> {
+    const safeLectureId = assertValidLectureId(request.lectureId);
+    if (
+      (request.mode !== 'triage' && request.mode !== 'ground') ||
+      !Array.isArray(request.frames) ||
+      request.frames.length < 1 ||
+      request.frames.length > MAX_VISUAL_GROUNDING_FRAMES
+    ) {
+      throw new CloudSyncError({
+        status: 400,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_INPUT',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+      });
+    }
+
+    const serializedFrames = request.frames.map((frame) =>
+      this.serializeVisualGroundingFrame(frame),
+    );
+    const activeEntities = this.normalizeVisualGroundingEntities(request.activeEntities);
+    const pointerHintBox2d = this.normalizeVisualGroundingPointerHint(request.pointerHintBox2d);
+    const validEntityIds = new Set((activeEntities ?? []).map((entity) => entity.entityId));
+
+    // Never forward upstreamUrl from the client (server pins upstream provider hosts).
+    const payload: Record<string, unknown> = {
+      lectureId: safeLectureId,
+      mode: request.mode,
+      frames: serializedFrames,
+      ...(request.cue !== undefined ? { cue: request.cue } : {}),
+      ...(activeEntities !== undefined ? { activeEntities } : {}),
+      ...(pointerHintBox2d !== undefined ? { pointerHintBox2d } : {}),
+    };
+
+    const res = await this.authorizedFetch('/v1/synthesis/visual_grounding', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal,
     });
-    return this.parseJsonResponse<CloudSynthesisResult>(res);
+    const parsed = await this.parseJsonResponse<unknown>(res);
+    return sanitizeVisualGroundingResponse(parsed, {
+      lectureId: safeLectureId,
+      mode: request.mode,
+      frameCount: serializedFrames.length,
+      validEntityIds,
+    });
   }
 
   private async resolveAuthHeader(required: boolean): Promise<{
@@ -1744,11 +2351,16 @@ export class CloudSyncClient {
       });
     }
     if (response.status === 413) {
+      const isImageErr = remoteCodes.some(
+        (code) => code.includes('IMAGE') || code.includes('FRAME') || code.includes('VISUAL'),
+      );
       return new CloudSyncError({
         status: 413,
         hostErrorCode: 'VALIDATION_ERROR',
-        reason: 'AUDIO_TOO_LARGE',
-        userMessage: CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
+        reason: isImageErr ? 'IMAGE_TOO_LARGE' : 'AUDIO_TOO_LARGE',
+        userMessage: isImageErr
+          ? CLOUD_SYNC_USER_MESSAGES.IMAGE_TOO_LARGE
+          : CLOUD_SYNC_USER_MESSAGES.AUDIO_TOO_LARGE,
       });
     }
     if (response.status === 416) {
@@ -1761,13 +2373,21 @@ export class CloudSyncClient {
     }
     if (response.status === 400 || response.status === 415 || response.status === 422) {
       const isAudioErr = remoteCodes.some((code) => code.includes('AUDIO'));
+      const isImageErr = remoteCodes.some((code) => code.includes('IMAGE') || code.includes('FRAME'));
+      let reason: CloudSyncErrorReason = 'INVALID_INPUT';
+      let userMessage: string = CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT;
+      if (isAudioErr) {
+        reason = 'INVALID_AUDIO';
+        userMessage = CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO;
+      } else if (isImageErr) {
+        reason = 'INVALID_IMAGE';
+        userMessage = CLOUD_SYNC_USER_MESSAGES.INVALID_IMAGE;
+      }
       return new CloudSyncError({
         status: response.status,
         hostErrorCode: 'VALIDATION_ERROR',
-        reason: isAudioErr ? 'INVALID_AUDIO' : 'INVALID_INPUT',
-        userMessage: isAudioErr
-          ? CLOUD_SYNC_USER_MESSAGES.INVALID_AUDIO
-          : CLOUD_SYNC_USER_MESSAGES.INVALID_INPUT,
+        reason,
+        userMessage,
       });
     }
     if (response.status === 502 || response.status === 503 || response.status === 504) {

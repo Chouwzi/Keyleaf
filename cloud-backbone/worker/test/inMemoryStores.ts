@@ -73,6 +73,7 @@ import {
 import { needsMonthlyQuotaRollover } from '../src/rateLimit';
 import {
   CloudApiError,
+  isAiUsageAction,
   isPrivateOrBlockedHost,
   isValidEntityId,
   normalizeEmail,
@@ -696,20 +697,8 @@ function computeOverviewAnalytics(params: {
   const currentEvents = usageEvents.filter((e) => e.createdAt >= windowStart && e.createdAt <= nowMs);
   const prevEvents = usageEvents.filter((e) => e.createdAt >= prevWindowStart && e.createdAt < windowStart);
 
-  const currentAiEvents = currentEvents.filter(
-    (e) =>
-      e.action === 'chunk_synthesis' ||
-      e.action === 'ask' ||
-      e.action === 'polish' ||
-      e.action === 'rebuild',
-  );
-  const prevAiEvents = prevEvents.filter(
-    (e) =>
-      e.action === 'chunk_synthesis' ||
-      e.action === 'ask' ||
-      e.action === 'polish' ||
-      e.action === 'rebuild',
-  );
+  const currentAiEvents = currentEvents.filter((e) => isAiUsageAction(e.action));
+  const prevAiEvents = prevEvents.filter((e) => isAiUsageAction(e.action));
 
   const currentActiveUserSet = new Set<string>(currentEvents.map((e) => e.userId));
   for (const u of users) {
@@ -791,12 +780,7 @@ function computeOverviewAnalytics(params: {
     const entry = dailyMap.get(formatBucket(ev.createdAt));
     if (!entry) continue;
     entry.users.add(ev.userId);
-    if (
-      ev.action === 'chunk_synthesis' ||
-      ev.action === 'ask' ||
-      ev.action === 'polish' ||
-      ev.action === 'rebuild'
-    ) {
+    if (isAiUsageAction(ev.action)) {
       entry.aiRequests += 1;
       if (ev.clientMode === 'byok') entry.byokSessions += 1;
       else entry.hostedRequests += 1;
@@ -915,9 +899,7 @@ function computeOverviewAnalytics(params: {
     else hybridUsers += 1;
   }
   const hostedRequests = currentEvents.filter(
-    (e) =>
-      e.clientMode === 'hosted' &&
-      (e.action === 'chunk_synthesis' || e.action === 'ask' || e.action === 'polish' || e.action === 'rebuild'),
+    (e) => e.clientMode === 'hosted' && isAiUsageAction(e.action),
   ).length;
   const byokReportedSessions = currentEvents.filter(
     (e) => e.clientMode === 'byok' || e.action === 'byok_session',
@@ -2645,9 +2627,11 @@ export class InMemoryAdminStore implements ControlPlaneStore {
   }
 
   async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {
+    const longBucketCutoffMs = cutoffMs - (31 * 86_400_000 - 48 * 3_600_000);
     let removed = 0;
     for (const [k, entry] of this.rateBuckets.entries()) {
-      if (entry.updatedAt < cutoffMs) {
+      const effectiveCutoff = k.startsWith('rl:vis:30d:') ? longBucketCutoffMs : cutoffMs;
+      if (entry.updatedAt < effectiveCutoff) {
         this.rateBuckets.delete(k);
         removed += 1;
       }

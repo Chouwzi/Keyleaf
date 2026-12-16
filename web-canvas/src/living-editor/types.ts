@@ -38,6 +38,14 @@ export interface LivingEditorProps {
     input: IntentPayloadForOp<'notebook.createBlock'>,
     replaceBlockId?: string,
   ) => Promise<IntentReply> | void;
+  onDeleteBlock?: (lectureId: string, blockId: string) => void;
+  onDismissCapture?: (input: {
+    lectureId: string;
+    blockId: string;
+    dHash: string;
+    entityId: string;
+    assetRefs?: string[];
+  }) => void;
   onLockBlock?: (lectureId: string, blockId: string) => void;
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;
@@ -51,6 +59,13 @@ export interface EditorCallbacks {
     type?: BlockType | null;
     contentMd: string;
     codeLang?: string | null;
+  }) => void;
+  onDeleteBlock?: (blockId: string) => void;
+  onDismissCapture?: (input: {
+    blockId: string;
+    dHash: string;
+    entityId: string;
+    assetRefs?: string[];
   }) => void;
   isEditable: () => boolean;
   getTheme: () => AppTheme;

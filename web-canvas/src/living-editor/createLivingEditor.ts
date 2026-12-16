@@ -8,6 +8,10 @@ import { HighlightMark } from './extensions/HighlightMark';
 import { FontSizeMark, InlineDrawingNode, TextColorMark } from './extensions/richTextExtras';
 import { InlineMathNode } from './extensions/InlineMathNode';
 import { MathBlockNode } from './extensions/MathBlockNode';
+import {
+  ScreenCaptureBlockNode,
+  type ScreenCaptureDismissInput,
+} from './extensions/ScreenCaptureBlockNode';
 import { createStarterExtension } from './extensions/starterConfig';
 import { TableBlockNode } from './extensions/TableBlockNode';
 import { TelexGuardExtension } from './extensions/telexGuard';
@@ -28,6 +32,8 @@ export interface CreateLivingEditorOptions {
     contentMd: string;
     codeLang?: string | null;
   }) => void;
+  onDeleteBlock?: (blockId: string) => void;
+  onDismissCapture?: (input: ScreenCaptureDismissInput) => void;
   onSlashPopoverDismiss?: (blockId: string) => void;
 }
 
@@ -35,6 +41,8 @@ export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
+  onDeleteBlock?: CreateLivingEditorOptions['onDeleteBlock'];
+  onDismissCapture?: CreateLivingEditorOptions['onDismissCapture'];
   onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
 }) {
   const onSeekTimestamp = (timestampMs: number) =>
@@ -80,6 +88,13 @@ export function buildLivingEditorExtensions(options: {
       onEditBlock: options.onEditBlock,
       onSlashPopoverDismiss: options.onSlashPopoverDismiss,
     }),
+    ScreenCaptureBlockNode.configure({
+      onSeekAudio: onSeekTimestamp,
+      getTheme: options.getTheme,
+      onEditBlock: options.onEditBlock,
+      onDeleteBlock: options.onDeleteBlock,
+      onDismissCapture: options.onDismissCapture,
+    }),
   ];
 }
 
@@ -92,6 +107,8 @@ export function createLivingEditor(options: CreateLivingEditorOptions): Editor {
       onSeekAudio: options.onSeekAudio,
       getTheme: () => options.theme ?? 'light',
       onEditBlock: options.onEditBlock,
+      onDeleteBlock: options.onDeleteBlock,
+      onDismissCapture: options.onDismissCapture,
     }),
   });
 }

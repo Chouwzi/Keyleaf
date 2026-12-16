@@ -3,6 +3,7 @@ import {
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   isValidModelId,
+  maskSecretHint,
   VALID_MODEL_PROVIDERS,
   type AdminModelRecord,
   type ModelProvider,
@@ -10,11 +11,13 @@ import {
   type ModelTier,
   type PublicModelCatalogResponse,
   type PublicModelDescriptor,
+  type VisualGroundingMode,
   type WorkerEnv,
 } from './types';
 
-const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
-const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
+export const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
+export const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
+export const DEFAULT_VISION_GROUND_MODEL_ID = 'gemini-2.5-flash';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -38,7 +41,7 @@ type SeedModelTuple = readonly [
 ];
 
 const DEFAULT_SEED_MODEL_TUPLES: readonly SeedModelTuple[] = [
-  ['gemini-flash-lite-latest', 'Gemini Flash Lite', 'gemini', 'fast', ['fast', 'deep'], true, true, true, 10, 1_048_576, 0.075, 0.3, 'Fast everyday lecture note capture and structured summaries.', true, true],
+  ['gemini-flash-lite-latest', 'Gemini Flash Lite', 'gemini', 'fast', ['fast', 'deep'], true, true, true, 10, 1_048_576, 0.1, 0.4, 'Fast everyday lecture note capture and structured summaries.', true, true],
   ['gemini-2.5-flash', 'Gemini 2.5 Flash', 'gemini', 'balanced', ['fast', 'deep'], false, true, true, 20, 1_048_576, 0.3, 2.5, 'Balanced reasoning and rich multi-section lecture synthesis.', false, false],
   ['gemini-2.5-pro', 'Gemini 2.5 Pro', 'gemini', 'deep', ['deep'], false, true, true, 30, 2_097_152, 1.25, 10.0, 'Deep academic synthesis for complex technical and math lectures.', false, false],
   ['gpt-4o-transcribe', 'GPT-4o Transcribe', 'openai_transcriptions', 'fast', ['fast'], false, true, false, 40, 128_000, 2.5, 10.0, 'Direct speech transcription via OpenAI audio service.', false, false],
@@ -630,6 +633,82 @@ export function estimateDetailedUsageCostUsd(
   const netCostUsd = roundMicroUsd(Math.min(grossRaw, netRaw));
   const costSavedUsd = roundMicroUsd(Math.max(0, grossCostUsd - netCostUsd));
   return { grossCostUsd, netCostUsd, costSavedUsd };
+}
+
+function isGeminiConfiguredInEnv(env: Partial<WorkerEnv> | undefined): boolean {
+  if (!env) return false;
+  if (maskSecretHint(env.GEMINI_API_KEY).secretConfigured) return true;
+  const rawPool = env.GEMINI_API_KEYS?.trim() ?? '';
+  return rawPool.length > 0 && !rawPool.startsWith('REPLACE_WITH_');
+}
+
+/**
+ * Resolves the Gemini model for `/v1/synthesis/visual_grounding` without altering
+ * `AdminModelRecord`, `ModelRole`, or the public audio model catalog.
+ */
+export function resolveVisionModelFromCatalog(
+  models: readonly AdminModelRecord[],
+  mode: VisualGroundingMode,
+  env?: Partial<WorkerEnv>,
+  options?: { geminiConfigured?: boolean },
+): AdminModelRecord {
+  const sorted = sortModelsByPriority(models);
+  const enabledGemini = sorted.filter((m) => m.enabled && m.provider === 'gemini');
+  const activeFastGemini =
+    enabledGemini.find((m) => m.isDefaultFast) ??
+    enabledGemini.find((m) => m.roles.includes('fast')) ??
+    enabledGemini[0];
+
+  if (!activeFastGemini) {
+    throw new CloudApiError(400, 'MODEL_NOT_AVAILABLE');
+  }
+
+  if (mode === 'triage') {
+    return activeFastGemini;
+  }
+
+  const geminiConfigured =
+    options?.geminiConfigured === true || isGeminiConfiguredInEnv(env);
+  if (!geminiConfigured) {
+    return activeFastGemini;
+  }
+
+  const envVision = env?.DEFAULT_VISION_MODEL?.trim();
+  const targetId =
+    envVision && isValidModelId(envVision)
+      ? envVision
+      : DEFAULT_VISION_GROUND_MODEL_ID;
+
+  const matched = models.find((m) => m.id === targetId && m.provider === 'gemini');
+  if (matched) {
+    return matched;
+  }
+
+  const seedMatched = DEFAULT_SEED_MODEL_TUPLES.find(
+    (tuple) => tuple[0] === targetId && tuple[2] === 'gemini',
+  );
+  if (seedMatched) {
+    return {
+      ...activeFastGemini,
+      id: targetId,
+      displayName: seedMatched[1],
+      provider: 'gemini',
+      tier: seedMatched[3],
+      inputCostPer1mUsd: seedMatched[10],
+      outputCostPer1mUsd: seedMatched[11],
+    };
+  }
+
+  const defaultVisionCatalog = models.find(
+    (m) => m.id === DEFAULT_VISION_GROUND_MODEL_ID && m.provider === 'gemini',
+  );
+  const pricingSource = defaultVisionCatalog ?? activeFastGemini;
+
+  return {
+    ...pricingSource,
+    id: targetId,
+    provider: 'gemini',
+  };
 }
 
 export function estimateUsageCostUsd(

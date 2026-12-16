@@ -6,6 +6,11 @@ import {
   parsePrivateNoteSettings, privateBlockIds, privateNoteKey, PRIVATE_NOTES_CHANGED, readPrivateNoteSnapshot, readPrivateSearchMarkers, setPrivateNote,
 } from '../shared/notePrivacy';
 import { getVisualBlockKind } from '../shared/noteFormatting';
+import {
+  extractScreenCaptureTitle,
+  isScreenCaptureBlock,
+  parseScreenCapturePayload,
+} from '../shared/screenCapturePayload';
 import { useI18n } from '../i18n';
 import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { useDismissibleDisclosure } from './useDismissibleDisclosure';
@@ -77,6 +82,14 @@ const MAX_PREVIEW_SOURCE_CHARS = 500;
 const MAX_PREVIEW_DISPLAY_CHARS = 160;
 
 function notePreview(block: NoteBlock, index: number): string {
+  if (isScreenCaptureBlock(block)) {
+    const payload = parseScreenCapturePayload(block.contentMd);
+    if (payload?.redacted) {
+      return extractScreenCaptureTitle(payload);
+    }
+    const title = extractScreenCaptureTitle(payload ?? block);
+    return `Screen capture: ${title}`;
+  }
   const visual = getVisualBlockKind(block);
   if (visual) return visual === 'svg' ? 'Diagram' : 'Chart';
   if (block.type === 'code') return 'Code block';

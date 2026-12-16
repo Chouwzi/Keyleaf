@@ -40,6 +40,10 @@ import {
   readBlobArrayBuffer,
   stitchAudioSegmentsToWav,
 } from './sessionAudioStore';
+import {
+  type DisplaySurfaceKind,
+  readDisplaySurfaceFromTrack,
+} from './visualRingBuffer';
 
 export {
   analyzeSpeechFrame,
@@ -54,6 +58,7 @@ export {
   normalizeSpeechSamples,
   slicePcmIntoOverlappingSpeechChunks,
   VadChunkSegmenter,
+  type DisplaySurfaceKind,
   type LectureAudioSegment,
   type SegmentedAudioChunk,
   type SpeechFrameFeatures,
@@ -216,6 +221,38 @@ export async function decodeSavedAudioSegmentsToSpeechChunks(
 
 export type AudioCaptureMode = 'mic' | 'meeting';
 
+interface CaptureControllerLike {
+  setFocusBehavior?: (behavior: 'focus-captured-surface' | 'no-focus-change') => void;
+}
+
+type CaptureControllerCtor = new () => CaptureControllerLike;
+
+interface ExtendedDisplayMediaStreamOptions extends DisplayMediaStreamOptions {
+  selfBrowserSurface?: 'include' | 'exclude';
+  surfaceSwitching?: 'include' | 'exclude';
+  controller?: CaptureControllerLike;
+}
+
+function resolveCaptureControllerCtor(): CaptureControllerCtor | null {
+  if (typeof window !== 'undefined') {
+    const winCtor = (window as unknown as { CaptureController?: CaptureControllerCtor })
+      .CaptureController;
+    if (typeof winCtor === 'function') return winCtor;
+  }
+  const globalCtor = (globalThis as unknown as { CaptureController?: CaptureControllerCtor })
+    .CaptureController;
+  return typeof globalCtor === 'function' ? globalCtor : null;
+}
+
+function isTopLevelBrowsingContext(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
 export interface BrowserAudioSessionCallbacks {
   captureMode?: AudioCaptureMode;
   capturePace?: CapturePace;
@@ -225,12 +262,17 @@ export interface BrowserAudioSessionCallbacks {
   isDenoiseEnabled?: () => boolean;
   useBrowserSpeechPreview?: boolean;
   initialElapsedMs?: number;
+  enableDisplayVideoTap?: boolean;
   onLevel: (rmsDb: number, elapsedMs: number) => void;
   onSpeechChunk: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
   onIdleSilence: (silenceDurationMs: number) => void;
   onMicError: (message: string) => void;
   onInterimSpeech?: (text: string) => void;
   onAudioCheckpoint?: (blob: Blob, segmentElapsedMs: number, totalElapsedMs: number) => void;
+  onDisplayVideoTrack?: (
+    track: MediaStreamTrack | null,
+    info: { displaySurface: DisplaySurfaceKind; trackLabel: string },
+  ) => void;
 }
 
 export interface BrowserAudioSession {
@@ -238,6 +280,10 @@ export interface BrowserAudioSession {
   pause(): void;
   resume(): Promise<void>;
   stop(): Promise<Blob | null>;
+  readonly displayVideoTrack?: MediaStreamTrack | null;
+  readonly displaySurface?: DisplaySurfaceKind;
+  getDisplayVideoTrack?(): MediaStreamTrack | null;
+  getDisplaySurface?(): DisplaySurfaceKind;
 }
 
 export type BrowserAudioSessionFactory = (
@@ -248,6 +294,8 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
   const managedStreams: MediaStream[] = [];
   const sourceNodes: AudioNode[] = [];
   let fallbackRecordStream: MediaStream | null = null;
+  let displayVideoTrack: MediaStreamTrack | null = null;
+  let displaySurface: DisplaySurfaceKind = 'unknown';
   let audioCtx: AudioContext | null = null;
   let voiceGraph: ReturnType<typeof buildStudioVoiceGraph> | null = null;
   let analyserNode: AnalyserNode | null = null;
@@ -301,6 +349,16 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
     }
     stopManagedStreams();
     fallbackRecordStream = null;
+    const hadVideoTrack = displayVideoTrack !== null;
+    displayVideoTrack = null;
+    displaySurface = 'unknown';
+    if (hadVideoTrack && callbacks.onDisplayVideoTrack) {
+      try {
+        callbacks.onDisplayVideoTrack(null, { displaySurface: 'unknown', trackLabel: '' });
+      } catch {
+        // Ignore teardown callback errors
+      }
+    }
     const ctxToClose = audioCtx;
     audioCtx = null;
     if (ctxToClose) {
@@ -554,15 +612,62 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           callbacks.onMicError(DISPLAY_AUDIO_UNAVAILABLE_MESSAGE);
           throw new Error('getDisplayMedia unavailable');
         }
+        const baseAudioConstraints: MediaTrackConstraints = {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        };
+        const fallbackDisplayOptions: DisplayMediaStreamOptions = {
+          video: true,
+          audio: baseAudioConstraints,
+        };
+        const hasSupportedConstraintsProbe =
+          typeof navigator.mediaDevices.getSupportedConstraints === 'function';
+        const CaptureControllerCtor = resolveCaptureControllerCtor();
+        const useExtendedDisplayOptions =
+          Boolean(callbacks.onDisplayVideoTrack) ||
+          callbacks.enableDisplayVideoTap === true ||
+          hasSupportedConstraintsProbe ||
+          CaptureControllerCtor !== null;
+
+        let controller: CaptureControllerLike | null = null;
         try {
-          displayStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
-          });
+          if (useExtendedDisplayOptions) {
+            if (CaptureControllerCtor) {
+              try {
+                controller = new CaptureControllerCtor();
+              } catch {
+                controller = null;
+              }
+            }
+            const extendedOptions: ExtendedDisplayMediaStreamOptions = {
+              video: {
+                frameRate: { ideal: 2, max: 5 },
+                width: { ideal: 1920, max: 2560 },
+                height: { ideal: 1080, max: 1440 },
+              },
+              audio: baseAudioConstraints,
+              selfBrowserSurface: 'exclude',
+              surfaceSwitching: 'include',
+              ...(controller ? { controller } : {}),
+            };
+            try {
+              displayStream = await navigator.mediaDevices.getDisplayMedia(extendedOptions);
+            } catch (extendedErr) {
+              const extErrName =
+                typeof extendedErr === 'object' && extendedErr !== null && 'name' in extendedErr
+                  ? String((extendedErr as { name: unknown }).name)
+                  : '';
+              if (extErrName === 'TypeError' || extErrName === 'OverconstrainedError') {
+                controller = null;
+                displayStream = await navigator.mediaDevices.getDisplayMedia(fallbackDisplayOptions);
+              } else {
+                throw extendedErr;
+              }
+            }
+          } else {
+            displayStream = await navigator.mediaDevices.getDisplayMedia(fallbackDisplayOptions);
+          }
         } catch (err) {
           const errName =
             typeof err === 'object' && err !== null && 'name' in err
@@ -583,6 +688,8 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           .getAudioTracks()
           .filter((track) => track.readyState !== 'ended');
         if (tabAudioTracks.length === 0) {
+          displayVideoTrack = null;
+          displaySurface = 'unknown';
           for (const track of displayStream.getTracks()) {
             try {
               track.stop();
@@ -596,6 +703,29 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
           );
           throw new Error('Shared display stream has no audio track');
         }
+
+        // Read displaySurface synchronously BEFORE awaiting getUserMedia so
+        // CaptureController.setFocusBehavior runs inside the allowed microtask.
+        const liveVideoTrack =
+          (typeof displayStream.getVideoTracks === 'function'
+            ? displayStream.getVideoTracks().find((track) => track.readyState !== 'ended')
+            : undefined) ?? null;
+        displayVideoTrack = liveVideoTrack;
+        displaySurface = readDisplaySurfaceFromTrack(liveVideoTrack);
+
+        if (
+          controller &&
+          typeof controller.setFocusBehavior === 'function' &&
+          (displaySurface === 'browser' || displaySurface === 'window') &&
+          isTopLevelBrowsingContext()
+        ) {
+          try {
+            controller.setFocusBehavior('focus-captured-surface');
+          } catch {
+            // Never abort audio capture if conditional focus is rejected
+          }
+        }
+
         managedStreams.push(displayStream);
 
         if (typeof navigator.mediaDevices.getUserMedia === 'function') {
@@ -643,6 +773,37 @@ export const createRealBrowserAudioSession: BrowserAudioSessionFactory = (callba
         await abortFailedStart();
         throw err;
       }
+
+      if (!stopped && mode === 'meeting' && displayVideoTrack && callbacks.onDisplayVideoTrack) {
+        try {
+          callbacks.onDisplayVideoTrack(displayVideoTrack, {
+            displaySurface,
+            trackLabel: typeof displayVideoTrack.label === 'string' ? displayVideoTrack.label : '',
+          });
+        } catch {
+          // Never disturb meeting audio capture if video tap consumer throws
+        }
+      }
+    },
+
+    get displayVideoTrack(): MediaStreamTrack | null {
+      return displayVideoTrack && displayVideoTrack.readyState !== 'ended'
+        ? displayVideoTrack
+        : null;
+    },
+
+    get displaySurface(): DisplaySurfaceKind {
+      return displaySurface;
+    },
+
+    getDisplayVideoTrack(): MediaStreamTrack | null {
+      return displayVideoTrack && displayVideoTrack.readyState !== 'ended'
+        ? displayVideoTrack
+        : null;
+    },
+
+    getDisplaySurface(): DisplaySurfaceKind {
+      return displaySurface;
     },
 
     pause(): void {

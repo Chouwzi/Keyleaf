@@ -96,12 +96,175 @@ export const VALID_CAPTURE_PACES: ReadonlySet<string> = new Set<CapturePace>([
   'fast',
 ]);
 
-export const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set([
+export const AI_USAGE_ACTIONS = [
   'chunk_synthesis',
   'ask',
   'polish',
   'rebuild',
+  'visual_grounding',
+] as const;
+
+export type AiUsageAction = (typeof AI_USAGE_ACTIONS)[number];
+
+export const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set(AI_USAGE_ACTIONS);
+
+export function isAiUsageAction(action: string): action is AiUsageAction {
+  return VALID_SYNTHESIS_ACTIONS.has(action);
+}
+
+export type Box2dTuple = [number, number, number, number];
+
+export type VisualCueIntent =
+  | 'question_exercise'
+  | 'visual_deixis'
+  | 'reference_artifact'
+  | 'state_milestone';
+
+export type VisualCueTemporalHint = 'past' | 'now' | 'upcoming';
+
+export interface SynthesisVisualCue {
+  intent: VisualCueIntent;
+  targetRef: string;
+  temporalHint: VisualCueTemporalHint;
+  anchorBlockAlias: string | null;
+  utteranceOffsetMs: number;
+  confidence: number;
+}
+
+export type VisualGroundingMode = 'triage' | 'ground';
+export type VisualGroundingFrameMimeType = 'image/webp' | 'image/jpeg';
+
+export type VisualGroundingArtifactType =
+  | 'question_exercise'
+  | 'quiz_poll'
+  | 'diagram_chart'
+  | 'code_block'
+  | 'math_derivation'
+  | 'table_data'
+  | 'slide_summary'
+  | 'none_noise';
+
+export type VisualGroundingEntityAction =
+  | 'create_new'
+  | 'noop_duplicate'
+  | 'upgrade_inplace'
+  | 'append_revision';
+
+export type VisualGroundingContentState =
+  | 'prompt'
+  | 'partial'
+  | 'solved_annotated'
+  | 'corrected'
+  | 'reference';
+
+export interface VisualGroundingFrameInput {
+  mimeType: VisualGroundingFrameMimeType;
+  base64: string;
+  capturedAtMs: number;
+}
+
+export interface VisualGroundingCueContext {
+  intent?: VisualCueIntent | string;
+  targetRef?: string;
+  transcriptSnippet?: string;
+}
+
+export interface VisualGroundingActiveEntity {
+  entityId: string;
+  artifactType: VisualGroundingArtifactType | string;
+  canonicalLabel: string;
+}
+
+export interface VisualGroundingRequestInput {
+  lectureId: string;
+  mode: VisualGroundingMode;
+  model?: string;
+  upstreamUrl?: string;
+  frames: readonly VisualGroundingFrameInput[];
+  cue?: VisualGroundingCueContext;
+  activeEntities?: readonly VisualGroundingActiveEntity[];
+  pointerHintBox2d?: readonly [number, number, number, number] | null;
+}
+
+export interface VisualGroundingResult {
+  action: 'visual_grounding';
+  lectureId: string;
+  mode: VisualGroundingMode;
+  provider: 'gemini';
+  model: string;
+  selectedFrameIndex: number;
+  isCapturableArtifact: boolean;
+  visualAddsValue: boolean;
+  artifactType: VisualGroundingArtifactType;
+  entityAction: VisualGroundingEntityAction;
+  matchedEntityId: string | null;
+  canonicalLabel: string;
+  contentState: VisualGroundingContentState;
+  stageBox2d: Box2dTuple;
+  targetBox2d: Box2dTuple;
+  visibleItemsCount: number;
+  multiItemDisambiguation: string | null;
+  ocrSummary: string;
+  needsZoomRefine: boolean;
+  confidence: number;
+  usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    latencyMs: number;
+    audioBytes: number;
+  };
+}
+
+export const VALID_VISUAL_CUE_INTENTS: ReadonlySet<string> = new Set<VisualCueIntent>([
+  'question_exercise',
+  'visual_deixis',
+  'reference_artifact',
+  'state_milestone',
 ]);
+
+export const VALID_VISUAL_CUE_TEMPORAL_HINTS: ReadonlySet<string> = new Set<VisualCueTemporalHint>([
+  'past',
+  'now',
+  'upcoming',
+]);
+
+export const VALID_VISUAL_GROUNDING_MODES: ReadonlySet<string> = new Set<VisualGroundingMode>([
+  'triage',
+  'ground',
+]);
+
+export const VALID_VISUAL_GROUNDING_MIME_TYPES: ReadonlySet<string> =
+  new Set<VisualGroundingFrameMimeType>(['image/webp', 'image/jpeg']);
+
+export const VALID_VISUAL_ARTIFACT_TYPES: ReadonlySet<string> =
+  new Set<VisualGroundingArtifactType>([
+    'question_exercise',
+    'quiz_poll',
+    'diagram_chart',
+    'code_block',
+    'math_derivation',
+    'table_data',
+    'slide_summary',
+    'none_noise',
+  ]);
+
+export const VALID_VISUAL_ENTITY_ACTIONS: ReadonlySet<string> =
+  new Set<VisualGroundingEntityAction>([
+    'create_new',
+    'noop_duplicate',
+    'upgrade_inplace',
+    'append_revision',
+  ]);
+
+export const VALID_VISUAL_CONTENT_STATES: ReadonlySet<string> =
+  new Set<VisualGroundingContentState>([
+    'prompt',
+    'partial',
+    'solved_annotated',
+    'corrected',
+    'reference',
+  ]);
 
 export const VALID_MODEL_PROVIDERS: ReadonlySet<string> = new Set<ModelProvider>([
   'gemini',
@@ -243,6 +406,7 @@ export interface WorkerEnv {
   DEFAULT_FAST_MODEL?: string;
   DEFAULT_DEEP_MODEL?: string;
   DEFAULT_GEMINI_MODEL?: string;
+  DEFAULT_VISION_MODEL?: string;
   TRUST_X_FORWARDED_FOR?: string;
   ALLOWED_ORIGINS?: string;
   ALLOWED_UPSTREAM_HOSTS?: string;
@@ -689,7 +853,15 @@ export interface RuntimeCacheStatsSnapshot {
 export interface UsageEventInput {
   userId: string;
   lectureId?: string | null;
-  action: 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild' | 'sync' | 'audio_upload' | 'byok_session';
+  action:
+    | 'chunk_synthesis'
+    | 'ask'
+    | 'polish'
+    | 'rebuild'
+    | 'visual_grounding'
+    | 'sync'
+    | 'audio_upload'
+    | 'byok_session';
   provider: string;
   modelId: string;
   clientMode?: 'hosted' | 'byok';

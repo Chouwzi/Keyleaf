@@ -320,6 +320,8 @@ export function LivingEditor({
   onSeekAudio,
   onEditBlock,
   onCreateBlock,
+  onDeleteBlock,
+  onDismissCapture,
   onLockBlock,
   onSaveAnchor,
   onPatchConsumed,
@@ -370,6 +372,14 @@ export function LivingEditor({
 
   const onEditRef = useRef(onEditBlock);
   onEditRef.current = onEditBlock;
+
+  const onDeleteRef = useRef(onDeleteBlock);
+  onDeleteRef.current = onDeleteBlock;
+
+  const onDismissCaptureRef = useRef(onDismissCapture);
+  onDismissCaptureRef.current = onDismissCapture;
+
+  const explicitlyDeletedBlockIdsRef = useRef<Set<string>>(new Set());
 
   const onLockRef = useRef(onLockBlock);
   onLockRef.current = onLockBlock;
@@ -451,6 +461,7 @@ export function LivingEditor({
     pendingDeferredInsertsRef.current.clear();
     replacedDeferredRef.current.clear();
     clearDeferredCompositionPatches();
+    explicitlyDeletedBlockIdsRef.current.clear();
     appliedPatchRevisionsRef.current.clear();
   };
 
@@ -541,6 +552,46 @@ export function LivingEditor({
       getTheme: () => themeRef.current,
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
+      },
+      onDeleteBlock: (blockId) => {
+        const activeLectureId = lectureIdRef.current;
+        if (!activeLectureId) return;
+        explicitlyDeletedBlockIdsRef.current.add(blockId);
+        editSync.cancelPendingForBlock(blockId);
+        try {
+          const result: unknown = onDeleteRef.current?.(activeLectureId, blockId);
+          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(result).catch(() => {
+              explicitlyDeletedBlockIdsRef.current.delete(blockId);
+            });
+          }
+        } catch {
+          explicitlyDeletedBlockIdsRef.current.delete(blockId);
+        }
+      },
+      onDismissCapture: (input) => {
+        const activeLectureId = lectureIdRef.current;
+        if (!activeLectureId) return;
+        explicitlyDeletedBlockIdsRef.current.add(input.blockId);
+        editSync.cancelPendingForBlock(input.blockId);
+        try {
+          const result: unknown = onDismissCaptureRef.current
+            ? onDismissCaptureRef.current({
+                lectureId: activeLectureId,
+                blockId: input.blockId,
+                dHash: input.dHash,
+                entityId: input.entityId,
+                assetRefs: input.assetRefs,
+              })
+            : onDeleteRef.current?.(activeLectureId, input.blockId);
+          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+            void Promise.resolve(result).catch(() => {
+              explicitlyDeletedBlockIdsRef.current.delete(input.blockId);
+            });
+          }
+        } catch {
+          explicitlyDeletedBlockIdsRef.current.delete(input.blockId);
+        }
       },
       onSlashPopoverDismiss: (blockId) => restoreSlashContinuationRef.current(blockId),
     }),
@@ -1231,10 +1282,16 @@ export function LivingEditor({
           break;
         }
         case 'retract': {
-          if (isBlockUserProtected(delta.blockId)) {
+          const isExplicitDelete = explicitlyDeletedBlockIdsRef.current.delete(delta.blockId);
+          if (!isExplicitDelete && isBlockUserProtected(delta.blockId)) {
             break;
           }
           editSync.cancelPendingForBlock(delta.blockId);
+          if (isExplicitDelete) {
+            deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+            scrollAnchorRef.current?.refreshObservedBlocks();
+            break;
+          }
           const pendingRep = pendingReplacementsRef.current.get(delta.blockId);
           if (pendingRep) {
             const resolved = resolveRetractedPredecessor(
