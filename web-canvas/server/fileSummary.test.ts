@@ -14,6 +14,8 @@ import {
   MAX_SUMMARY_VIDEO_BYTES,
   MAX_SUMMARY_WORD_BYTES,
   MAX_VISUAL_IMAGE_BYTES,
+  VIDEO_AUDIO_DURATION_HEADER,
+  VIDEO_AUDIO_IMPORT_PATH,
 } from '../src/shared/fileSummary.ts';
 import { createFileSummaryMiddleware } from './fileSummary.ts';
 import type { VideoAudioTools } from './videoAudio.ts';
@@ -34,8 +36,8 @@ const ffprobe = process.env.KEYLEAF_FFPROBE_PATH ?? 'ffprobe';
 const hasMediaTools = [ffmpeg, ffprobe].every((tool) =>
   spawnSync(tool, ['-version'], { stdio: 'ignore', timeout: 5_000 }).status === 0);
 
-async function listen(fetchImpl: typeof fetch, tools: VideoAudioTools = { ffmpeg, ffprobe }): Promise<string> {
-  const middleware = createFileSummaryMiddleware('test-key', fetchImpl, tools);
+async function listen(fetchImpl: typeof fetch, tools: VideoAudioTools = { ffmpeg, ffprobe }, key = 'test-key'): Promise<string> {
+  const middleware = createFileSummaryMiddleware(key, fetchImpl, tools);
   const localServer = createServer((req, res) => middleware(req, res, () => {
     res.writeHead(404).end();
   }));
@@ -571,6 +573,36 @@ describe('file summary middleware', () => {
         '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', output,
       ], { encoding: 'utf8' }));
       expect(streams).toEqual([{ codec_name: 'mp3', codec_type: 'audio' }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
+  it.skipIf(!hasMediaTools)('returns playable audio for Home import without a Gemini key', { timeout: 20_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-import-video-'));
+    try {
+      const input = join(dir, 'lecture.mp4');
+      execFileSync(ffmpeg, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=4',
+        '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '1', '-c:v', 'mpeg4', '-c:a', 'aac', input,
+      ]);
+      const upstream = vi.fn<typeof fetch>();
+      const url = new URL(VIDEO_AUDIO_IMPORT_PATH, await listen(upstream, undefined, ''));
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'mp4' },
+        body: await openAsBlob(input),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('audio/mpeg');
+      expect(Number(response.headers.get(VIDEO_AUDIO_DURATION_HEADER))).toBeGreaterThan(900);
+      const output = join(dir, 'lecture.mp3');
+      await writeFile(output, Buffer.from(await response.arrayBuffer()));
+      const { streams } = JSON.parse(execFileSync(ffprobe, [
+        '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', output,
+      ], { encoding: 'utf8' }));
+      expect(streams).toEqual([{ codec_name: 'mp3', codec_type: 'audio' }]);
+      expect(upstream).not.toHaveBeenCalled();
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }

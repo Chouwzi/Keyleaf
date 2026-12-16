@@ -1,4 +1,6 @@
 export const FILE_SUMMARY_PATH = '/__file_summary';
+export const VIDEO_AUDIO_IMPORT_PATH = '/__video_audio_import';
+export const VIDEO_AUDIO_DURATION_HEADER = 'X-Keyleaf-Audio-Duration-Ms';
 export const FILE_SUMMARY_STREAM = 'application/x-ndjson';
 export const MAX_SUMMARY_FILE_BYTES = 50 * 1024 * 1024;
 export const MAX_SUMMARY_WORD_BYTES = 200 * 1024 * 1024;

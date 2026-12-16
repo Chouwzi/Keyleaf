@@ -49,7 +49,8 @@ it('uses FFmpeg from PATH when its configured path is blank', async () => {
   const output = await extractVideoAudio(video(), new AbortController().signal, progress, {
     ffprobe: '', ffmpeg: ' ',
   });
-  expect(output.toString()).toBe('sample audio');
+  expect(output.audio.toString()).toBe('sample audio');
+  expect(output.durationMs).toBe(1000);
   expect(tool.mock.calls.map(([command]) => command)).toEqual(['ffprobe', 'ffmpeg']);
   expect(progress).toHaveBeenLastCalledWith(100);
 });
@@ -75,7 +76,7 @@ it.each([MAX_SUMMARY_FILE_BYTES, MAX_SUMMARY_FILE_BYTES + 1])('preserves the exa
   const progress = vi.fn();
   const result = extractVideoAudio(video(), new AbortController().signal, progress);
   if (size <= MAX_SUMMARY_FILE_BYTES) {
-    expect((await result).length).toBe(size);
+    expect((await result).audio.length).toBe(size);
     expect(progress).toHaveBeenLastCalledWith(100);
   } else {
     await expect(result).rejects.toMatchObject({ status: 422, message: expect.stringContaining('too long') });

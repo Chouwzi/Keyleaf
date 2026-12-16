@@ -87,7 +87,7 @@ export async function extractVideoAudio(
   signal: AbortSignal,
   onProgress: (percent: number | null) => void,
   tools: VideoAudioTools = {},
-): Promise<Buffer> {
+): Promise<{ audio: Buffer; durationMs: number }> {
   const directory = await mkdtemp(join(tmpdir(), 'keyleaf-video-'));
   const input = join(directory, 'source');
   const output = join(directory, 'audio.mp3');
@@ -107,16 +107,20 @@ export async function extractVideoAudio(
     const hasDuration = Number.isFinite(duration) && duration > 0;
     if (hasDuration) onProgress(0);
     let lastPercent = 0;
+    let endTimeUs = 0;
     await mediaCommand(tools.ffmpeg?.trim() || 'ffmpeg', [
       '-v', 'error', '-nostdin', '-nostats', '-progress', 'pipe:1', ...LOCAL_INPUT, '-i', input,
       '-map', '0:a:0', '-vn', '-sn', '-dn', '-map_metadata', '-1',
       '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame', '-b:a', '40k',
       '-fs', String(MAX_SUMMARY_FILE_BYTES + EXTRA_AUDIO_BYTES), output,
     ], signal, (line) => {
-      if (!hasDuration || !line.startsWith('out_time_us=')) return;
+      if (!line.startsWith('out_time_us=')) return;
       const timestamp = Number(line.slice('out_time_us='.length));
+      if (!Number.isFinite(timestamp) || timestamp <= 0) return;
+      endTimeUs = Math.max(endTimeUs, timestamp);
+      if (!hasDuration) return;
       const percent = Math.min(99, Math.floor(timestamp / (duration * 10_000)));
-      if (Number.isFinite(percent) && percent > lastPercent) {
+      if (percent > lastPercent) {
         lastPercent = percent;
         onProgress(percent);
       }
@@ -124,11 +128,12 @@ export async function extractVideoAudio(
     const { size } = await stat(output);
     if (!size) throw new VideoAudioError(422, 'This video has no readable audio.');
     if (size > MAX_SUMMARY_FILE_BYTES) {
-      throw new VideoAudioError(422, 'The video audio is too long to summarize in one file. Try splitting the video.');
+      throw new VideoAudioError(422, 'The video audio is too long to process in one file. Try splitting the video.');
     }
     const audio = await readFile(output, { signal });
     onProgress(100);
-    return audio;
+    const durationMs = Math.round(endTimeUs > 0 ? endTimeUs / 1000 : hasDuration ? duration * 1000 : 0);
+    return { audio, durationMs };
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }

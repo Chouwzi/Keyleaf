@@ -219,7 +219,7 @@ export function HomeView({
     }
     pushToast({
       kind: 'info',
-      title: 'Importing audio',
+      title: 'Importing file',
       description: file.name,
     });
     onImportAudioFile(targetCourseId, file);
@@ -257,8 +257,8 @@ export function HomeView({
       <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*"
-        aria-label="Import audio file"
+        accept="audio/*,.mp4,.webm"
+        aria-label="Import audio or video file"
         data-testid="home-import-audio-input"
         style={{ display: 'none' }}
         onChange={handleFileChange}

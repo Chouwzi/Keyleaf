@@ -90,6 +90,7 @@ import { NewLectureModeDialog } from './NewLectureModeDialog';
 import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
+import { validateImportedAudioFile } from '../bridge-client/audioImportValidation';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
@@ -1631,6 +1632,13 @@ function WorkspaceShellInner() {
 
   const handleImportAudioFile = useCallback(
     async (courseId: string, file: File) => {
+      const validated = validateImportedAudioFile(file);
+      const title = validated.ok && validated.videoExtension ? 'Could not import video' : 'Could not import audio';
+      if (!validated.ok) {
+        pushToast({ kind: 'error', title, description: validated.reason });
+        return;
+      }
+      const fallback = 'Check that the file can be played and try again.';
       try {
         const importedId = await doc.importAudioFile(courseId, file);
         if (importedId) {
@@ -1639,24 +1647,21 @@ function WorkspaceShellInner() {
           setActiveView('lecture');
           pushToast({
             kind: 'success',
-            title: 'Audio imported',
+            title: validated.videoExtension ? 'Video imported' : 'Audio imported',
             description: file.name,
           });
           return;
         }
         pushToast({
           kind: 'error',
-          title: 'Could not import audio',
-          description: 'Choose a valid audio file up to 100 MB in desktop mode.',
+          title,
+          description: fallback,
         });
       } catch (err) {
         pushToast({
           kind: 'error',
-          title: 'Could not import audio',
-          description: sanitizePlainError(
-            err instanceof Error ? err.message : String(err),
-            'Could not import audio file. Choose a valid audio file up to 100 MB.',
-          ),
+          title,
+          description: sanitizePlainError(err instanceof Error ? err.message : String(err), fallback),
         });
       }
     },

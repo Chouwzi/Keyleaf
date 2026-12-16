@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { MAX_SUMMARY_VIDEO_BYTES } from '../../shared/fileSummary';
 import {
   MAX_IMPORT_AUDIO_BYTES,
   MAX_IMPORT_TITLE_LENGTH,
@@ -41,6 +42,14 @@ afterEach(() => {
 });
 
 describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
+  it.each([['lecture.mp4', 'video/mp4'], ['lecture.webm', 'video/webm'], ['lecture.MP4', '']])(
+    'validates %s against the 2 GB video boundary', (name, type) => {
+      expect(validateImportedAudioFile(makeFakeOversizedAudioFile(name, type, MAX_SUMMARY_VIDEO_BYTES)).ok).toBe(true);
+      expect(validateImportedAudioFile(makeFakeOversizedAudioFile(name, type, MAX_SUMMARY_VIDEO_BYTES + 1)))
+        .toEqual({ ok: false, reason: 'Choose a video that is 2 GB or smaller.' });
+    },
+  );
+
   it('rejects 0-byte, >100MB, and non-audio files, while sanitizing titles and allowing valid audio MIME/ext', () => {
     const empty = new File([], 'empty.wav', { type: 'audio/wav' });
     expect(validateImportedAudioFile(empty).ok).toBe(false);

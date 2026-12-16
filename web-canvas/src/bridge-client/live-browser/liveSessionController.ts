@@ -1,5 +1,5 @@
 import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
-import { validateImportedAudioFile } from '../audioImportValidation';
+import { MAX_IMPORT_AUDIO_BYTES, validateImportedAudioFile } from '../audioImportValidation';
 import type { HostErrorCode } from '../hostLink';
 import type { NotebookStore } from '../notebookStore';
 import type { HostedSynthesisBridge } from '../pwa/hostedSynthesisBridge';
@@ -14,6 +14,7 @@ import type {
   PermissionStatus,
 } from '../types';
 import type { ConsolidateStreamEvent } from './pcAiClient';
+import { importVideoAudio } from './importVideoAudio';
 import {
   applySanitizedOpsToBlocks,
   inferHeadingTitleCandidate,
@@ -243,6 +244,7 @@ export class LiveSessionController {
   private refinementPhase: RefinementStatus['phase'] = 'idle';
   private refinementProgressPercent = 0;
   private disposed = false;
+  private videoImports = new AbortController();
 
   private get drainingQueue(): boolean {
     return this.drainRunner.active;
@@ -386,11 +388,13 @@ export class LiveSessionController {
   }
 
   markStarted(): void {
+    if (this.videoImports.signal.aborted) this.videoImports = new AbortController();
     this.disposed = false;
   }
 
   dispose(): void {
     this.disposed = true;
+    this.videoImports.abort();
     this.sleeper.cancel();
     this.recovery.reset();
     this.captureStateEpoch += 1;
@@ -471,17 +475,34 @@ export class LiveSessionController {
     const validated = validateImportedAudioFile(file);
     if (!validated.ok) return null;
 
-    const probed = await probeImportedAudioDurationMs(file, () => this.disposed);
-    if (!probed.ok || this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
+    let audio: Blob = file;
+    let filename = validated.filename;
+    let durationMs: number;
+    if (validated.videoExtension && file.size > MAX_IMPORT_AUDIO_BYTES) {
+      const { signal } = this.videoImports;
+      try {
+        ({ audio, durationMs } = await importVideoAudio(file, validated.videoExtension, signal));
+      } catch (error) {
+        if (signal.aborted) return null;
+        throw error;
+      }
+      if (signal.aborted || !audio.size) return null;
+      filename = filename.replace(/\.[^/.]+$/, '') + '.mp3';
+    } else {
+      const probed = await probeImportedAudioDurationMs(file, () => this.disposed);
+      if (!probed.ok) return null;
+      durationMs = probed.durationMs;
+    }
+    if (this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
       return null;
     }
 
     const lecture = this.store.createLecture(courseId, validated.title);
     const saved = await this.saveImportedAudioForLecture(
       lecture.id,
-      file,
-      probed.durationMs,
-      validated.filename,
+      audio,
+      durationMs,
+      filename,
     );
     if (!saved) return null;
 
@@ -2346,12 +2367,12 @@ export class LiveSessionController {
 
   private async saveImportedAudioForLecture(
     lectureId: string,
-    file: File,
+    audio: Blob,
     durationMs: number,
     filename: string,
   ): Promise<boolean> {
     try {
-      await savePcAudioBlob(lectureId, file);
+      await savePcAudioBlob(lectureId, audio);
       if (this.disposed) {
         this.store.deleteLecture(lectureId);
         await deleteLectureAudio(lectureId).catch(() => undefined);
