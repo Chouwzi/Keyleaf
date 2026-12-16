@@ -12,6 +12,7 @@ import { Icon } from './Icon';
 export interface SelectOption {
   value: string;
   label: string;
+  description?: string;
 }
 
 export interface CustomSelectProps {
@@ -286,15 +287,27 @@ export function CustomSelect({
                     aria-selected={isSelected}
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => commitIndex(idx)}
-                    className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md px-3 text-left text-[14px] font-medium"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md px-3 py-1.5 text-left"
                     style={{
                       backgroundColor: isActive ? 'var(--bg-subtle)' : 'transparent',
                       color: 'var(--text-primary)',
                     }}
                   >
-                    <span className="truncate">{opt.label}</span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-[13.5px] font-medium leading-[1.35]">
+                        {opt.label}
+                      </span>
+                      {opt.description ? (
+                        <span
+                          className="truncate text-[11.5px] font-normal leading-[1.35]"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {opt.description}
+                        </span>
+                      ) : null}
+                    </span>
                     {isSelected ? (
-                      <span style={{ color: 'var(--accent-text)' }}>
+                      <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
                         <Icon name="check" size={16} />
                       </span>
                     ) : null}

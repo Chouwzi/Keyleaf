@@ -433,22 +433,28 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
     expect(consolPrompt.length).toBeLessThanOrEqual(3420);
     expect(masterPrompt.length).toBeLessThanOrEqual(3900);
 
-    // Pass 1 heading, nested sub-bullet, and grouped numbered instructions
+    // Pass 1 heading, nested sub-bullet, and grouped numbered instructions (zero meta-placeholder leakage!)
     expect(livePrompt).toContain('OUTLINE');
     expect(livePrompt).toContain('BLOCKS_SINCE_HEADING');
-    expect(livePrompt).toContain('  - detail');
+    expect(livePrompt).toContain('2-space');
+    expect(livePrompt).not.toContain('**Key Concept**');
+    expect(livePrompt).not.toContain('  - detail');
     expect(livePrompt).toContain('numbered');
     expect(livePrompt).toContain('append_lines');
     expect(livePrompt).not.toMatch(/\bsvg\b|\bchart\b/i);
 
-    // Pass 2 & Pass 3 insert_before + read-only section_context anchors + Rule 3 structure
+    // Pass 2 & Pass 3 insert_before + read-only section_context anchors + anti-slop discipline
     expect(consolPrompt).toContain('insert_before');
     expect(consolPrompt).toContain('before_id');
     expect(consolPrompt).toContain('section_context');
-    expect(consolPrompt).toContain('  - detail');
+    expect(consolPrompt).toContain('2-space');
+    expect(consolPrompt).not.toContain('**Key Concept**');
+    expect(consolPrompt).not.toContain('  - detail');
     expect(consolPrompt).toContain('numbered');
     expect(masterPrompt).toContain('insert_before');
     expect(masterPrompt).toContain('before_id');
+    expect(masterPrompt).not.toContain('**Key Concept**');
+    expect(masterPrompt).not.toContain('  - detail');
 
     // TutorChat prompt & applyExplicitAskOps support insert_before (anchor timestamps + visual validation)
     const existingBlocks: NoteBlock[] = [
@@ -474,7 +480,8 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
     });
     expect(req.messages[0]!.content).toContain('insert_before');
     expect(req.messages[0]!.content).toContain('before_id');
-    expect(req.messages[0]!.content).toContain('  - detail');
+    expect(req.messages[0]!.content).toContain('2-space');
+    expect(req.messages[0]!.content).not.toContain('  - detail');
 
     const store = new PcNotebookStore({ storage: makeMemStorage() });
     const course = store.saveCourse({ title: 'Algorithms', colorHex: '#2563EB', glossaryHint: '' });
@@ -1085,8 +1092,8 @@ describe('Summary Quality §3: Prompt Budgets, Context Cues, Two-Map CAS, insert
   });
 
   it('refreshes globalOverview.headings across runMasterReview windows, fires onReviewError on rebuild failure, and strips heading markdown in auto-titles', async () => {
-    // 1. runMasterReview refreshes globalOverview.headings across multi-window passes (26 blocks -> 2 windows)
-    const keys = FractionalIndex.generateEvenKeys(26);
+    // 1. runMasterReview refreshes globalOverview.headings across multi-window chapter passes (40 blocks -> 2 windows)
+    const keys = FractionalIndex.generateEvenKeys(40);
     let blocks: NoteBlock[] = keys.map((sortKey, idx) =>
       makeBlock({
         id: `m_${idx}`,

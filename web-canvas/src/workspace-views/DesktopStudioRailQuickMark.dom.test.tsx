@@ -128,23 +128,37 @@ describe('DesktopStudioRail inline QuickMarkBar layout (Meeting & Microphone mod
     expect(labelSpan!.textContent).toBe('Copy recording notice');
     expect(labelSpan!.textContent).not.toContain('  ');
 
-    // QuickMarkBar trigger maintains 44x44px UX-6 hit target and opens quick marks popover
-    const qmBtn = quickMarkWrap!.querySelector<HTMLButtonElement>('button[aria-label="Add quick mark"]');
-    expect(qmBtn).not.toBeNull();
-    expect(qmBtn!.className).toContain('min-h-[44px]');
-    expect(qmBtn!.className).toContain('min-w-[44px]');
-
-    act(() => {
-      qmBtn!.click();
-    });
-    const keyPointBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Key Point'),
+    // Primary 1-tap button maintains 44x44px hit target and marks immediately with zero classification friction
+    const primaryBtn = quickMarkWrap!.querySelector<HTMLButtonElement>(
+      '[data-testid="quick-mark-primary"]',
     );
-    expect(keyPointBtn).toBeDefined();
+    expect(primaryBtn).not.toBeNull();
+    expect(primaryBtn!.className).toContain('min-h-[44px]');
+    expect(primaryBtn!.className).toContain('min-w-[44px]');
     act(() => {
-      keyPointBtn!.click();
+      primaryBtn!.click();
     });
     expect(onMark).toHaveBeenCalledWith('key-point');
+
+    // Secondary chevron trigger maintains 44x44px hit target and opens typed-tag popover
+    const tagMenuBtn = quickMarkWrap!.querySelector<HTMLButtonElement>(
+      '[data-testid="quick-mark-tag-menu"]',
+    );
+    expect(tagMenuBtn).not.toBeNull();
+    expect(tagMenuBtn!.className).toContain('min-h-[44px]');
+    expect(tagMenuBtn!.className).toContain('min-w-[44px]');
+
+    act(() => {
+      tagMenuBtn!.click();
+    });
+    const needReviewBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Need Review'),
+    );
+    expect(needReviewBtn).toBeDefined();
+    act(() => {
+      needReviewBtn!.click();
+    });
+    expect(onMark).toHaveBeenCalledWith('need-review');
   });
 
   it('places QuickMarkBar inline beside Edit notes on ONE horizontal row in Microphone mode (and falls back cleanly if canEditNotes=false)', () => {

@@ -41,6 +41,7 @@ import {
   type HostToWebFrame,
   type IntentReply,
   type IntentRequest,
+  type LectureStyleState,
   type NotebookIntentRequest,
   type NoteSummaryStyle,
   type PlaybackIntentRequest,
@@ -48,6 +49,7 @@ import {
   type PlaybackTelemetryPayload,
   type SecretPersistenceBridge,
   type StatePatch,
+  type SwitchLectureStyleResult,
   type VaultIntentRequest,
   type WriteOnlySecrets,
 } from './hostLink';
@@ -720,6 +722,31 @@ export class BrowserLiveHostLink implements HostLink {
     this.sessionSummaryStyleOverride = style;
   }
 
+  getLectureStyleState(lectureId: string): LectureStyleState {
+    this.sessionController.hydrateLectureStyleState(lectureId);
+    return this.sessionController.getLectureStyleState(lectureId);
+  }
+
+  switchLectureStyle(
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.switchLectureStyle(lectureId, style, options);
+  }
+
+  applyLiveStyleNow(lectureId: string): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.applyLiveStyleNow(lectureId);
+  }
+
+  refreshCompressedStyleFromSnapshot(lectureId: string): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.refreshCompressedStyleFromSnapshot(lectureId);
+  }
+
+  subscribeLectureStyleState(listener: () => void): () => void {
+    return this.sessionController.subscribeLectureStyleState(listener);
+  }
+
   private getEffectiveCapturePreferences(): StudioCapturePreferences {
     const base = this.store.getPreferences();
     return {
@@ -1060,6 +1087,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.sessionController.hydrateLectureStyleState(frame.payload.lectureId);
         this.emitNotebookReset();
         this.emitPlaybackReset();
         this.replyOk(frame.intentId);
@@ -1095,6 +1123,13 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.editBlock': {
         const mutations = this.store.applyUserEditBlock(frame.payload);
+        if (mutations.length > 0) {
+          this.sessionController.recordUserBlockEdit(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            'edited_from_ai',
+          );
+        }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
@@ -1112,12 +1147,25 @@ export class BrowserLiveHostLink implements HostLink {
           ...frame.payload,
           ...(isRecordingLecture ? { audioStartMs: elapsedMs, audioEndMs: elapsedMs } : {}),
         });
+        for (const mutation of mutations) {
+          if (mutation.type === 'insert') {
+            this.sessionController.recordUserBlockEdit(
+              frame.payload.lectureId,
+              mutation.block.id,
+              'created_by_user',
+            );
+          }
+        }
         this.enqueueBlockDeltasForSync(frame.payload.lectureId, mutations, 'user');
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
       case 'notebook.deleteBlock': {
+        const deletedBlock =
+          this.store
+            .getBlocks(frame.payload.lectureId)
+            .find((b) => b.id === frame.payload.blockId) ?? null;
         this.sessionController.cleanupDeletedBookmark(
           frame.payload.lectureId,
           frame.payload.blockId,
@@ -1127,6 +1175,11 @@ export class BrowserLiveHostLink implements HostLink {
           frame.payload.blockId,
         );
         if (mutations.length > 0) {
+          this.sessionController.recordUserBlockDelete(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            deletedBlock,
+          );
           this.enqueueUserBlockDelete(frame.payload.lectureId, frame.payload.blockId);
         }
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
@@ -1630,6 +1683,12 @@ export class BrowserLiveHostLink implements HostLink {
         frame.payload.title ?? null,
       );
       if (res.ok) {
+        if (this.sessionSummaryStyleOverride) {
+          this.sessionController.bindInitialSessionStyle(
+            res.lectureId,
+            this.sessionSummaryStyleOverride,
+          );
+        }
         const started = this.store.getLectures().find((l) => l.id === res.lectureId);
         if (started) this.enqueueLectureUpsert(started);
       } else {

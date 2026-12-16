@@ -5,6 +5,7 @@ import type {
   BlockType,
   CalloutKind,
   EndpointHealthResult,
+  NoteSummaryStyle,
   StudioPreferences,
 } from '../hostLink';
 import type { QaCitation } from '../transport';
@@ -219,6 +220,8 @@ export function convertCloudMutationsToBlockDeltas(
     nowMs: number;
     defaultAudioStartMs?: number;
     defaultAudioEndMs?: number;
+    style?: NoteSummaryStyle;
+    demoteDegenerateTables?: boolean;
   },
 ): BlockDelta[] {
   if (!Array.isArray(mutations) || mutations.length === 0) {
@@ -247,6 +250,8 @@ export function convertCloudMutationsToBlockDeltas(
       contentMd: baseBlock.contentMd,
       codeLang: baseBlock.codeLang,
       calloutKind: baseBlock.calloutKind,
+      style: options.style,
+      demoteDegenerateTables: options.demoteDegenerateTables === true,
     });
     if (normalized.length === 0) return [];
     return normalized.map((part, idx) => ({
@@ -446,6 +451,8 @@ export class HostedSynthesisBridge {
       nowMs: this.clock(),
       defaultAudioStartMs: input.startMs,
       defaultAudioEndMs: input.endMs,
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
 
     return {
@@ -491,6 +498,8 @@ export class HostedSynthesisBridge {
       protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
 
     const suggestedQuestions = sanitizeSuggestedQuestions(result.suggestedQuestions);
@@ -574,6 +583,8 @@ export class HostedSynthesisBridge {
       protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
     const citations: QaCitation[] = (Array.isArray(result.citations) ? result.citations : [])
       .filter((c): c is NonNullable<typeof c> => Boolean(c && typeof c === 'object' && typeof c.label === 'string'))
