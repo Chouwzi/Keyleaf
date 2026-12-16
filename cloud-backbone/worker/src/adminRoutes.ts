@@ -18,6 +18,7 @@ import {
   validatePatchModelInput,
 } from './modelCatalog';
 import { NoteSynthesisModule } from './noteSynthesis';
+import { getAdminOAuthProvidersStatus } from './oauth';
 import type { OpLogSyncEngine } from './opLogSync';
 import { isValidCanonicalAudioKey, listAllR2AudioKeys } from './r2Audio';
 import {
@@ -55,7 +56,7 @@ export interface AdminActor {
   sourceIp: string;
 }
 
-export interface AdminRouteContext {
+interface AdminRouteContext {
   request: Request;
   rawPath: string;
   url: URL;
@@ -63,8 +64,8 @@ export interface AdminRouteContext {
   actor: AdminActor;
   store: ControlPlaneStore;
   syncEngine: OpLogSyncEngine;
-  synthesisModule: NoteSynthesisModule;
-  geminiKeyPool?: GeminiKeyPool;
+  synthesisModule: NoteSynthesisModule | (() => NoteSynthesisModule);
+  geminiKeyPool?: GeminiKeyPool | (() => GeminiKeyPool);
   bucket?: R2BucketLike;
   readJsonBody: () => Promise<Record<string, unknown>>;
   clock: () => number;
@@ -118,7 +119,7 @@ function parseOptionalBoolParam(raw: string | null): boolean | undefined {
   throw new CloudApiError(400, 'INVALID_REQUEST');
 }
 
-export function buildProviderStatusSummaries(
+function buildProviderStatusSummaries(
   env: WorkerEnv,
   models: readonly AdminModelRecord[],
   geminiPool?: AdminProviderKeyPoolResponse,
@@ -345,6 +346,7 @@ function buildAdminConfigResponse(
   return {
     ...cfg,
     providers: buildProviderStatusSummaries(env, models, geminiPool),
+    oauth: getAdminOAuthProvidersStatus(env),
   };
 }
 
@@ -352,8 +354,25 @@ function buildAdminConfigResponse(
  * Handles all `/v1/admin/*` routes after Admin RBAC verification.
  */
 export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Response> {
-  const { request, rawPath, url, env, actor, store, syncEngine, synthesisModule, bucket, clock } = ctx;
-  const keyPool = ctx.geminiKeyPool ?? new GeminiKeyPool({ store, env, clock });
+  const { request, rawPath, url, env, actor, store, syncEngine, bucket, clock } = ctx;
+  let cachedKeyPool: GeminiKeyPool | null = null;
+  let cachedSynthesis: NoteSynthesisModule | null = null;
+  const getKeyPool = (): GeminiKeyPool => {
+    if (!cachedKeyPool) {
+      cachedKeyPool =
+        typeof ctx.geminiKeyPool === 'function'
+          ? ctx.geminiKeyPool()
+          : (ctx.geminiKeyPool ?? new GeminiKeyPool({ store, env, clock }));
+    }
+    return cachedKeyPool;
+  };
+  const getSynthesisModule = (): NoteSynthesisModule => {
+    if (!cachedSynthesis) {
+      cachedSynthesis =
+        typeof ctx.synthesisModule === 'function' ? ctx.synthesisModule() : ctx.synthesisModule;
+    }
+    return cachedSynthesis;
+  };
   const method = request.method;
 
   // -------------------------------------------------------------------------
@@ -385,7 +404,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       store.listModels(),
       store.listAudioObjects(),
       listAllR2AudioKeys(bucket),
-      keyPool.getPoolSnapshot(),
+      getKeyPool().getPoolSnapshot(),
     ]);
     const dbKeySet = new Set(dbAudio.map((a) => a.r2Key));
     let orphanCount = 0;
@@ -505,7 +524,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
           throw err;
         }
       }
-      const probe = await synthesisModule.testModel(model.provider, model.id, prompt);
+      const probe = await getSynthesisModule().testModel(model.provider, model.id, prompt);
       const checkedAt = clock();
       await audit(ctx, {
         action: 'model.test',
@@ -1202,11 +1221,23 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
   }
 
   // -------------------------------------------------------------------------
-  // 5b. Multi-Gemini Provider Key Pool CRUD (`/v1/admin/providers/gemini/*`)
+  // 5b. Providers Overview & Multi-Gemini Key Pool CRUD (`/v1/admin/providers*`)
   // -------------------------------------------------------------------------
+  if (rawPath === '/v1/admin/providers') {
+    if (method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const [models, geminiPool] = await Promise.all([
+      store.listModels({ includeUsageStats: false }),
+      getKeyPool().getPoolSnapshot(),
+    ]);
+    return jsonResponse({
+      providers: buildProviderStatusSummaries(env, models, geminiPool),
+      oauth: getAdminOAuthProvidersStatus(env),
+    });
+  }
+
   if (rawPath === '/v1/admin/providers/gemini/keys') {
     if (method === 'GET') {
-      const snapshot = await keyPool.getPoolSnapshot();
+      const snapshot = await getKeyPool().getPoolSnapshot();
       return jsonResponse(snapshot);
     }
 
@@ -1229,7 +1260,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         ];
       }
 
-      const result = await keyPool.addKeys(inputs);
+      const result = await getKeyPool().addKeys(inputs);
       await audit(ctx, {
         action: 'provider_key.create',
         targetType: 'provider_key',
@@ -1253,7 +1284,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
   if (rawPath === '/v1/admin/providers/gemini/strategy') {
     if (method !== 'PATCH') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
     const body = await ctx.readJsonBody();
-    const { before, after } = await keyPool.setStrategy(body['strategy']);
+    const { before, after } = await getKeyPool().setStrategy(body['strategy']);
     await audit(ctx, {
       action: 'provider_key.update_strategy',
       targetType: 'provider_key_pool',
@@ -1276,7 +1307,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
 
     if (segments.length === 2 && segments[1] === 'test') {
       if (method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
-      const probe = await keyPool.probeKeyById(keyId);
+      const probe = await getKeyPool().probeKeyById(keyId);
       await audit(ctx, {
         action: 'provider_key.test',
         targetType: 'provider_key',
@@ -1304,7 +1335,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     if (segments.length === 1) {
       if (method === 'PATCH') {
         const body = await ctx.readJsonBody();
-        const { before, after } = await keyPool.updateKey(keyId, {
+        const { before, after } = await getKeyPool().updateKey(keyId, {
           label: body['label'],
           weight: body['weight'],
           enabled: body['enabled'],
@@ -1335,7 +1366,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       }
 
       if (method === 'DELETE') {
-        const { before } = await keyPool.deleteKey(keyId);
+        const { before } = await getKeyPool().deleteKey(keyId);
         await audit(ctx, {
           action: 'provider_key.delete',
           targetType: 'provider_key',
@@ -1368,7 +1399,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const [cfg, models, geminiPool] = await Promise.all([
         store.getSystemConfig(),
         store.listModels(),
-        keyPool.getPoolSnapshot(),
+        getKeyPool().getPoolSnapshot(),
       ]);
       return jsonResponse(buildAdminConfigResponse(cfg, env, models, geminiPool));
     }
@@ -1380,7 +1411,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const updated = await store.updateSystemConfig(patch, actor.userId);
       const [models, geminiPool] = await Promise.all([
         store.listModels(),
-        keyPool.getPoolSnapshot(),
+        getKeyPool().getPoolSnapshot(),
       ]);
       await audit(ctx, {
         action: 'system.update_config',
@@ -1420,7 +1451,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     if (providerId !== 'gemini' && providerId !== 'openai') {
       throw new CloudApiError(404, 'NOT_FOUND');
     }
-    const probe = await synthesisModule.checkProviderHealth(providerId);
+    const probe = await getSynthesisModule().checkProviderHealth(providerId);
     const checkedAt = clock();
     await audit(ctx, {
       action: 'system.provider_health_check',
@@ -1475,6 +1506,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       severity: severity as ErrorSeverity | undefined,
       from: parseOptionalIntParam(url.searchParams.get('from')),
       to: parseOptionalIntParam(url.searchParams.get('to')),
+      search: url.searchParams.get('search')?.trim() || undefined,
       page,
       pageSize,
     });

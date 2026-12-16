@@ -13,8 +13,8 @@ import {
   type WorkerEnv,
 } from './types';
 
-export const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
-export const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
+const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
+const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -45,7 +45,7 @@ const DEFAULT_SEED_MODEL_TUPLES: readonly SeedModelTuple[] = [
   ['gpt-4o-audio-preview', 'GPT-4o Audio', 'openai_chat_input_audio', 'deep', ['fast', 'deep'], false, false, true, 50, 128_000, 2.5, 10.0, 'Multimodal audio-to-notes synthesis via OpenAI service.', false, false],
 ];
 
-export function createDefaultSeedModels(nowMs: number = 1765450000000): AdminModelRecord[] {
+function createDefaultSeedModels(nowMs: number = 1765450000000): AdminModelRecord[] {
   return DEFAULT_SEED_MODEL_TUPLES.map(
     ([
       id,
@@ -450,7 +450,7 @@ export function sortModelsByPriority(models: readonly AdminModelRecord[]): Admin
   return [...models].sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-export function toPublicModel(model: AdminModelRecord): PublicModelDescriptor {
+function toPublicModel(model: AdminModelRecord): PublicModelDescriptor {
   return {
     id: model.id,
     displayName: model.displayName,
@@ -490,6 +490,7 @@ export function buildPublicModelCatalogResponse(
   options: {
     authenticated: boolean;
     serverModeAvailable: boolean;
+    serverModeReason?: 'disabled' | 'no_provider_keys';
     byokAllowed: boolean;
     userQuota?: PublicModelCatalogResponse['userQuota'];
   },
@@ -497,6 +498,10 @@ export function buildPublicModelCatalogResponse(
   const sortedEnabled = sortModelsByPriority(models).filter((m) => m.enabled);
   const { defaultFastModelId, defaultDeepModelId } = resolveDefaultModelIds(models);
   const updatedAt = models.reduce((max, m) => Math.max(max, m.updatedAt), 0) || Date.now();
+  const effectiveServerModeAvailable = options.serverModeAvailable && sortedEnabled.length > 0;
+  const effectiveReason = effectiveServerModeAvailable
+    ? undefined
+    : (options.serverModeReason ?? (sortedEnabled.length === 0 ? 'disabled' : undefined));
 
   const response: PublicModelCatalogResponse = {
     catalogVersion: 1,
@@ -505,13 +510,16 @@ export function buildPublicModelCatalogResponse(
     defaultDeepModel: defaultDeepModelId,
     defaultFastModelId,
     defaultDeepModelId,
-    serverModeAvailable: options.serverModeAvailable && sortedEnabled.length > 0,
+    serverModeAvailable: effectiveServerModeAvailable,
     byokAllowed: options.byokAllowed,
-    byokSupported: options.byokAllowed,
     authenticated: options.authenticated,
     serverVersion: CLOUD_BACKBONE_VERSION,
     models: sortedEnabled.map(toPublicModel),
   };
+
+  if (effectiveReason) {
+    response.serverModeReason = effectiveReason;
+  }
 
   if (options.userQuota) {
     response.userQuota = options.userQuota;

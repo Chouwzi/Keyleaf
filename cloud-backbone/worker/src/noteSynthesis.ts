@@ -25,7 +25,7 @@ import {
 } from './types';
 
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
   gemini: ['generativelanguage.googleapis.com'],
@@ -40,13 +40,13 @@ export type SynthesisProvider =
   | 'openai_transcriptions'
   | 'openai_chat_input_audio';
 
-export type AudioDeliveryMode =
+type AudioDeliveryMode =
   | 'ogg_passthrough'
   | 'wav_passthrough'
   | 'wav_transcode'
   | 'text_only';
 
-export type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
+type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
 
 export interface SynthesisContextBlock {
   id: string;
@@ -77,7 +77,7 @@ export interface SynthesisRequestInput {
   existingBlocks: readonly SynthesisContextBlock[];
 }
 
-export interface SanitizedBlockPayload {
+interface SanitizedBlockPayload {
   id: string;
   sortKey?: string;
   type: BlockType;
@@ -89,7 +89,7 @@ export interface SanitizedBlockPayload {
   status: Exclude<BlockStatus, 'user_locked'>;
 }
 
-export type SanitizedBlockMutation =
+type SanitizedBlockMutation =
   | {
       type: 'insert';
       afterBlockId: string | null;
@@ -112,13 +112,13 @@ export type SanitizedBlockMutation =
       replacement: SanitizedBlockPayload;
     };
 
-export interface SynthesisCitation {
+interface SynthesisCitation {
   label: string;
   blockId: string | null;
   audioStartMs: number | null;
 }
 
-export interface SynthesisUsageMeta {
+interface SynthesisUsageMeta {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -140,7 +140,7 @@ export interface SynthesisResult {
   usage?: SynthesisUsageMeta;
 }
 
-export interface NoteSynthesisModuleConfig {
+interface NoteSynthesisModuleConfig {
   allowedUpstreamHosts?: readonly string[];
   geminiApiKey?: string;
   geminiKeyPool?: GeminiKeyPool;
@@ -165,7 +165,7 @@ function decodeBase64Strict(base64: string): Uint8Array {
   return bytes;
 }
 
-export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
+function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   return (
     bytes.byteLength >= 44 &&
     bytes[0] === 0x52 && // R
@@ -626,7 +626,7 @@ function sanitizeCitations(
 /**
  * Formats a SynthesisResult as Server-Sent Events (SSE) for Workers streaming clients.
  */
-export function formatSynthesisSse(result: SynthesisResult): string {
+function formatSynthesisSse(result: SynthesisResult): string {
   const frames: string[] = [];
   if (result.verbatimTranscript) {
     frames.push(
@@ -734,7 +734,7 @@ function safeNonNegInt(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
 }
 
-export interface ProviderProbeResult {
+interface ProviderProbeResult {
   ok: boolean;
   responseMs: number;
   providerStatus: number;

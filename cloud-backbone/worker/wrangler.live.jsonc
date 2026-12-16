@@ -3,7 +3,8 @@
   "name": "keyleaf-cloud-backbone-live",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
-  // Free-tier live launch profile: Cloudflare Workers Free + D1 + Workers Static Assets (Admin Portal).
+  // Free-tier live launch profile: Cloudflare Workers Free + D1 + unified Workers Static Assets
+  // serving Landing (`/`), Web Canvas (`/app/`), Admin Portal (`/admin/`), and API (`/v1/*`).
   // No Paid-only `cpu_ms` override and no required R2 binding (audio endpoints degrade cleanly to 503 until R2 is enabled).
   "workers_dev": true,
   "observability": {
@@ -11,10 +12,18 @@
     "head_sampling_rate": 1
   },
   "assets": {
-    "directory": "../../admin-portal/dist",
+    "directory": "../../dist-site",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application",
-    "run_worker_first": ["/v1/*"]
+    "not_found_handling": "404-page",
+    "run_worker_first": [
+      "/v1/*",
+      "/app",
+      "/app/*",
+      "!/app/assets/*",
+      "/admin",
+      "/admin/*",
+      "!/admin/assets/*"
+    ]
   },
   "d1_databases": [
     {

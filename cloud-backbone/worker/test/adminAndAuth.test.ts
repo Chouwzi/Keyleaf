@@ -14,7 +14,6 @@ import { D1AdminStore, D1SyncStorageBackend } from '../src/d1Storage';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
 import { OpLogSyncEngine } from '../src/opLogSync';
-import { InMemoryR2Bucket } from '../src/r2Audio';
 import {
   CloudApiError,
   isValidEmail,
@@ -31,6 +30,8 @@ import {
   generateTestEs256PrivateJwkJson,
   SqliteD1TestDatabase,
 } from './d1Harness';
+import { InMemoryR2Bucket } from './inMemoryR2';
+import { InMemoryAdminStore, InMemorySyncStorageBackend } from './inMemoryStores';
 
 const FIXED_NOW = 1_796_000_000_000;
 
@@ -1893,8 +1894,14 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       expect(appMetaAdminRes.status).toBe(200);
 
       // C-2: Multi-device refresh token isolation on POST /v1/auth/logout (both D1 and InMemory stores).
-      const loginBoss = async (targetEnv: WorkerEnv) => {
-        const res = await worker.fetch(
+      const memWorker = createCloudBackboneWorker({
+        adminStore: new InMemoryAdminStore({ clock: () => now }),
+        syncEngine: new OpLogSyncEngine(new InMemorySyncStorageBackend(() => now)),
+        clock: () => now,
+        logSink: () => {},
+      });
+      const loginBoss = async (targetWorker: typeof worker, targetEnv: WorkerEnv) => {
+        const res = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1914,10 +1921,13 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
 
       const localKeyBundle = await importEs256SigningKey(privateJwkJson);
 
-      for (const targetEnv of [env, memEnv]) {
-        const deviceA = await loginBoss(targetEnv);
-        const deviceB = await loginBoss(targetEnv);
-        const deviceC = await loginBoss(targetEnv);
+      for (const [targetWorker, targetEnv] of [
+        [worker, env],
+        [memWorker, memEnv],
+      ] as const) {
+        const deviceA = await loginBoss(targetWorker, targetEnv);
+        const deviceB = await loginBoss(targetWorker, targetEnv);
+        const deviceC = await loginBoss(targetWorker, targetEnv);
 
         // An untracked refresh token signed with the Worker key (jti absent from refresh_tokens)
         // MUST fail closed (401) for both single-session and allSessions logout.
@@ -1934,7 +1944,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
           localKeyBundle,
         );
         for (const allSessions of [false, true]) {
-          const untrackedLogout = await worker.fetch(
+          const untrackedLogout = await targetWorker.fetch(
             new Request('https://api.keyleaf.dev/v1/auth/logout', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -1946,7 +1956,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         }
 
         // Device A logs out its own session family.
-        const logoutA = await worker.fetch(
+        const logoutA = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/logout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1959,7 +1969,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
 
         // Replaying Device A's already-revoked token with allSessions=true MUST fail closed (401)
         // and MUST NOT terminate Device B or Device C!
-        const revokedAllLogout = await worker.fetch(
+        const revokedAllLogout = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/logout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1970,7 +1980,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         expect(revokedAllLogout.status).toBe(401);
 
         // Repeated single-session logout with Device A's already-revoked token stays idempotent (revokedCount=0).
-        const repeatLogoutA = await worker.fetch(
+        const repeatLogoutA = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/logout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1982,7 +1992,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         expect(((await repeatLogoutA.json()) as { revokedCount: number }).revokedCount).toBe(0);
 
         // Device B is still completely healthy and can rotate its refresh token.
-        const refreshB = await worker.fetch(
+        const refreshB = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/refresh', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1994,7 +2004,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         const deviceB2 = (await refreshB.json()) as { refreshToken: string };
 
         // Device B's old (now-rotated) refresh token also MUST NOT be allowed to trigger allSessions=true!
-        const rotatedAllLogout = await worker.fetch(
+        const rotatedAllLogout = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/logout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2005,7 +2015,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         expect(rotatedAllLogout.status).toBe(401);
 
         // Device B's ACTIVE rotated token with allSessions=true DOES revoke both Device B2 and Device C!
-        const activeAllLogout = await worker.fetch(
+        const activeAllLogout = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/logout', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2017,7 +2027,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         expect(((await activeAllLogout.json()) as { revokedCount: number }).revokedCount).toBeGreaterThanOrEqual(2);
 
         // Device C's refresh token is now revoked.
-        const refreshCAfterAll = await worker.fetch(
+        const refreshCAfterAll = await targetWorker.fetch(
           new Request('https://api.keyleaf.dev/v1/auth/refresh', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },

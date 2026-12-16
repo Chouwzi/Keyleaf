@@ -24,7 +24,7 @@ import {
 
 const MAX_POSTGREST_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 
-export interface SupabasePostgrestConfig {
+interface SupabasePostgrestConfig {
   supabaseUrl: string;
   anonKey: string;
   serviceRoleKey?: string;

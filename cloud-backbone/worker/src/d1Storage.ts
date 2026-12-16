@@ -8,8 +8,10 @@ import {
   type AppendAuditLogInput,
   type AppendErrorLogInput,
   type ControlPlaneStore,
+  type CreateOAuthExchangeCodeInput,
   type CreateStoredProviderKeyInput,
   type CreateUserInput,
+  type LinkOAuthIdentityInput,
   type ListAuditLogsQuery,
   type ListCoursesQuery,
   type ListErrorLogsQuery,
@@ -85,6 +87,8 @@ import {
   type ModelRole,
   type ModelTier,
   type NoteBlockRecord,
+  type OAuthIdentityRecord,
+  type OAuthProviderId,
   type PaginationMeta,
   type ProviderKeyStatus,
   type ProviderStatusSummary,
@@ -233,6 +237,30 @@ function mapProviderKeyRow(r: Record<string, unknown>): StoredProviderKeyRecord 
 
 const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours
 const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
+const SYSTEM_CONFIG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, invalidated on writes
+
+// Isolate-scoped WeakSet/WeakMap state keyed by D1 binding so per-request D1AdminStore instances
+// do not re-run seed checks on every call or lose their rate-limit pruning counter.
+const seededDbs = new WeakSet<D1DatabaseLike>();
+const pruneCounters = new WeakMap<D1DatabaseLike, number>();
+const systemConfigCache = new WeakMap<
+  D1DatabaseLike,
+  { value: SystemConfigRecord; expiresAt: number }
+>();
+
+function cloneSystemConfig(cfg: SystemConfigRecord): SystemConfigRecord {
+  return {
+    corsAllowedOrigins: [...cfg.corsAllowedOrigins],
+    allowedUpstreamHosts: [...cfg.allowedUpstreamHosts],
+    rateLimits: { ...cfg.rateLimits },
+    defaultUserQuotas: { ...cfg.defaultUserQuotas },
+    uploadCaps: { ...cfg.uploadCaps },
+    features: { ...cfg.features },
+    keyPoolStrategy: cfg.keyPoolStrategy,
+    updatedAt: cfg.updatedAt,
+    updatedBy: cfg.updatedBy,
+  };
+}
 const NEAR_QUOTA_SQL_CASE = `CASE WHEN
   (u.monthly_request_limit > 0 AND u.monthly_requests_used * 10 >= u.monthly_request_limit * 8)
   OR (u.monthly_token_limit > 0 AND u.monthly_tokens_used * 10 >= u.monthly_token_limit * 8)
@@ -828,8 +856,6 @@ export class D1AdminStore implements ControlPlaneStore {
   private readonly db: D1DatabaseLike;
   private readonly env?: Partial<WorkerEnv>;
   private readonly clock: () => number;
-  private seeded = false;
-  private rateLimitOpsSincePrune = 0;
 
   constructor(
     db: D1DatabaseLike,
@@ -841,7 +867,7 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   private async ensureSeeded(): Promise<void> {
-    if (this.seeded) return;
+    if (seededDbs.has(this.db)) return;
     const countRow = await this.db
       .prepare(`SELECT COUNT(*) AS cnt FROM ai_models`)
       .first<Record<string, unknown>>();
@@ -904,7 +930,7 @@ export class D1AdminStore implements ControlPlaneStore {
         )
         .run();
     }
-    this.seeded = true;
+    seededDbs.add(this.db);
   }
 
   private mapModelRow(
@@ -965,8 +991,16 @@ export class D1AdminStore implements ControlPlaneStore {
     return map;
   }
 
-  async listModels(): Promise<AdminModelRecord[]> {
+  async listModels(options?: { includeUsageStats?: boolean }): Promise<AdminModelRecord[]> {
     await this.ensureSeeded();
+    const includeStats = options?.includeUsageStats !== false;
+    if (!includeStats) {
+      const rowsRes = await this.db
+        .prepare(`SELECT * FROM ai_models ORDER BY priority ASC, id ASC`)
+        .all<Record<string, unknown>>();
+      const emptyStats = new Map<string, { requests: number; tokens: number; cost: number }>();
+      return sortModelsByPriority(rowsRes.results.map((r) => this.mapModelRow(r, emptyStats)));
+    }
     const [rowsRes, statsMap] = await Promise.all([
       this.db
         .prepare(`SELECT * FROM ai_models ORDER BY priority ASC, id ASC`)
@@ -1600,9 +1634,15 @@ export class D1AdminStore implements ControlPlaneStore {
     return existing;
   }
 
-  async reserveSynthesisRequest(userId: string, nowMs: number): Promise<void> {
+  async reserveSynthesisRequest(
+    userId: string,
+    nowMs: number,
+    options?: { skipRollover?: boolean },
+  ): Promise<void> {
     const uid = userId.toLowerCase();
-    await this.rolloverUserQuotaIfDue(uid, nowMs);
+    if (!options?.skipRollover) {
+      await this.rolloverUserQuotaIfDue(uid, nowMs);
+    }
     const res = await this.db
       .prepare(
         `UPDATE users
@@ -1611,6 +1651,7 @@ export class D1AdminStore implements ControlPlaneStore {
              updated_at = ?
          WHERE id = ?
            AND status = 'active'
+           AND access_mode <> 'byok'
            AND (monthly_request_limit < 0 OR monthly_requests_used < monthly_request_limit)
            AND (monthly_token_limit < 0 OR monthly_tokens_used < monthly_token_limit)`,
       )
@@ -1624,6 +1665,13 @@ export class D1AdminStore implements ControlPlaneStore {
     const user = await this.getStoredUserById(uid);
     if (!user) throw new CloudApiError(401, 'AUTH_REQUIRED');
     if (user.status === 'suspended') throw new CloudApiError(403, 'USER_SUSPENDED');
+    if (user.accessMode === 'byok') {
+      throw new CloudApiError(
+        403,
+        'FORBIDDEN',
+        'Hosted note processing is disabled for your account.',
+      );
+    }
     throw new CloudApiError(429, 'QUOTA_EXCEEDED');
   }
 
@@ -1829,6 +1877,103 @@ export class D1AdminStore implements ControlPlaneStore {
       .bind(nowMs, userId.toLowerCase())
       .run();
     return asInt(res.meta?.changes, 0);
+  }
+
+  async getOAuthIdentity(
+    provider: OAuthProviderId,
+    providerUserId: string,
+  ): Promise<OAuthIdentityRecord | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT provider, provider_user_id, user_id, provider_email, email_verified, created_at, updated_at
+         FROM oauth_identities
+         WHERE provider = ? AND provider_user_id = ?`,
+      )
+      .bind(provider, providerUserId)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      provider: String(row['provider']) as OAuthProviderId,
+      providerUserId: String(row['provider_user_id']),
+      userId: String(row['user_id']),
+      providerEmail: row['provider_email'] === null ? null : String(row['provider_email']),
+      emailVerified: asBool(row['email_verified']),
+      createdAt: asInt(row['created_at']),
+      updatedAt: asInt(row['updated_at']),
+    };
+  }
+
+  async listOAuthIdentitiesByUser(userId: string): Promise<OAuthIdentityRecord[]> {
+    const res = await this.db
+      .prepare(
+        `SELECT provider, provider_user_id, user_id, provider_email, email_verified, created_at, updated_at
+         FROM oauth_identities
+         WHERE user_id = ?`,
+      )
+      .bind(userId.toLowerCase())
+      .all<Record<string, unknown>>();
+    return res.results.map((row) => ({
+      provider: String(row['provider']) as OAuthProviderId,
+      providerUserId: String(row['provider_user_id']),
+      userId: String(row['user_id']),
+      providerEmail: row['provider_email'] === null ? null : String(row['provider_email']),
+      emailVerified: asBool(row['email_verified']),
+      createdAt: asInt(row['created_at']),
+      updatedAt: asInt(row['updated_at']),
+    }));
+  }
+
+  async linkOAuthIdentity(input: LinkOAuthIdentityInput): Promise<OAuthIdentityRecord> {
+    const now = input.nowMs ?? this.clock();
+    const uid = input.userId.toLowerCase();
+    const email = input.providerEmail ?? null;
+    const verified = input.emailVerified ? 1 : 0;
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_identities (
+           provider, provider_user_id, user_id, provider_email, email_verified, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (provider, provider_user_id) DO UPDATE SET
+           provider_email = excluded.provider_email,
+           email_verified = excluded.email_verified,
+           updated_at = excluded.updated_at`,
+      )
+      .bind(input.provider, input.providerUserId, uid, email, verified, now, now)
+      .run();
+    return (await this.getOAuthIdentity(input.provider, input.providerUserId))!;
+  }
+
+  async createOAuthExchangeCode(input: CreateOAuthExchangeCodeInput): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO oauth_exchange_codes (code_hash, user_id, expires_at, used_at, created_at)
+         VALUES (?, ?, ?, NULL, ?)`,
+      )
+      .bind(input.codeHash, input.userId.toLowerCase(), input.expiresAt, input.createdAt)
+      .run();
+  }
+
+  async consumeOAuthExchangeCode(codeHash: string, nowMs: number): Promise<string | null> {
+    const row = await this.db
+      .prepare(
+        `UPDATE oauth_exchange_codes
+         SET used_at = ?
+         WHERE code_hash = ?
+           AND used_at IS NULL
+           AND expires_at > ?
+         RETURNING user_id`,
+      )
+      .bind(nowMs, codeHash, nowMs)
+      .first<Record<string, unknown>>();
+    await this.db
+      .prepare(`DELETE FROM oauth_exchange_codes WHERE expires_at <= ?`)
+      .bind(nowMs - 300_000)
+      .run()
+      .catch(() => undefined);
+    if (!row || typeof row['user_id'] !== 'string') {
+      return null;
+    }
+    return row['user_id'];
   }
 
   async listCourses(
@@ -2634,11 +2779,16 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async getSystemConfig(): Promise<SystemConfigRecord> {
+    const nowMs = this.clock();
+    const cached = systemConfigCache.get(this.db);
+    if (cached && nowMs < cached.expiresAt) {
+      return cloneSystemConfig(cached.value);
+    }
     await this.ensureSeeded();
     const row = await this.db
       .prepare(`SELECT * FROM system_config WHERE id = 1`)
       .first<Record<string, unknown>>();
-    const def = createDefaultSystemConfig(this.clock());
+    const def = createDefaultSystemConfig(nowMs);
     if (!row) return def;
     const rawFeatures = safeJsonParse<
       Partial<SystemFeaturesConfig> & { keyPoolStrategy?: unknown }
@@ -2647,7 +2797,7 @@ export class D1AdminStore implements ControlPlaneStore {
     const keyPoolStrategy: KeyPoolStrategy = isValidKeyPoolStrategy(rawStrategy)
       ? rawStrategy
       : def.keyPoolStrategy;
-    return {
+    const resolved: SystemConfigRecord = {
       corsAllowedOrigins: safeJsonParse<string[]>(row['cors_allowed_origins_json'], def.corsAllowedOrigins),
       allowedUpstreamHosts: safeJsonParse<string[]>(row['allowed_upstream_hosts_json'], def.allowedUpstreamHosts),
       rateLimits: {
@@ -2670,12 +2820,18 @@ export class D1AdminStore implements ControlPlaneStore {
       updatedAt: asInt(row['updated_at']),
       updatedBy: row['updated_by'] === null ? null : String(row['updated_by']),
     };
+    systemConfigCache.set(this.db, {
+      value: cloneSystemConfig(resolved),
+      expiresAt: nowMs + SYSTEM_CONFIG_CACHE_TTL_MS,
+    });
+    return resolved;
   }
 
   async updateSystemConfig(
     patch: PatchSystemConfigInput,
     updatedBy: string | null,
   ): Promise<SystemConfigRecord> {
+    systemConfigCache.delete(this.db);
     const current = await this.getSystemConfig();
     const next: SystemConfigRecord = {
       corsAllowedOrigins: patch.corsAllowedOrigins ?? current.corsAllowedOrigins,
@@ -2712,6 +2868,10 @@ export class D1AdminStore implements ControlPlaneStore {
         next.updatedBy,
       )
       .run();
+    systemConfigCache.set(this.db, {
+      value: cloneSystemConfig(next),
+      expiresAt: this.clock() + SYSTEM_CONFIG_CACHE_TTL_MS,
+    });
     return next;
   }
 
@@ -2727,6 +2887,7 @@ export class D1AdminStore implements ControlPlaneStore {
       )
       .bind(strategy, this.clock())
       .run();
+    systemConfigCache.delete(this.db);
     return strategy;
   }
 
@@ -2740,6 +2901,18 @@ export class D1AdminStore implements ControlPlaneStore {
       .bind(provider)
       .all<Record<string, unknown>>();
     return res.results.map(mapProviderKeyRow);
+  }
+
+  async hasEnabledUsableProviderKey(provider: 'gemini'): Promise<boolean> {
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS ok FROM provider_api_keys
+         WHERE provider = ? AND enabled = 1 AND status <> 'invalid'
+         LIMIT 1`,
+      )
+      .bind(provider)
+      .first<Record<string, unknown>>();
+    return Boolean(row);
   }
 
   async getProviderKey(id: string): Promise<StoredProviderKeyRecord | null> {
@@ -3048,6 +3221,14 @@ export class D1AdminStore implements ControlPlaneStore {
       whereParts.push(`created_at <= ?`);
       params.push(query.to);
     }
+    const search = query.search?.trim().toLowerCase() ?? '';
+    if (search) {
+      const pattern = escapeSqlLike(search);
+      whereParts.push(
+        `(lower(request_id) LIKE ? ESCAPE '\\' OR lower(route) LIKE ? ESCAPE '\\' OR lower(error_code) LIKE ? ESCAPE '\\' OR lower(summary) LIKE ? ESCAPE '\\')`,
+      );
+      params.push(pattern, pattern, pattern, pattern);
+    }
     const whereSql = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
     const safePageSize = Math.max(1, Math.min(100, query.pageSize));
     const safePage = Math.max(1, query.page);
@@ -3095,10 +3276,12 @@ export class D1AdminStore implements ControlPlaneStore {
       .bind(bucketKey, windowStartMs, nowMs)
       .first<Record<string, unknown>>();
 
-    this.rateLimitOpsSincePrune += 1;
-    if (this.rateLimitOpsSincePrune >= RATE_BUCKET_PRUNE_INTERVAL_OPS) {
-      this.rateLimitOpsSincePrune = 0;
+    const nextCount = (pruneCounters.get(this.db) ?? 0) + 1;
+    if (nextCount >= RATE_BUCKET_PRUNE_INTERVAL_OPS) {
+      pruneCounters.set(this.db, 0);
       await this.pruneExpiredRateLimitBuckets(nowMs - RATE_BUCKET_RETENTION_MS).catch(() => 0);
+    } else {
+      pruneCounters.set(this.db, nextCount);
     }
 
     return {

@@ -389,13 +389,76 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     }
   });
 
-  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
+  test('d1/migrations/0003_oauth_identities.sql creates oauth_identities & oauth_exchange_codes with CASCADE FKs and idempotency', async () => {
+    const rawSql = await readRelativeText('../../d1/migrations/0003_oauth_identities.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+oauth_identities\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+oauth_exchange_codes\b/i);
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const db = await SqliteD1TestDatabase.createMigrated();
+    try {
+      // Idempotent re-application succeeds cleanly.
+      db.sqlite.exec(rawSql);
+
+      // Insert user + oauth identity + exchange code, then verify ON DELETE CASCADE.
+      await db
+        .prepare(
+          `INSERT INTO users (id, email, display_name, created_at, updated_at)
+           VALUES ('11111111-1111-4111-8111-111111111111', 'oauth@keyleaf.dev', 'OAuth User', 1, 1)`,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO oauth_identities (provider, provider_user_id, user_id, provider_email, email_verified, created_at, updated_at)
+           VALUES ('google', 'sub-123', '11111111-1111-4111-8111-111111111111', 'oauth@keyleaf.dev', 1, 1, 1)`,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO oauth_exchange_codes (code_hash, user_id, expires_at, created_at)
+           VALUES ('${'b'.repeat(64)}', '11111111-1111-4111-8111-111111111111', 999999, 1)`,
+        )
+        .run();
+
+      // Unsupported provider blocked by CHECK constraint.
+      let invalidProviderBlocked = false;
+      try {
+        await db
+          .prepare(
+            `INSERT INTO oauth_identities (provider, provider_user_id, user_id, created_at, updated_at)
+             VALUES ('twitter', 'sub-999', '11111111-1111-4111-8111-111111111111', 1, 1)`,
+          )
+          .run();
+      } catch {
+        invalidProviderBlocked = true;
+      }
+      expect(invalidProviderBlocked).toBe(true);
+
+      await db.prepare(`DELETE FROM users WHERE id = '11111111-1111-4111-8111-111111111111'`).run();
+      const remainingLinks = await db.prepare(`SELECT COUNT(*) AS cnt FROM oauth_identities`).first<{ cnt: number }>();
+      const remainingCodes = await db.prepare(`SELECT COUNT(*) AS cnt FROM oauth_exchange_codes`).first<{ cnt: number }>();
+      expect(remainingLinks?.cnt).toBe(0);
+      expect(remainingCodes?.cnt).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('wrangler.live.jsonc configures Free-tier D1 + unified dist-site Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
     const live = await readRelativeText('../wrangler.live.jsonc');
     expect(live).toContain('"workers_dev": true');
-    expect(live).toContain('"directory": "../../admin-portal/dist"');
+    expect(live).toContain('"directory": "../../dist-site"');
     expect(live).toContain('"binding": "ASSETS"');
-    expect(live).toContain('"not_found_handling": "single-page-application"');
+    expect(live).toContain('"not_found_handling": "404-page"');
     expect(live).toContain('"/v1/*"');
+    expect(live).toContain('"/app/*"');
+    expect(live).toContain('"!/app/assets/*"');
+    expect(live).toContain('"/admin/*"');
+    expect(live).toContain('"!/admin/assets/*"');
     expect(live).toContain('"d1_databases"');
     expect(live).toContain('"observability"');
     expect(live).not.toContain('"cpu_ms": 30000');
