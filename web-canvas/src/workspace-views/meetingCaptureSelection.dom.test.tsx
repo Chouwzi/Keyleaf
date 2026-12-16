@@ -122,6 +122,64 @@ function stubNavigatorUserAgent(userAgent: string): () => void {
   };
 }
 
+async function withUserAgent(userAgent: string, run: () => Promise<void>): Promise<void> {
+  const restore = stubNavigatorUserAgent(userAgent);
+  try {
+    await run();
+  } finally {
+    restore();
+  }
+}
+
+function createModeTrackingFactory(
+  seenModes: string[],
+  meetingFailureMessage?: string,
+): BrowserAudioSessionFactory {
+  return (callbacks) => ({
+    async start() {
+      seenModes.push(callbacks.captureMode ?? 'mic');
+      if (meetingFailureMessage && callbacks.captureMode === 'meeting') {
+        callbacks.onMicError(meetingFailureMessage);
+        throw new Error('Shared display stream has no audio track');
+      }
+    },
+    pause: vi.fn(),
+    resume: vi.fn().mockResolvedValue(undefined),
+    stop: vi.fn().mockResolvedValue(null),
+  });
+}
+
+function findButton(
+  scope: ParentNode,
+  label: string,
+  options: { exact?: boolean; selector?: string } = {},
+): HTMLButtonElement | undefined {
+  const { exact = false, selector = 'button' } = options;
+  return Array.from(scope.querySelectorAll<HTMLButtonElement>(selector)).find((btn) => {
+    const text = btn.textContent?.trim() ?? '';
+    return exact ? text === label : text.includes(label);
+  });
+}
+
+async function clickAndFlush(btn: HTMLButtonElement): Promise<void> {
+  await act(async () => {
+    btn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function navigateHomeAndGetNewLectureButton(el: HTMLElement): HTMLButtonElement {
+  const homeBtn = findButton(el, 'Home', { exact: true })!;
+  expect(homeBtn).toBeDefined();
+  act(() => {
+    homeBtn.click();
+  });
+  const newLectureBtn = findButton(el, 'New Lecture', { exact: true })!;
+  expect(newLectureBtn).toBeDefined();
+  return newLectureBtn;
+}
+
 afterEach(() => {
   if (root) {
     act(() => {
@@ -263,91 +321,51 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
   });
 
   it('offers a secondary Use Microphone escape hatch alongside Choose Screen on Chromium', async () => {
-    const restoreUa = stubNavigatorUserAgent(CHROME_UA);
-    try {
+    await withUserAgent(CHROME_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell((callbacks) => ({
-        async start() {
-          seenModes.push(callbacks.captureMode ?? 'mic');
-          if (callbacks.captureMode === 'meeting') {
-            callbacks.onMicError('Share a browser tab with audio enabled to capture your meeting.');
-            throw new Error('Shared display stream has no audio track');
-          }
-        },
-        pause: vi.fn(),
-        resume: vi.fn().mockResolvedValue(undefined),
-        stop: vi.fn().mockResolvedValue(null),
-      }));
+      const { el, runtime } = mountShell(
+        createModeTrackingFactory(
+          seenModes,
+          'Share a browser tab with audio enabled to capture your meeting.',
+        ),
+      );
 
       const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
-      const startBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-        b.textContent?.includes('Start Lecture'),
-      )!;
-
-      await act(async () => {
-        startBtn.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(findButton(rail, 'Start Lecture')!);
 
       const notice = el.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
       expect(notice).not.toBeNull();
       expect(notice.textContent).toContain('Choose Screen');
-      const useMicBtn = Array.from(notice.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-        b.textContent?.includes('Use Microphone'),
-      );
+      const useMicBtn = findButton(notice, 'Use Microphone');
       expect(useMicBtn).toBeDefined();
 
-      await act(async () => {
-        useMicBtn!.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(useMicBtn!);
 
       expect(seenModes).toEqual(['meeting', 'mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('mic_default');
       expect(el.querySelector('[data-testid="meeting-capture-notice"]')).toBeNull();
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('replaces the Choose Screen dead-end loop in Firefox with a clear explanation and 1-click Record with Microphone fallback', async () => {
-    const restoreUa = stubNavigatorUserAgent(FIREFOX_UA);
-    try {
+    await withUserAgent(FIREFOX_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell((callbacks) => ({
-        async start() {
-          seenModes.push(callbacks.captureMode ?? 'mic');
-          if (callbacks.captureMode === 'meeting') {
-            callbacks.onMicError(FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE);
-            throw new Error('Shared display stream has no audio track');
-          }
-        },
-        pause: vi.fn(),
-        resume: vi.fn().mockResolvedValue(undefined),
-        stop: vi.fn().mockResolvedValue(null),
-      }));
+      const { el, runtime } = mountShell(
+        createModeTrackingFactory(seenModes, FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE),
+      );
 
       // Proactively shows Firefox guidance in DesktopStudioRail when Meeting is selected
       const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
-      expect(rail.querySelector('[data-testid="studio-rail-meeting-unsupported"]')?.textContent).toContain(
-        'Firefox does not support sharing browser tab audio',
-      );
+      expect(
+        rail.querySelector('[data-testid="studio-rail-meeting-unsupported"]')?.textContent,
+      ).toContain('Firefox does not support sharing browser tab audio');
 
       // Even if Start Lecture is triggered from the empty canvas in Meeting mode,
       // Firefox does NOT trap the user in a "Choose Screen" loop!
-      const mainStartBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('main button')).find(
-        (b) => b.textContent?.includes('Start Lecture'),
-      )!;
+      const mainStartBtn = findButton(el, 'Start Lecture', { selector: 'main button' })!;
       expect(mainStartBtn).toBeDefined();
-
-      await act(async () => {
-        mainStartBtn.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(mainStartBtn);
 
       const notice = el.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
       expect(notice).not.toBeNull();
@@ -355,59 +373,31 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
       expect(notice.textContent).toContain('Firefox cannot share browser tab audio');
       expect(notice.textContent).not.toContain('Choose Screen');
 
-      const recordMicBtn = Array.from(notice.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.includes('Record with Microphone'),
-      );
+      const recordMicBtn = findButton(notice, 'Record with Microphone');
       expect(recordMicBtn).toBeDefined();
-
-      await act(async () => {
-        recordMicBtn!.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(recordMicBtn!);
 
       expect(seenModes).toEqual(['meeting', 'mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('mic_default');
       expect(el.querySelector('[data-testid="meeting-capture-notice"]')).toBeNull();
-    } finally {
-      restoreUa();
-    }
+    });
   });
 });
 
 describe('+ New Lecture capture mode selection flow', () => {
   it('lets Chromium users choose In-person / Microphone vs Online Meeting from Home before recording starts and dismisses cleanly with Escape', async () => {
-    const restoreUa = stubNavigatorUserAgent(CHROME_UA);
-    try {
+    await withUserAgent(CHROME_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell(
-        (callbacks) => ({
-          async start() {
-            seenModes.push(callbacks.captureMode ?? 'mic');
-          },
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        }),
-        { search: '?live=1', extraCourses: ['Operating Systems'] },
-      );
-
-      // Navigate to Home view via TopCourseStrip Home button
-      const homeBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-        b.textContent?.trim() === 'Home',
-      )!;
-      expect(homeBtn).toBeDefined();
-      act(() => {
-        homeBtn.click();
+      const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+        search: '?live=1',
+        extraCourses: ['Operating Systems'],
       });
+
+      const newLectureBtn = navigateHomeAndGetNewLectureButton(el);
       expect(el.querySelector('[data-view="home"]')).not.toBeNull();
 
       // Clicking + New Lecture MUST open the mode chooser instead of jumping straight into mic capture
-      const newLectureBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.trim() === 'New Lecture',
-      )!;
-      expect(newLectureBtn).toBeDefined();
       act(() => {
         newLectureBtn.click();
       });
@@ -435,47 +425,23 @@ describe('+ New Lecture capture mode selection flow', () => {
         '[data-testid="new-lecture-mode-meeting"]',
       ) as HTMLButtonElement;
       expect(meetingChoice).not.toBeNull();
-      await act(async () => {
-        meetingChoice.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(meetingChoice);
 
       expect(seenModes).toEqual(['meeting']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('meeting_tab');
       expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).toBeNull();
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('shows non-trapping Firefox Online Meeting guidance in the + New Lecture dialog with 1-click Microphone fallback', async () => {
-    const restoreUa = stubNavigatorUserAgent(FIREFOX_UA);
-    try {
+    await withUserAgent(FIREFOX_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell(
-        (callbacks) => ({
-          async start() {
-            seenModes.push(callbacks.captureMode ?? 'mic');
-          },
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        }),
-        { search: '?live=1' },
-      );
-
-      const homeBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-        b.textContent?.trim() === 'Home',
-      )!;
-      act(() => {
-        homeBtn.click();
+      const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+        search: '?live=1',
       });
 
-      const newLectureBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.trim() === 'New Lecture',
-      )!;
+      const newLectureBtn = navigateHomeAndGetNewLectureButton(el);
       act(() => {
         newLectureBtn.click();
       });
@@ -488,54 +454,25 @@ describe('+ New Lecture capture mode selection flow', () => {
       expect(unsupportedCard.textContent).toContain('Firefox cannot share browser tab audio');
       expect(document.querySelector('[data-testid="new-lecture-mode-meeting"]')).toBeNull();
 
-      const fallbackBtn = Array.from(
-        unsupportedCard.querySelectorAll<HTMLButtonElement>('button'),
-      ).find((b) => b.textContent?.includes('Record Meeting with Microphone'));
+      const fallbackBtn = findButton(unsupportedCard, 'Record Meeting with Microphone');
       expect(fallbackBtn).toBeDefined();
-
-      await act(async () => {
-        fallbackBtn!.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(fallbackBtn!);
 
       expect(seenModes).toEqual(['mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('mic_default');
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('starts microphone recording directly without a modal on single-source hosts (e.g. mobile mic-only)', async () => {
     const seenModes: string[] = [];
-    const { el, runtime } = mountShell(
-      (callbacks) => ({
-        async start() {
-          seenModes.push(callbacks.captureMode ?? 'mic');
-        },
-        pause: vi.fn(),
-        resume: vi.fn().mockResolvedValue(undefined),
-        stop: vi.fn().mockResolvedValue(null),
-      }),
-      { search: '?live=1', supportsMeetingAudio: false },
-    );
-
-    const homeBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.trim() === 'Home',
-    )!;
-    act(() => {
-      homeBtn.click();
+    const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+      search: '?live=1',
+      supportsMeetingAudio: false,
     });
 
-    const newLectureBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-      (b) => b.textContent?.trim() === 'New Lecture',
-    )!;
-    await act(async () => {
-      newLectureBtn.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    const newLectureBtn = navigateHomeAndGetNewLectureButton(el);
+    await clickAndFlush(newLectureBtn);
 
     expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).toBeNull();
     expect(seenModes).toEqual(['mic']);
@@ -543,32 +480,17 @@ describe('+ New Lecture capture mode selection flow', () => {
   });
 
   it('opens New Lecture mode chooser locked to the viewed course on Course Detail and starts Microphone recording when selected', async () => {
-    const restoreUa = stubNavigatorUserAgent(CHROME_UA);
-    try {
+    await withUserAgent(CHROME_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell(
-        (callbacks) => ({
-          async start() {
-            seenModes.push(callbacks.captureMode ?? 'mic');
-          },
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        }),
-        { search: '?live=1', extraCourses: ['Operating Systems'] },
-      );
-
-      // Navigate to Home -> open Course Detail for Operating Systems
-      const homeBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.trim() === 'Home',
-      )!;
-      act(() => {
-        homeBtn.click();
+      const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+        search: '?live=1',
+        extraCourses: ['Operating Systems'],
       });
 
-      const osNavBtn = Array.from(
-        el.querySelectorAll<HTMLButtonElement>('[data-course-nav]'),
-      ).find((b) => b.textContent?.includes('Operating Systems'))!;
+      // Navigate to Home -> open Course Detail for Operating Systems
+      navigateHomeAndGetNewLectureButton(el);
+
+      const osNavBtn = findButton(el, 'Operating Systems', { selector: '[data-course-nav]' })!;
       expect(osNavBtn).toBeDefined();
       act(() => {
         osNavBtn.click();
@@ -576,12 +498,10 @@ describe('+ New Lecture capture mode selection flow', () => {
       expect(el.querySelector('[data-view="course"]')).not.toBeNull();
 
       // Click New Lecture inside Course Detail -> dialog opens locked to Operating Systems (no course select)
-      const newLectureBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.trim() === 'New Lecture',
-      )!;
-      expect(newLectureBtn).toBeDefined();
+      const courseNewLectureBtn = findButton(el, 'New Lecture', { exact: true })!;
+      expect(courseNewLectureBtn).toBeDefined();
       act(() => {
-        newLectureBtn.click();
+        courseNewLectureBtn.click();
       });
 
       const dialog = document.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
@@ -593,11 +513,7 @@ describe('+ New Lecture capture mode selection flow', () => {
         '[data-testid="new-lecture-mode-mic"]',
       ) as HTMLButtonElement;
       expect(micChoice).not.toBeNull();
-      await act(async () => {
-        micChoice.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(micChoice);
 
       expect(seenModes).toEqual(['mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
@@ -609,50 +525,29 @@ describe('+ New Lecture capture mode selection flow', () => {
         .read()
         .document.courses.find((c) => c.title === 'Operating Systems');
       expect(activeLecture?.courseId).toBe(osCourse?.id);
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('allows 1-click Record with Microphone directly from DesktopStudioRail when Meeting is selected in Firefox', async () => {
-    const restoreUa = stubNavigatorUserAgent(FIREFOX_UA);
-    try {
+    await withUserAgent(FIREFOX_UA, async () => {
       const seenModes: string[] = [];
-      const { el, runtime } = mountShell(
-        (callbacks) => ({
-          async start() {
-            seenModes.push(callbacks.captureMode ?? 'mic');
-          },
-          pause: vi.fn(),
-          resume: vi.fn().mockResolvedValue(undefined),
-          stop: vi.fn().mockResolvedValue(null),
-        }),
-        { search: '?live=1&meet=1' },
-      );
+      const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+        search: '?live=1&meet=1',
+      });
 
       const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
-      const railRecordMicBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.includes('Record with Microphone'),
-      );
+      const railRecordMicBtn = findButton(rail, 'Record with Microphone');
       expect(railRecordMicBtn).toBeDefined();
-
-      await act(async () => {
-        railRecordMicBtn!.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(railRecordMicBtn!);
 
       expect(seenModes).toEqual(['mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('mic_default');
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('resumes the SAME paused lecture via microphone when meeting resume fails, deduplicates double-clicks, and surfaces selectSource errors cleanly', async () => {
-    const restoreUa = stubNavigatorUserAgent(FIREFOX_UA);
-    try {
+    await withUserAgent(FIREFOX_UA, async () => {
       mockViewportWidth(1440);
       const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
       const course = store.saveCourse({ title: 'Tư tưởng HCM', colorHex: '#2563EB', glossaryHint: '' });
@@ -745,31 +640,23 @@ describe('+ New Lecture capture mode selection flow', () => {
         );
       });
 
-      // Trigger meeting resume via interrupted banner's Continue Recording -> fails with Firefox notice (target = resume pausedLecture.id)
-      const continueBannerBtn = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>('button'),
-      ).find((b) => b.textContent?.trim() === 'Continue Recording')!;
-      expect(continueBannerBtn).toBeDefined();
+      const triggerFailedResume = async () => {
+        resumeAttempt = 0;
+        const contBtn = findButton(hostEl, 'Continue Recording', { exact: true })!;
+        expect(contBtn).toBeDefined();
+        await clickAndFlush(contBtn);
+      };
 
-      await act(async () => {
-        continueBannerBtn.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      const notice = hostEl.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
-      expect(notice).not.toBeNull();
+      const findNoticeMicBtn = () =>
+        findButton(hostEl, 'Record with Microphone', {
+          selector: '[data-testid="meeting-capture-notice"] button',
+        })!;
 
       // 1. selectSource returns !reply.ok -> surfaces clean error toast and resets pending lock
+      await triggerFailedResume();
+      expect(hostEl.querySelector('[data-testid="meeting-capture-notice"]')).not.toBeNull();
       selectSourceBehavior = 'error';
-      const fallbackBtn1 = Array.from(notice.querySelectorAll<HTMLButtonElement>('button')).find(
-        (b) => b.textContent?.includes('Record with Microphone'),
-      )!;
-      await act(async () => {
-        fallbackBtn1.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await clickAndFlush(findNoticeMicBtn());
       expect(hostEl.textContent).toContain('Could not continue recording');
       expect(hostEl.textContent).toContain('Selected audio source is not available.');
 
@@ -784,42 +671,15 @@ describe('+ New Lecture capture mode selection flow', () => {
           }
           return origSubmit(op, payload as never, opts);
         }) as HostRuntime['submit']);
-      resumeAttempt = 0;
-      await act(async () => {
-        const contBtn = Array.from(hostEl.querySelectorAll<HTMLButtonElement>('button')).find(
-          (b) => b.textContent?.trim() === 'Continue Recording',
-        )!;
-        contBtn.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-      const fallbackBtnReject = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="meeting-capture-notice"] button'),
-      ).find((b) => b.textContent?.includes('Record with Microphone'))!;
-      await act(async () => {
-        fallbackBtnReject.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
+      await triggerFailedResume();
+      await clickAndFlush(findNoticeMicBtn());
       expect(hostEl.textContent).toContain('Could not continue this lecture right now.');
 
-      // 3. Re-trigger failed meeting resume, then double-click Record with Microphone while selectSource is pending -> deduplicated to 1 call, and resumes SAME paused lecture!
-      resumeAttempt = 0;
-      await act(async () => {
-        const contBtn = Array.from(hostEl.querySelectorAll<HTMLButtonElement>('button')).find(
-          (b) => b.textContent?.trim() === 'Continue Recording',
-        )!;
-        contBtn.click();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
+      // 3. Double-clicking Record with Microphone while selectSource is pending -> deduplicated to 1 call, and resumes SAME paused lecture!
+      await triggerFailedResume();
       selectSourceBehavior = 'pending';
       const selectCountBefore = sentOps.filter((o) => o.op === 'capture.selectSource').length;
-      const fallbackBtn2 = Array.from(
-        hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="meeting-capture-notice"] button'),
-      ).find((b) => b.textContent?.includes('Record with Microphone'))!;
-
+      const fallbackBtn2 = findNoticeMicBtn();
       act(() => {
         fallbackBtn2.click();
         fallbackBtn2.click();
@@ -838,9 +698,7 @@ describe('+ New Lecture capture mode selection flow', () => {
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.lectureId).toBe(pausedLecture.id);
       expect(runtime.read().document.lectures).toHaveLength(1);
-    } finally {
-      restoreUa();
-    }
+    });
   });
 
   it('passes timeoutMs: 0 on capture.resume ONLY when captureState is IDLE and active source is meeting', () => {
@@ -937,50 +795,35 @@ describe('+ New Lecture capture mode selection flow', () => {
     document.body.appendChild(container);
     root = createRoot(container);
 
-    act(() => {
-      root!.render(
-        <MobileStudioControlsSheet
-          open={true}
-          theme="light"
-          activeCourse={course}
-          activeLecture={null}
-          isCapturing={false}
-          editorMode="live"
-          captureSources={sources}
-          activeSourceId="meeting_tab"
-          meetingTabAudioHint={FIREFOX_TAB_AUDIO_SHORT_HINT}
-          onClose={vi.fn()}
-          onChangeEditorMode={vi.fn()}
-          onSelectSource={vi.fn()}
-          onSetTheme={vi.fn()}
-          onOpenSettings={vi.fn()}
-        />,
-      );
-    });
+    const renderMobileSheet = (activeSourceId: string) => {
+      act(() => {
+        root!.render(
+          <MobileStudioControlsSheet
+            open={true}
+            theme="light"
+            activeCourse={course}
+            activeLecture={null}
+            isCapturing={false}
+            editorMode="live"
+            captureSources={sources}
+            activeSourceId={activeSourceId}
+            meetingTabAudioHint={FIREFOX_TAB_AUDIO_SHORT_HINT}
+            onClose={vi.fn()}
+            onChangeEditorMode={vi.fn()}
+            onSelectSource={vi.fn()}
+            onSetTheme={vi.fn()}
+            onOpenSettings={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    renderMobileSheet('meeting_tab');
     expect(
       document.querySelector('[data-testid="mobile-controls-meeting-unsupported"]')?.textContent,
     ).toContain('Firefox does not support sharing browser tab audio');
 
-    act(() => {
-      root!.render(
-        <MobileStudioControlsSheet
-          open={true}
-          theme="light"
-          activeCourse={course}
-          activeLecture={null}
-          isCapturing={false}
-          editorMode="live"
-          captureSources={sources}
-          activeSourceId="mic_default"
-          meetingTabAudioHint={FIREFOX_TAB_AUDIO_SHORT_HINT}
-          onClose={vi.fn()}
-          onChangeEditorMode={vi.fn()}
-          onSelectSource={vi.fn()}
-          onSetTheme={vi.fn()}
-          onOpenSettings={vi.fn()}
-        />,
-      );
-    });
+    renderMobileSheet('mic_default');
     expect(document.querySelector('[data-testid="mobile-controls-meeting-unsupported"]')).toBeNull();
 
     // Non-mic captureSources in NewLectureModeDialog are never mislabeled as "In-person / Microphone"
