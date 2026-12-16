@@ -431,8 +431,8 @@ export function normalizeOverviewResponse(
       rateLimitedCount: toNumber(rawKpis.rateLimitedCount),
     },
     activeDefaults: {
-      fastModelId: String(rawDefaults.fastModelId ?? 'gemini-flash-lite-latest'),
-      deepModelId: String(rawDefaults.deepModelId ?? 'gemini-flash-lite-latest'),
+      fastModelId: String(rawDefaults.fastModelId ?? 'gemini-3.1-flash-lite'),
+      deepModelId: String(rawDefaults.deepModelId ?? 'gemini-3.1-flash-lite'),
       enabledModelCount: toNumber(rawDefaults.enabledModelCount, usageByModel.length),
       providerStatus: Array.isArray(rawDefaults.providerStatus)
         ? rawDefaults.providerStatus.map((p) =>

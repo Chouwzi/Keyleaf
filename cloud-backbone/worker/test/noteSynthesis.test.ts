@@ -198,7 +198,7 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
 
     expect(transcoderCalled).toBe(false);
     expect(observedUrl).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
     );
     expect(observedMime).toBe('audio/ogg');
     expect(observedRedirect).toBe('error');
@@ -1773,5 +1773,217 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     await mod.synthesize({ action: 'polish', lectureId: 'lec-p2', existingBlocks: [] });
     expect(seenPrompts['chunk']).toContain('Delta & No Dupes');
     expect(seenPrompts['polish']).toContain('Idempotency');
+  });
+
+  test('auto-detects AI Studio vs Vertex Express surface for AQ. keys, prevents workerd Illegal invocation, fails over mixed pools, and skips Gemini 3.1 thought parts', async () => {
+    let now = 1_765_450_000_000;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-vertex-express-test-secret-2026' };
+    const runtime = new GeminiKeyPoolRuntime();
+
+    const observedCalls: Array<{ url: string; method: string; key: string }> = [];
+    // Strict-`this` fetch simulator reproducing Cloudflare workerd `TypeError: Illegal invocation`
+    // whenever `fetch` is invoked as a class method (`this.fetchFn(...)` with `this !== globalThis`).
+    const strictWorkerdFetch = function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      const key = headers.get('x-goog-api-key') ?? '';
+      observedCalls.push({ url, method, key });
+
+      if (key.startsWith('AIzaRateLimited')) {
+        return Promise.resolve(new Response('rate limited', { status: 429 }));
+      }
+      // Vertex Express key is rejected on AI Studio (403) and accepted on aiplatform.googleapis.com (200)
+      if (key === 'AQ.Ab8RN6VertexExpressKey001' && url.includes('generativelanguage.googleapis.com')) {
+        return Promise.resolve(new Response('permission denied on AI Studio', { status: 403 }));
+      }
+      // AI Studio AQ. key is rejected on Vertex (403) and accepted on generativelanguage.googleapis.com (200)
+      if (key === 'AQ.Ab8RN6AiStudioKey0000002' && url.includes('aiplatform.googleapis.com')) {
+        return Promise.resolve(new Response('permission denied on Vertex', { status: 403 }));
+      }
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        const sse =
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'Internal reasoning should never leak into JSON.' },
+                    { text: '{"verbatimTranscript":"Vertex streamed ok",' },
+                  ],
+                },
+              },
+            ],
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '"answerMd":"Clean answer","citations":[],"mutations":[]}' }],
+                },
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 20,
+              candidatesTokenCount: 12,
+              thoughtsTokenCount: 8,
+              totalTokenCount: 40,
+            },
+          })}\n\n`;
+        return Promise.resolve(
+          new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'Chain of thought that must be skipped.' },
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Vertex ok',
+                        answerMd: 'Answer from Gemini 3.1 Flash-Lite',
+                        citations: [],
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 15,
+              candidatesTokenCount: 10,
+              thoughtsTokenCount: 5,
+              totalTokenCount: 30,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    } as typeof fetch;
+
+    const pool = new GeminiKeyPool({
+      store,
+      env,
+      runtime,
+      clock: () => now,
+      fetchFn: strictWorkerdFetch,
+    });
+    await pool.addKeys([
+      { apiKey: 'AIzaRateLimitedKey00001', label: 'Studio429', weight: 10 },
+      { apiKey: 'AQ.Ab8RN6VertexExpressKey001', label: 'VertexExpress', weight: 1 },
+    ]);
+    await pool.setStrategy('round_robin');
+
+    const synth = new NoteSynthesisModule({
+      geminiKeyPool: pool,
+      clock: () => now,
+      fetchFn: strictWorkerdFetch,
+    });
+
+    // 1. Mixed-pool failover: AIza -> AI Studio (429) -> rotates to Vertex AQ. -> tries AI Studio (403) -> falls back to aiplatform (200) and caches surface!
+    const synthResult = await synth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-vertex-1',
+      provider: 'gemini',
+      question: 'Summarize this lecture.',
+      existingBlocks: [],
+    });
+    expect(synthResult.model).toBe('gemini-3.1-flash-lite');
+    expect(synthResult.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(synthResult.usage?.thoughtTokens).toBe(5);
+    expect(observedCalls[0]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+    expect(observedCalls[1]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+    expect(observedCalls[2]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 2. Cached surface: Streaming SSE goes straight to aiplatform.googleapis.com with zero extra retry and skips thought parts!
+    const callsBeforeSse = observedCalls.length;
+    const sseRes = await synth.synthesizeStream({
+      action: 'ask',
+      lectureId: 'lec-vertex-2',
+      provider: 'gemini',
+      question: 'Stream answer',
+      existingBlocks: [],
+    });
+    const sseText = await sseRes.text();
+    expect(sseText).not.toContain('Internal reasoning should never leak');
+    expect(sseText).toContain('Clean answer');
+    expect(observedCalls.length - callsBeforeSse).toBe(1);
+    expect(observedCalls[callsBeforeSse]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:streamGenerateContent?alt=sse',
+    );
+
+    // 3. testModel & checkProviderHealth reuse cached vertex_express surface cleanly
+    const modelProbe = await synth.testModel('gemini', 'gemini-3.1-flash-lite');
+    expect(modelProbe.ok).toBe(true);
+    expect(modelProbe.sampleTokens?.totalTokens).toBe(30);
+
+    const healthProbe = await synth.checkProviderHealth('gemini');
+    expect(healthProbe.ok).toBe(true);
+
+    // 4. AI Studio AQ. key succeeds directly on generativelanguage.googleapis.com in a single call!
+    const aiStudioSynth = new NoteSynthesisModule({
+      geminiApiKey: 'AQ.Ab8RN6AiStudioKey0000002',
+      fetchFn: strictWorkerdFetch,
+    });
+    const beforeStudioCalls = observedCalls.length;
+    const studioRes = await aiStudioSynth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-studio-aq',
+      provider: 'gemini',
+      question: 'Direct AI Studio AQ key',
+      existingBlocks: [],
+    });
+    expect(studioRes.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(observedCalls.length - beforeStudioCalls).toBe(1);
+    expect(observedCalls[beforeStudioCalls]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 5. SSRF allowlist still blocks non-synthesis paths on aiplatform.googleapis.com and blocked hosts
+    await expect(
+      synth.synthesize({
+        action: 'ask',
+        lectureId: 'lec-ssrf',
+        provider: 'gemini',
+        question: 'Blocked path',
+        upstreamUrl: 'https://aiplatform.googleapis.com/v1/projects/evil/locations/global/endpoints',
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'UPSTREAM_HOST_BLOCKED' });
+
+    const restrictedSynth = new NoteSynthesisModule({
+      allowedUpstreamHosts: ['api.openai.com'],
+      geminiApiKey: 'AQ.Ab8RN6VertexExpressKey001',
+      fetchFn: strictWorkerdFetch,
+    });
+    await expect(
+      restrictedSynth.synthesize({
+        action: 'ask',
+        lectureId: 'lec-ssrf-2',
+        provider: 'gemini',
+        question: 'Blocked vertex host',
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'UPSTREAM_HOST_BLOCKED' });
   });
 });

@@ -390,6 +390,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
 
   it('HIGH-01: parses comma-separated multi-keys safely, blocks reversed key/label or secret labels, and flags >50 pasted keys', () => {
     expect(looksLikeSecretKey('AIzaSyRealKey1234567890')).toBe(true);
+    expect(looksLikeSecretKey('AQ.Ab8RN6VertexExpressKey1234')).toBe(true);
     expect(looksLikeSecretKey('Primary Studio Key')).toBe(false);
 
     // Comma-separated list of keys splits into separate unlabeled entries (never stores first key as label!)

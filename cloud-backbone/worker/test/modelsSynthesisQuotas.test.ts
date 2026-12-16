@@ -65,7 +65,7 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
     };
 
     try {
-      // 1. Unauthenticated GET /v1/models -> 200 with enabled default gemini-flash-lite-latest
+      // 1. Unauthenticated GET /v1/models -> 200 with sole enabled default gemini-3.1-flash-lite
       const pubRes = await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/models', {
           headers: { Origin: 'https://app.keyleaf.dev' },
@@ -87,11 +87,11 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
       expect(pubCatalog.authenticated).toBe(false);
       expect(pubCatalog.serverModeAvailable).toBe(true);
       expect(pubCatalog.byokAllowed).toBe(true);
-      expect(pubCatalog.defaultFastModel).toBe('gemini-flash-lite-latest');
-      expect(pubCatalog.defaultDeepModel).toBe('gemini-flash-lite-latest');
-      expect(pubCatalog.defaultFastModelId).toBe('gemini-flash-lite-latest');
-      expect(pubCatalog.defaultDeepModelId).toBe('gemini-flash-lite-latest');
-      expect(pubCatalog.models.map((m) => m.id)).toEqual(['gemini-flash-lite-latest']);
+      expect(pubCatalog.defaultFastModel).toBe('gemini-3.1-flash-lite');
+      expect(pubCatalog.defaultDeepModel).toBe('gemini-3.1-flash-lite');
+      expect(pubCatalog.defaultFastModelId).toBe('gemini-3.1-flash-lite');
+      expect(pubCatalog.defaultDeepModelId).toBe('gemini-3.1-flash-lite');
+      expect(pubCatalog.models.map((m) => m.id)).toEqual(['gemini-3.1-flash-lite']);
 
       // 2. Malformed Authorization header on GET /v1/models fails closed with 401!
       const badAuthModels = await worker.fetch(
@@ -132,6 +132,20 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
       expect(authCatalog.userQuota?.monthlyRequestLimit).toBe(2000);
 
       // 4. Synthesis allowlist rejects disabled model (MODEL_DISABLED) & unlisted model (MODEL_NOT_AVAILABLE)
+      await db
+        .prepare(
+          `INSERT INTO ai_models (
+             id, display_name, provider, tier, roles_json, enabled,
+             supports_audio, supports_native_ogg, supports_streaming, priority,
+             max_context_tokens, input_cost_per_1m_usd, output_cost_per_1m_usd,
+             description, is_default_fast, is_default_deep, created_at, updated_at
+           ) VALUES (
+             'gemini-disabled-test', 'Gemini Disabled Test', 'gemini', 'deep', '["deep"]', 0,
+             1, 1, 1, 30, 1048576, 1.0, 5.0, 'Disabled test model', 0, 0, 1765450000000, 1765450000000
+           )`,
+        )
+        .run();
+
       const disabledModelRes = await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/synthesis/polish', {
           method: 'POST',
@@ -141,7 +155,7 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
           },
           body: JSON.stringify({
             lectureId: 'lec-1',
-            model: 'gemini-2.5-pro',
+            model: 'gemini-disabled-test',
             existingBlocks: [],
           }),
         }),
@@ -195,7 +209,7 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
         audioDeliveryMode: string;
         usage?: { inputTokens: number; outputTokens: number; totalTokens: number };
       };
-      expect(synBody.model).toBe('gemini-flash-lite-latest');
+      expect(synBody.model).toBe('gemini-3.1-flash-lite');
       expect(synBody.audioDeliveryMode).toBe('wav_passthrough');
       expect(synBody.usage?.totalTokens).toBe(150);
 

@@ -591,7 +591,7 @@ export function ModelsPage({ activeTab, onTabChange, onDefaultsChanged }: Models
                 id="default-fast-model-select"
                 ariaLabel="Default Fast Note Mode model"
                 disabled={updatingDefaultSlot !== null || enabledDefaultOptions.length === 0}
-                value={data?.defaultFastModelId ?? 'gemini-flash-lite-latest'}
+                value={data?.defaultFastModelId ?? 'gemini-3.1-flash-lite'}
                 options={enabledDefaultOptions}
                 onChange={(nextId) => {
                   void handleQuickSetDefault(nextId, 'fast');
@@ -610,7 +610,7 @@ export function ModelsPage({ activeTab, onTabChange, onDefaultsChanged }: Models
                 id="default-deep-model-select"
                 ariaLabel="Default Deep Summary Mode model"
                 disabled={updatingDefaultSlot !== null || enabledDefaultOptions.length === 0}
-                value={data?.defaultDeepModelId ?? 'gemini-flash-lite-latest'}
+                value={data?.defaultDeepModelId ?? 'gemini-3.1-flash-lite'}
                 options={enabledDefaultOptions}
                 onChange={(nextId) => {
                   void handleQuickSetDefault(nextId, 'deep');
@@ -1061,7 +1061,7 @@ export function ModelsPage({ activeTab, onTabChange, onDefaultsChanged }: Models
             <CustomInput
               id="model-form-id"
               label="Model Identifier"
-              placeholder="gemini-flash-lite-latest"
+              placeholder="gemini-3.1-flash-lite"
               monospace
               disabled={Boolean(editingModel)}
               value={form.id}
@@ -1070,7 +1070,7 @@ export function ModelsPage({ activeTab, onTabChange, onDefaultsChanged }: Models
             <CustomInput
               id="model-form-name"
               label="Display Name"
-              placeholder="Gemini Flash Lite"
+              placeholder="Gemini 3.1 Flash-Lite"
               value={form.displayName}
               onChange={(e) => setForm((f) => ({ ...f, displayName: e.target.value }))}
             />

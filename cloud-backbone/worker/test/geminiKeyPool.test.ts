@@ -1167,4 +1167,81 @@ describe('GeminiKeyPool — Security Hardening Regressions (HIGH-01..04, MEDIUM-
     ).rejects.toMatchObject({ status: 400, code: 'KEY_POOL_LIMIT_EXCEEDED' });
     expect((await pool.getPoolSnapshot()).summary.total).toBe(MAX_TOTAL_POOL_KEYS);
   });
+
+  test('AQ. key probe supports both AI Studio and Vertex AI Express Mode fallback, prevents workerd Illegal invocation, and blocks AQ. label leaks', async () => {
+    expect(containsSecretKeyPattern('AQ.Ab8RN6VertexExpressSecretKey1234')).toBe(true);
+    expect(() => validateKeyLabel('Primary AQ.Ab8RN6VertexExpressSecretKey1234')).toThrow(
+      CloudApiError,
+    );
+
+    const observedCalls: Array<{ url: string; method: string; key: string }> = [];
+    // Simulate Cloudflare workerd strict `this` check on `fetch`
+    const strictFetch = function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const key = new Headers(init?.headers).get('x-goog-api-key') ?? '';
+      observedCalls.push({ url, method, key });
+
+      // Vertex Express key rejected on AI Studio -> must fall back to aiplatform.googleapis.com
+      if (key === 'AQ.Ab8RN6VertexExpressSecretKey1234' && url.includes('generativelanguage.googleapis.com')) {
+        return Promise.resolve(new Response('forbidden', { status: 403 }));
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: 'OK' }] } }],
+            usageMetadata: { promptTokenCount: 4, candidatesTokenCount: 1, totalTokenCount: 5 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    } as typeof fetch;
+
+    const store = new InMemoryAdminStore({ clock: () => BASE_NOW });
+    const pool = new GeminiKeyPool({
+      store,
+      env: { KEY_ENCRYPTION_SECRET: 'vault-vertex-probe-secret-2026' },
+      clock: () => BASE_NOW,
+      fetchFn: strictFetch,
+    });
+
+    const { created } = await pool.addKeys([
+      { apiKey: 'AQ.Ab8RN6VertexExpressSecretKey1234', label: 'Vertex Primary' },
+      { apiKey: 'AQ.Ab8RN6AiStudioSecretKey5678', label: 'Studio AQ' },
+    ]);
+
+    // 1. Vertex AQ. key probes AI Studio (403) -> falls back to Vertex POST generateContent (200)
+    const vertexProbe = await pool.probeKeyById(created[0]!.id);
+    expect(vertexProbe.ok).toBe(true);
+    expect(vertexProbe.status).toBe('healthy');
+    expect(observedCalls).toHaveLength(2);
+    expect(observedCalls[0]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1');
+    expect(observedCalls[1]?.method).toBe('POST');
+    expect(observedCalls[1]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 2. Subsequent probe for cached Vertex key goes directly to aiplatform.googleapis.com in 1 call
+    const secondVertexProbe = await pool.probeKeyById(created[0]!.id);
+    expect(secondVertexProbe.ok).toBe(true);
+    expect(observedCalls).toHaveLength(3);
+    expect(observedCalls[2]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 3. AI Studio AQ. key succeeds directly on generativelanguage.googleapis.com in 1 call
+    const studioProbe = await pool.probeKeyById(created[1]!.id);
+    expect(studioProbe.ok).toBe(true);
+    expect(studioProbe.status).toBe('healthy');
+    expect(observedCalls).toHaveLength(4);
+    expect(observedCalls[3]?.method).toBe('GET');
+    expect(observedCalls[3]?.url).toBe('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1');
+  });
 });

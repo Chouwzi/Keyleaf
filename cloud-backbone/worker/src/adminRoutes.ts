@@ -796,6 +796,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         providerStatus: probe.providerStatus,
         checkedAt,
         summary: probe.summary,
+        ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
         ...(probe.sampleTokens ? { sampleTokens: probe.sampleTokens } : {}),
       });
     }
@@ -1583,6 +1584,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         latencyMs: probe.latencyMs,
         checkedAt: probe.checkedAt,
         summary: probe.summary,
+        ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
       });
     }
 
@@ -1723,6 +1725,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       responseMs: probe.responseMs,
       checkedAt,
       summary: probe.summary,
+      ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
     });
   }
 
