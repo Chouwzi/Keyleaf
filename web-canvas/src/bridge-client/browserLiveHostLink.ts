@@ -635,6 +635,7 @@ export class BrowserLiveHostLink implements HostLink {
         setPrivateNotesUserScope(null);
         this.store.clearDocumentDataInMemory();
         this.qaUndoSnapshots.clear();
+        this.courseQaTurns.clear();
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
@@ -653,6 +654,7 @@ export class BrowserLiveHostLink implements HostLink {
       setPrivateNotesUserScope(nextUserId);
       this.store.setPersistenceUserScope(nextUserId);
       this.qaUndoSnapshots.clear();
+      this.courseQaTurns.clear();
       this.emitNotebookReset();
       this.emitPlaybackReset();
     }
