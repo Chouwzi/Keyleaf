@@ -2802,7 +2802,8 @@ export function sanitizeAiOps(
         let currentAnchorId = resolved.anchorId;
 
         for (let idx = 0; idx < expandedNew.length; idx += 1) {
-          const part = expandedNew[idx]!;
+          const part = enforceSingletonH1(expandedNew[idx]!);
+          if (!part) continue;
           const partType = part.type;
           const partMd = part.contentMd;
           const normLang = normalizeCodeLang(part.codeLang);

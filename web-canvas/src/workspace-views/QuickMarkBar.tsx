@@ -73,11 +73,7 @@ export function QuickMarkBar({
             <Icon name="bookmark" size={16} />
           ) : (
             <span
-              className="inline-flex size-9 items-center justify-center rounded-[8px] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] group-active:scale-[0.97]"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-primary)',
-              }}
+              className="inline-flex size-9 items-center justify-center rounded-[8px] bg-[var(--bg-subtle)] text-[var(--text-primary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] motion-safe:group-active:scale-[0.97]"
             >
               <Icon name="bookmark" size={16} />
             </span>

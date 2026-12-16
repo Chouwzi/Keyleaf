@@ -442,6 +442,7 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
  * Extracts NFC subject head before `:` (stripping bullets/ordinals/markdown/ASCII glosses).
  */
 export function extractLeadSubjectTerm(rawMd: string): string | null {
+  if (!rawMd.includes(':')) return null;
   const firstLine = rawMd.replaceAll('\r\n', '\n').split('\n')[0]?.trim() ?? '';
   if (!firstLine) return null;
   let cleaned = firstLine
@@ -486,6 +487,7 @@ const GENERIC_REPEATABLE_LEAD_LABELS = new Set([
  * before/after the first `:` on line 1, without regex backtracking.
  */
 function extractRawLeadSegment(rawMd: string): { rawLabel: string; body: string } | null {
+  if (!rawMd.includes(':')) return null;
   const normalized = rawMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
   const nlIdx = normalized.indexOf('\n');
   const firstLine = (nlIdx === -1 ? normalized : normalized.slice(0, nlIdx)).trim();
@@ -1412,6 +1414,13 @@ function tryItemLevelListMerge(
   if (
     (existing.type !== 'bullet' && existing.type !== 'numbered') ||
     (incoming.type !== 'bullet' && incoming.type !== 'numbered')
+  ) {
+    return null;
+  }
+  if (
+    !existing.contentMd.includes('\n') &&
+    !incoming.contentMd.includes('\n') &&
+    canSafelyConsolidate(existingSig, incomingSig) === 'distinct'
   ) {
     return null;
   }
