@@ -38,6 +38,35 @@ async function createRsaIdTokenFixture(claims: Record<string, unknown>, kid = 'g
   };
 }
 
+async function buildGoogleTokenResponse(params: {
+  aud: string;
+  sub: string;
+  email: string;
+  name: string;
+  nonce: string;
+  nowSec: number;
+  accessToken: string;
+}): Promise<{ response: Response; publicJwk: PublicJwk }> {
+  const fixture = await createRsaIdTokenFixture({
+    iss: 'https://accounts.google.com',
+    aud: params.aud,
+    sub: params.sub,
+    email: params.email,
+    email_verified: true,
+    name: params.name,
+    nonce: params.nonce,
+    iat: params.nowSec - 10,
+    exp: params.nowSec + 3600,
+  });
+  return {
+    publicJwk: fixture.publicJwk,
+    response: new Response(
+      JSON.stringify({ access_token: params.accessToken, id_token: fixture.idToken }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  };
+}
+
 function extractCookiePair(setCookieHeader: string | null): string {
   expect(setCookieHeader).toBeTruthy();
   return setCookieHeader!.split(';')[0]!;
@@ -323,22 +352,17 @@ describe('Zero-Dep Social OAuth, Truthful /v1/models, BYOK Guard, D1 Health Fast
       if (url === 'https://oauth2.googleapis.com/token') {
         const body = String(init?.body ?? '');
         expect(body).toContain('code_verifier=');
-        const fixture = await createRsaIdTokenFixture({
-          iss: 'https://accounts.google.com',
+        const built = await buildGoogleTokenResponse({
           aud: 'google-client-id-123',
           sub: nextGoogleSub,
           email: nextGoogleEmail,
-          email_verified: true,
           name: 'Ada Student',
           nonce: nextGoogleNonce,
-          iat: nowSec - 10,
-          exp: nowSec + 3600,
+          nowSec,
+          accessToken: 'g-access',
         });
-        lastGoogleJwks = fixture.publicJwk;
-        return new Response(
-          JSON.stringify({ access_token: 'g-access', id_token: fixture.idToken }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        lastGoogleJwks = built.publicJwk;
+        return built.response;
       }
       if (url === 'https://github.com/login/oauth/access_token') {
         expect(String(init?.body ?? '')).toContain('code_verifier=');
@@ -722,22 +746,17 @@ describe('Zero-Dep Social OAuth, Truthful /v1/models, BYOK Guard, D1 Health Fast
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === 'https://oauth2.googleapis.com/token') {
-        const fixture = await createRsaIdTokenFixture({
-          iss: 'https://accounts.google.com',
+        const built = await buildGoogleTokenResponse({
           aud: 'g-cid',
           sub: nextGoogleSub,
           email: nextGoogleEmail,
-          email_verified: true,
           name: 'Google User',
           nonce: nextGoogleNonce,
-          iat: nowSec - 10,
-          exp: nowSec + 3600,
+          nowSec,
+          accessToken: 'g-acc',
         });
-        lastGoogleJwks = fixture.publicJwk;
-        return new Response(
-          JSON.stringify({ access_token: 'g-acc', id_token: fixture.idToken }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        lastGoogleJwks = built.publicJwk;
+        return built.response;
       }
       if (url === 'https://github.com/login/oauth/access_token') {
         return new Response(JSON.stringify({ access_token: 'gh-acc' }), {

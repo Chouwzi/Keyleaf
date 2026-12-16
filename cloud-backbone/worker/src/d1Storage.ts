@@ -16,6 +16,7 @@ import {
   type ListCoursesQuery,
   type ListErrorLogsQuery,
   type ListLecturesQuery,
+  type ListUsageUsersQuery,
   type ListUsersQuery,
   type ListUsersResult,
   type PatchSystemConfigInput,
@@ -26,7 +27,13 @@ import {
   type RotateRefreshTokenResult,
   type UpdateProviderKeyStatsInput,
   type UpdateStoredProviderKeyInput,
+  type UpsertSynthesisCacheInput,
 } from './adminStore';
+import {
+  queryD1UsageSummary,
+  queryD1UsageUserDetail,
+  queryD1UsageUsers,
+} from './d1UsageAnalytics';
 import { constantTimeEqual } from './auth';
 import { rebalanceKeys, SERVER_REBALANCE_THRESHOLD } from './fractionalIndex';
 import {
@@ -62,22 +69,31 @@ import {
 import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
   CloudApiError,
+  isPrivateOrBlockedHost,
   isUniqueConstraintError,
   isValidKeyPoolStrategy,
   normalizeEmail,
   normalizeUuid,
+  parseCsvAllowlist,
+  validateCorsOriginEntry,
   type AccessMode,
   type AdminAuditLogRow,
+  type AdminCachePurgeResult,
   type AdminCourseRow,
   type AdminLectureRow,
   type AdminModelRecord,
   type AdminOverviewRange,
   type AdminOverviewResponse,
+  type AdminUsageSummaryResponse,
+  type AdminUsageUserDetailResponse,
+  type AdminUsageUsersResponse,
   type AdminUserRecord,
   type AudioObjectRecord,
   type AuditOutcome,
   type BlockStatus,
   type BlockType,
+  type CachePurgeScope,
+  type CacheableSynthesisAction,
   type CalloutKind,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
@@ -93,9 +109,11 @@ import {
   type ProviderKeyStatus,
   type ProviderStatusSummary,
   type RateLimitsConfig,
+  type RuntimeCacheStatsSnapshot,
   type ServerErrorLogRow,
   type StoredProviderKeyRecord,
   type StoredUserRecord,
+  type SynthesisCacheEntry,
   type SystemConfigRecord,
   type SystemFeaturesConfig,
   type UploadCapsConfig,
@@ -237,16 +255,49 @@ function mapProviderKeyRow(r: Record<string, unknown>): StoredProviderKeyRecord 
 
 const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours
 const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
+const SYNTHESIS_CACHE_PRUNE_INTERVAL_OPS = 100;
 const SYSTEM_CONFIG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, invalidated on writes
 
 // Isolate-scoped WeakSet/WeakMap state keyed by D1 binding so per-request D1AdminStore instances
 // do not re-run seed checks on every call or lose their rate-limit pruning counter.
 const seededDbs = new WeakSet<D1DatabaseLike>();
 const pruneCounters = new WeakMap<D1DatabaseLike, number>();
+const cachePruneCounters = new WeakMap<D1DatabaseLike, number>();
 const systemConfigCache = new WeakMap<
   D1DatabaseLike,
   { value: SystemConfigRecord; expiresAt: number }
 >();
+const systemConfigCacheMetrics = new WeakMap<D1DatabaseLike, { hits: number; misses: number }>();
+
+function getOrInitSystemConfigMetrics(db: D1DatabaseLike): { hits: number; misses: number } {
+  let stats = systemConfigCacheMetrics.get(db);
+  if (!stats) {
+    stats = { hits: 0, misses: 0 };
+    systemConfigCacheMetrics.set(db, stats);
+  }
+  return stats;
+}
+
+export function getSystemConfigCacheStats(db?: D1DatabaseLike): {
+  hits: number;
+  misses: number;
+  ttlSec: number;
+  ttlMs: number;
+} {
+  const stats = db ? systemConfigCacheMetrics.get(db) : undefined;
+  return {
+    hits: stats?.hits ?? 0,
+    misses: stats?.misses ?? 0,
+    ttlSec: Math.floor(SYSTEM_CONFIG_CACHE_TTL_MS / 1000),
+    ttlMs: SYSTEM_CONFIG_CACHE_TTL_MS,
+  };
+}
+
+export function clearSystemConfigCache(db?: D1DatabaseLike): void {
+  if (db) {
+    systemConfigCache.delete(db);
+  }
+}
 
 function cloneSystemConfig(cfg: SystemConfigRecord): SystemConfigRecord {
   return {
@@ -972,7 +1023,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .prepare(
         `SELECT model_id,
                 COUNT(*) AS reqs,
-                COALESCE(SUM(input_tokens + output_tokens), 0) AS toks,
+                COALESCE(SUM(input_tokens + output_tokens + thought_tokens), 0) AS toks,
                 COALESCE(SUM(estimated_cost_usd), 0) AS cost
          FROM usage_events
          WHERE created_at >= ?
@@ -1203,6 +1254,7 @@ export class D1AdminStore implements ControlPlaneStore {
       r2StorageLimitBytes: asInt(r['r2_storage_limit_bytes'], 1_073_741_824),
       monthlyRequestsUsed: asInt(r['monthly_requests_used']),
       monthlyTokensUsed: asInt(r['monthly_tokens_used']),
+      monthlyCachedTokensUsed: asInt(r['monthly_cached_tokens_used']),
       quotaResetAt: asInt(r['quota_reset_at']),
       lastActiveAt: asNullableInt(r['last_active_at']),
       createdAt: asInt(r['created_at']),
@@ -1262,6 +1314,7 @@ export class D1AdminStore implements ControlPlaneStore {
       usage: {
         monthlyRequestsUsed: u.monthlyRequestsUsed,
         monthlyTokensUsed: u.monthlyTokensUsed,
+        monthlyCachedTokensUsed: u.monthlyCachedTokensUsed,
         r2StorageUsedBytes: sMap.get(u.id) ?? 0,
         courseCount: cMap.get(u.id) ?? 0,
         lectureCount: lMap.get(u.id) ?? 0,
@@ -1414,7 +1467,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .prepare(
         `SELECT strftime('%Y-%m-%d', created_at / 1000, 'unixepoch') AS bucket,
                 COUNT(*) AS reqs,
-                COALESCE(SUM(input_tokens + output_tokens), 0) AS toks,
+                COALESCE(SUM(input_tokens + output_tokens + thought_tokens), 0) AS toks,
                 COALESCE(SUM(estimated_cost_usd), 0) AS cost
          FROM usage_events
          WHERE user_id = ? AND created_at >= ?
@@ -1568,13 +1621,14 @@ export class D1AdminStore implements ControlPlaneStore {
     const now = this.clock();
     const nextReq = scope === 'requests' || scope === 'all' ? 0 : existing.monthlyRequestsUsed;
     const nextTok = scope === 'tokens' || scope === 'all' ? 0 : existing.monthlyTokensUsed;
+    const nextCached = scope === 'tokens' || scope === 'all' ? 0 : existing.monthlyCachedTokensUsed;
     await this.db
       .prepare(
         `UPDATE users
-         SET monthly_requests_used = ?, monthly_tokens_used = ?, quota_reset_at = ?, updated_at = ?
+         SET monthly_requests_used = ?, monthly_tokens_used = ?, monthly_cached_tokens_used = ?, quota_reset_at = ?, updated_at = ?
          WHERE id = ?`,
       )
-      .bind(nextReq, nextTok, now, now, existing.id)
+      .bind(nextReq, nextTok, nextCached, now, now, existing.id)
       .run();
     const user = await this.getAdminUserById(existing.id);
     if (!user) throw new CloudApiError(500, 'INTERNAL_ERROR');
@@ -1602,6 +1656,7 @@ export class D1AdminStore implements ControlPlaneStore {
       this.db.prepare(`DELETE FROM lectures WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM courses WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM studio_preferences WHERE user_id = ?`).bind(uid),
+      this.db.prepare(`DELETE FROM synthesis_cache WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM usage_events WHERE user_id = ?`).bind(uid),
       this.db.prepare(`DELETE FROM users WHERE id = ?`).bind(uid),
     ]);
@@ -1624,7 +1679,7 @@ export class D1AdminStore implements ControlPlaneStore {
       await this.db
         .prepare(
           `UPDATE users
-           SET monthly_requests_used = 0, monthly_tokens_used = 0, quota_reset_at = ?, updated_at = ?
+           SET monthly_requests_used = 0, monthly_tokens_used = 0, monthly_cached_tokens_used = 0, quota_reset_at = ?, updated_at = ?
            WHERE id = ? AND quota_reset_at = ?`,
         )
         .bind(nowMs, nowMs, uid, existing.quotaResetAt)
@@ -1689,13 +1744,14 @@ export class D1AdminStore implements ControlPlaneStore {
 
   async recordUserUsage(
     userId: string,
-    delta: { requests: number; tokens: number; nowMs: number },
+    delta: { requests: number; tokens: number; cachedTokens?: number; nowMs: number },
   ): Promise<void> {
     await this.db
       .prepare(
         `UPDATE users
          SET monthly_requests_used = monthly_requests_used + ?,
              monthly_tokens_used = monthly_tokens_used + ?,
+             monthly_cached_tokens_used = monthly_cached_tokens_used + ?,
              last_active_at = ?,
              updated_at = ?
          WHERE id = ?`,
@@ -1703,6 +1759,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .bind(
         Math.max(0, Math.floor(delta.requests)),
         Math.max(0, Math.floor(delta.tokens)),
+        Math.max(0, Math.floor(delta.cachedTokens ?? 0)),
         delta.nowMs,
         delta.nowMs,
         userId.toLowerCase(),
@@ -2373,12 +2430,23 @@ export class D1AdminStore implements ControlPlaneStore {
 
   async recordUsageEvent(event: UsageEventInput): Promise<void> {
     const now = event.createdAt ?? this.clock();
+    const inputTokens = Math.max(0, Math.floor(event.inputTokens));
+    const outputTokens = Math.max(0, Math.floor(event.outputTokens));
+    const cachedInputTokens = Math.min(inputTokens, Math.max(0, Math.floor(event.cachedInputTokens ?? 0)));
+    const thoughtTokens = Math.max(0, Math.floor(event.thoughtTokens ?? 0));
+    const tokensSaved = Math.max(0, Math.floor(event.tokensSaved ?? cachedInputTokens));
+    const netCost = Math.max(0, event.estimatedCostUsd);
+    const grossCost = Math.max(netCost, event.grossCostUsd ?? netCost);
+    const costSaved = Math.max(0, event.costSavedUsd ?? Math.max(0, grossCost - netCost));
+    const cacheStatus = event.cacheStatus ?? (cachedInputTokens > 0 ? 'prompt_hit' : 'miss');
     await this.db
       .prepare(
         `INSERT INTO usage_events (
           user_id, lecture_id, action, provider, model_id, client_mode, status_code,
-          latency_ms, input_tokens, output_tokens, estimated_cost_usd, audio_bytes, error_code, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          latency_ms, input_tokens, output_tokens, cached_input_tokens, thought_tokens,
+          tokens_saved, estimated_cost_usd, gross_cost_usd, cost_saved_usd,
+          cache_status, cache_key, audio_bytes, error_code, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         event.userId.toLowerCase(),
@@ -2389,14 +2457,218 @@ export class D1AdminStore implements ControlPlaneStore {
         event.clientMode ?? 'hosted',
         event.statusCode,
         Math.max(0, Math.floor(event.latencyMs)),
-        Math.max(0, Math.floor(event.inputTokens)),
-        Math.max(0, Math.floor(event.outputTokens)),
-        Math.max(0, event.estimatedCostUsd),
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        tokensSaved,
+        netCost,
+        grossCost,
+        costSaved,
+        cacheStatus,
+        event.cacheKey ?? null,
         Math.max(0, Math.floor(event.audioBytes ?? 0)),
         event.errorCode ?? null,
         now,
       )
       .run();
+  }
+
+  async getUsageSummary(
+    range: AdminOverviewRange,
+    runtimeCacheStats: RuntimeCacheStatsSnapshot,
+  ): Promise<AdminUsageSummaryResponse> {
+    await this.ensureSeeded();
+    const [models, sysConfig] = await Promise.all([
+      this.listModels({ includeUsageStats: false }),
+      this.getSystemConfig(),
+    ]);
+    return queryD1UsageSummary({
+      db: this.db,
+      models,
+      sysConfig,
+      range,
+      runtimeCacheStats,
+      nowMs: this.clock(),
+    });
+  }
+
+  async listUsageUsers(query: ListUsageUsersQuery): Promise<AdminUsageUsersResponse> {
+    await this.ensureSeeded();
+    return queryD1UsageUsers({
+      db: this.db,
+      query,
+      nowMs: this.clock(),
+    });
+  }
+
+  async getUsageUserDetail(
+    userId: string,
+    range: AdminOverviewRange,
+  ): Promise<AdminUsageUserDetailResponse | null> {
+    await this.ensureSeeded();
+    const adminUser = await this.getAdminUserById(userId);
+    if (!adminUser) return null;
+    const models = await this.listModels({ includeUsageStats: false });
+    return queryD1UsageUserDetail({
+      db: this.db,
+      models,
+      adminUser,
+      range,
+      listRecentLectures: async (uid) =>
+        (await this.listLectures({ userId: uid, page: 1, pageSize: 10 })).items,
+      nowMs: this.clock(),
+    });
+  }
+
+  async getSynthesisCacheEntry(
+    userId: string,
+    cacheKey: string,
+    nowMs: number,
+  ): Promise<SynthesisCacheEntry | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT user_id, cache_key, lecture_id, action, provider, model_id, response_json,
+                size_bytes, input_tokens, output_tokens, thought_tokens, estimated_cost_usd,
+                hit_count, last_hit_at, expires_at, created_at
+         FROM synthesis_cache
+         WHERE user_id = ? AND cache_key = ? AND expires_at > ?`,
+      )
+      .bind(userId.toLowerCase(), cacheKey, nowMs)
+      .first<Record<string, unknown>>();
+    if (!row) return null;
+    return {
+      userId: String(row['user_id']),
+      cacheKey: String(row['cache_key']),
+      lectureId: String(row['lecture_id']),
+      action: String(row['action']) as CacheableSynthesisAction,
+      provider: String(row['provider']),
+      modelId: String(row['model_id']),
+      responseJson: String(row['response_json']),
+      sizeBytes: asInt(row['size_bytes']),
+      inputTokens: asInt(row['input_tokens']),
+      outputTokens: asInt(row['output_tokens']),
+      thoughtTokens: asInt(row['thought_tokens']),
+      estimatedCostUsd: asFloat(row['estimated_cost_usd']),
+      hitCount: asInt(row['hit_count']),
+      lastHitAt: asNullableInt(row['last_hit_at']),
+      expiresAt: asInt(row['expires_at']),
+      createdAt: asInt(row['created_at']),
+    };
+  }
+
+  async recordSynthesisCacheHit(userId: string, cacheKey: string, nowMs: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE synthesis_cache
+         SET hit_count = hit_count + 1, last_hit_at = ?
+         WHERE user_id = ? AND cache_key = ?`,
+      )
+      .bind(nowMs, userId.toLowerCase(), cacheKey)
+      .run();
+  }
+
+  async upsertSynthesisCacheEntry(input: UpsertSynthesisCacheInput): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO synthesis_cache (
+          user_id, cache_key, lecture_id, action, provider, model_id, response_json,
+          size_bytes, input_tokens, output_tokens, thought_tokens, estimated_cost_usd,
+          hit_count, last_hit_at, expires_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)
+        ON CONFLICT (user_id, cache_key) DO UPDATE SET
+          response_json = excluded.response_json,
+          size_bytes = excluded.size_bytes,
+          input_tokens = excluded.input_tokens,
+          output_tokens = excluded.output_tokens,
+          thought_tokens = excluded.thought_tokens,
+          estimated_cost_usd = excluded.estimated_cost_usd,
+          expires_at = excluded.expires_at,
+          created_at = excluded.created_at`,
+      )
+      .bind(
+        input.userId.toLowerCase(),
+        input.cacheKey,
+        input.lectureId,
+        input.action,
+        input.provider,
+        input.modelId,
+        input.responseJson,
+        Math.max(0, Math.floor(input.sizeBytes)),
+        Math.max(0, Math.floor(input.inputTokens)),
+        Math.max(0, Math.floor(input.outputTokens)),
+        Math.max(0, Math.floor(input.thoughtTokens)),
+        Math.max(0, input.estimatedCostUsd),
+        input.expiresAt,
+        input.createdAt,
+      )
+      .run();
+
+    const nextPrune = (cachePruneCounters.get(this.db) ?? 0) + 1;
+    if (nextPrune >= SYNTHESIS_CACHE_PRUNE_INTERVAL_OPS) {
+      cachePruneCounters.set(this.db, 0);
+      await this.db
+        .prepare(`DELETE FROM synthesis_cache WHERE expires_at <= ?`)
+        .bind(input.createdAt)
+        .run()
+        .catch(() => undefined);
+    } else {
+      cachePruneCounters.set(this.db, nextPrune);
+    }
+  }
+
+  async purgeSynthesisCache(
+    scope: CachePurgeScope,
+    nowMs: number,
+    userId?: string,
+  ): Promise<AdminCachePurgeResult> {
+    const targetUid = scope === 'user' && userId ? userId.toLowerCase() : null;
+    if (scope === 'expired') {
+      const stats = await this.db
+        .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM synthesis_cache WHERE expires_at <= ?`)
+        .bind(nowMs)
+        .first<Record<string, unknown>>();
+      const res = await this.db
+        .prepare(`DELETE FROM synthesis_cache WHERE expires_at <= ?`)
+        .bind(nowMs)
+        .run();
+      return {
+        purged: true,
+        scope,
+        userId: null,
+        deletedEntries: asInt(res.meta?.changes, asInt(stats?.['cnt'])),
+        freedBytes: asInt(stats?.['bytes']),
+      };
+    }
+    if (scope === 'user' && targetUid) {
+      const stats = await this.db
+        .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM synthesis_cache WHERE user_id = ?`)
+        .bind(targetUid)
+        .first<Record<string, unknown>>();
+      const res = await this.db
+        .prepare(`DELETE FROM synthesis_cache WHERE user_id = ?`)
+        .bind(targetUid)
+        .run();
+      return {
+        purged: true,
+        scope,
+        userId: targetUid,
+        deletedEntries: asInt(res.meta?.changes, asInt(stats?.['cnt'])),
+        freedBytes: asInt(stats?.['bytes']),
+      };
+    }
+    const stats = await this.db
+      .prepare(`SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS bytes FROM synthesis_cache`)
+      .first<Record<string, unknown>>();
+    const res = await this.db.prepare(`DELETE FROM synthesis_cache`).run();
+    systemConfigCache.delete(this.db);
+    return {
+      purged: true,
+      scope: 'all',
+      userId: null,
+      deletedEntries: asInt(res.meta?.changes, asInt(stats?.['cnt'])),
+      freedBytes: asInt(stats?.['bytes']),
+    };
   }
 
   async getOverview(
@@ -2519,6 +2791,7 @@ export class D1AdminStore implements ControlPlaneStore {
                   COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS ai_requests,
                   COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN input_tokens ELSE 0 END), 0) AS input_tokens,
                   COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN output_tokens ELSE 0 END), 0) AS output_tokens,
+                  COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN thought_tokens ELSE 0 END), 0) AS thought_tokens,
                   COALESCE(SUM(CASE WHEN action IN ${aiActionList} THEN estimated_cost_usd ELSE 0 END), 0) AS ai_cost,
                   COALESCE(SUM(CASE WHEN client_mode = 'hosted' AND action IN ${aiActionList} THEN 1 ELSE 0 END), 0) AS hosted_requests,
                   COALESCE(SUM(CASE WHEN client_mode = 'byok' OR action = 'byok_session' THEN 1 ELSE 0 END), 0) AS byok_sessions
@@ -2569,6 +2842,7 @@ export class D1AdminStore implements ControlPlaneStore {
                   COUNT(*) AS reqs,
                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(thought_tokens), 0) AS thought_tokens,
                   COALESCE(SUM(estimated_cost_usd), 0) AS cost
            FROM usage_events
            WHERE created_at >= ? AND created_at <= ? AND action IN ${aiActionList}
@@ -2689,6 +2963,7 @@ export class D1AdminStore implements ControlPlaneStore {
       const modelId = String(r['model_id']);
       const inTok = asInt(r['input_tokens']);
       const outTok = asInt(r['output_tokens']);
+      const thoughtTok = asInt(r['thought_tokens']);
       byModelMap.set(modelId, {
         modelId,
         displayName: modelMeta.get(modelId)?.displayName ?? modelId,
@@ -2696,7 +2971,7 @@ export class D1AdminStore implements ControlPlaneStore {
         requests: asInt(r['reqs']),
         inputTokens: inTok,
         outputTokens: outTok,
-        totalTokens: inTok + outTok,
+        totalTokens: inTok + outTok + thoughtTok,
         estimatedCostUsd: Math.round(asFloat(r['cost']) * 10000) / 10000,
       });
     }
@@ -2710,6 +2985,7 @@ export class D1AdminStore implements ControlPlaneStore {
     const prevAiRequests = asInt(usagePrevRow?.['ai_requests']);
     const inputTokens = asInt(usageCurrRow?.['input_tokens']);
     const outputTokens = asInt(usageCurrRow?.['output_tokens']);
+    const thoughtTokens = asInt(usageCurrRow?.['thought_tokens']);
     const estimatedAiCostUsd = Math.round(asFloat(usageCurrRow?.['ai_cost']) * 10000) / 10000;
     const prevCostUsd = asFloat(usagePrevRow?.['ai_cost']);
     const totalErrors = asInt(errSummaryRow?.['total_errors']);
@@ -2738,7 +3014,7 @@ export class D1AdminStore implements ControlPlaneStore {
         aiRequestsDeltaPct: computeDeltaPct(aiRequests, prevAiRequests),
         estimatedAiCostUsd,
         estimatedCostDeltaPct: computeDeltaPct(estimatedAiCostUsd, prevCostUsd),
-        totalTokens: inputTokens + outputTokens,
+        totalTokens: inputTokens + outputTokens + thoughtTokens,
         inputTokens,
         outputTokens,
         r2StorageBytes: asInt(audioTotalRow?.['total_bytes']),
@@ -2778,18 +3054,44 @@ export class D1AdminStore implements ControlPlaneStore {
     };
   }
 
+  private applyEnvDefaultsIfUnconfigured(cfg: SystemConfigRecord): SystemConfigRecord {
+    if (cfg.updatedBy !== null) return cfg;
+    const envOrigins = [
+      ...new Set(
+        parseCsvAllowlist(this.env?.ALLOWED_ORIGINS, [])
+          .map((o) => validateCorsOriginEntry(o))
+          .filter((o): o is string => Boolean(o)),
+      ),
+    ];
+    const envHosts = [
+      ...new Set(
+        parseCsvAllowlist(this.env?.ALLOWED_UPSTREAM_HOSTS, [])
+          .map((h) => h.trim().toLowerCase())
+          .filter((h) => h.length > 0 && !isPrivateOrBlockedHost(h)),
+      ),
+    ];
+    return {
+      ...cfg,
+      corsAllowedOrigins: envOrigins.length > 0 ? envOrigins : cfg.corsAllowedOrigins,
+      allowedUpstreamHosts: envHosts.length > 0 ? envHosts : cfg.allowedUpstreamHosts,
+    };
+  }
+
   async getSystemConfig(): Promise<SystemConfigRecord> {
     const nowMs = this.clock();
+    const metrics = getOrInitSystemConfigMetrics(this.db);
     const cached = systemConfigCache.get(this.db);
     if (cached && nowMs < cached.expiresAt) {
-      return cloneSystemConfig(cached.value);
+      metrics.hits += 1;
+      return this.applyEnvDefaultsIfUnconfigured(cloneSystemConfig(cached.value));
     }
+    metrics.misses += 1;
     await this.ensureSeeded();
     const row = await this.db
       .prepare(`SELECT * FROM system_config WHERE id = 1`)
       .first<Record<string, unknown>>();
     const def = createDefaultSystemConfig(nowMs);
-    if (!row) return def;
+    if (!row) return this.applyEnvDefaultsIfUnconfigured(def);
     const rawFeatures = safeJsonParse<
       Partial<SystemFeaturesConfig> & { keyPoolStrategy?: unknown }
     >(row['features_json'], {});
@@ -2797,6 +3099,11 @@ export class D1AdminStore implements ControlPlaneStore {
     const keyPoolStrategy: KeyPoolStrategy = isValidKeyPoolStrategy(rawStrategy)
       ? rawStrategy
       : def.keyPoolStrategy;
+    const rawTtl = featureFields.responseCacheTtlSec;
+    const responseCacheTtlSec =
+      typeof rawTtl === 'number' && Number.isFinite(rawTtl)
+        ? Math.max(60, Math.min(86_400, Math.floor(rawTtl)))
+        : def.features.responseCacheTtlSec;
     const resolved: SystemConfigRecord = {
       corsAllowedOrigins: safeJsonParse<string[]>(row['cors_allowed_origins_json'], def.corsAllowedOrigins),
       allowedUpstreamHosts: safeJsonParse<string[]>(row['allowed_upstream_hosts_json'], def.allowedUpstreamHosts),
@@ -2815,6 +3122,11 @@ export class D1AdminStore implements ControlPlaneStore {
       features: {
         ...def.features,
         ...featureFields,
+        responseCacheEnabled:
+          typeof featureFields.responseCacheEnabled === 'boolean'
+            ? featureFields.responseCacheEnabled
+            : def.features.responseCacheEnabled,
+        responseCacheTtlSec,
       },
       keyPoolStrategy,
       updatedAt: asInt(row['updated_at']),
@@ -2824,7 +3136,7 @@ export class D1AdminStore implements ControlPlaneStore {
       value: cloneSystemConfig(resolved),
       expiresAt: nowMs + SYSTEM_CONFIG_CACHE_TTL_MS,
     });
-    return resolved;
+    return this.applyEnvDefaultsIfUnconfigured(resolved);
   }
 
   async updateSystemConfig(

@@ -577,13 +577,74 @@ export function resolveSynthesisModelFromCatalog(
   return selected;
 }
 
+export interface DetailedUsageCostResult {
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+const GEMINI_CACHED_INPUT_RATE_MULTIPLIER = 0.25;
+const OPENAI_CACHED_INPUT_RATE_MULTIPLIER = 0.5;
+
+function roundMicroUsd(raw: number): number {
+  return Math.round(Math.max(0, raw) * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Computes gross, net, and prompt-cache-saved USD cost for a synthesis call.
+ * Expects normalized token counts where `cachedInputTokens <= inputTokens` and
+ * `totalOutputBillable = outputTokens + thoughtTokens` (OpenAI reasoning tokens are
+ * pre-split out of completion_tokens in NoteSynthesisModule so they are never double-billed).
+ */
+export function estimateDetailedUsageCostUsd(
+  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'> & {
+    provider?: ModelProvider;
+  },
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
+    provider?: ModelProvider;
+  },
+): DetailedUsageCostResult {
+  const inputTokens = Math.max(0, usage.inputTokens);
+  const outputTokens = Math.max(0, usage.outputTokens);
+  const thoughtTokens = Math.max(0, usage.thoughtTokens ?? 0);
+  const cachedInputTokens = Math.min(inputTokens, Math.max(0, usage.cachedInputTokens ?? 0));
+  const uncachedInputTokens = inputTokens - cachedInputTokens;
+  const provider = usage.provider ?? model.provider ?? 'gemini';
+  const cachedMultiplier =
+    provider === 'gemini'
+      ? GEMINI_CACHED_INPUT_RATE_MULTIPLIER
+      : OPENAI_CACHED_INPUT_RATE_MULTIPLIER;
+
+  const outputCost = ((outputTokens + thoughtTokens) / 1_000_000) * model.outputCostPer1mUsd;
+  const grossRaw = (inputTokens / 1_000_000) * model.inputCostPer1mUsd + outputCost;
+  const netRaw =
+    (uncachedInputTokens / 1_000_000) * model.inputCostPer1mUsd +
+    (cachedInputTokens / 1_000_000) * model.inputCostPer1mUsd * cachedMultiplier +
+    outputCost;
+
+  const grossCostUsd = roundMicroUsd(grossRaw);
+  const netCostUsd = roundMicroUsd(Math.min(grossRaw, netRaw));
+  const costSavedUsd = roundMicroUsd(Math.max(0, grossCostUsd - netCostUsd));
+  return { grossCostUsd, netCostUsd, costSavedUsd };
+}
+
 export function estimateUsageCostUsd(
-  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'>,
+  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'> & {
+    provider?: ModelProvider;
+  },
   inputTokens: number,
   outputTokens: number,
+  options?: { cachedInputTokens?: number; thoughtTokens?: number; provider?: ModelProvider },
 ): number {
-  const raw =
-    (Math.max(0, inputTokens) / 1_000_000) * model.inputCostPer1mUsd +
-    (Math.max(0, outputTokens) / 1_000_000) * model.outputCostPer1mUsd;
-  return Math.round(raw * 1_000_000) / 1_000_000;
+  return estimateDetailedUsageCostUsd(model, {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens: options?.cachedInputTokens,
+    thoughtTokens: options?.thoughtTokens,
+    provider: options?.provider,
+  }).netCostUsd;
 }

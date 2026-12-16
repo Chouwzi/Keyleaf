@@ -353,6 +353,7 @@ export interface AdminUserRecord {
   usage: {
     monthlyRequestsUsed: number;
     monthlyTokensUsed: number;
+    monthlyCachedTokensUsed: number;
     r2StorageUsedBytes: number;
     courseCount: number;
     lectureCount: number;
@@ -378,6 +379,7 @@ export interface StoredUserRecord {
   r2StorageLimitBytes: number;
   monthlyRequestsUsed: number;
   monthlyTokensUsed: number;
+  monthlyCachedTokensUsed: number;
   quotaResetAt: number;
   lastActiveAt: number | null;
   createdAt: number;
@@ -476,6 +478,8 @@ export interface SystemFeaturesConfig {
   registrationEnabled: boolean;
   maintenanceMode: boolean;
   maintenanceNotice: string;
+  responseCacheEnabled: boolean;
+  responseCacheTtlSec: number;
 }
 
 export type KeyPoolStrategy = 'smart' | 'round_robin' | 'least_loaded';
@@ -643,6 +647,45 @@ export interface ServerErrorLogRow {
   createdAt: number;
 }
 
+export type SynthesisCacheStatus = 'miss' | 'prompt_hit' | 'server_hit';
+export type CacheableSynthesisAction = 'ask' | 'polish' | 'rebuild';
+export type AdminUsageActionKey = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+
+export interface SynthesisCacheEntry {
+  userId: string;
+  cacheKey: string;
+  lectureId: string;
+  action: CacheableSynthesisAction;
+  provider: string;
+  modelId: string;
+  responseJson: string;
+  sizeBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  estimatedCostUsd: number;
+  hitCount: number;
+  lastHitAt: number | null;
+  expiresAt: number;
+  createdAt: number;
+}
+
+export interface RuntimeCacheStatsSnapshot {
+  systemConfigCache: {
+    hits: number;
+    misses: number;
+    ttlSec: number;
+    ttlMs: number;
+  };
+  jwksCache: {
+    hits: number;
+    misses: number;
+    entries: number;
+    ttlSec: number;
+    ttlMs: number;
+  };
+}
+
 export interface UsageEventInput {
   userId: string;
   lectureId?: string | null;
@@ -654,7 +697,14 @@ export interface UsageEventInput {
   latencyMs: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  thoughtTokens?: number;
+  tokensSaved?: number;
   estimatedCostUsd: number;
+  grossCostUsd?: number;
+  costSavedUsd?: number;
+  cacheStatus?: SynthesisCacheStatus;
+  cacheKey?: string | null;
   audioBytes?: number;
   errorCode?: string | null;
   createdAt?: number;
@@ -664,9 +714,228 @@ export interface UsageEventRecord extends UsageEventInput {
   id: number;
   lectureId: string | null;
   clientMode: 'hosted' | 'byok';
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  tokensSaved: number;
+  grossCostUsd: number;
+  costSavedUsd: number;
+  cacheStatus: SynthesisCacheStatus;
+  cacheKey: string | null;
   audioBytes: number;
   errorCode: string | null;
   createdAt: number;
+}
+
+export interface AdminUsageTimelinePoint {
+  bucket: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  requests: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageModelBreakdown {
+  modelId: string;
+  displayName: string;
+  provider: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageActionBreakdown {
+  action: AdminUsageActionKey;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageSummaryResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  totals: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    thoughtTokens: number;
+    totalTokens: number;
+    tokensSaved: number;
+    totalTokensDeltaPct: number;
+    aiRequests: number;
+    aiRequestsDeltaPct: number;
+    cacheHits: {
+      promptHits: number;
+      serverHits: number;
+      misses: number;
+      hitRatePct: number;
+    };
+    grossCostUsd: number;
+    netCostUsd: number;
+    costSavedUsd: number;
+    savingsPct: number;
+    syncOps: number;
+    audioUploadBytes: number;
+    r2StorageBytes: number;
+    errorCount: number;
+    rateLimitedCount: number;
+    p95ResponseMs: number;
+  };
+  series: {
+    timeline: AdminUsageTimelinePoint[];
+    byModel: AdminUsageModelBreakdown[];
+    byAction: AdminUsageActionBreakdown[];
+  };
+  cache: {
+    enabled: boolean;
+    ttlSec: number;
+    activeEntries: number;
+    expiredEntries: number;
+    totalBytes: number;
+    totalHits: number;
+    totalCostSavedUsd: number;
+    totalTokensSaved: number;
+    runtime: RuntimeCacheStatsSnapshot;
+  };
+}
+
+export type AdminUsageUsersSort =
+  | 'totalTokens'
+  | 'cachedTokens'
+  | 'cacheHitRate'
+  | 'cost'
+  | 'requests'
+  | 'storage'
+  | 'quotaPct';
+
+export type AdminQuotaStatusFilter = 'all' | 'near_quota' | 'over_limit';
+
+export interface AdminUsageUserCacheFootprint {
+  activeEntries: number;
+  totalBytes: number;
+  totalHits: number;
+  tokensSaved: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUserUsagePeriodStats {
+  aiRequests: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+  syncOps: number;
+  audioUploadBytes: number;
+  errorCount: number;
+  rateLimitedCount: number;
+}
+
+export interface AdminUserUsageRow {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: UserStatus;
+  accessMode: AccessMode;
+  quotas: UserQuotas;
+  monthlyUsage: {
+    monthlyRequestsUsed: number;
+    monthlyTokensUsed: number;
+    monthlyCachedTokensUsed: number;
+    r2StorageUsedBytes: number;
+    quotaPct: number;
+    quotaResetAt: number;
+  };
+  period: AdminUserUsagePeriodStats;
+  cacheFootprint: AdminUsageUserCacheFootprint;
+  lastActiveAt: number | null;
+}
+
+export interface AdminUsageUsersResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  items: AdminUserUsageRow[];
+  pagination: PaginationMeta;
+  totals: {
+    usersCount: number;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    thoughtTokens: number;
+    totalTokens: number;
+    tokensSaved: number;
+    cacheHitRatePct: number;
+    grossCostUsd: number;
+    netCostUsd: number;
+    costSavedUsd: number;
+    r2StorageBytes: number;
+    cacheEntries: number;
+    cacheBytes: number;
+  };
+}
+
+export interface AdminUsageUserDetailResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  user: AdminUserRecord;
+  period: AdminUserUsagePeriodStats;
+  timeline: AdminUsageTimelinePoint[];
+  byModel: AdminUsageModelBreakdown[];
+  byAction: AdminUsageActionBreakdown[];
+  cacheFootprint: AdminUsageUserCacheFootprint;
+  recentLectures: AdminLectureRow[];
+}
+
+export type CachePurgeScope = 'expired' | 'all' | 'user';
+
+export interface AdminCachePurgeResult {
+  purged: true;
+  scope: CachePurgeScope;
+  userId: string | null;
+  deletedEntries: number;
+  freedBytes: number;
 }
 
 export interface PaginationMeta {

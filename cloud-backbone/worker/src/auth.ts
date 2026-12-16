@@ -420,6 +420,7 @@ interface JwksFetcherOptions {
   minRefreshIntervalMs?: number;
   fetchFn?: typeof fetch;
   clock?: () => number;
+  onCacheLookup?: (hit: boolean) => void;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -456,9 +457,11 @@ export function createJwksFetcher(options: JwksFetcherOptions): JwksResolverFn {
     const force = fetchOptions?.forceRefresh === true;
     if (cached && now < cached.expiresAt) {
       if (!force || now - cached.fetchedAt < minRefreshIntervalMs) {
+        options.onCacheLookup?.(true);
         return cached.doc;
       }
     }
+    options.onCacheLookup?.(false);
     const response = await fetchFn(validatedUrl.toString(), {
       method: 'GET',
       redirect: 'error',

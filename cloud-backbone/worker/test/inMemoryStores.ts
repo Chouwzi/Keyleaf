@@ -1,9 +1,14 @@
 import {
   buildOverviewAlerts,
+  computeCacheHitRatePct,
   computeDeltaPct,
+  computeUserQuotaPct,
   createDefaultSystemConfig,
+  createEmptyActionBreakdownMap,
   initEnabledModelUsageMap,
   paginateArray,
+  resolveUsageRangeWindow,
+  roundUsd,
   sortUsageByModel,
   type AppendAuditLogInput,
   type AppendErrorLogInput,
@@ -16,6 +21,7 @@ import {
   type ListCoursesQuery,
   type ListErrorLogsQuery,
   type ListLecturesQuery,
+  type ListUsageUsersQuery,
   type ListUsersQuery,
   type ListUsersResult,
   type PatchSystemConfigInput,
@@ -26,7 +32,9 @@ import {
   type RotateRefreshTokenResult,
   type UpdateProviderKeyStatsInput,
   type UpdateStoredProviderKeyInput,
+  type UpsertSynthesisCacheInput,
 } from '../src/adminStore';
+import { sortAndFilterUsageUserRows } from '../src/d1UsageAnalytics';
 import { constantTimeEqual } from '../src/auth';
 import {
   compareKeysAscii,
@@ -65,17 +73,29 @@ import {
 import { needsMonthlyQuotaRollover } from '../src/rateLimit';
 import {
   CloudApiError,
+  isPrivateOrBlockedHost,
   isValidEntityId,
   normalizeEmail,
   normalizeUuid,
+  parseCsvAllowlist,
+  validateCorsOriginEntry,
   type AdminAuditLogRow,
+  type AdminCachePurgeResult,
   type AdminCourseRow,
   type AdminLectureRow,
   type AdminModelRecord,
   type AdminOverviewRange,
   type AdminOverviewResponse,
+  type AdminUsageActionKey,
+  type AdminUsageModelBreakdown,
+  type AdminUsageSummaryResponse,
+  type AdminUsageTimelinePoint,
+  type AdminUsageUserDetailResponse,
+  type AdminUsageUsersResponse,
   type AdminUserRecord,
+  type AdminUserUsageRow,
   type AudioObjectRecord,
+  type CachePurgeScope,
   type CourseRecord,
   type KeyPoolStrategy,
   type NoteBlockRecord,
@@ -84,10 +104,12 @@ import {
   type PaginationMeta,
   type ProviderKeyStatus,
   type ProviderStatusSummary,
+  type RuntimeCacheStatsSnapshot,
   type ServerErrorLogRow,
   type StoredProviderKeyRecord,
   type StoredUserRecord,
   type StudioPreferences,
+  type SynthesisCacheEntry,
   type SystemConfigRecord,
   type UsageEventInput,
   type UsageEventRecord,
@@ -694,7 +716,8 @@ function computeOverviewAnalytics(params: {
 
   const totalInputTokens = currentAiEvents.reduce((sum, e) => sum + e.inputTokens, 0);
   const totalOutputTokens = currentAiEvents.reduce((sum, e) => sum + e.outputTokens, 0);
-  const totalTokens = totalInputTokens + totalOutputTokens;
+  const totalThoughtTokens = currentAiEvents.reduce((sum, e) => sum + e.thoughtTokens, 0);
+  const totalTokens = totalInputTokens + totalOutputTokens + totalThoughtTokens;
   const estimatedAiCostUsd =
     Math.round(currentAiEvents.reduce((sum, e) => sum + e.estimatedCostUsd, 0) * 10000) / 10000;
   const prevEstimatedCostUsd = prevAiEvents.reduce((sum, e) => sum + e.estimatedCostUsd, 0);
@@ -863,7 +886,7 @@ function computeOverviewAnalytics(params: {
     existing.requests += 1;
     existing.inputTokens += ev.inputTokens;
     existing.outputTokens += ev.outputTokens;
-    existing.totalTokens += ev.inputTokens + ev.outputTokens;
+    existing.totalTokens += ev.inputTokens + ev.outputTokens + ev.thoughtTokens;
     existing.estimatedCostUsd =
       Math.round((existing.estimatedCostUsd + ev.estimatedCostUsd) * 10000) / 10000;
     byModelMap.set(ev.modelId, existing);
@@ -976,6 +999,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
   private readonly providerKeys = new Map<string, StoredProviderKeyRecord>();
   private readonly oauthIdentities = new Map<string, OAuthIdentityRecord>();
   private readonly oauthExchangeCodes = new Map<string, StoredOAuthExchangeCode>();
+  private readonly synthesisCache = new Map<string, SynthesisCacheEntry>();
   private systemConfig: SystemConfigRecord;
   private nextUsageId = 1;
   private nextAuditId = 1;
@@ -995,6 +1019,26 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       this.models.set(model.id, { ...model, roles: [...model.roles] });
     }
     this.systemConfig = createDefaultSystemConfig(now);
+    const envOrigins = [
+      ...new Set(
+        parseCsvAllowlist(options.env?.ALLOWED_ORIGINS, [])
+          .map((o) => validateCorsOriginEntry(o))
+          .filter((o): o is string => Boolean(o)),
+      ),
+    ];
+    if (envOrigins.length > 0) {
+      this.systemConfig.corsAllowedOrigins = envOrigins;
+    }
+    const envHosts = [
+      ...new Set(
+        parseCsvAllowlist(options.env?.ALLOWED_UPSTREAM_HOSTS, [])
+          .map((h) => h.trim().toLowerCase())
+          .filter((h) => h.length > 0 && !isPrivateOrBlockedHost(h)),
+      ),
+    ];
+    if (envHosts.length > 0) {
+      this.systemConfig.allowedUpstreamHosts = envHosts;
+    }
   }
 
   private enrichModelStats(model: AdminModelRecord): AdminModelRecord {
@@ -1005,7 +1049,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     for (const ev of this.usageEvents) {
       if (ev.modelId === model.id && ev.createdAt >= cutoff) {
         requests30d += 1;
-        tokens30d += ev.inputTokens + ev.outputTokens;
+        tokens30d += ev.inputTokens + ev.outputTokens + ev.thoughtTokens;
         estimatedCost30dUsd += ev.estimatedCostUsd;
       }
     }
@@ -1169,6 +1213,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       usage: {
         monthlyRequestsUsed: stored.monthlyRequestsUsed,
         monthlyTokensUsed: stored.monthlyTokensUsed,
+        monthlyCachedTokensUsed: stored.monthlyCachedTokensUsed,
         r2StorageUsedBytes: storageBytes,
         courseCount: courses.length,
         lectureCount: lectures.length,
@@ -1234,7 +1279,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       const row = dailyMap.get(formatUtcDayBucket(ev.createdAt));
       if (!row) continue;
       row.requests += 1;
-      row.tokens += ev.inputTokens + ev.outputTokens;
+      row.tokens += ev.inputTokens + ev.outputTokens + ev.thoughtTokens;
       row.costUsd = Math.round((row.costUsd + ev.estimatedCostUsd) * 10000) / 10000;
     }
 
@@ -1269,6 +1314,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       r2StorageLimitBytes: input.quotas?.r2StorageLimitBytes ?? quotas.r2StorageLimitBytes,
       monthlyRequestsUsed: 0,
       monthlyTokensUsed: 0,
+      monthlyCachedTokensUsed: 0,
       quotaResetAt: now,
       lastActiveAt: null,
       createdAt: now,
@@ -1343,6 +1389,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     }
     if (scope === 'tokens' || scope === 'all') {
       existing.monthlyTokensUsed = 0;
+      existing.monthlyCachedTokensUsed = 0;
     }
     existing.quotaResetAt = now;
     existing.updatedAt = now;
@@ -1363,6 +1410,9 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     }
     for (const [k, code] of this.oauthExchangeCodes.entries()) {
       if (code.userId === uid) this.oauthExchangeCodes.delete(k);
+    }
+    for (const [k, entry] of this.synthesisCache.entries()) {
+      if (entry.userId === uid) this.synthesisCache.delete(k);
     }
     const deletedLectureIds = this.syncBackend?.deleteUserData(uid).deletedLectureIds ?? [];
     const audioKeys: string[] = [];
@@ -1389,6 +1439,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     if (needsMonthlyQuotaRollover(existing, nowMs)) {
       existing.monthlyRequestsUsed = 0;
       existing.monthlyTokensUsed = 0;
+      existing.monthlyCachedTokensUsed = 0;
       existing.quotaResetAt = nowMs;
       existing.updatedAt = nowMs;
     }
@@ -1417,6 +1468,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     if (!options?.skipRollover && needsMonthlyQuotaRollover(existing, nowMs)) {
       existing.monthlyRequestsUsed = 0;
       existing.monthlyTokensUsed = 0;
+      existing.monthlyCachedTokensUsed = 0;
       existing.quotaResetAt = nowMs;
     }
     if (
@@ -1440,12 +1492,13 @@ export class InMemoryAdminStore implements ControlPlaneStore {
 
   async recordUserUsage(
     userId: string,
-    delta: { requests: number; tokens: number; nowMs: number },
+    delta: { requests: number; tokens: number; cachedTokens?: number; nowMs: number },
   ): Promise<void> {
     const existing = this.users.get(userId.toLowerCase());
     if (!existing) return;
     existing.monthlyRequestsUsed += Math.max(0, Math.floor(delta.requests));
     existing.monthlyTokensUsed += Math.max(0, Math.floor(delta.tokens));
+    existing.monthlyCachedTokensUsed += Math.max(0, Math.floor(delta.cachedTokens ?? 0));
     existing.lastActiveAt = delta.nowMs;
     existing.updatedAt = delta.nowMs;
   }
@@ -1753,6 +1806,15 @@ export class InMemoryAdminStore implements ControlPlaneStore {
 
   async recordUsageEvent(event: UsageEventInput): Promise<void> {
     const now = event.createdAt ?? this.clock();
+    const inputTokens = Math.max(0, Math.floor(event.inputTokens));
+    const outputTokens = Math.max(0, Math.floor(event.outputTokens));
+    const cachedInputTokens = Math.min(inputTokens, Math.max(0, Math.floor(event.cachedInputTokens ?? 0)));
+    const thoughtTokens = Math.max(0, Math.floor(event.thoughtTokens ?? 0));
+    const tokensSaved = Math.max(0, Math.floor(event.tokensSaved ?? cachedInputTokens));
+    const netCost = Math.max(0, event.estimatedCostUsd);
+    const grossCost = Math.max(netCost, event.grossCostUsd ?? netCost);
+    const costSaved = Math.max(0, event.costSavedUsd ?? Math.max(0, grossCost - netCost));
+    const cacheStatus = event.cacheStatus ?? (cachedInputTokens > 0 ? 'prompt_hit' : 'miss');
     const rec: UsageEventRecord = {
       id: this.nextUsageId++,
       userId: event.userId.toLowerCase(),
@@ -1763,14 +1825,452 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       clientMode: event.clientMode ?? 'hosted',
       statusCode: event.statusCode,
       latencyMs: Math.max(0, Math.floor(event.latencyMs)),
-      inputTokens: Math.max(0, Math.floor(event.inputTokens)),
-      outputTokens: Math.max(0, Math.floor(event.outputTokens)),
-      estimatedCostUsd: Math.max(0, event.estimatedCostUsd),
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      thoughtTokens,
+      tokensSaved,
+      estimatedCostUsd: netCost,
+      grossCostUsd: grossCost,
+      costSavedUsd: costSaved,
+      cacheStatus,
+      cacheKey: event.cacheKey ?? null,
       audioBytes: Math.max(0, Math.floor(event.audioBytes ?? 0)),
       errorCode: event.errorCode ?? null,
       createdAt: now,
     };
     this.usageEvents.push(rec);
+  }
+
+  private static isAiAction(action: UsageEventRecord['action']): action is AdminUsageActionKey {
+    return (
+      action === 'chunk_synthesis' ||
+      action === 'ask' ||
+      action === 'polish' ||
+      action === 'rebuild'
+    );
+  }
+
+  private aggregateAiEvents(events: readonly UsageEventRecord[]) {
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let thoughtTokens = 0;
+    let tokensSaved = 0;
+    let promptHits = 0;
+    let serverHits = 0;
+    let misses = 0;
+    let grossCostUsd = 0;
+    let netCostUsd = 0;
+    let costSavedUsd = 0;
+    for (const ev of events) {
+      inputTokens += ev.inputTokens;
+      outputTokens += ev.outputTokens;
+      cachedInputTokens += ev.cachedInputTokens;
+      thoughtTokens += ev.thoughtTokens;
+      tokensSaved += ev.tokensSaved;
+      if (ev.cacheStatus === 'prompt_hit') promptHits += 1;
+      else if (ev.cacheStatus === 'server_hit') serverHits += 1;
+      else misses += 1;
+      grossCostUsd += ev.grossCostUsd > 0 ? ev.grossCostUsd : ev.estimatedCostUsd;
+      netCostUsd += ev.estimatedCostUsd;
+      costSavedUsd += ev.costSavedUsd;
+    }
+    return {
+      requests: events.length,
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      thoughtTokens,
+      totalTokens: inputTokens + outputTokens + thoughtTokens,
+      tokensSaved,
+      promptHits,
+      serverHits,
+      misses,
+      cacheHitRatePct: computeCacheHitRatePct(promptHits, serverHits, misses),
+      grossCostUsd: roundUsd(grossCostUsd),
+      netCostUsd: roundUsd(netCostUsd),
+      costSavedUsd: roundUsd(costSavedUsd),
+    };
+  }
+
+  private buildInMemoryUsageSeries(
+    aiEvents: readonly UsageEventRecord[],
+    range: AdminOverviewRange,
+    nowMs: number,
+    includeZeroEnabledModels: boolean,
+  ): {
+    timeline: AdminUsageTimelinePoint[];
+    byModel: AdminUsageModelBreakdown[];
+    byAction: ReturnType<typeof createEmptyActionBreakdownMap> extends Map<unknown, infer V> ? V[] : never;
+  } {
+    const win = resolveUsageRangeWindow(range, nowMs);
+    const byBucket = new Map<string, UsageEventRecord[]>();
+    for (const b of win.buckets) byBucket.set(b, []);
+    const byModelEvents = new Map<string, UsageEventRecord[]>();
+    const byActionEvents = new Map<AdminUsageActionKey, UsageEventRecord[]>();
+    for (const ev of aiEvents) {
+      const b = win.formatBucket(ev.createdAt);
+      byBucket.get(b)?.push(ev);
+      const mList = byModelEvents.get(ev.modelId) ?? [];
+      mList.push(ev);
+      byModelEvents.set(ev.modelId, mList);
+      if (InMemoryAdminStore.isAiAction(ev.action)) {
+        const aList = byActionEvents.get(ev.action) ?? [];
+        aList.push(ev);
+        byActionEvents.set(ev.action, aList);
+      }
+    }
+
+    const timeline: AdminUsageTimelinePoint[] = win.buckets.map((bucket) => ({
+      bucket,
+      ...this.aggregateAiEvents(byBucket.get(bucket) ?? []),
+    }));
+
+    const modelRows = new Map<string, AdminUsageModelBreakdown>();
+    if (includeZeroEnabledModels) {
+      for (const m of this.models.values()) {
+        if (!m.enabled) continue;
+        modelRows.set(m.id, {
+          modelId: m.id,
+          displayName: m.displayName,
+          provider: m.provider,
+          ...this.aggregateAiEvents([]),
+        });
+      }
+    }
+    for (const [modelId, evs] of byModelEvents.entries()) {
+      modelRows.set(modelId, {
+        modelId,
+        displayName: this.models.get(modelId)?.displayName ?? modelId,
+        provider: evs[0]?.provider ?? 'gemini',
+        ...this.aggregateAiEvents(evs),
+      });
+    }
+    const byModel = [...modelRows.values()].sort(
+      (a, b) => b.totalTokens - a.totalTokens || b.requests - a.requests || b.netCostUsd - a.netCostUsd,
+    );
+
+    const actionMap = createEmptyActionBreakdownMap();
+    for (const [action, evs] of byActionEvents.entries()) {
+      actionMap.set(action, { action, ...this.aggregateAiEvents(evs) });
+    }
+    return { timeline, byModel, byAction: [...actionMap.values()] };
+  }
+
+  private getInMemoryUserCacheFootprint(uid: string, nowMs: number) {
+    let activeEntries = 0;
+    let totalBytes = 0;
+    let totalHits = 0;
+    let tokensSaved = 0;
+    let costSavedUsd = 0;
+    for (const entry of this.synthesisCache.values()) {
+      if (entry.userId === uid && entry.expiresAt > nowMs) {
+        activeEntries += 1;
+        totalBytes += entry.sizeBytes;
+        totalHits += entry.hitCount;
+        tokensSaved += entry.hitCount * (entry.inputTokens + entry.outputTokens + entry.thoughtTokens);
+        costSavedUsd += entry.hitCount * entry.estimatedCostUsd;
+      }
+    }
+    return {
+      activeEntries,
+      totalBytes,
+      totalHits,
+      tokensSaved,
+      costSavedUsd: roundUsd(costSavedUsd),
+    };
+  }
+
+  async getUsageSummary(
+    range: AdminOverviewRange,
+    runtimeCacheStats: RuntimeCacheStatsSnapshot,
+  ): Promise<AdminUsageSummaryResponse> {
+    const nowMs = this.clock();
+    const win = resolveUsageRangeWindow(range, nowMs);
+    const currEvents = this.usageEvents.filter((e) => e.createdAt >= win.windowStart && e.createdAt <= nowMs);
+    const currAi = currEvents.filter((e) => InMemoryAdminStore.isAiAction(e.action));
+    const prevAi = this.usageEvents.filter(
+      (e) =>
+        e.createdAt >= win.prevWindowStart &&
+        e.createdAt < win.windowStart &&
+        InMemoryAdminStore.isAiAction(e.action),
+    );
+    const agg = this.aggregateAiEvents(currAi);
+    const prevAgg = this.aggregateAiEvents(prevAi);
+    const savingsPct =
+      agg.grossCostUsd > 0 ? Math.round((agg.costSavedUsd / agg.grossCostUsd) * 1000) / 10 : 0;
+
+    const syncEvents = currEvents.filter((e) => e.action === 'sync').length;
+    const syncOpsTable =
+      this.syncBackend?.listAllOps().filter((o) => o.createdAt >= win.windowStart && o.createdAt <= nowMs).length ?? 0;
+    const audioUploadBytes = currEvents
+      .filter((e) => e.action === 'audio_upload')
+      .reduce((s, e) => s + e.audioBytes, 0);
+    const r2StorageBytes = [...this.audioObjects.values()].reduce((s, o) => s + o.sizeBytes, 0);
+    const currErrors = this.errorLogs.filter((e) => e.createdAt >= win.windowStart && e.createdAt <= nowMs);
+    const rateLimitedCount = currErrors.filter(
+      (e) => e.statusCode === 429 || e.errorCode === 'RATE_LIMITED' || e.errorCode === 'QUOTA_EXCEEDED',
+    ).length;
+
+    let activeEntries = 0;
+    let expiredEntries = 0;
+    let totalBytes = 0;
+    let totalHits = 0;
+    let totalCostSavedUsd = 0;
+    let totalTokensSaved = 0;
+    for (const entry of this.synthesisCache.values()) {
+      if (entry.expiresAt > nowMs) activeEntries += 1;
+      else expiredEntries += 1;
+      totalBytes += entry.sizeBytes;
+      totalHits += entry.hitCount;
+      totalCostSavedUsd += entry.hitCount * entry.estimatedCostUsd;
+      totalTokensSaved += entry.hitCount * (entry.inputTokens + entry.outputTokens + entry.thoughtTokens);
+    }
+
+    return {
+      range,
+      generatedAt: nowMs,
+      totals: {
+        inputTokens: agg.inputTokens,
+        outputTokens: agg.outputTokens,
+        cachedInputTokens: agg.cachedInputTokens,
+        thoughtTokens: agg.thoughtTokens,
+        totalTokens: agg.totalTokens,
+        tokensSaved: agg.tokensSaved,
+        totalTokensDeltaPct: computeDeltaPct(agg.totalTokens, prevAgg.totalTokens),
+        aiRequests: agg.requests,
+        aiRequestsDeltaPct: computeDeltaPct(agg.requests, prevAgg.requests),
+        cacheHits: {
+          promptHits: agg.promptHits,
+          serverHits: agg.serverHits,
+          misses: agg.misses,
+          hitRatePct: agg.cacheHitRatePct,
+        },
+        grossCostUsd: agg.grossCostUsd,
+        netCostUsd: agg.netCostUsd,
+        costSavedUsd: agg.costSavedUsd,
+        savingsPct,
+        syncOps: Math.max(syncOpsTable, syncEvents),
+        audioUploadBytes,
+        r2StorageBytes,
+        errorCount: currErrors.length,
+        rateLimitedCount,
+        p95ResponseMs: computeP95(currEvents.map((e) => e.latencyMs)),
+      },
+      series: this.buildInMemoryUsageSeries(currAi, range, nowMs, true),
+      cache: {
+        enabled: this.systemConfig.features.responseCacheEnabled,
+        ttlSec: this.systemConfig.features.responseCacheTtlSec,
+        activeEntries,
+        expiredEntries,
+        totalBytes,
+        totalHits,
+        totalCostSavedUsd: roundUsd(totalCostSavedUsd),
+        totalTokensSaved,
+        runtime: runtimeCacheStats,
+      },
+    };
+  }
+
+  async listUsageUsers(query: ListUsageUsersQuery): Promise<AdminUsageUsersResponse> {
+    const nowMs = this.clock();
+    const win = resolveUsageRangeWindow(query.range, nowMs);
+    const search = query.search?.trim().toLowerCase() ?? '';
+    const rows: AdminUserUsageRow[] = [];
+
+    for (const u of this.users.values()) {
+      if (query.mode && u.accessMode !== query.mode) continue;
+      if (search && !`${u.email} ${u.displayName} ${u.id}`.toLowerCase().includes(search)) {
+        continue;
+      }
+      const userEvents = this.usageEvents.filter(
+        (e) => e.userId === u.id && e.createdAt >= win.windowStart && e.createdAt <= nowMs,
+      );
+      const agg = this.aggregateAiEvents(userEvents.filter((e) => InMemoryAdminStore.isAiAction(e.action)));
+      const syncEvents = userEvents.filter((e) => e.action === 'sync').length;
+      const syncOpsTable =
+        this.syncBackend
+          ?.listAllOps()
+          .filter((o) => o.userId === u.id && o.createdAt >= win.windowStart && o.createdAt <= nowMs).length ?? 0;
+      const audioUploadBytes = userEvents
+        .filter((e) => e.action === 'audio_upload')
+        .reduce((s, e) => s + e.audioBytes, 0);
+      const r2StorageUsedBytes = await this.getUserAudioStorageBytes(u.id);
+      const userErrors = this.errorLogs.filter(
+        (e) => e.userId === u.id && e.createdAt >= win.windowStart && e.createdAt <= nowMs,
+      );
+      const rateLimitedCount = userErrors.filter(
+        (e) => e.statusCode === 429 || e.errorCode === 'RATE_LIMITED' || e.errorCode === 'QUOTA_EXCEEDED',
+      ).length;
+
+      rows.push({
+        userId: u.id,
+        email: u.email,
+        displayName: u.displayName,
+        role: u.role,
+        status: u.status,
+        accessMode: u.accessMode,
+        quotas: {
+          monthlyRequestLimit: u.monthlyRequestLimit,
+          monthlyTokenLimit: u.monthlyTokenLimit,
+          r2StorageLimitBytes: u.r2StorageLimitBytes,
+        },
+        monthlyUsage: {
+          monthlyRequestsUsed: u.monthlyRequestsUsed,
+          monthlyTokensUsed: u.monthlyTokensUsed,
+          monthlyCachedTokensUsed: u.monthlyCachedTokensUsed,
+          r2StorageUsedBytes,
+          quotaPct: computeUserQuotaPct({
+            monthlyRequestLimit: u.monthlyRequestLimit,
+            monthlyRequestsUsed: u.monthlyRequestsUsed,
+            monthlyTokenLimit: u.monthlyTokenLimit,
+            monthlyTokensUsed: u.monthlyTokensUsed,
+            r2StorageLimitBytes: u.r2StorageLimitBytes,
+            r2StorageUsedBytes,
+          }),
+          quotaResetAt: u.quotaResetAt,
+        },
+        period: {
+          aiRequests: agg.requests,
+          ...agg,
+          syncOps: Math.max(syncOpsTable, syncEvents),
+          audioUploadBytes,
+          errorCount: userErrors.length,
+          rateLimitedCount,
+        },
+        cacheFootprint: this.getInMemoryUserCacheFootprint(u.id, nowMs),
+        lastActiveAt: u.lastActiveAt,
+      });
+    }
+
+    const { filtered, totals } = sortAndFilterUsageUserRows(rows, query);
+    const paged = paginateArray(filtered, query.page, query.pageSize);
+    return {
+      range: query.range,
+      generatedAt: nowMs,
+      items: paged.items,
+      pagination: paged.pagination,
+      totals,
+    };
+  }
+
+  async getUsageUserDetail(
+    userId: string,
+    range: AdminOverviewRange,
+  ): Promise<AdminUsageUserDetailResponse | null> {
+    const uid = userId.toLowerCase();
+    const adminUser = await this.getAdminUserById(uid);
+    if (!adminUser) return null;
+    const nowMs = this.clock();
+    const win = resolveUsageRangeWindow(range, nowMs);
+    const userEvents = this.usageEvents.filter(
+      (e) => e.userId === uid && e.createdAt >= win.windowStart && e.createdAt <= nowMs,
+    );
+    const aiEvents = userEvents.filter((e) => InMemoryAdminStore.isAiAction(e.action));
+    const agg = this.aggregateAiEvents(aiEvents);
+    const syncEvents = userEvents.filter((e) => e.action === 'sync').length;
+    const syncOpsTable =
+      this.syncBackend
+        ?.listAllOps()
+        .filter((o) => o.userId === uid && o.createdAt >= win.windowStart && o.createdAt <= nowMs).length ?? 0;
+    const audioUploadBytes = userEvents
+      .filter((e) => e.action === 'audio_upload')
+      .reduce((s, e) => s + e.audioBytes, 0);
+    const userErrors = this.errorLogs.filter(
+      (e) => e.userId === uid && e.createdAt >= win.windowStart && e.createdAt <= nowMs,
+    );
+    const rateLimitedCount = userErrors.filter(
+      (e) => e.statusCode === 429 || e.errorCode === 'RATE_LIMITED' || e.errorCode === 'QUOTA_EXCEEDED',
+    ).length;
+    const series = this.buildInMemoryUsageSeries(aiEvents, range, nowMs, false);
+    const recentLectures = (await this.listLectures({ userId: uid, page: 1, pageSize: 10 })).items;
+
+    return {
+      range,
+      generatedAt: nowMs,
+      user: adminUser,
+      period: {
+        aiRequests: agg.requests,
+        ...agg,
+        syncOps: Math.max(syncOpsTable, syncEvents),
+        audioUploadBytes,
+        errorCount: userErrors.length,
+        rateLimitedCount,
+      },
+      timeline: series.timeline,
+      byModel: series.byModel,
+      byAction: series.byAction,
+      cacheFootprint: this.getInMemoryUserCacheFootprint(uid, nowMs),
+      recentLectures,
+    };
+  }
+
+  async getSynthesisCacheEntry(
+    userId: string,
+    cacheKey: string,
+    nowMs: number,
+  ): Promise<SynthesisCacheEntry | null> {
+    const found = this.synthesisCache.get(`${userId.toLowerCase()}:${cacheKey}`);
+    if (!found || found.expiresAt <= nowMs) return null;
+    return { ...found };
+  }
+
+  async recordSynthesisCacheHit(userId: string, cacheKey: string, nowMs: number): Promise<void> {
+    const found = this.synthesisCache.get(`${userId.toLowerCase()}:${cacheKey}`);
+    if (!found) return;
+    found.hitCount += 1;
+    found.lastHitAt = nowMs;
+  }
+
+  async upsertSynthesisCacheEntry(input: UpsertSynthesisCacheInput): Promise<void> {
+    const uid = input.userId.toLowerCase();
+    this.synthesisCache.set(`${uid}:${input.cacheKey}`, {
+      userId: uid,
+      cacheKey: input.cacheKey,
+      lectureId: input.lectureId,
+      action: input.action,
+      provider: input.provider,
+      modelId: input.modelId,
+      responseJson: input.responseJson,
+      sizeBytes: Math.max(0, Math.floor(input.sizeBytes)),
+      inputTokens: Math.max(0, Math.floor(input.inputTokens)),
+      outputTokens: Math.max(0, Math.floor(input.outputTokens)),
+      thoughtTokens: Math.max(0, Math.floor(input.thoughtTokens)),
+      estimatedCostUsd: Math.max(0, input.estimatedCostUsd),
+      hitCount: 0,
+      lastHitAt: null,
+      expiresAt: input.expiresAt,
+      createdAt: input.createdAt,
+    });
+  }
+
+  async purgeSynthesisCache(
+    scope: CachePurgeScope,
+    nowMs: number,
+    userId?: string,
+  ): Promise<AdminCachePurgeResult> {
+    const targetUid = scope === 'user' && userId ? userId.toLowerCase() : null;
+    let deletedEntries = 0;
+    let freedBytes = 0;
+    for (const [k, entry] of this.synthesisCache.entries()) {
+      const matches =
+        scope === 'all' ||
+        (scope === 'expired' && entry.expiresAt <= nowMs) ||
+        (scope === 'user' && targetUid !== null && entry.userId === targetUid);
+      if (matches) {
+        deletedEntries += 1;
+        freedBytes += entry.sizeBytes;
+        this.synthesisCache.delete(k);
+      }
+    }
+    return {
+      purged: true,
+      scope,
+      userId: targetUid,
+      deletedEntries,
+      freedBytes,
+    };
   }
 
   async getOverview(

@@ -4,15 +4,25 @@ import {
   type AccessMode,
   type AdminAuditLogRow,
   type AdminAudioRow,
+  type AdminCachePurgeResult,
   type AdminCourseRow,
   type AdminLectureRow,
   type AdminModelRecord,
   type AdminOverviewAlert,
   type AdminOverviewRange,
   type AdminOverviewResponse,
+  type AdminQuotaStatusFilter,
+  type AdminUsageActionBreakdown,
+  type AdminUsageActionKey,
+  type AdminUsageSummaryResponse,
+  type AdminUsageUserDetailResponse,
+  type AdminUsageUsersResponse,
+  type AdminUsageUsersSort,
   type AdminUserRecord,
   type AudioObjectRecord,
   type AuditOutcome,
+  type CachePurgeScope,
+  type CacheableSynthesisAction,
   type ErrorSeverity,
   type KeyPoolStrategy,
   type OAuthIdentityRecord,
@@ -21,9 +31,11 @@ import {
   type ProviderKeyStatus,
   type ProviderStatusSummary,
   type RateLimitsConfig,
+  type RuntimeCacheStatsSnapshot,
   type ServerErrorLogRow,
   type StoredProviderKeyRecord,
   type StoredUserRecord,
+  type SynthesisCacheEntry,
   type SystemConfigRecord,
   type SystemFeaturesConfig,
   type UploadCapsConfig,
@@ -61,6 +73,8 @@ const DEFAULT_SYSTEM_FEATURES: SystemFeaturesConfig = {
   registrationEnabled: true,
   maintenanceMode: false,
   maintenanceNotice: '',
+  responseCacheEnabled: true,
+  responseCacheTtlSec: 3600,
 };
 
 export function createDefaultSystemConfig(nowMs: number = 1765450000000): SystemConfigRecord {
@@ -284,6 +298,34 @@ export interface CreateOAuthExchangeCodeInput {
   createdAt: number;
 }
 
+export interface ListUsageUsersQuery {
+  range: AdminOverviewRange;
+  search?: string;
+  mode?: AccessMode;
+  quotaStatus?: AdminQuotaStatusFilter;
+  sort?: AdminUsageUsersSort;
+  order?: 'asc' | 'desc';
+  page: number;
+  pageSize: number;
+}
+
+export interface UpsertSynthesisCacheInput {
+  userId: string;
+  cacheKey: string;
+  lectureId: string;
+  action: CacheableSynthesisAction;
+  provider: string;
+  modelId: string;
+  responseJson: string;
+  sizeBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  estimatedCostUsd: number;
+  expiresAt: number;
+  createdAt: number;
+}
+
 export interface ControlPlaneStore {
   // Models Catalog (Issue #78)
   listModels(options?: { includeUsageStats?: boolean }): Promise<AdminModelRecord[]>;
@@ -329,7 +371,7 @@ export interface ControlPlaneStore {
   refundSynthesisRequest(userId: string, nowMs: number): Promise<void>;
   recordUserUsage(
     userId: string,
-    delta: { requests: number; tokens: number; nowMs: number },
+    delta: { requests: number; tokens: number; cachedTokens?: number; nowMs: number },
   ): Promise<void>;
 
   // Persistent Refresh Token Families (HIGH-05)
@@ -383,13 +425,36 @@ export interface ControlPlaneStore {
   listAudioObjects(): Promise<AudioObjectRecord[]>;
   getUserAudioStorageBytes(userId: string): Promise<number>;
 
-  // Usage Events & Overview Analytics
+  // Usage Events, Token/Cache Analytics & Overview
   recordUsageEvent(event: UsageEventInput): Promise<void>;
   getOverview(
     range: AdminOverviewRange,
     providerStatus: ProviderStatusSummary[],
     orphanR2Count?: number,
   ): Promise<AdminOverviewResponse>;
+  getUsageSummary(
+    range: AdminOverviewRange,
+    runtimeCacheStats: RuntimeCacheStatsSnapshot,
+  ): Promise<AdminUsageSummaryResponse>;
+  listUsageUsers(query: ListUsageUsersQuery): Promise<AdminUsageUsersResponse>;
+  getUsageUserDetail(
+    userId: string,
+    range: AdminOverviewRange,
+  ): Promise<AdminUsageUserDetailResponse | null>;
+
+  // Tenant-Isolated Server Synthesis Cache
+  getSynthesisCacheEntry(
+    userId: string,
+    cacheKey: string,
+    nowMs: number,
+  ): Promise<SynthesisCacheEntry | null>;
+  recordSynthesisCacheHit(userId: string, cacheKey: string, nowMs: number): Promise<void>;
+  upsertSynthesisCacheEntry(input: UpsertSynthesisCacheInput): Promise<void>;
+  purgeSynthesisCache(
+    scope: CachePurgeScope,
+    nowMs: number,
+    userId?: string,
+  ): Promise<AdminCachePurgeResult>;
 
   // System Config, Audit Logs & Errors
   getSystemConfig(): Promise<SystemConfigRecord>;
@@ -451,6 +516,128 @@ export function paginateArray<T>(
     items: items.slice(start, start + pagination.pageSize),
     pagination,
   };
+}
+
+export const CANONICAL_USAGE_ACTIONS: readonly AdminUsageActionKey[] = [
+  'chunk_synthesis',
+  'ask',
+  'polish',
+  'rebuild',
+];
+
+export function computeCacheHitRatePct(
+  promptHits: number,
+  serverHits: number,
+  misses: number,
+): number {
+  const total = Math.max(0, promptHits) + Math.max(0, serverHits) + Math.max(0, misses);
+  if (total <= 0) return 0;
+  return Math.round(((Math.max(0, promptHits) + Math.max(0, serverHits)) / total) * 1000) / 10;
+}
+
+export function computeUserQuotaPct(params: {
+  monthlyRequestLimit: number;
+  monthlyRequestsUsed: number;
+  monthlyTokenLimit: number;
+  monthlyTokensUsed: number;
+  r2StorageLimitBytes: number;
+  r2StorageUsedBytes: number;
+}): number {
+  const ratio = (used: number, limit: number): number => {
+    if (limit > 0) return (Math.max(0, used) / limit) * 100;
+    if (limit === 0 && used > 0) return 100;
+    return 0;
+  };
+  const maxPct = Math.max(
+    ratio(params.monthlyRequestsUsed, params.monthlyRequestLimit),
+    ratio(params.monthlyTokensUsed, params.monthlyTokenLimit),
+    ratio(params.r2StorageUsedBytes, params.r2StorageLimitBytes),
+  );
+  return Math.round(maxPct * 10) / 10;
+}
+
+export function roundUsd(value: number): number {
+  return Math.round(Math.max(0, value) * 10_000) / 10_000;
+}
+
+export function resolveUsageRangeWindow(
+  range: AdminOverviewRange,
+  nowMs: number,
+): {
+  windowMs: number;
+  windowStart: number;
+  prevWindowStart: number;
+  bucketStepMs: number;
+  buckets: string[];
+  sqlBucketFmt: string;
+  formatBucket: (ms: number) => string;
+} {
+  const hourMs = 3_600_000;
+  const dayMs = 86_400_000;
+  const windowMs =
+    range === '24h' ? 24 * hourMs : range === '7d' ? 7 * dayMs : range === '90d' ? 90 * dayMs : 30 * dayMs;
+  const bucketStepMs = range === '24h' ? hourMs : dayMs;
+  const bucketCount = range === '24h' ? 24 : range === '7d' ? 7 : range === '90d' ? 90 : 30;
+  const sqlBucketFmt = range === '24h' ? '%Y-%m-%dT%H:00Z' : '%Y-%m-%d';
+  const formatBucket = (ms: number) =>
+    range === '24h' ? `${new Date(ms).toISOString().slice(0, 13)}:00Z` : new Date(ms).toISOString().slice(0, 10);
+  const alignedEnd = Math.floor(nowMs / bucketStepMs) * bucketStepMs;
+  const buckets: string[] = [];
+  for (let i = bucketCount - 1; i >= 0; i -= 1) {
+    buckets.push(formatBucket(alignedEnd - i * bucketStepMs));
+  }
+  const windowStart = nowMs - windowMs;
+  return {
+    windowMs,
+    windowStart,
+    prevWindowStart: windowStart - windowMs,
+    bucketStepMs,
+    buckets,
+    sqlBucketFmt,
+    formatBucket,
+  };
+}
+
+export function createEmptyActionBreakdownMap(): Map<AdminUsageActionKey, AdminUsageActionBreakdown> {
+  const map = new Map<AdminUsageActionKey, AdminUsageActionBreakdown>();
+  for (const action of CANONICAL_USAGE_ACTIONS) {
+    map.set(action, {
+      action,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedInputTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 0,
+      tokensSaved: 0,
+      promptHits: 0,
+      serverHits: 0,
+      misses: 0,
+      cacheHitRatePct: 0,
+      grossCostUsd: 0,
+      netCostUsd: 0,
+      costSavedUsd: 0,
+    });
+  }
+  return map;
+}
+
+const CSV_FORMULA_PREFIX_RE = /^[\t\r]*[=+\-@]|^[\t\r]/;
+
+export function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '0';
+  }
+  let text = String(value);
+  // Neutralize spreadsheet formula injection (OWASP CSV Injection defense).
+  if (CSV_FORMULA_PREFIX_RE.test(text)) {
+    text = `'${text}`;
+  }
+  if (/[",\r\n]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
+  }
+  return text;
 }
 
 export function computeDeltaPct(current: number, previous: number): number {
