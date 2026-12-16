@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
+    <meta
+      name="description"
+      content="Keyleaf biến bài giảng và cuộc họp trực tiếp thành ghi chú song ngữ có cấu trúc với công thức toán, sơ đồ, mốc âm thanh và khối tự khóa không bị ghi đè."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Keyleaf · Ghi chú sống cho bài giảng và cuộc họp" />
+    <meta
+      property="og:description"
+      content="Nghe trọn vẹn. Để Keyleaf sắp xếp bài giảng và cuộc họp thành ghi chú rõ ràng với công thức toán, sơ đồ, mốc nghe lại và đồng bộ tùy chọn."
+    />
+    <meta property="og:image" content="/og-card.svg" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Keyleaf · Ghi chú sống cho bài giảng và cuộc họp" />
+    <meta
+      name="twitter:description"
+      content="Biến giọng nói trực tiếp thành ghi chú có cấu trúc. Miễn phí trên thiết bị với khóa AI cá nhân hoặc đồng bộ cùng Cloud Pro."
+    />
+    <meta name="twitter:image" content="/og-card.svg" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/styles.css" />
+    <title>Keyleaf · Ghi chú sống cho bài giảng và cuộc họp</title>
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Keyleaf",
+        "applicationCategory": "ProductivityApplication",
+        "operatingSystem": "Web, Windows, macOS, Android, iOS",
+        "description": "Real-time bilingual lecture and meeting notebook with structured notes, math equations, visual diagrams, audio jump timestamps, protected manual edits, and optional cloud sync.",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content" data-i18n="skip_link">Chuyển thẳng tới nội dung chính</a>
+
+    <!-- Sticky Translucent Navigation (ONLY Liquid Glass Functional Layer) -->
+    <header class="site-nav">
+      <div class="container nav-inner">
+        <a class="brand-link" href="#top" aria-label="Keyleaf">
+          <svg class="brand-mark" viewBox="0 0 512 512" width="26" height="26" aria-hidden="true">
+            <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
+          </svg>
+          <span>Keyleaf</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Điều hướng chính" data-i18n-aria="nav_primary_aria">
+          <a class="nav-link" href="#features" data-i18n="nav_features">Tính năng</a>
+          <a class="nav-link" href="#how-it-works" data-i18n="nav_how">Cách hoạt động</a>
+          <a class="nav-link" href="#pricing" data-i18n="nav_pricing">Bảng giá</a>
+          <a class="nav-link" href="#about" data-i18n="nav_about">Giới thiệu</a>
+        </nav>
+
+        <div class="nav-actions">
+          <button
+            type="button"
+            class="lang-toggle"
+            id="lang-toggle"
+            aria-label="Chuyển ngôn ngữ giữa tiếng Việt và tiếng Anh"
+            data-i18n-aria="lang_toggle_aria"
+          >
+            <span class="lang-pill" data-lang-pill="vi" data-active="true">VI</span>
+            <span class="lang-pill" data-lang-pill="en" data-active="false">EN</span>
+          </button>
+
+          <a class="btn btn--plain nav-signin" href="/app/" data-i18n="nav_signin">Đăng nhập</a>
+          <a class="btn btn--prominent btn--compact nav-launch" href="/app/" data-i18n="nav_launch">Mở ứng dụng</a>
+
+          <button
+            type="button"
+            class="nav-menu-btn"
+            id="mobile-menu-btn"
+            aria-expanded="false"
+            aria-controls="mobile-nav-panel"
+            aria-label="Mở trình đơn điều hướng"
+            data-i18n-aria="mobile_menu_aria"
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <line x1="4" y1="7" x2="20" y2="7" />
+              <line x1="4" y1="12" x2="20" y2="12" />
+              <line x1="4" y1="17" x2="20" y2="17" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="mobile-nav-panel" id="mobile-nav-panel" hidden>
+        <ul class="mobile-nav-list">
+          <li><a href="#features" data-mobile-link data-i18n="nav_features">Tính năng</a></li>
+          <li><a href="#how-it-works" data-mobile-link data-i18n="nav_how">Cách hoạt động</a></li>
+          <li><a href="#privacy" data-mobile-link data-i18n="nav_privacy">Quyền riêng tư</a></li>
+          <li><a href="#pricing" data-mobile-link data-i18n="nav_pricing">Bảng giá</a></li>
+          <li><a href="#about" data-mobile-link data-i18n="nav_about">Giới thiệu</a></li>
+        </ul>
+        <div class="mobile-nav-actions">
+          <a class="btn btn--outline btn--block" href="/app/" data-i18n="nav_signin">Đăng nhập</a>
+          <a class="btn btn--prominent btn--block" href="/app/" data-i18n="nav_launch">Mở ứng dụng</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <!-- 1. Hero + Signature Interactive "Living Lecture Sheet" -->
+      <section class="hero" id="top">
+        <div class="container">
+          <div class="hero-copy">
+            <p class="eyebrow" data-i18n="hero_eyebrow">Sổ tay ghi chú trực tiếp · Song ngữ Việt &amp; Anh</p>
+            <h1 class="hero-title" data-i18n="hero_title">Nghe trọn vẹn. Rời phòng với trang ghi chú hoàn chỉnh.</h1>
+            <p class="hero-subhead" data-i18n="hero_subhead">
+              Keyleaf biến bài giảng và cuộc họp trực tiếp thành ghi chú mạch lạc có công thức toán, sơ đồ trực quan, đoạn mã và mốc nghe lại theo từng giây. Dùng miễn phí ngay trên trình duyệt.
+            </p>
+            <div class="btn-row btn-row--center">
+              <a class="btn btn--prominent" href="/app/" data-i18n="hero_cta_primary">Mở ứng dụng web</a>
+              <a class="btn btn--tinted" href="#demo-showcase" data-i18n="hero_cta_secondary">Xem bản mô phỏng</a>
+            </div>
+            <p class="hero-platform-note" data-i18n="hero_platform_note">
+              Hoạt động trên Web, Windows, macOS, Android, iOS và tiện ích Chrome cho Google Meet. Không bắt buộc tạo tài khoản để dùng thử.
+            </p>
+          </div>
+
+          <!-- Single Signature Element: Interactive Living Lecture Sheet -->
+          <div class="showcase-frame" id="demo-showcase" role="region" aria-label="Bản mô phỏng trang ghi chú sống Keyleaf" data-i18n-aria="showcase_aria">
+            <div class="showcase-bar">
+              <div class="segmented" role="group" aria-label="Chọn bối cảnh buổi học hoặc cuộc họp" data-i18n-aria="scenario_group_aria">
+                <button type="button" class="segmented-btn" data-scenario="stem" aria-pressed="true" data-i18n="scenario_stem">Bài giảng STEM</button>
+                <button type="button" class="segmented-btn" data-scenario="meeting" aria-pressed="false" data-i18n="scenario_meeting">Họp nhóm</button>
+                <button type="button" class="segmented-btn" data-scenario="bilingual" aria-pressed="false" data-i18n="scenario_bilingual">Lớp song ngữ</button>
+              </div>
+
+              <div class="stage-group" role="group" aria-label="Chọn bước xử lý ghi chú" data-i18n-aria="stage_group_aria">
+                <button type="button" class="stage-btn" data-stage="audio" aria-pressed="false">
+                  <span class="stage-index mono-num" aria-hidden="true">1</span>
+                  <span data-i18n="stage_audio">Giọng nói trực tiếp</span>
+                </button>
+                <button type="button" class="stage-btn" data-stage="notes" aria-pressed="true">
+                  <span class="stage-index mono-num" aria-hidden="true">2</span>
+                  <span data-i18n="stage_notes">Ghi chú sống</span>
+                </button>
+                <button type="button" class="stage-btn" data-stage="ask" aria-pressed="false">
+                  <span class="stage-index mono-num" aria-hidden="true">3</span>
+                  <span data-i18n="stage_ask">Hỏi bài giảng</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="showcase-grid">
+              <!-- Left Voice Monitor Rail -->
+              <aside class="voice-rail" aria-label="Luồng giọng nói đang thu" data-i18n-aria="voice_rail_aria">
+                <div class="live-status-row">
+                  <span class="live-pill">
+                    <span class="rec-dot" aria-hidden="true"></span>
+                    <span data-i18n="live_status_label">Đang lắng nghe</span>
+                  </span>
+                  <div class="live-status-row">
+                    <div class="wave-strip" aria-hidden="true">
+                      <span class="wave-bar"></span>
+                      <span class="wave-bar"></span>
+                      <span class="wave-bar"></span>
+                      <span class="wave-bar"></span>
+                      <span class="wave-bar"></span>
+                    </div>
+                    <span class="mono-num" id="showcase-timer">04:12</span>
+                  </div>
+                </div>
+
+                <p class="rail-caption" data-i18n="rail_caption">Giọng nói vừa thu</p>
+
+                <ul class="utterance-list" id="showcase-utterances">
+                  <li class="utterance-item" data-ts="03:54" data-highlighted="false">
+                    <div class="utterance-meta">
+                      <span>Giảng viên</span>
+                      <span class="mono-num">[03:54]</span>
+                    </div>
+                    <p class="utterance-text">
+                      Mỗi bước Merge Sort chia mảng thành hai nửa đều nhau rồi trộn lại theo thời gian tuyến tính.
+                    </p>
+                  </li>
+                  <li class="utterance-item" data-ts="04:12" data-highlighted="true">
+                    <div class="utterance-meta">
+                      <span>Giảng viên</span>
+                      <span class="mono-num">[04:12]</span>
+                    </div>
+                    <p class="utterance-text">
+                      Hệ thức truy hồi là T(n) bằng 2 lần T(n/2) cộng O(n), rơi đúng vào Trường hợp 2 của Định lý Thợ.
+                    </p>
+                  </li>
+                  <li class="utterance-item" data-ts="04:48" data-highlighted="false">
+                    <div class="utterance-meta">
+                      <span>Giảng viên</span>
+                      <span class="mono-num">[04:48]</span>
+                    </div>
+                    <p class="utterance-text">
+                      Các bạn lưu ý so sánh kết quả này với trường hợp xấu nhất của Quick Sort khi chọn trục lệch.
+                    </p>
+                  </li>
+                </ul>
+
+                <p class="rail-hint" data-i18n="rail_hint">
+                  Chạm vào bất kỳ mốc [mm:ss] nào bên trang ghi chú để đối chiếu đúng câu nói gốc.
+                </p>
+              </aside>
+
+              <!-- Right Living Paper Sheet -->
+              <div class="paper-sheet" id="showcase-paper" aria-live="polite">
+                <div class="sheet-top">
+                  <div>
+                    <p class="sheet-course">CS204 · Cấu trúc dữ liệu &amp; Giải thuật</p>
+                    <h2 class="sheet-title">Phân tích độ phức tạp bằng Định lý Thợ</h2>
+                  </div>
+                  <span class="sheet-badge">Ghi chú trực tiếp</span>
+                </div>
+
+                <div class="note-block">
+                  <div>
+                    <h3 class="note-heading">Hệ thức truy hồi của Merge Sort</h3>
+                    <p class="note-prose">
+                      Mỗi lần đệ quy chia bài toán kích thước n thành 2 bài toán con kích thước n/2 và cần chi phí trộn tuyến tính O(n) ở mỗi tầng.
+                    </p>
+                  </div>
+                  <button type="button" class="ts-chip" data-jump-ts="04:12" aria-pressed="true" aria-label="Nhảy tới mốc âm thanh 04:12">[04:12]</button>
+                </div>
+
+                <div class="formula-card">
+                  <p class="formula-math">T(n) = 2T(n/2) + O(n)   =&gt;   T(n) = O(n log n)</p>
+                  <p class="formula-note">Với a = 2, b = 2 nên n^(log_2 2) = n khớp với chi phí trộn f(n) = O(n) (Trường hợp 2).</p>
+                </div>
+
+                <div class="diagram-card">
+                  <svg class="diagram-svg" viewBox="0 0 520 116" role="img" aria-label="Sơ đồ cây đệ quy chia đôi của Merge Sort với độ sâu log n">
+                    <rect x="208" y="8" width="104" height="30" rx="8" fill="var(--bg-cell)" stroke="var(--accent)" stroke-width="1.5" />
+                    <text x="260" y="28" text-anchor="middle" fill="var(--label)" font-family="ui-monospace, monospace" font-size="13" font-weight="600">T(n)</text>
+
+                    <line x1="238" y1="38" x2="152" y2="72" stroke="var(--border-control)" stroke-width="1.5" />
+                    <line x1="282" y1="38" x2="368" y2="72" stroke="var(--border-control)" stroke-width="1.5" />
+
+                    <rect x="96" y="72" width="112" height="30" rx="8" fill="var(--bg-cell)" stroke="var(--separator)" stroke-width="1.5" />
+                    <text x="152" y="92" text-anchor="middle" fill="var(--label)" font-family="ui-monospace, monospace" font-size="13">T(n/2)</text>
+
+                    <rect x="312" y="72" width="112" height="30" rx="8" fill="var(--bg-cell)" stroke="var(--separator)" stroke-width="1.5" />
+                    <text x="368" y="92" text-anchor="middle" fill="var(--label)" font-family="ui-monospace, monospace" font-size="13">T(n/2)</text>
+
+                    <text x="458" y="28" fill="var(--label-3)" font-family="ui-monospace, monospace" font-size="12">O(n)</text>
+                    <text x="458" y="92" fill="var(--label-3)" font-family="ui-monospace, monospace" font-size="12">O(n)</text>
+                  </svg>
+                </div>
+
+                <div class="protected-block">
+                  <div>
+                    <span class="protected-pill">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="4" y="11" width="16" height="10" rx="2" />
+                        <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                      </svg>
+                      <span>Bạn đã khóa</span>
+                    </span>
+                    <p class="protected-copy">
+                      Ghi chú riêng: Ôn kỹ Trường hợp 2 và phân biệt với trường hợp xấu nhất O(n^2) của Quick Sort cho bài giữa kỳ.
+                    </p>
+                    <p class="protected-sub">
+                      Mọi cập nhật trực tiếp sẽ xếp gọn xung quanh và không bao giờ ghi đè phần bạn đã sửa.
+                    </p>
+                  </div>
+                  <button type="button" class="ts-chip" data-jump-ts="04:48" aria-pressed="false" aria-label="Nhảy tới mốc âm thanh 04:48">[04:48]</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Features Bento (Opaque Elevated Surfaces, Zero Blur on Content Cards) -->
+      <section class="band band--grouped" id="features">
+        <div class="container">
+          <div class="section-header">
+            <p class="eyebrow" data-i18n="features_eyebrow">Tính năng cốt lõi</p>
+            <h2 class="section-title" data-i18n="features_title">Thiết kế cho những buổi học dày đặc kiến thức và cuộc họp kỹ thuật.</h2>
+            <p class="section-lead" data-i18n="features_lead">
+              Mọi thành phần trên trang ghi chú đều phục vụ sự tập trung: gọn gàng, rõ ràng và giữ bạn ở vị trí làm chủ.
+            </p>
+          </div>
+
+          <div class="bento-grid">
+            <article class="bento-card bento-span-7">
+              <div class="card-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 6h16M4 12h10M4 18h14" />
+                  <circle cx="18" cy="12" r="2" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_1_title">Trang ghi chú sống theo thời gian thực</h3>
+              <p class="card-body" data-i18n="feat_1_body">
+                Thay vì đổ ra một bức tường chữ dài khó đọc, Keyleaf tự tách tiêu đề, định nghĩa, công thức toán, sơ đồ trực quan và đoạn mã nguồn ngay khi giảng viên hoặc đồng đội đang trình bày bằng tiếng Việt lẫn tiếng Anh.
+              </p>
+              <p class="card-detail" data-i18n="feat_1_detail">Hỗ trợ công thức toán, sơ đồ luồng, bảng biểu và định dạng mã nguồn rõ ràng.</p>
+            </article>
+
+            <article class="bento-card bento-span-5">
+              <div class="card-icon card-icon--protected" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_2_title">Phần bạn tự sửa luôn được bảo vệ</h3>
+              <p class="card-body" data-i18n="feat_2_body">
+                Bạn có thể nhấn vào bất kỳ dòng nào để bổ sung ý hiểu của mình ngay giữa buổi học. Keyleaf tự động khóa bảo vệ đoạn đó để các lần sắp xếp sau không bao giờ ghi đè lên chữ của bạn.
+              </p>
+              <p class="card-detail" data-i18n="feat_2_detail">AI làm phần tổ chức. Bạn luôn giữ quyền quyết định cuối cùng.</p>
+            </article>
+
+            <article class="bento-card bento-span-6">
+              <div class="card-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <polyline points="12 7 12 12 15.5 14" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_3_title">Mốc âm thanh chạm là nghe lại ngay</h3>
+              <p class="card-body" data-i18n="feat_3_body">
+                Mỗi khối nội dung đều gắn sẵn một nút mốc [mm:ss] ngay lề phải. Khi ôn bài trước kỳ thi hoặc xem lại quyết định cuộc họp, chạm một lần để nhảy thẳng tới đúng câu nói gốc mà không phải tua mò.
+              </p>
+              <p class="card-detail" data-i18n="feat_3_detail">Luôn hiển thị rõ ràng, không ẩn sau thao tác di chuột.</p>
+            </article>
+
+            <article class="bento-card bento-span-6">
+              <div class="card-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15a2 2 0 0 1-2 2H8l-5 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_4_title">Hỏi đáp bám sát nội dung buổi học</h3>
+              <p class="card-body" data-i18n="feat_4_body">
+                Cần giải thích lại một công thức khó, tóm tắt các đầu việc hay tự tạo câu hỏi ôn tập? Trợ lý học tập chỉ trả lời dựa trên chính buổi học của bạn kèm dẫn chứng mốc thời gian cụ thể để kiểm chứng.
+              </p>
+              <p class="card-detail" data-i18n="feat_4_detail">Giảm đoán mò nhờ dẫn nguồn trực tiếp về đúng đoạn ghi chú.</p>
+            </article>
+
+            <article class="bento-card bento-span-5">
+              <div class="card-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="14" rx="2" />
+                  <path d="M8 20h8M12 18v2" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_5_title">Lớp học, Google Meet và tệp ghi sẵn</h3>
+              <p class="card-body" data-i18n="feat_5_body">
+                Thu trực tiếp từ micro trên giảng đường, theo dõi phụ đề Google Meet bằng bảng cạnh Chrome không cần bot tham gia phòng họp, hoặc tải lên bản ghi âm, tài liệu và video có sẵn để tóm tắt gọn gàng.
+              </p>
+              <p class="card-detail" data-i18n="feat_5_detail">Phù hợp cho cả lớp học trực tiếp lẫn họp từ xa.</p>
+            </article>
+
+            <article class="bento-card bento-span-7">
+              <div class="card-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v12m0 0l-4-4m4 4l4-4" />
+                  <path d="M4 17v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1" />
+                </svg>
+              </div>
+              <h3 class="card-title" data-i18n="feat_6_title">Lưu trên thiết bị trước, đồng bộ khi bạn cần</h3>
+              <p class="card-body" data-i18n="feat_6_body">
+                Mở ứng dụng là ghi chú ngay, kể cả khi mạng lớp học chập chờn. Mọi ghi chú và bản ghi âm được lưu chắc chắn trên thiết bị trước tiên, và tự động đồng bộ qua các máy khác ngay khi bạn đăng nhập tài khoản đám mây.
+              </p>
+              <p class="card-detail" data-i18n="feat_6_detail">Chủ động chọn chế độ miễn phí cục bộ hoặc đồng bộ xuyên suốt.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. How It Works (True 3-Step Sequence) -->
+      <section class="band" id="how-it-works">
+        <div class="container">
+          <div class="section-header">
+            <p class="eyebrow" data-i18n="how_eyebrow">Cách hoạt động</p>
+            <h2 class="section-title" data-i18n="how_title">Ba bước nhẹ nhàng từ lời giảng đến tài liệu ôn tập.</h2>
+            <p class="section-lead" data-i18n="how_lead">
+              Không cần cấu hình phức tạp hay chuyển qua lại giữa nhiều ứng dụng.
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <article class="step-card">
+              <span class="step-num" aria-hidden="true">1</span>
+              <h3 class="card-title" data-i18n="step_1_title">Ghi âm hoặc kết nối cuộc họp</h3>
+              <p class="card-body" data-i18n="step_1_body">
+                Mở Keyleaf trên trình duyệt hoặc ứng dụng cài sẵn, chọn môn học rồi nhấn Bắt đầu bài giảng. Với cuộc họp trực tuyến, mở bảng cạnh Chrome cho Google Meet.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num" aria-hidden="true">2</span>
+              <h3 class="card-title" data-i18n="step_2_title">Ghi chú tự hình thành theo mạch nói</h3>
+              <p class="card-body" data-i18n="step_2_body">
+                Các ý chính, công thức, sơ đồ và mốc thời gian xuất hiện gọn gàng theo thời gian thực. Bạn cứ tự do ghi thêm chú thích riêng mà không lo bị sửa mất.
+              </p>
+            </article>
+
+            <article class="step-card">
+              <span class="step-num" aria-hidden="true">3</span>
+              <h3 class="card-title" data-i18n="step_3_title">Hỏi lại, xuất tệp và đồng bộ</h3>
+              <p class="card-body" data-i18n="step_3_body">
+                Sau buổi học, hỏi trợ lý về bất kỳ đoạn nào còn thắc mắc, nghe lại đúng câu gốc, xuất bản in gọn gàng hoặc đồng bộ giữa điện thoại và máy tính.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. Privacy & Where Your Data Goes -->
+      <section class="band band--grouped" id="privacy">
+        <div class="container">
+          <div class="section-header">
+            <p class="eyebrow" data-i18n="privacy_eyebrow">Quyền riêng tư và minh bạch</p>
+            <h2 class="section-title" data-i18n="privacy_title">Biết rõ dữ liệu của bạn nằm ở đâu.</h2>
+            <p class="section-lead" data-i18n="privacy_lead">
+              Không dùng lời hứa chung chung. Đây là cách Keyleaf xử lý ghi chú và âm thanh ở hai chế độ sử dụng.
+            </p>
+          </div>
+
+          <div class="privacy-pillars">
+            <article class="bento-card">
+              <h3 class="card-title" data-i18n="priv_1_title">Ưu tiên lưu trên máy</h3>
+              <p class="card-body" data-i18n="priv_1_body">
+                Bạn có thể dùng Keyleaf mà không cần tài khoản. Toàn bộ môn học, trang ghi chú và âm thanh ở chế độ cá nhân nằm ngay trên thiết bị của bạn.
+              </p>
+            </article>
+            <article class="bento-card">
+              <h3 class="card-title" data-i18n="priv_2_title">Khóa riêng hoặc máy chủ Keyleaf</h3>
+              <p class="card-body" data-i18n="priv_2_body">
+                Tự điền khóa truy cập AI cá nhân để gửi trực tiếp tới nhà cung cấp bạn tin cậy, hoặc chọn Cloud Pro nếu muốn mở lên là dùng ngay.
+              </p>
+            </article>
+            <article class="bento-card">
+              <h3 class="card-title" data-i18n="priv_3_title">Không bán dữ liệu, không quảng cáo</h3>
+              <p class="card-body" data-i18n="priv_3_body">
+                Ghi chú và bản ghi âm riêng tư của bạn không bao giờ bị bán cho bên thứ ba hay dùng để quảng cáo. Bạn có thể xuất hoặc xóa dữ liệu bất cứ lúc nào.
+              </p>
+            </article>
+          </div>
+
+          <div class="data-table-wrap" role="region" aria-label="Bảng đối chiếu nơi lưu trữ dữ liệu" data-i18n-aria="privacy_table_aria">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="tbl_col_item">Thành phần</th>
+                  <th scope="col" data-i18n="tbl_col_local">Chế độ Cá nhân (Local &amp; BYOK)</th>
+                  <th scope="col" data-i18n="tbl_col_cloud">Keyleaf Cloud Pro (Tùy chọn)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td data-i18n="tbl_row1_label">Trang ghi chú</td>
+                  <td data-i18n="tbl_row1_local">Lưu cục bộ trên trình duyệt hoặc ứng dụng của thiết bị.</td>
+                  <td data-i18n="tbl_row1_cloud">Lưu trên thiết bị và đồng bộ tự động qua kết nối mã hóa khi đăng nhập.</td>
+                </tr>
+                <tr>
+                  <td data-i18n="tbl_row2_label">Xử lý AI trực tiếp</td>
+                  <td data-i18n="tbl_row2_local">Dùng khóa truy cập cá nhân do bạn tự chọn cấu hình.</td>
+                  <td data-i18n="tbl_row2_cloud">Chạy sẵn qua máy chủ Keyleaf, không cần tự tạo hay quản lý khóa riêng.</td>
+                </tr>
+                <tr>
+                  <td data-i18n="tbl_row3_label">Tài khoản đăng nhập</td>
+                  <td data-i18n="tbl_row3_local">Không yêu cầu tạo tài khoản hay thẻ thanh toán.</td>
+                  <td data-i18n="tbl_row3_cloud">Đăng nhập bằng email mật khẩu hoặc tài khoản liên kết do máy chủ hỗ trợ.</td>
+                </tr>
+                <tr>
+                  <td data-i18n="tbl_row4_label">Xuất và xóa dữ liệu</td>
+                  <td data-i18n="tbl_row4_local">Sao chép hoặc lưu tệp ghi chú ngay lập tức, toàn quyền xóa trên máy.</td>
+                  <td data-i18n="tbl_row4_cloud">Xuất mọi ghi chú bất kỳ lúc nào, đăng xuất mọi thiết bị hoặc xóa bản đồng bộ.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5. Cross-Platform Availability Strip -->
+      <section class="band" id="platforms">
+        <div class="container">
+          <div class="section-header">
+            <p class="eyebrow" data-i18n="plat_eyebrow">Đa nền tảng</p>
+            <h2 class="section-title" data-i18n="plat_title">Một không gian ghi chú nhất quán trên mọi thiết bị.</h2>
+            <p class="section-lead" data-i18n="plat_lead">
+              Bắt đầu ngay trên trình duyệt hôm nay, cùng các bản ứng dụng gốc đang được hoàn thiện đồng bộ.
+            </p>
+          </div>
+
+          <div class="platforms-grid">
+            <article class="platform-tile">
+              <h3 class="platform-name" data-i18n="plat_web_name">Ứng dụng Web</h3>
+              <p class="platform-status" data-i18n="plat_web_desc">Mở trực tiếp trên Chrome, Safari, Edge. Cài thành ứng dụng độc lập.</p>
+              <span class="status-tag status-tag--ready" data-i18n="plat_status_ready">Sẵn sàng ngay</span>
+            </article>
+            <article class="platform-tile">
+              <h3 class="platform-name" data-i18n="plat_meet_name">Chrome · Google Meet</h3>
+              <p class="platform-status" data-i18n="plat_meet_desc">Bảng ghi chú gắn cạnh cửa sổ họp, gọn nhẹ và không thêm bot vào phòng.</p>
+              <span class="status-tag status-tag--ready" data-i18n="plat_status_ready">Sẵn sàng ngay</span>
+            </article>
+            <article class="platform-tile">
+              <h3 class="platform-name" data-i18n="plat_android_name">Android</h3>
+              <p class="platform-status" data-i18n="plat_android_desc">Tối ưu cho máy tính bảng và điện thoại, thu âm ổn định ngay cả khi tắt màn hình.</p>
+              <span class="status-tag" data-i18n="plat_status_beta">Bản thử nghiệm</span>
+            </article>
+            <article class="platform-tile">
+              <h3 class="platform-name" data-i18n="plat_desktop_name">Windows &amp; macOS</h3>
+              <p class="platform-status" data-i18n="plat_desktop_desc">Ứng dụng máy tính gọn nhẹ, hỗ trợ thu âm hệ thống cho họp và bài giảng trực tuyến.</p>
+              <span class="status-tag" data-i18n="plat_status_beta">Bản thử nghiệm</span>
+            </article>
+            <article class="platform-tile">
+              <h3 class="platform-name" data-i18n="plat_ios_name">iOS &amp; iPadOS</h3>
+              <p class="platform-status" data-i18n="plat_ios_desc">Tích hợp màn hình khóa, tiện ích chia sẻ nhanh và lưu trữ an toàn trên thiết bị Apple.</p>
+              <span class="status-tag" data-i18n="plat_status_beta">Bản thử nghiệm</span>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Pricing (Transparent Early-Stage Tiers + No Lock-In Guarantee) -->
+      <section class="band band--grouped" id="pricing">
+        <div class="container">
+          <div class="section-header section-header--center">
+            <p class="eyebrow" data-i18n="pricing_eyebrow">Bảng giá rõ ràng</p>
+            <h2 class="section-title" data-i18n="pricing_title">Miễn phí trên thiết bị. Chỉ trả phí cho phần đám mây.</h2>
+            <p class="section-lead" data-i18n="pricing_lead">
+              Bắt đầu ngay mà không cần thẻ thanh toán. Nâng cấp khi bạn muốn đồng bộ nhiều máy hoặc dùng AI dựng sẵn không cần thiết lập.
+            </p>
+          </div>
+
+          <div class="pricing-grid">
+            <!-- Tier 1: Personal Local & BYOK -->
+            <article class="price-card">
+              <div class="price-head">
+                <h3 class="price-tier" data-i18n="tier1_name">Cá nhân · Local &amp; BYOK</h3>
+              </div>
+              <p class="price-amount">
+                <span class="mono-num">$0</span>
+                <span class="price-period" data-i18n="tier1_period">Mãi mãi trên thiết bị của bạn</span>
+              </p>
+              <p class="price-desc" data-i18n="tier1_desc">
+                Đầy đủ trải nghiệm ghi chú lõi cho sinh viên và người muốn kiểm soát hoàn toàn dữ liệu tại chỗ.
+              </p>
+              <ul class="feature-list">
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier1_f1">Lưu hoàn toàn trên thiết bị, không giới hạn số buổi ghi chú</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier1_f2">Tự dùng khóa dịch vụ AI cá nhân (BYOK) không bị giới hạn nhân tạo</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier1_f3">Đầy đủ công thức toán, sơ đồ, mốc âm thanh và khối tự khóa</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier1_f4">Xuất tài liệu gọn gàng bất cứ lúc nào</span>
+                </li>
+              </ul>
+              <div class="price-cta">
+                <a class="btn btn--tinted btn--block" href="/app/" data-i18n="tier1_cta">Mở ứng dụng miễn phí</a>
+              </div>
+            </article>
+
+            <!-- Tier 2: Cloud Pro (Highlighted Early Access Beta) -->
+            <article class="price-card price-card--featured">
+              <div class="price-head">
+                <h3 class="price-tier" data-i18n="tier2_name">Cloud Pro</h3>
+                <span class="price-badge" data-i18n="tier2_badge">Early Access Beta</span>
+              </div>
+              <p class="price-amount">
+                <span data-i18n="tier2_price">Miễn phí Beta</span>
+                <span class="price-period" data-i18n="tier2_period">Dự kiến $9 / tháng sau giai đoạn Beta</span>
+              </p>
+              <p class="price-desc" data-i18n="tier2_desc">
+                Mở lên là dùng ngay trên mọi thiết bị mà không cần tự cấu hình khóa dịch vụ.
+              </p>
+              <ul class="feature-list">
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier2_f1">Mọi tính năng của gói Cá nhân, cộng thêm đồng bộ đa thiết bị</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier2_f2">Keyleaf Server AI sẵn sàng ngay khi đăng nhập, không cần cấu hình</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier2_f3">Sao lưu đám mây an toàn và giữ nguyên mọi đoạn bạn đã khóa</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier2_f4">Hỗ trợ đồng thời chế độ máy chủ và khóa cá nhân khi cần</span>
+                </li>
+              </ul>
+              <div class="price-cta">
+                <a class="btn btn--prominent btn--block" href="/app/" data-i18n="tier2_cta">Dùng thử Cloud Pro</a>
+              </div>
+            </article>
+
+            <!-- Tier 3: Teams & Schools -->
+            <article class="price-card">
+              <div class="price-head">
+                <h3 class="price-tier" data-i18n="tier3_name">Nhóm &amp; Trường học</h3>
+              </div>
+              <p class="price-amount">
+                <span data-i18n="tier3_price">Liên hệ</span>
+                <span class="price-period" data-i18n="tier3_period">Ưu đãi cho lớp học và nhóm nghiên cứu</span>
+              </p>
+              <p class="price-desc" data-i18n="tier3_desc">
+                Dành cho phòng nghiên cứu, câu lạc bộ học thuật hoặc nhóm nhỏ muốn triển khai thống nhất.
+              </p>
+              <ul class="feature-list">
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier3_f1">Mức phí ưu đãi cho sinh viên, giảng viên và nhóm nghiên cứu</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier3_f2">Hỗ trợ thiết lập máy chủ riêng hoặc hạn mức dùng chung theo nhóm</span>
+                </li>
+                <li>
+                  <svg class="check-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 10.5 8 14.5 16 6.5" /></svg>
+                  <span data-i18n="tier3_f3">Trao đổi trực tiếp cùng nhóm phát triển về lộ trình tính năng</span>
+                </li>
+              </ul>
+              <div class="price-cta">
+                <a class="btn btn--outline btn--block" href="https://github.com/Chouwzi/Keyleaf/issues/new" rel="noopener noreferrer" target="_blank" data-i18n="tier3_cta">Liên hệ nhóm phát triển</a>
+              </div>
+            </article>
+          </div>
+
+          <div class="guarantee-bar">
+            <div class="card-icon card-icon--protected" aria-hidden="true">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3l7 4v5c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V7l7-4z" />
+                <polyline points="9 12 11 14 15 10" />
+              </svg>
+            </div>
+            <div>
+              <h3 class="guarantee-title" data-i18n="guarantee_title">Cam kết không khóa dữ liệu</h3>
+              <p class="guarantee-body" data-i18n="guarantee_body">
+                Ghi chú luôn thuộc về bạn. Bạn có thể xuất tài liệu bất cứ lúc nào, và nếu ngừng dùng Cloud Pro, Keyleaf vẫn tiếp tục chạy hoàn toàn miễn phí trên thiết bị của bạn.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 7. About Keyleaf (Authentic 4-Builder Story, Zero Fake Social Proof) -->
+      <section class="band" id="about">
+        <div class="container">
+          <div class="about-card">
+            <p class="eyebrow" data-i18n="about_eyebrow">Giới thiệu Keyleaf</p>
+            <h2 class="section-title" data-i18n="about_title">Được xây dựng bởi nhóm bốn kỹ sư muốn việc ghi chú bớt vội vã.</h2>
+
+            <div class="about-prose">
+              <p data-i18n="about_p1">
+                Chúng mình bắt đầu Keyleaf từ một vấn đề rất quen thuộc trên giảng đường và trong các buổi thảo luận kỹ thuật: mỗi khi cố chép kịp một công thức hay sơ đồ, ta lại bỏ lỡ mạch giải thích của người nói. Các công cụ chép lời tự động thường trả về một đoạn văn dài rời rạc, và tệ hơn là mỗi lần bạn tự sửa, chúng lại ghi đè mất.
+              </p>
+              <p data-i18n="about_p2">
+                Keyleaf hiện đang ở giai đoạn đầu và phát triển công khai cùng cộng đồng người dùng sớm. Chúng mình chọn không treo biểu trưng doanh nghiệp giả hay những con số thổi phồng: thay vào đó, bạn có thể mở thẳng ứng dụng web để kiểm chứng từng tính năng chỉ trong vài phút.
+              </p>
+            </div>
+
+            <div class="about-principles">
+              <div class="principle-item">
+                <h3 class="principle-title" data-i18n="about_pr1_title">Tĩnh lặng và rõ ràng</h3>
+                <p class="principle-body" data-i18n="about_pr1_body">Ít thanh công cụ thừa, giữ trang giấy ghi chú làm tâm điểm duy nhất.</p>
+              </div>
+              <div class="principle-item">
+                <h3 class="principle-title" data-i18n="about_pr2_title">Tôn trọng quyền chủ động</h3>
+                <p class="principle-body" data-i18n="about_pr2_body">Mọi dòng bạn tự viết đều được bảo vệ. Dữ liệu luôn xuất được dễ dàng.</p>
+              </div>
+              <div class="principle-item">
+                <h3 class="principle-title" data-i18n="about_pr3_title">Minh bạch từng bước</h3>
+                <p class="principle-body" data-i18n="about_pr3_body">Cải thiện đều đặn từ phản hồi thật của sinh viên, kỹ sư và nhóm nhỏ.</p>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <a class="btn btn--outline" href="https://github.com/Chouwzi/Keyleaf" rel="noopener noreferrer" target="_blank" data-i18n="about_github">Xem mã nguồn trên GitHub</a>
+              <a class="btn btn--plain" href="/app/" data-i18n="about_try">Trải nghiệm ngay trên Web</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 8. FAQ (Native Disclosure Controls Following Apple HIG) -->
+      <section class="band band--grouped" id="faq">
+        <div class="container container--narrow">
+          <div class="section-header section-header--center">
+            <p class="eyebrow" data-i18n="faq_eyebrow">Câu hỏi thường gặp</p>
+            <h2 class="section-title" data-i18n="faq_title">Những điều bạn cần biết trước khi bắt đầu.</h2>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_1_q">Có cần tạo tài khoản trước khi dùng thử Keyleaf không?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_1_a">
+                Không bắt buộc. Bạn có thể mở ứng dụng web, chọn tiếp tục không cần tài khoản để ghi chú cục bộ trên máy và kết nối khóa AI cá nhân của riêng mình. Chỉ cần tạo tài khoản khi bạn muốn dùng Keyleaf Server AI hoặc đồng bộ nhiều thiết bị.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_2_q">Dùng khóa AI cá nhân (BYOK) khác gì với Cloud Pro?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_2_a">
+                Với gói Cá nhân, ứng dụng miễn phí hoàn toàn và bạn tự nhập khóa truy cập từ nhà cung cấp AI của mình. Với Cloud Pro, Keyleaf chuẩn bị sẵn máy chủ AI để bạn mở lên là dùng ngay, kèm đồng bộ đa thiết bị và sao lưu đám mây.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_3_q">Khi mình sửa ghi chú giữa buổi học, AI có ghi đè mất không?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_3_a">
+                Không. Ngay khi bạn chỉnh sửa một khối nội dung, Keyleaf đánh dấu khối đó là do bạn khóa bảo vệ. Những câu nói mới đến sau sẽ được sắp xếp xung quanh mà không bao giờ thay đổi phần chữ bạn đã viết.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_4_q">Keyleaf có hỗ trợ lớp học nói xen kẽ tiếng Việt và tiếng Anh không?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_4_a">
+                Có. Keyleaf được thiết kế riêng cho bối cảnh giảng đường và cuộc họp song ngữ Việt và Anh, giữ chính xác thuật ngữ chuyên ngành, công thức toán và đoạn mã nguồn mà không dịch gượng.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_5_q">Điều gì xảy ra nếu mình mất mạng hoặc ngừng dùng gói đám mây?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_5_a">
+                Ghi chú và bản ghi âm đã lưu trên thiết bị vẫn mở, đọc và xuất bình thường khi ngoại tuyến. Nếu bạn dừng Cloud Pro, bạn không bao giờ bị khóa mất dữ liệu và vẫn dùng tiếp chế độ cục bộ miễn phí trọn đời.
+              </p>
+            </details>
+
+            <details class="faq-item">
+              <summary class="faq-summary">
+                <svg class="disclosure-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="7 5 13 10 7 15" />
+                </svg>
+                <span data-i18n="faq_6_q">Keyleaf có thể tóm tắt tệp bài giảng hoặc video ghi sẵn không?</span>
+              </summary>
+              <p class="faq-answer" data-i18n="faq_6_a">
+                Có. Ngoài thu âm trực tiếp và Google Meet, bạn có thể tải lên tệp ghi âm, tài liệu hoặc video bài giảng có sẵn để Keyleaf tổng hợp thành trang ghi chú cùng định dạng ngay trong môn học.
+              </p>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- 9. Final CTA -->
+      <section class="band final-cta">
+        <div class="container">
+          <div class="final-cta-card">
+            <h2 class="section-title" data-i18n="final_title">Sẵn sàng cho bài giảng hoặc cuộc họp tiếp theo?</h2>
+            <p class="section-lead" data-i18n="final_lead">
+              Mở Keyleaf ngay trên trình duyệt. Ghi chú rõ ràng ngay từ phút đầu tiên.
+            </p>
+            <div class="btn-row btn-row--center final-cta-actions">
+              <a class="btn btn--prominent" href="/app/" data-i18n="hero_cta_primary">Mở ứng dụng web</a>
+              <a class="btn btn--tinted" href="#pricing" data-i18n="final_secondary">Xem bảng giá</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Clean 3-Column Footer -->
+    <footer class="site-footer">
+      <div class="container">
+        <div class="footer-grid">
+          <div>
+            <a class="brand-link" href="#top" aria-label="Keyleaf">
+              <svg class="brand-mark" viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
+                <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
+              </svg>
+              <span>Keyleaf</span>
+            </a>
+            <p class="footer-tagline" data-i18n="footer_tagline">
+              Sổ tay ghi chú sống song ngữ cho bài giảng và cuộc họp. Lưu cục bộ trước, đồng bộ khi bạn cần.
+            </p>
+          </div>
+
+          <div>
+            <h3 class="footer-col-title" data-i18n="footer_product">Sản phẩm</h3>
+            <ul class="footer-links">
+              <li><a href="/app/" data-i18n="nav_launch">Mở ứng dụng</a></li>
+              <li><a href="#features" data-i18n="nav_features">Tính năng</a></li>
+              <li><a href="#how-it-works" data-i18n="nav_how">Cách hoạt động</a></li>
+              <li><a href="#pricing" data-i18n="nav_pricing">Bảng giá</a></li>
+            </ul>
+          </div>
+
+          <div>
+            <h3 class="footer-col-title" data-i18n="footer_resources">Tài nguyên</h3>
+            <ul class="footer-links">
+              <li><a href="#privacy" data-i18n="nav_privacy">Quyền riêng tư</a></li>
+              <li><a href="#about" data-i18n="nav_about">Giới thiệu</a></li>
+              <li><a href="#faq" data-i18n="footer_faq">Câu hỏi thường gặp</a></li>
+              <li><a href="https://github.com/Chouwzi/Keyleaf" rel="noopener noreferrer" target="_blank">GitHub</a></li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="footer-bottom">
+          <span data-i18n="footer_copy">© 2026 Keyleaf. Xây dựng với sự tôn trọng quyền riêng tư của người học.</span>
+          <span data-i18n="footer_lang_note">Hỗ trợ tiếng Việt và tiếng Anh</span>
+        </div>
+      </div>
+    </footer>
+
+    <script src="/showcase.js" defer></script>
+  </body>
+</html>
