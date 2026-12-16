@@ -470,6 +470,7 @@ export function AiChatView({
   const mainRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const editTurnInputRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFlipWrapRef = useRef<HTMLDivElement | null>(null);
   const composerTopBeforeFlipRef = useRef<number | null>(null);
   const prevHasMessagesRef = useRef(false);
@@ -561,6 +562,12 @@ export function AiChatView({
       alive = false;
     };
   }, [accountScopeKey, aiChat, lectures]);
+
+  useEffect(() => {
+    if (editingTurnIndex !== null) {
+      editTurnInputRef.current?.focus();
+    }
+  }, [editingTurnIndex]);
 
   // Heal active scope immediately if courses/lectures list removes the currently selected course or lecture
   useEffect(() => {
@@ -1339,8 +1346,8 @@ export function AiChatView({
                               }}
                             >
                               <textarea
+                                ref={editTurnInputRef}
                                 rows={3}
-                                autoFocus
                                 data-testid="ai-chat-edit-input"
                                 aria-label={t('aiChat.editMessage')}
                                 value={editingDraft}

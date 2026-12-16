@@ -54,12 +54,19 @@ export function AiChatHistoryDrawer({
   const { t } = useI18n();
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const dragStateRef = useRef<{ pointerId: number; startY: number; offsetY: number } | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [pendingDeleteThread, setPendingDeleteThread] = useState<AiChatThread | null>(null);
+
+  useEffect(() => {
+    if (renamingId) {
+      renameInputRef.current?.focus();
+    }
+  }, [renamingId]);
 
   useFocusRestore(open && isCompact);
 
@@ -191,8 +198,8 @@ export function AiChatHistoryDrawer({
           }}
         >
           <input
+            ref={renameInputRef}
             type="text"
-            autoFocus
             data-testid={`ai-chat-rename-input-${thread.id}`}
             aria-label={t('aiChat.renameThread')}
             value={renameDraft}
