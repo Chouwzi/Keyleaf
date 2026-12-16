@@ -3,9 +3,12 @@ import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
 import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import {
+  buildGeminiSynthesisResponseSchema,
   DEFAULT_GEMINI_MODEL,
   NoteSynthesisModule,
   sanitizeAiMutations,
+  workerDemoteDegenerateTableToBullets,
+  workerStripMetaPlaceholderPrefixes,
   type SynthesisContextBlock,
 } from '../src/noteSynthesis';
 import { OpLogSyncEngine } from '../src/opLogSync';
@@ -581,7 +584,9 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
       existingBlocks: sixBlocksWithoutNewHeading,
     });
 
-    expect(observed.system).toContain('  - ');
+    expect(observed.system).toContain('2-space indented sub-bullets');
+    expect(observed.system).not.toContain('**Key Concept**');
+    expect(observed.system).not.toContain('  - detail');
     expect(observed.system).toContain('blocksSinceHeading');
     expect(observed.system).toContain('1. ');
     expect(observed.context?.['blocksSinceHeading']).toBe(5);
@@ -2105,11 +2110,13 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     for (const style of ['auto', 'study', 'concise'] as const) {
       const prompt = capturedSystems[style] ?? '';
       expect(prompt).toContain('singleton h1');
-      expect(prompt).toContain('**Key Concept**');
-      expect(prompt).toContain('  - detail');
-      expect(prompt).toContain('GFM tables');
+      expect(prompt).not.toContain('**Key Concept**');
+      expect(prompt).not.toContain('  - detail');
+      expect(prompt).toContain('2-space indented sub-bullets');
       expect(prompt).toContain('YouTube like/share/subscribe/comment');
     }
+    expect(capturedSystems['concise']).toContain('Drop Zero-Omission');
+    expect(capturedSystems['study']).toContain('Study Guide');
     // Single 5-top-item bullet block must weight blocksSinceHeading === 5 (not 1!)
     expect(observedCtx.context?.['blocksSinceHeading']).toBe(5);
 
@@ -2144,5 +2151,151 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     expect(splitRes.mutations[2]?.type === 'insert' && splitRes.mutations[2].block.contentMd).toBe(
       '- **Trie**: Cây tiền tố\n  - **Ứng dụng**: Autocomplete',
     );
+  });
+
+  test('Hosted meeting parity, flat OpenAPI-3.0 envelope responseSchema (LaTeX/code safe), and deterministic anti-slop guards', async () => {
+    // 1. Flat OpenAPI-3.0 envelope-only responseSchema checks (zero $ref, zero additionalProperties, no union arrays)
+    const polishSchema = buildGeminiSynthesisResponseSchema('polish');
+    const schemaJson = JSON.stringify(polishSchema);
+    expect(schemaJson).not.toContain('"$ref"');
+    expect(schemaJson).not.toContain('"additionalProperties"');
+    expect(schemaJson).toContain('"nullable":true');
+    expect(schemaJson).toContain('"suggestedQuestions"');
+    const chunkSchema = buildGeminiSynthesisResponseSchema('chunk_synthesis');
+    expect(JSON.stringify(chunkSchema)).not.toContain('"suggestedQuestions"');
+
+    // 2. Hosted meeting parity + Gemini generationConfig.responseSchema + LaTeX/code escaping round-trip
+    let observedBody: Record<string, unknown> | null = null;
+    const latexAndSlopReply = {
+      verbatimTranscript: 'Union-Find chạy O(alpha(N)) và chốt phương án dùng Postgres.',
+      answerMd: null,
+      citations: [],
+      mutations: [
+        {
+          type: 'insert',
+          afterBlockId: null,
+          block: {
+            id: 'b-slop-1',
+            type: 'bullet',
+            contentMd: '- **Key Concept**: Xây dựng lộ trình tập trung vào $O(\\alpha(N))$ và `diff[l] += val`.',
+            status: 'stable',
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'b-slop-1',
+          block: {
+            id: 'b-tbl-2row',
+            type: 'paragraph',
+            contentMd: [
+              '| Phương án | Ưu điểm | Nhược điểm | Kết luận |',
+              '| --- | --- | --- | --- |',
+              '| Postgres | ACID mạnh | Tốn RAM | Chọn |',
+              '| MongoDB | Linh hoạt | Thiếu join | Loại |',
+            ].join('\n'),
+            status: 'stable',
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'b-tbl-2row',
+          block: {
+            id: 'b-code-esc',
+            type: 'code',
+            codeLang: 'python',
+            contentMd: 'diff[l] += val\nif r + 1 < n:\n    diff[r + 1] -= val  # "Key Concept:" stays untouched in code',
+            status: 'stable',
+          },
+        },
+      ],
+    };
+
+    const mod = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-meeting-schema',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        observedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(latexAndSlopReply) }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const meetingRes = await mod.synthesize({
+      action: 'polish',
+      lectureId: 'lec-meeting-parity',
+      provider: 'gemini',
+      preferences: { summaryStyle: 'meeting', noteLanguage: 'vi' },
+      existingBlocks: [],
+    });
+
+    const sysPrompt = (
+      observedBody?.['system_instruction'] as { parts?: Array<{ text?: string }> } | undefined
+    )?.parts?.[0]?.text ?? '';
+    expect(sysPrompt).toContain('"Đã chốt"');
+    expect(sysPrompt).toContain('"Việc cần làm"');
+    expect(sysPrompt).toContain('"Cần làm rõ thêm"');
+    expect(sysPrompt).toContain('để sau xem lại');
+    expect(sysPrompt).toContain('Phương án bị loại');
+    expect(sysPrompt).not.toContain('**Key Concept**');
+
+    const genCfg = observedBody?.['generationConfig'] as Record<string, unknown> | undefined;
+    expect(genCfg?.['responseMimeType']).toBe('application/json');
+    expect(genCfg?.['responseSchema']).toBeDefined();
+    expect(genCfg?.['maxOutputTokens']).toBe(8192);
+
+    // Leaked Key Concept: stripped while preserving LaTeX $O(\alpha(N))$ and inline code
+    expect(meetingRes.mutations[0]?.type === 'insert' && meetingRes.mutations[0].block.contentMd).toBe(
+      '- Xây dựng lộ trình tập trung vào $O(\\alpha(N))$ và `diff[l] += val`.',
+    );
+    // 2-row option comparison table PRESERVED in meeting mode!
+    expect(meetingRes.mutations[1]?.type === 'insert' && meetingRes.mutations[1].block.type).toBe(
+      'paragraph',
+    );
+    // Code block untouched (even when comment contains "Key Concept:")
+    expect(meetingRes.mutations[2]?.type === 'insert' && meetingRes.mutations[2].block.contentMd).toContain(
+      '"Key Concept:" stays untouched in code',
+    );
+
+    // 3. Deterministic anti-slop: 2-row table DEMOTED in auto/concise, prose-bloated >95ch table DEMOTED, and callouts CAPPED
+    const nonMeetingDemote = workerDemoteDegenerateTableToBullets(
+      [
+        '| Ứng dụng | Cơ chế |',
+        '| --- | --- |',
+        '| Liên thông | Tìm gốc chung |',
+        '| Kết nối | Hợp nhất tập hợp |',
+      ].join('\n'),
+      'concise',
+    );
+    expect(nonMeetingDemote.demoted).toBe(true);
+    expect(nonMeetingDemote.type).toBe('bullet');
+    expect(nonMeetingDemote.contentMd).toContain('**Liên thông**');
+
+    const stripped = workerStripMetaPlaceholderPrefixes(
+      '- Verified Answer: Dùng Difference Array $O(1)$\n  - Detail: cộng ở `l` và trừ ở `r+1`',
+    );
+    expect(stripped.strippedCount).toBe(2);
+    expect(stripped.text).toBe('- Dùng Difference Array $O(1)$\n  - Cộng ở `l` và trừ ở `r+1`');
+
+    const calloutCapped = sanitizeAiMutations(
+      [
+        { type: 'insert', afterBlockId: null, block: { id: 'c1', type: 'callout', calloutKind: 'note', contentMd: 'BLUF top thesis', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c1', block: { id: 'h2-1', type: 'h2', contentMd: 'Trụ cột 1', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'h2-1', block: { id: 'c2', type: 'callout', calloutKind: 'note', contentMd: 'Surplus note 1', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c2', block: { id: 'c3', type: 'callout', calloutKind: 'note', contentMd: 'Adjacent note 2', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c3', block: { id: 'c4', type: 'callout', calloutKind: 'warning', contentMd: 'Critical warning', status: 'stable' } },
+      ],
+      new Set(),
+      { style: 'concise', enforceAntiSlop: true },
+    );
+    const remainingCallouts = calloutCapped.mutations.filter(
+      (m) => m.type === 'insert' && m.block.type === 'callout',
+    );
+    expect(remainingCallouts).toHaveLength(2);
+    expect(
+      remainingCallouts.map((m) => (m.type === 'insert' ? m.block.id : '')),
+    ).toEqual(['c1', 'c4']);
   });
 });

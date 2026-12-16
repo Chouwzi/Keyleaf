@@ -42,6 +42,7 @@ import {
   type IntentOp,
   type IntentPayloadForOp,
   type IntentReply,
+  type LectureStyleState,
   type NoteSummaryStyle,
   type PermissionKind,
   type PlaybackProjection,
@@ -49,6 +50,7 @@ import {
   type RunAssistantPayload,
   type SecretPersistenceBridge,
   type StudioPreferencesPatch,
+  type SwitchLectureStyleResult,
   type TelemetryKind,
   type VaultProjection,
   type WriteOnlySecrets,
@@ -90,6 +92,17 @@ export interface HostRuntime {
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
   readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly getLectureStyleState?: (lectureId: string) => LectureStyleState;
+  readonly switchLectureStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly applyLiveStyleNow?: (lectureId: string) => Promise<SwitchLectureStyleResult>;
+  readonly refreshCompressedStyleFromSnapshot?: (
+    lectureId: string,
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly subscribeLectureStyleState?: (listener: () => void) => () => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   readonly getCloudBaseUrl?: () => string | null;
@@ -149,6 +162,17 @@ export class DefaultHostRuntime implements HostRuntime {
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
   readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly getLectureStyleState?: (lectureId: string) => LectureStyleState;
+  readonly switchLectureStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly applyLiveStyleNow?: (lectureId: string) => Promise<SwitchLectureStyleResult>;
+  readonly refreshCompressedStyleFromSnapshot?: (
+    lectureId: string,
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly subscribeLectureStyleState?: (listener: () => void) => () => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   readonly getCloudBaseUrl?: () => string | null;
@@ -194,6 +218,22 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.setCaptureStyleOverride) {
       this.setCaptureStyleOverride = link.setCaptureStyleOverride.bind(link);
+    }
+    if (link.getLectureStyleState) {
+      this.getLectureStyleState = link.getLectureStyleState.bind(link);
+    }
+    if (link.switchLectureStyle) {
+      this.switchLectureStyle = link.switchLectureStyle.bind(link);
+    }
+    if (link.applyLiveStyleNow) {
+      this.applyLiveStyleNow = link.applyLiveStyleNow.bind(link);
+    }
+    if (link.refreshCompressedStyleFromSnapshot) {
+      this.refreshCompressedStyleFromSnapshot =
+        link.refreshCompressedStyleFromSnapshot.bind(link);
+    }
+    if (link.subscribeLectureStyleState) {
+      this.subscribeLectureStyleState = link.subscribeLectureStyleState.bind(link);
     }
     if (link.secretPersistence) {
       this.secretPersistence = link.secretPersistence;

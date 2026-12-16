@@ -18,6 +18,7 @@ import {
   LEGACY_STUDIO_PREFERENCES_STORAGE_KEY,
   STUDIO_PREFERENCES_STORAGE_KEY,
 } from './useStudioPreferences';
+import { I18nProvider } from '../i18n';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -70,9 +71,11 @@ function mountShellWithRefinementHook(useLocalPersistence = true): {
   root = createRoot(container);
   act(() => {
     root!.render(
-      <HostRuntimeProvider runtime={runtime}>
-        <WorkspaceShell />
-      </HostRuntimeProvider>,
+      <I18nProvider>
+        <HostRuntimeProvider runtime={runtime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>
+      </I18nProvider>,
     );
   });
 
@@ -117,7 +120,7 @@ afterEach(() => {
 });
 
 describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refinement Banner', () => {
-  it('lets users select Note style and type natural-language instructions from DesktopStudioRail Lecture options popover and persists to localStorage', () => {
+  it('keeps DesktopStudioRail Note style switching session-scoped without mutating global preferences, while using unified style labels', () => {
     mockViewportWidth(1440);
     const { el, runtime } = mountShellWithRefinementHook();
 
@@ -131,54 +134,62 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
 
     const styleTrigger = document.body.querySelector('#studio-note-style') as HTMLButtonElement;
     expect(styleTrigger).not.toBeNull();
-    expect(styleTrigger.textContent).toContain('Auto (Smart fit)');
-    // Your instructions textarea must stay hidden until Custom instructions is selected
+    expect(styleTrigger.textContent).toContain('Auto');
+    expect(styleTrigger.textContent).not.toContain('Auto (Smart fit)');
+    // Your instructions textarea must stay hidden until Custom is selected
     expect(document.body.querySelector('#studio-custom-instructions')).toBeNull();
 
     act(() => {
       styleTrigger.click();
     });
-    const customOption = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(
-      (opt) => opt.textContent?.includes('Custom instructions'),
-    );
+    const optionTexts = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).map((opt) => opt.textContent ?? '');
+    expect(optionTexts.some((t) => t.includes('Study Guide'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Key Brief'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Meeting Notes'))).toBe(true);
+    expect(optionTexts.some((t) => t.includes('Executive brief'))).toBe(false);
+
+    const customOption = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((opt) => opt.textContent?.includes('Custom'));
     expect(customOption).toBeDefined();
     act(() => {
       customOption!.click();
     });
 
-    const instructionsInput = document.body.querySelector('#studio-custom-instructions') as HTMLTextAreaElement;
+    const instructionsInput = document.body.querySelector(
+      '#studio-custom-instructions',
+    ) as HTMLTextAreaElement;
     expect(instructionsInput).not.toBeNull();
 
     act(() => {
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
+      const setter = Object.getOwnPropertyDescriptor(
+        window.HTMLTextAreaElement.prototype,
+        'value',
+      )?.set;
       setter?.call(instructionsInput, 'Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.');
       instructionsInput.dispatchEvent(new Event('input', { bubbles: true }));
       instructionsInput.dispatchEvent(new Event('change', { bubbles: true }));
     });
 
-    expect(runtime.read().vault.preferences.summaryStyle).toBe('custom');
-    expect(runtime.read().vault.preferences.customSummaryPrompt).toBe(
-      'Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.',
-    );
-    const saved = JSON.parse(window.localStorage.getItem(PC_NOTEBOOK_STORAGE_KEY) ?? '{}') as {
-      preferences?: { summaryStyle?: string; customSummaryPrompt?: string };
-    };
-    expect(saved.preferences?.summaryStyle).toBe('custom');
-    expect(saved.preferences?.customSummaryPrompt).toBe(
-      'Chỉ lấy câu hỏi, đáp án đúng và giải thích ngắn gọn.',
-    );
+    // Global default in vault preferences remains untouched ('auto') — Rail switch is strictly session-scoped!
+    expect(runtime.read().vault.preferences.summaryStyle).toBe('auto');
 
-    // Switching dropdown away from Custom instructions hides Your instructions again
+    // Switching dropdown away from Custom hides Your instructions again
     act(() => {
       styleTrigger.click();
     });
-    const studyOption = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find(
-      (opt) => opt.textContent?.includes('Study guide'),
-    );
+    const studyOption = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((opt) => opt.textContent?.includes('Study Guide'));
+    expect(studyOption).toBeDefined();
     act(() => {
       studyOption!.click();
     });
     expect(document.body.querySelector('#studio-custom-instructions')).toBeNull();
+    expect(styleTrigger.textContent).toContain('Study Guide');
+    expect(runtime.read().vault.preferences.summaryStyle).toBe('auto');
   });
 
   it('exposes Note Summary style, custom instructions, and Final note review depth in SettingsDialog', () => {
@@ -294,5 +305,74 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       summaryStyle: 'meeting',
       finalReviewDepth: 'thorough',
     });
+  });
+
+  it('uses unified natural Vietnamese style taxonomy (zero "Tóm tắt điều hành" or "(BLUF)"), localized 1-tap QuickMark, and shows calm mid-live style switch cue', async () => {
+    window.localStorage.setItem('keyleaf.language.v1', 'vi');
+    mockViewportWidth(1440);
+    const { el, runtime } = mountShellWithRefinementHook();
+
+    // Start recording to exercise live style switch cue & 1-tap Vietnamese QuickMark
+    const courseId = runtime.read().document.courses[0]!.id;
+    await act(async () => {
+      await runtime.submit('capture.start', { courseId });
+    });
+
+    // 1-tap Vietnamese QuickMark primary button ('Đánh dấu') + chevron tag popover ('Cần xem lại', 'Trọng tâm thi', 'Theo dõi')
+    const primaryMark = el.querySelector<HTMLButtonElement>('[data-testid="quick-mark-primary"]');
+    expect(primaryMark).not.toBeNull();
+    expect(primaryMark!.textContent).toContain('Đánh dấu');
+
+    const tagMenuBtn = el.querySelector<HTMLButtonElement>('[data-testid="quick-mark-tag-menu"]');
+    expect(tagMenuBtn).not.toBeNull();
+    act(() => {
+      tagMenuBtn!.click();
+    });
+    const popoverText = document.body.textContent ?? '';
+    expect(popoverText).toContain('Cần xem lại');
+    expect(popoverText).toContain('Trọng tâm thi');
+    expect(popoverText).toContain('Theo dõi');
+
+    // Open Rail Lecture options popover and inspect unified Vietnamese taxonomy
+    const optionsBtn = el.querySelector(
+      'aside[aria-label="Tổng quan bài giảng"] button[aria-label^="Lecture options"]',
+    ) as HTMLButtonElement;
+    expect(optionsBtn).not.toBeNull();
+    act(() => {
+      optionsBtn.click();
+    });
+
+    const styleTrigger = document.body.querySelector('#studio-note-style') as HTMLButtonElement;
+    expect(styleTrigger).not.toBeNull();
+    expect(styleTrigger.textContent).toContain('Tự động');
+
+    act(() => {
+      styleTrigger.click();
+    });
+    const optionTexts = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).map((opt) => opt.textContent ?? '');
+    const joined = optionTexts.join(' | ');
+    expect(joined).toContain('Ghi chú học tập');
+    expect(joined).toContain('Tóm tắt nhanh');
+    expect(joined).toContain('Biên bản cuộc họp');
+    expect(joined).toContain('Tùy chỉnh');
+    expect(joined).not.toContain('Tóm tắt điều hành');
+    expect(joined).not.toContain('BLUF');
+
+    // Selecting a different style mid-live keeps global default untouched and shows calm inline cue + "Áp dụng ngay"
+    const conciseOpt = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((opt) => opt.textContent?.includes('Tóm tắt nhanh'));
+    expect(conciseOpt).toBeDefined();
+    act(() => {
+      conciseOpt!.click();
+    });
+
+    expect(runtime.read().vault.preferences.summaryStyle).toBe('auto');
+    const cue = document.body.querySelector('[data-testid="studio-live-style-cue"]');
+    expect(cue).not.toBeNull();
+    expect(cue!.textContent).toContain('Áp dụng cho phần mới · Sẽ tổng hợp toàn bài khi dừng ghi');
+    expect(cue!.textContent).toContain('Áp dụng ngay');
   });
 });

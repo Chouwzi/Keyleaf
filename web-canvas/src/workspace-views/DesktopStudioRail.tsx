@@ -52,8 +52,8 @@ import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { useRightPaneResize } from './useRightPaneResize';
 import {
+  buildLocalizedNoteStyleOptions,
   DEFAULT_STUDIO_PREFERENCES,
-  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -124,6 +124,16 @@ export type DesktopStudioRailProps = Readonly<{
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   refinementStatus?: RefinementStatus;
   qaTurns?: readonly QaTurn[];
   onAskQuestion?: (lectureId: string, question: string) => Promise<QaTurn[]>;
@@ -826,10 +836,20 @@ type StudioSessionOptionsPopoverProps = Readonly<{
   refinementStatus?: RefinementStatus;
   refiningKind: 'polish' | 'rebuild' | null;
   studioPreferences: StudioPreferences;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
   isStarred?: boolean;
   noteLanguage?: NoteLanguage;
   onClose: () => void;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   onChangeNoteLanguage?: (language: NoteLanguage) => void;
   onToggleStarred?: (lectureId: string) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
@@ -839,58 +859,122 @@ type StudioSessionOptionsPopoverProps = Readonly<{
   onSetRefiningKind: (kind: 'polish' | 'rebuild' | null) => void;
 }>;
 
-function renderSessionPreferencesSection(
-  studioPreferences: StudioPreferences,
-  onSaveStudioPreferences?: (prefs: StudioPreferences) => void,
-  noteLanguage?: NoteLanguage,
-  onChangeNoteLanguage?: (language: NoteLanguage) => void,
-  noteLanguageLabel?: string,
-): ReactNode {
-  if (!onSaveStudioPreferences && !(noteLanguage && onChangeNoteLanguage)) return null;
+function renderSessionPreferencesSection(params: Readonly<{
+  activeLectureId: string;
+  isCapturing: boolean;
+  studioPreferences: StudioPreferences;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
+  noteLanguage?: NoteLanguage;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
+  t: TranslateFn;
+}>): ReactNode {
+  const {
+    activeLectureId,
+    isCapturing,
+    studioPreferences,
+    activeSessionStyle,
+    sessionCustomPrompt,
+    liveSwitchPending = false,
+    styleSwitching = false,
+    onSaveStudioPreferences,
+    onSwitchSessionStyle,
+    onApplyLiveStyleNow,
+    noteLanguage,
+    onChangeNoteLanguage,
+    t,
+  } = params;
+  const hasStyleControl = Boolean(onSwitchSessionStyle || onSaveStudioPreferences);
+  if (!hasStyleControl && !(noteLanguage && onChangeNoteLanguage)) return null;
+  const effectiveStyle = activeSessionStyle ?? studioPreferences.summaryStyle;
+  const effectiveCustomPrompt = sessionCustomPrompt ?? studioPreferences.customSummaryPrompt;
+  const localizedStyleOptions = buildLocalizedNoteStyleOptions(t);
+
   return (
     <div className="flex flex-col gap-2 pb-1">
-      {onSaveStudioPreferences ? (
+      {hasStyleControl ? (
         <>
           <CustomSelect
             id="studio-note-style"
-            label="Note style"
-            value={studioPreferences.summaryStyle}
-            options={NOTE_STYLE_OPTIONS}
+            label={t('settings.noteStyle')}
+            value={effectiveStyle}
+            options={localizedStyleOptions}
+            disabled={styleSwitching}
             onChange={(val) => {
-              onSaveStudioPreferences({
-                ...studioPreferences,
-                summaryStyle: val as NoteSummaryStyle,
-              });
+              const nextStyle = val as NoteSummaryStyle;
+              if (onSwitchSessionStyle) {
+                onSwitchSessionStyle(activeLectureId, nextStyle);
+              } else {
+                onSaveStudioPreferences?.({
+                  ...studioPreferences,
+                  summaryStyle: nextStyle,
+                });
+              }
             }}
           />
-          {studioPreferences.summaryStyle === 'custom' ? (
+          {isCapturing && liveSwitchPending ? (
+            <div
+              data-testid="studio-live-style-cue"
+              className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-[11.5px] leading-[1.4]"
+              style={{
+                backgroundColor: 'var(--bg-subtle)',
+                color: 'var(--text-secondary)',
+              }}
+            >
+              <span>{t('styleSwitch.liveCue')}</span>
+              {onApplyLiveStyleNow ? (
+                <button
+                  type="button"
+                  data-testid="studio-live-style-apply-now"
+                  disabled={styleSwitching}
+                  onClick={() => onApplyLiveStyleNow(activeLectureId)}
+                  className="kl-focus-ring shrink-0 cursor-pointer rounded-md px-2 py-1 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  {styleSwitching ? t('styleSwitch.applying') : t('styleSwitch.applyNow')}
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+          {effectiveStyle === 'custom' ? (
             <CustomTextarea
               id="studio-custom-instructions"
-              label="Your instructions"
+              label={t('settings.yourInstructions')}
               rows={2}
               className="min-h-[68px] text-[16px] min-[960px]:text-[13px]"
-              placeholder="Write how you want notes summarized in plain words..."
-              value={studioPreferences.customSummaryPrompt}
-              onChange={(e) =>
-                onSaveStudioPreferences({
-                  ...studioPreferences,
-                  customSummaryPrompt: e.target.value,
-                })
-              }
+              placeholder={t('settings.instructionsPlaceholder')}
+              value={effectiveCustomPrompt}
+              onChange={(e) => {
+                if (onSwitchSessionStyle) {
+                  onSwitchSessionStyle(activeLectureId, 'custom', e.target.value);
+                } else {
+                  onSaveStudioPreferences?.({
+                    ...studioPreferences,
+                    customSummaryPrompt: e.target.value,
+                  });
+                }
+              }}
             />
           ) : null}
         </>
       ) : null}
       {noteLanguage && onChangeNoteLanguage ? (
         <div className="flex flex-col gap-1">
-          {noteLanguageLabel ? (
-            <span
-              className="text-[12px] font-medium"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {noteLanguageLabel}
-            </span>
-          ) : null}
+          <span
+            className="text-[12px] font-medium"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {t('noteLanguage.label')}
+          </span>
           <NoteLanguageSelector
             value={noteLanguage}
             onChange={onChangeNoteLanguage}
@@ -1073,10 +1157,16 @@ function StudioSessionOptionsPopover({
   refinementStatus,
   refiningKind,
   studioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
   isStarred = false,
   noteLanguage,
   onClose,
   onSaveStudioPreferences,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   onChangeNoteLanguage,
   onToggleStarred,
   onPolishLecture,
@@ -1122,13 +1212,21 @@ function StudioSessionOptionsPopover({
             </span>
           </CustomButton>
         ) : null}
-        {renderSessionPreferencesSection(
+        {renderSessionPreferencesSection({
+          activeLectureId: activeLecture.id,
+          isCapturing,
           studioPreferences,
+          activeSessionStyle,
+          sessionCustomPrompt,
+          liveSwitchPending,
+          styleSwitching,
           onSaveStudioPreferences,
+          onSwitchSessionStyle,
+          onApplyLiveStyleNow,
           noteLanguage,
           onChangeNoteLanguage,
-          t('noteLanguage.label'),
-        )}
+          t,
+        })}
         {renderSessionRefinementSection({
           activeLectureId: activeLecture.id,
           isCapturing,
@@ -1653,6 +1751,12 @@ export function DesktopStudioRail({
   pendingCaptureSourceKind = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   refinementStatus,
   qaTurns = [],
   onAskQuestion,
@@ -2090,10 +2194,16 @@ export function DesktopStudioRail({
           refinementStatus={refinementStatus}
           refiningKind={refiningKind}
           studioPreferences={studioPreferences}
+          activeSessionStyle={activeSessionStyle}
+          sessionCustomPrompt={sessionCustomPrompt}
+          liveSwitchPending={liveSwitchPending}
+          styleSwitching={styleSwitching}
           isStarred={isStarred}
           noteLanguage={noteLanguage}
           onClose={() => setSessionMenuOpen(false)}
           onSaveStudioPreferences={onSaveStudioPreferences}
+          onSwitchSessionStyle={onSwitchSessionStyle}
+          onApplyLiveStyleNow={onApplyLiveStyleNow}
           onChangeNoteLanguage={onChangeNoteLanguage}
           onToggleStarred={onToggleStarred}
           onPolishLecture={onPolishLecture}

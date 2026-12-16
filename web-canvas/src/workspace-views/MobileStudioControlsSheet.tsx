@@ -16,8 +16,8 @@ import {
   SegmentedControl,
 } from '../ui-primitives';
 import {
+  buildLocalizedNoteStyleOptions,
   DEFAULT_STUDIO_PREFERENCES,
-  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -38,6 +38,16 @@ export type MobileStudioControlsSheetProps = Readonly<{
   meetingTabAudioHint?: string | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   onToggleStarred?: (lectureId: string) => void;
   onClose: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
@@ -66,6 +76,12 @@ export function MobileStudioControlsSheet({
   meetingTabAudioHint = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   onToggleStarred,
   onClose,
   onChangeEditorMode,
@@ -185,33 +201,67 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {onSaveStudioPreferences ? (
+        {onSwitchSessionStyle || onSaveStudioPreferences ? (
           <div className="flex flex-col gap-2.5">
             <CustomSelect
               id="mobile-note-style"
-              label="Note style"
-              value={studioPreferences.summaryStyle}
-              options={NOTE_STYLE_OPTIONS}
-              onChange={(val) =>
-                onSaveStudioPreferences({
-                  ...studioPreferences,
-                  summaryStyle: val as NoteSummaryStyle,
-                })
-              }
+              label={t('settings.noteStyle')}
+              value={activeSessionStyle ?? studioPreferences.summaryStyle}
+              options={buildLocalizedNoteStyleOptions(t)}
+              disabled={styleSwitching}
+              onChange={(val) => {
+                const nextStyle = val as NoteSummaryStyle;
+                if (activeLecture && onSwitchSessionStyle) {
+                  onSwitchSessionStyle(activeLecture.id, nextStyle);
+                } else {
+                  onSaveStudioPreferences?.({
+                    ...studioPreferences,
+                    summaryStyle: nextStyle,
+                  });
+                }
+              }}
             />
-            {studioPreferences.summaryStyle === 'custom' ? (
+            {isCapturing && liveSwitchPending && activeLecture ? (
+              <div
+                data-testid="mobile-live-style-cue"
+                className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-[12px] leading-[1.4]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <span>{t('styleSwitch.liveCue')}</span>
+                {onApplyLiveStyleNow ? (
+                  <button
+                    type="button"
+                    data-testid="mobile-live-style-apply-now"
+                    disabled={styleSwitching}
+                    onClick={() => onApplyLiveStyleNow(activeLecture.id)}
+                    className="kl-focus-ring shrink-0 cursor-pointer rounded-md px-2 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{ color: 'var(--accent-text)' }}
+                  >
+                    {styleSwitching ? t('styleSwitch.applying') : t('styleSwitch.applyNow')}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {(activeSessionStyle ?? studioPreferences.summaryStyle) === 'custom' ? (
               <CustomTextarea
                 id="mobile-custom-instructions"
-                label="Your instructions"
+                label={t('settings.yourInstructions')}
                 rows={2}
-                placeholder="Write how you want notes summarized in plain words..."
-                value={studioPreferences.customSummaryPrompt}
-                onChange={(e) =>
-                  onSaveStudioPreferences({
-                    ...studioPreferences,
-                    customSummaryPrompt: e.target.value,
-                  })
-                }
+                placeholder={t('settings.instructionsPlaceholder')}
+                value={sessionCustomPrompt ?? studioPreferences.customSummaryPrompt}
+                onChange={(e) => {
+                  if (activeLecture && onSwitchSessionStyle) {
+                    onSwitchSessionStyle(activeLecture.id, 'custom', e.target.value);
+                  } else {
+                    onSaveStudioPreferences?.({
+                      ...studioPreferences,
+                      customSummaryPrompt: e.target.value,
+                    });
+                  }
+                }}
               />
             ) : null}
           </div>

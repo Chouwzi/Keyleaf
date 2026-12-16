@@ -461,19 +461,430 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
   return { outline: cappedOutline, blocksSinceHeading };
 }
 
-function buildWorkerStyleDirective(style: StudioPreferences['summaryStyle']): string {
+export const WORKER_MEETING_OUTCOME_SECTIONS = [
+  'MEETING SECTIONS (in this order, each with a timestamp like [12:30] when known):',
+  '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
+  '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
+  '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+  '  Write each of the three headings as a plain "h2" block whose contentMd is just the heading text — no leading "##" and no other words on that line.',
+].join('\n');
+
+export const WORKER_MEETING_HEDGE_RULE =
+  'Put a decision under "Đã chốt" only when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.';
+
+export const WORKER_MEETING_DISCUSSION_TEMPLATE = [
+  'DISCUSSION (when the group weighs several options):',
+  '  - A comparison table with one row per option and columns for ưu điểm, nhược điểm, and kết luận.',
+  '  - Mark every rejected option with why it was dropped ("Phương án bị loại: X vì Y").',
+  '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
+].join('\n');
+
+const WORKER_LEAKED_META_LABELS: ReadonlySet<string> = new Set([
+  'key concept',
+  'key takeaway',
+  'key takeaways',
+  'key point',
+  'key points',
+  'main idea',
+  'core concept',
+  'core idea',
+  'sub-detail',
+  'sub detail',
+  'detail',
+  'verified answer',
+  'reasoning',
+  'key insight',
+  'key idea',
+  'thesis',
+  'bluf',
+  'bottom line',
+  'executive summary',
+]);
+
+const WORKER_MAX_MEAN_TABLE_CELL_CHARS = 95;
+const WORKER_GEMINI_MAX_OUTPUT_TOKENS = 8192;
+
+function workerParseOptionalListPrefix(line: string): { prefix: string; body: string } {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  const rest = line.slice(i);
+  if (rest.length >= 2) {
+    const ch = rest[0];
+    if ((ch === '-' || ch === '*' || ch === '•') && (rest[1] === ' ' || rest[1] === '\t')) {
+      let j = 2;
+      while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
+      if (
+        j + 3 < rest.length &&
+        rest[j] === '[' &&
+        (rest[j + 1] === ' ' || rest[j + 1] === 'x' || rest[j + 1] === 'X') &&
+        rest[j + 2] === ']' &&
+        (rest[j + 3] === ' ' || rest[j + 3] === '\t')
+      ) {
+        j += 4;
+        while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
+      }
+      return { prefix: line.slice(0, i + j), body: rest.slice(j) };
+    }
+    let digits = 0;
+    while (
+      digits < rest.length &&
+      digits < 3 &&
+      rest.charCodeAt(digits) >= 48 &&
+      rest.charCodeAt(digits) <= 57
+    ) {
+      digits += 1;
+    }
+    if (
+      digits > 0 &&
+      digits + 1 < rest.length &&
+      (rest[digits] === '.' || rest[digits] === ')') &&
+      (rest[digits + 1] === ' ' || rest[digits + 1] === '\t')
+    ) {
+      let j = digits + 2;
+      while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
+      return { prefix: line.slice(0, i + j), body: rest.slice(j) };
+    }
+  }
+  return { prefix: line.slice(0, i), body: rest };
+}
+
+function workerCapitalizeClauseStart(text: string): string {
+  if (!text) return text;
+  const first = text[0]!;
+  if (first === '*' || first === '`' || first === '$' || first === '=' || first === '[' || first === '_') {
+    return text;
+  }
+  const upper = first.toLocaleUpperCase();
+  return upper !== first ? `${upper}${text.slice(1)}` : text;
+}
+
+function workerMatchLeakedMetaLabelEnd(body: string): number {
+  const maxScan = Math.min(body.length, 40);
+  if (body.startsWith('**') || body.startsWith('__')) {
+    const marker = body.slice(0, 2);
+    const closeIdx = body.indexOf(marker, 2);
+    if (closeIdx <= 2 || closeIdx > maxScan) return -1;
+    const inside = body.slice(2, closeIdx).trim();
+    const afterClose = body.slice(closeIdx + 2);
+    if (inside.endsWith(':') || inside.endsWith('：')) {
+      const label = inside.slice(0, -1).trim().toLowerCase();
+      return WORKER_LEAKED_META_LABELS.has(label) ? closeIdx + 2 : -1;
+    }
+    const trimmedAfter = afterClose.trimStart();
+    if (trimmedAfter.startsWith(':') || trimmedAfter.startsWith('：')) {
+      const label = inside.toLowerCase();
+      if (WORKER_LEAKED_META_LABELS.has(label)) {
+        const leadingSpaces = afterClose.length - trimmedAfter.length;
+        return closeIdx + 2 + leadingSpaces + 1;
+      }
+    }
+    return -1;
+  }
+  let colonIdx = -1;
+  for (let i = 0; i < maxScan; i += 1) {
+    const ch = body[i];
+    if (ch === ':' || ch === '：') {
+      colonIdx = i;
+      break;
+    }
+  }
+  if (colonIdx <= 0) return -1;
+  const label = body.slice(0, colonIdx).trim().toLowerCase();
+  return WORKER_LEAKED_META_LABELS.has(label) ? colonIdx + 1 : -1;
+}
+
+export function workerStripMetaPlaceholderPrefixes(text: string): {
+  text: string;
+  strippedCount: number;
+} {
+  if (!text.includes(':') && !text.includes('：')) {
+    return { text, strippedCount: 0 };
+  }
+  const lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  let strippedCount = 0;
+  let inFence: string | null = null;
+  let inMath = false;
+
+  const outLines = lines.map((line) => {
+    const trimmed = line.trim();
+    if (inFence) {
+      if (trimmed.startsWith(inFence)) inFence = null;
+      return line;
+    }
+    if (inMath) {
+      if (trimmed === '$$') inMath = false;
+      return line;
+    }
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      inFence = trimmed.slice(0, 3);
+      return line;
+    }
+    if (trimmed === '$$') {
+      inMath = true;
+      return line;
+    }
+    const { prefix, body } = workerParseOptionalListPrefix(line);
+    const labelEnd = workerMatchLeakedMetaLabelEnd(body);
+    if (labelEnd < 0) return line;
+    const remainder = body.slice(labelEnd).trimStart();
+    if (remainder.length === 0) return line;
+    strippedCount += 1;
+    return `${prefix}${workerCapitalizeClauseStart(remainder)}`;
+  });
+
+  return { text: strippedCount > 0 ? outLines.join('\n') : text, strippedCount };
+}
+
+function workerSplitTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
+  const cells: string[] = [];
+  let buf = '';
+  let inCode = false;
+  let inMath = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i]!;
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      buf += ch + trimmed[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      buf += ch;
+      continue;
+    }
+    if (!inCode && ch === '$') {
+      inMath = !inMath;
+      buf += ch;
+      continue;
+    }
+    if (!inCode && !inMath && ch === '|') {
+      cells.push(buf.trim());
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+  cells.push(buf.trim());
+  return cells;
+}
+
+function workerWrapPlainAnchor(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (
+    trimmed.startsWith('**') ||
+    trimmed.startsWith('`') ||
+    trimmed.startsWith('$') ||
+    trimmed.startsWith('==')
+  ) {
+    return trimmed;
+  }
+  return `**${trimmed}**`;
+}
+
+export function workerDemoteDegenerateTableToBullets(
+  contentMd: string,
+  style: StudioPreferences['summaryStyle'] = 'auto',
+): { type: 'paragraph' | 'bullet'; contentMd: string; demoted: boolean } {
+  const lines = contentMd
+    .replaceAll('\r\n', '\n')
+    .replaceAll('\r', '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 3 || !workerHasUnescapedPipe(lines[0]!) || !workerIsTableDelimiterLine(lines[1]!)) {
+    return { type: 'paragraph', contentMd, demoted: false };
+  }
+  const headers = workerSplitTableCells(lines[0]!);
+  if (headers.length < 2) return { type: 'paragraph', contentMd, demoted: false };
+
+  const rows: string[][] = [];
+  for (let i = 2; i < lines.length; i += 1) {
+    if (!workerHasUnescapedPipe(lines[i]!)) return { type: 'paragraph', contentMd, demoted: false };
+    if (workerIsTableDelimiterLine(lines[i]!)) continue;
+    rows.push(workerSplitTableCells(lines[i]!));
+  }
+  if (rows.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+
+  let totalChars = 0;
+  let totalCells = 0;
+  for (const row of rows) {
+    for (let c = 0; c < headers.length; c += 1) {
+      totalChars += (row[c] ?? '').trim().length;
+      totalCells += 1;
+    }
+  }
+  const meanCellChars = totalCells > 0 ? totalChars / totalCells : 0;
+  const allowTwoRowMeeting = style === 'meeting' && rows.length === 2;
+  const tooFewRows = rows.length < 3 && !allowTwoRowMeeting;
+  const proseBloated = meanCellChars > WORKER_MAX_MEAN_TABLE_CELL_CHARS;
+  if (!tooFewRows && !proseBloated) {
+    return { type: 'paragraph', contentMd, demoted: false };
+  }
+
+  const bulletLines: string[] = [];
+  for (const row of rows) {
+    const first = (row[0] ?? '').replace(/\s+/g, ' ').trim();
+    const trailing: Array<{ header: string; value: string }> = [];
+    for (let c = 1; c < headers.length; c += 1) {
+      const value = (row[c] ?? '').replace(/\s+/g, ' ').trim();
+      if (!value) continue;
+      const header = (headers[c] ?? '').replace(/\s+/g, ' ').trim();
+      trailing.push({ header, value });
+    }
+    if (!first && trailing.length === 0) continue;
+    if (trailing.length === 0) {
+      bulletLines.push(`- ${first}`);
+      continue;
+    }
+    const combinedLen = trailing.reduce((sum, item) => sum + item.value.length, 0);
+    if (first && trailing.length <= 2 && combinedLen <= 90) {
+      bulletLines.push(
+        `- ${workerWrapPlainAnchor(first)}: ${trailing.map((item) => item.value).join(' — ')}`,
+      );
+      continue;
+    }
+    bulletLines.push(`- ${workerWrapPlainAnchor(first || trailing[0]!.header || trailing[0]!.value)}`);
+    for (const item of trailing) {
+      const labelPrefix = item.header ? `${item.header}: ` : '';
+      bulletLines.push(`  - ${labelPrefix}${item.value}`);
+    }
+  }
+  if (bulletLines.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+  return {
+    type: 'bullet',
+    contentMd: workerStripMetaPlaceholderPrefixes(bulletLines.join('\n')).text,
+    demoted: true,
+  };
+}
+
+/**
+ * Builds a strict flat OpenAPI-3.0 envelope-only `responseSchema` for Gemini native calls:
+ * zero `$ref`, zero `additionalProperties`, `nullable: true` (no union type arrays),
+ * leaving `contentMd` unconstrained STRING so LaTeX/code escaping never stalls grammar decoding.
+ */
+export function buildGeminiSynthesisResponseSchema(
+  action: SynthesisAction,
+): Record<string, unknown> {
+  const blockSchema: Record<string, unknown> = {
+    type: 'OBJECT',
+    properties: {
+      id: { type: 'STRING' },
+      sortKey: { type: 'STRING', nullable: true },
+      type: {
+        type: 'STRING',
+        enum: [
+          'h1',
+          'h2',
+          'h3',
+          'paragraph',
+          'bullet',
+          'numbered',
+          'callout',
+          'code',
+          'math',
+          'divider',
+          'audio_bookmark',
+        ],
+      },
+      contentMd: { type: 'STRING' },
+      codeLang: { type: 'STRING', nullable: true },
+      calloutKind: {
+        type: 'STRING',
+        enum: ['definition', 'warning', 'exam_tip', 'note'],
+        nullable: true,
+      },
+      audioStartMs: { type: 'INTEGER', nullable: true },
+      audioEndMs: { type: 'INTEGER', nullable: true },
+      status: {
+        type: 'STRING',
+        enum: ['draft', 'stable', 'retracted'],
+        nullable: true,
+      },
+    },
+    required: ['id', 'type', 'contentMd'],
+  };
+
+  const properties: Record<string, unknown> = {
+    verbatimTranscript: { type: 'STRING' },
+    answerMd: { type: 'STRING', nullable: true },
+    citations: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          label: { type: 'STRING' },
+          blockId: { type: 'STRING', nullable: true },
+          audioStartMs: { type: 'INTEGER', nullable: true },
+        },
+        required: ['label'],
+      },
+    },
+    mutations: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          type: { type: 'STRING', enum: ['insert', 'update', 'retract', 'replace'] },
+          afterBlockId: { type: 'STRING', nullable: true },
+          blockId: { type: 'STRING', nullable: true },
+          retractedBlockId: { type: 'STRING', nullable: true },
+          reason: { type: 'STRING', nullable: true },
+          supersededBy: { type: 'STRING', nullable: true },
+          block: { ...blockSchema, nullable: true },
+          replacement: { ...blockSchema, nullable: true },
+        },
+        required: ['type'],
+      },
+    },
+  };
+
+  const required = ['verbatimTranscript', 'answerMd', 'citations', 'mutations'];
+  if (action === 'polish' || action === 'rebuild') {
+    properties['suggestedQuestions'] = {
+      type: 'ARRAY',
+      items: { type: 'STRING' },
+      nullable: true,
+    };
+  }
+
+  return {
+    type: 'OBJECT',
+    properties,
+    required,
+  };
+}
+
+function buildWorkerStyleDirective(
+  style: StudioPreferences['summaryStyle'],
+  action: SynthesisAction,
+): string {
+  const isReview = action === 'polish' || action === 'rebuild';
   switch (style) {
     case 'study':
-      return 'Notion-grade study notes: 1 singleton h1, 3-5 cohesive h2 chapters (never orphan 1-bullet h2), h3 sub-topics, consistent **Key Concept** + 2-space "  - detail" trees, compact GFM tables for >=3 parallel terms/algorithms, high-leverage definition/exam_tip/warning callouts, Q&A->Verified Answer->Reasoning.';
+      return isReview
+        ? 'Study Guide (high retention, 22-32% of speech): 1 singleton h1, 3-5 cohesive h2 concept modules (open with 1-2 causal prose sentences, worked examples, exact formulas/Big-O/code, 2-space indented sub-bullets). Keep English technical terms verbatim with a brief 3-6 word gloss on FIRST mention only. Earned GFM comparison tables (>=3 rows, max 2/15m); definition/exam_tip/warning callouts (<=1/h2). End with plain h2 "Ôn tập nhanh" (or "Quick Review" in EN) + 2-3 bare numbered retrieval questions with [MM:SS] jumps (no answer spoilers). Never emit generic English label prefixes.'
+        : 'Study Guide live capture: preserve conceptual depth, exact formulas, inequalities, Big-O, code, worked examples & traps; keep English terms verbatim (3-6 word gloss on first mention only); 2-space indented sub-bullets; definition/exam_tip/warning callouts (<=1/h2); defer comparative tables to full review. Never emit generic English label prefixes.';
     case 'concise':
-      return 'Notion-grade Executive Brief: 1 singleton h1, 3-5 crisp h2 chapters (never orphan 1-bullet h2), consistent **Key Concept** + 2-level "  - detail" trees, compact GFM tables for >=3 parallel items/phases, high-leverage callouts for core rules/decisions; zero repetition or housekeeping filler.';
+      return isReview
+        ? 'Key Brief (top-down pyramid, 5-10% of speech: ~180-280w <=30m, ~300-500w 60-120m): Drop Zero-Omission—prune anecdotes, filler, and micro-derivations! Anatomy: 1 singleton h1 -> 1 top thesis "note" callout (2-3 sentences stating global conclusion FIRST) -> 3-4 MECE h2 pillars (2-3 crisp bullets each) -> concise recommendations/next steps. 0-1 GFM table max (strictly >=3 rows); <=2 callouts total; keep English terms bare (zero textbook glosses); never emit generic English label prefixes.'
+        : 'Key Brief live capture: lean single-line takeaways, key numbers, decisions, and rules only; skip anecdotes and micro-derivations; keep English terms bare (zero textbook glosses); no premature tables; <=1 callout total; never emit generic English label prefixes.';
     case 'meeting':
-      return 'Meeting notes: 1 singleton h1, h2/h3 agenda chapters; prioritize agreed decisions (note/warning callouts), risks, comparison tables for weighed options, and action items with owner/deadline; ignore small talk and housekeeping.';
+      return [
+        'Meeting Notes (outcome-bucketed, 8-15% of speech): 1 singleton h1 + 1-line meeting context -> outcome sections below with [MM:SS] anchors. Keep English technical terms bare; never fabricate owners or deadlines; <=2 callouts total (blockers/risks only); never emit generic English label prefixes.',
+        WORKER_MEETING_OUTCOME_SECTIONS,
+        WORKER_MEETING_DISCUSSION_TEMPLATE,
+      ].join('\n');
     case 'custom':
-      return 'Prioritize the user instruction below while keeping Notion-grade hierarchy (1 h1, cohesive h2/h3, <=5 flat bullets, nested "  - detail"), factual accuracy, and strict JSON.';
+      return 'Custom style: follow the user instruction below faithfully while keeping grounded facts, clean hierarchy (1 singleton h1, cohesive h2/h3, <=5 flat bullets, 2-space indented sub-bullets), zero generic English label prefixes, and strict JSON.';
     case 'auto':
     default:
-      return 'Notion-grade auto notes (never flat transcript walls): 1 singleton h1, 3-5 cohesive h2 chapters (never orphan 1-bullet h2), h3 chunks, consistent **Key Concept** + 2-space "  - detail" trees, compact GFM tables for >=3 parallel items/phases/algorithms, high-leverage callouts (definition|exam_tip|warning|note), decisions, and action items.';
+      return isReview
+        ? 'Auto notes (balanced comprehension, 15-22% of speech): 1 singleton h1, 1-sentence context lead, 3-4 cohesive h2 chapters opening with 1-2 causal prose sentences + <=5 restrained bullets (2-space indented sub-bullets). Selective bold on real domain terms only; <=1 earned GFM table per 10m (strictly >=3 parallel rows); <=1 callout/h2; capture decisions and action items; never emit generic English label prefixes.'
+        : 'Auto live capture: calm chronological Notion rhythm—1 singleton h1, cohesive h2/h3 chapters with short causal prose + <=5 bullets (2-space indented sub-bullets), selective bold on real domain terms only; avoid premature <3-row tables; <=1 callout/h2; never emit generic English label prefixes.';
   }
 }
 
@@ -499,6 +910,17 @@ function buildWorkerLanguageDirective(noteLanguage: NoteLanguage | undefined): s
   return `Language: Write explanatory prose, headings, and bullet summaries in ${targetName} regardless of spoken language. Preserve technical terms, code identifiers, formulas, proper nouns, and established domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never force-translate standard technical terms.`;
 }
 
+function buildWorkerMeetingLocalizationNote(
+  style: StudioPreferences['summaryStyle'],
+  noteLanguage: NoteLanguage | undefined,
+): string {
+  if (style !== 'meeting' || !noteLanguage || noteLanguage === 'auto' || noteLanguage === 'vi') {
+    return '';
+  }
+  const targetName = WORKER_LANGUAGE_LABELS[noteLanguage];
+  return `Localize the three meeting section headings (Decisions / Action Items / Needs Clarification) to ${targetName} while keeping the exact same 3-section plain "h2" structure without "##".`;
+}
+
 function buildSystemInstruction(
   action: SynthesisAction,
   lockedBlockIds: readonly string[],
@@ -509,6 +931,7 @@ function buildSystemInstruction(
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
   const glossary = sanitizePromptSegment(courseGlossary, 1000);
   const languageDirective = buildWorkerLanguageDirective(preferences?.noteLanguage);
+  const meetingLocalization = buildWorkerMeetingLocalizationNote(style, preferences?.noteLanguage);
   const silenceGuard =
     action === 'chunk_synthesis'
       ? 'Silence / noise & housekeeping guard: NEVER invent, guess, or recall lecture topics when audio is silent, static, clicks, or unintelligible noise. Also IGNORE non-substantive speaker/channel housekeeping (YouTube like/share/subscribe/comment outros, greetings, mic/screen checks, break announcements). If no substantive speech is audible, return verbatimTranscript:"" and mutations:[].'
@@ -518,30 +941,44 @@ function buildSystemInstruction(
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
       : 'No user-locked blocks.';
 
-  const actionNote =
-    action === 'polish' || action === 'rebuild'
-      ? 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into 3-5 cohesive h2 chapters with h3 sub-topics, break walls of >=6 flat bullets into nested **Key Concept** + "  - detail" trees or compact GFM tables (>=3 parallel items), merge adjacent fragmented numbered blocks, deduplicate paraphrased same-topic blocks, and retract YouTube/housekeeping spam. Never insert rewrites without retracting superseded originals; if existingBlocks are already clean, scannable, and non-redundant, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
-      : action === 'ask'
-        ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
+  let actionNote: string;
+  if (action === 'polish' || action === 'rebuild') {
+    const reviewShape =
+      style === 'concise'
+        ? 'Synthesize ONE compact top-down Key Brief (<=15 blocks total, retracting superseded verbose originals): top thesis callout first, 3-4 MECE h2 pillars, concrete recommendations; zero repetition or housekeeping.'
+        : style === 'meeting'
+          ? `Synthesize ONE outcome-bucketed Meeting Note (<=25 blocks total, retracting superseded drafts) grouping settled decisions, owned action items, and open clarifications. ${WORKER_MEETING_HEDGE_RULE}`
+          : 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into cohesive h2 chapters following Style below, use causal prose + 2-space indented sub-bullets, emit GFM tables ONLY for >=3 parallel items with concise cells, merge adjacent fragmented numbered blocks, deduplicate paraphrased blocks, and retract YouTube/housekeeping spam.';
+    actionNote = `${reviewShape} Never insert rewrites without retracting superseded originals; if existingBlocks already match Style cleanly without redundancy, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).`;
+  } else if (action === 'ask') {
+    actionNote =
+      'Format answerMd with clear headings, 2-space indented sub-bullets, and continuous numbering.';
+  } else {
+    actionNote =
+      style === 'meeting'
+        ? `Delta & Meeting Fidelity: emit ONLY new substantive facts not already covered in existingBlocks; ${WORKER_MEETING_HEDGE_RULE}`
         : 'Delta & No Dupes: emit ONLY new substantive facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
+  }
 
   const expectedKeys =
     action === 'polish' || action === 'rebuild'
       ? 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations, suggestedQuestions.'
       : 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.';
 
+  // Static universal mechanics FIRST (prefix-cache friendly), Exclusive Style SECOND, Dynamic Glossary LAST
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
-    `Style: ${style}. ${buildWorkerStyleDirective(style)}`,
-    languageDirective,
     silenceGuard,
-    custom ? `User instruction: ${custom}` : '',
-    glossary ? `Course vocabulary: ${glossary}` : '',
-    'Headings & Atomic Blocks: strictly 1 singleton h1 total (start with h1/h2 when outline is empty and clear speech is heard); emit cohesive h2 (no 1-bullet orphan h2) or h3 on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks only for genuine high-leverage rules/warnings).',
-    'Lists: use consistent **Key Concept** bold anchors with 2-space nested sub-bullets ("  - detail") for reasons/examples/metrics; never emit >5 flat top bullets in one list block (break with h3, GFM table for >=3 parallel items, or callout); group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
-    actionNote,
+    'Headings & Atomic Blocks: strictly 1 singleton h1 total (start with h1/h2 when outline is empty and clear speech is heard); emit cohesive h2 (no 1-bullet orphan h2) or h3 on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks sparingly).',
+    'Lists & Restraint: bold only real domain terms from speech (never invent generic English prefixes); use 2-space indented sub-bullets for mechanisms or examples; never emit >5 flat top bullets in one list block; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...").',
     lockedNote,
     expectedKeys,
+    `Style: ${style}. ${buildWorkerStyleDirective(style, action)}`,
+    meetingLocalization,
+    actionNote,
+    languageDirective,
+    custom ? `User instruction: ${custom}` : '',
+    glossary ? `Course vocabulary: ${glossary}` : '',
   ];
   return lines.filter((line) => line.length > 0).join('\n');
 }
@@ -1021,20 +1458,56 @@ function workerSplitToAtomicParts(
   return workerSplitBodyLines(type, rawContentMd);
 }
 
+function workerApplyAtomicAntiSlop(
+  parts: WorkerAtomicPart[],
+  options?: { style?: StudioPreferences['summaryStyle']; demoteDegenerateTables?: boolean },
+): WorkerAtomicPart[] {
+  const out: WorkerAtomicPart[] = [];
+  for (const part of parts) {
+    if (
+      part.type === 'code' ||
+      part.type === 'math' ||
+      part.type === 'divider' ||
+      part.type === 'audio_bookmark' ||
+      isHeadingBlockType(part.type)
+    ) {
+      out.push(part);
+      continue;
+    }
+    let nextType: BlockType = part.type;
+    let nextMd = workerStripMetaPlaceholderPrefixes(part.contentMd).text;
+    if (options?.demoteDegenerateTables && nextType === 'paragraph') {
+      const demoted = workerDemoteDegenerateTableToBullets(nextMd, options.style ?? 'auto');
+      if (demoted.demoted) {
+        nextType = demoted.type;
+        nextMd = demoted.contentMd;
+      }
+    }
+    if (nextMd.trim().length > 0) {
+      out.push({ ...part, type: nextType, contentMd: nextMd });
+    }
+  }
+  return out;
+}
+
 function expandNormalizedBlockMutation(
   mutation: SanitizedBlockMutation,
   out: SanitizedBlockMutation[],
+  antiSlop?: { style?: StudioPreferences['summaryStyle']; demoteDegenerateTables?: boolean },
 ): void {
   if (mutation.type === 'retract') {
     out.push(mutation);
     return;
   }
   const sourceBlock = mutation.type === 'replace' ? mutation.replacement : mutation.block;
-  const parts = workerSplitToAtomicParts(
-    sourceBlock.type,
-    sourceBlock.contentMd,
-    sourceBlock.codeLang,
-    sourceBlock.calloutKind,
+  const parts = workerApplyAtomicAntiSlop(
+    workerSplitToAtomicParts(
+      sourceBlock.type,
+      sourceBlock.contentMd,
+      sourceBlock.codeLang,
+      sourceBlock.calloutKind,
+    ),
+    antiSlop,
   );
   if (parts.length === 0) return;
 
@@ -1081,6 +1554,124 @@ function expandNormalizedBlockMutation(
   }
 }
 
+export interface WorkerSanitizeMutationsOptions {
+  style?: StudioPreferences['summaryStyle'];
+  enforceAntiSlop?: boolean;
+}
+
+function workerCalloutPriority(kind: CalloutKind | null): number {
+  switch (kind) {
+    case 'warning':
+      return 4;
+    case 'exam_tip':
+      return 3;
+    case 'definition':
+      return 2;
+    case 'note':
+    default:
+      return 1;
+  }
+}
+
+function workerDemoteMutationCallout(mut: SanitizedBlockMutation): void {
+  if (mut.type === 'insert' || mut.type === 'update') {
+    mut.block = { ...mut.block, type: 'paragraph', calloutKind: null };
+  } else if (mut.type === 'replace') {
+    mut.replacement = { ...mut.replacement, type: 'paragraph', calloutKind: null };
+  }
+}
+
+function workerMutationBlock(mut: SanitizedBlockMutation): SanitizedBlockPayload | null {
+  if (mut.type === 'insert' || mut.type === 'update') return mut.block;
+  if (mut.type === 'replace') return mut.replacement;
+  return null;
+}
+
+function workerEnforceCalloutCaps(
+  mutations: SanitizedBlockMutation[],
+  style: StudioPreferences['summaryStyle'],
+): void {
+  // 1. Zero adjacent same-kind callouts across all styles
+  let prevCalloutKind: CalloutKind | null = null;
+  for (const mut of mutations) {
+    const blk = workerMutationBlock(mut);
+    if (!blk) continue;
+    if (blk.type === 'callout') {
+      const kind = blk.calloutKind ?? 'note';
+      if (prevCalloutKind === kind) {
+        workerDemoteMutationCallout(mut);
+        prevCalloutKind = null;
+      } else {
+        prevCalloutKind = kind;
+      }
+    } else {
+      prevCalloutKind = null;
+    }
+  }
+
+  // 2. Total cap <=2 in concise/meeting (keep first BLUF + highest-signal warning/exam_tip)
+  if (style === 'concise' || style === 'meeting') {
+    const callouts: Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }> = [];
+    let firstH2Idx = -1;
+    mutations.forEach((mut, idx) => {
+      const blk = workerMutationBlock(mut);
+      if (!blk) return;
+      if (blk.type === 'h2' && firstH2Idx < 0) firstH2Idx = idx;
+      if (blk.type === 'callout') callouts.push({ idx, mut, blk });
+    });
+    if (callouts.length > 2) {
+      const keep = new Set<number>();
+      if (style === 'concise') {
+        const topBluf = callouts.find((c) => firstH2Idx < 0 || c.idx < firstH2Idx);
+        if (topBluf) keep.add(topBluf.idx);
+      }
+      const rest = callouts
+        .filter((c) => !keep.has(c.idx))
+        .sort(
+          (a, b) =>
+            workerCalloutPriority(b.blk.calloutKind) - workerCalloutPriority(a.blk.calloutKind) ||
+            a.idx - b.idx,
+        );
+      for (const c of rest) {
+        if (keep.size >= 2) break;
+        keep.add(c.idx);
+      }
+      for (const c of callouts) {
+        if (!keep.has(c.idx)) workerDemoteMutationCallout(c.mut);
+      }
+    }
+    return;
+  }
+
+  // 3. <=1 callout per H2 section in auto/study/custom
+  const sections: Array<Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }>> = [];
+  let current: Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }> = [];
+  mutations.forEach((mut, idx) => {
+    const blk = workerMutationBlock(mut);
+    if (!blk) return;
+    if (blk.type === 'h2') {
+      if (current.length > 0) sections.push(current);
+      current = [];
+      return;
+    }
+    if (blk.type === 'callout') current.push({ idx, mut, blk });
+  });
+  if (current.length > 0) sections.push(current);
+
+  for (const sec of sections) {
+    if (sec.length <= 1) continue;
+    const sorted = [...sec].sort(
+      (a, b) =>
+        workerCalloutPriority(b.blk.calloutKind) - workerCalloutPriority(a.blk.calloutKind) ||
+        a.idx - b.idx,
+    );
+    const keeperIdx = sorted[0]!.idx;
+    for (const c of sec) {
+      if (c.idx !== keeperIdx) workerDemoteMutationCallout(c.mut);
+    }
+  }
+}
+
 /**
  * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
  * from AI updates, retractions, replacements, or colliding inserts.
@@ -1088,11 +1679,16 @@ function expandNormalizedBlockMutation(
 export function sanitizeAiMutations(
   rawMutations: unknown,
   lockedBlockIds: ReadonlySet<string>,
+  options?: WorkerSanitizeMutationsOptions,
 ): {
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
   absorbedBlockIdMap: Record<string, string>;
 } {
+  const antiSlopOpts = {
+    style: options?.style ?? 'auto',
+    demoteDegenerateTables: options?.enforceAntiSlop === true,
+  };
   const mutations: SanitizedBlockMutation[] = [];
   const skippedLocked = new Set<string>();
   const absorbedBlockIdMap: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -1120,7 +1716,11 @@ export function sanitizeAiMutations(
       const afterBlockId = isValidEntityId(candidate['afterBlockId'])
         ? candidate['afterBlockId']
         : null;
-      expandNormalizedBlockMutation({ type: 'insert', afterBlockId, block }, mutations);
+      expandNormalizedBlockMutation(
+        { type: 'insert', afterBlockId, block },
+        mutations,
+        antiSlopOpts,
+      );
     } else if (kind === 'update') {
       const block = sanitizeBlockPayload(candidate['block']);
       if (!block) continue;
@@ -1128,7 +1728,7 @@ export function sanitizeAiMutations(
         skippedLocked.add(block.id);
         continue;
       }
-      expandNormalizedBlockMutation({ type: 'update', block }, mutations);
+      expandNormalizedBlockMutation({ type: 'update', block }, mutations, antiSlopOpts);
     } else if (kind === 'retract') {
       if (!isValidEntityId(candidate['blockId'])) continue;
       if (lockedBlockIds.has(candidate['blockId'])) {
@@ -1161,6 +1761,7 @@ export function sanitizeAiMutations(
           replacement,
         },
         mutations,
+        antiSlopOpts,
       );
     }
   }
@@ -1276,6 +1877,10 @@ export function sanitizeAiMutations(
       }
     }
     coalesced.push(mut);
+  }
+
+  if (options?.enforceAntiSlop) {
+    workerEnforceCalloutCaps(coalesced, antiSlopOpts.style);
   }
 
   return {
@@ -1838,6 +2443,10 @@ export class NoteSynthesisModule {
     const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
       parsed['mutations'],
       params.lockedBlockIds,
+      {
+        style: params.input.preferences?.summaryStyle ?? 'auto',
+        enforceAntiSlop: true,
+      },
     );
 
     const verbatimTranscript =
@@ -1964,7 +2573,11 @@ export class NoteSynthesisModule {
           body: JSON.stringify({
             system_instruction: { parts: [{ text: systemInstruction }] },
             contents: [{ role: 'user', parts }],
-            generationConfig: { responseMimeType: 'application/json' },
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: buildGeminiSynthesisResponseSchema(input.action),
+              maxOutputTokens: WORKER_GEMINI_MAX_OUTPUT_TOKENS,
+            },
           }),
         },
       });
@@ -2238,7 +2851,11 @@ export class NoteSynthesisModule {
         body: JSON.stringify({
           system_instruction: { parts: [{ text: prep.systemInstruction }] },
           contents: [{ role: 'user', parts }],
-          generationConfig: { responseMimeType: 'application/json' },
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: buildGeminiSynthesisResponseSchema(input.action),
+            maxOutputTokens: WORKER_GEMINI_MAX_OUTPUT_TOKENS,
+          },
         }),
       },
     });

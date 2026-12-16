@@ -128,6 +128,7 @@ import { useHostNoticeToasts } from './useHostNoticeToasts';
 import { useMeetingRecordingPrompt } from './useMeetingRecordingPrompt';
 import { usePaneShiftGlide } from './usePaneShiftGlide';
 import { useScrollAnchorSession } from './useScrollAnchorSession';
+import { useSessionNoteStyle } from './useSessionNoteStyle';
 import { useStudioPreferences } from './useStudioPreferences';
 import { CloudAuthGate } from './CloudAuthGate';
 import { CloudSessionContext, useCloudSession } from './useCloudSession';
@@ -2700,11 +2701,11 @@ function WorkspaceShellInner() {
     const current = runtime.read();
     const lectureId = current.capture.lectureId;
     if (!lectureId || !['RECORDING', 'PAUSED'].includes(current.capture.captureState)) return;
-    const labels = {
-      'key-point': 'Key Point',
-      'need-review': 'Need Review',
-      'exam-hint': 'Exam Hint',
-      'follow-up': 'Follow-Up',
+    const labels: Record<QuickMarkKind, string> = {
+      'key-point': t('quickMark.keyPoint'),
+      'need-review': t('quickMark.needReview'),
+      'exam-hint': t('quickMark.examHint'),
+      'follow-up': t('quickMark.followUp'),
     };
     const wasViewingOtherLecture = current.document.activeLectureId !== lectureId;
     const captureTelemetry = runtime.getLatestTelemetry('capture');
@@ -2717,11 +2718,20 @@ function WorkspaceShellInner() {
       contentMd: `${labels[kind]} · ${formatTimestampMs(elapsedMs)}`,
     });
     if (!reply.ok) {
-      pushToast({ kind: 'error', title: 'Could not add marker to the recording' });
+      pushToast({ kind: 'error', title: t('quickMark.addedError') });
     } else if (wasViewingOtherLecture) {
-      pushToast({ kind: 'info', title: 'Marker added to the recording. Current notes stay open.' });
+      pushToast({ kind: 'info', title: t('quickMark.addedOtherLecture') });
     }
-  }, [pushToast, runtime]);
+  }, [pushToast, runtime, t]);
+
+  const sessionNoteStyle = useSessionNoteStyle({
+    runtime,
+    activeLectureId: activeLecture?.id ?? null,
+    isCapturing,
+    globalPreferences: preferences,
+    pushToast,
+    t,
+  });
 
   useEffect(() => {
     if (activeView !== 'lecture') return;
@@ -3071,6 +3081,12 @@ function WorkspaceShellInner() {
       onRebuildFromAudio={supportsLectureQa ? handleRebuildFromAudio : undefined}
       studioPreferences={preferences}
       onSaveStudioPreferences={savePreferences}
+      activeSessionStyle={sessionNoteStyle.activeSessionStyle}
+      sessionCustomPrompt={sessionNoteStyle.sessionCustomPrompt}
+      liveSwitchPending={sessionNoteStyle.liveSwitchPending}
+      styleSwitching={sessionNoteStyle.styleSwitching}
+      onSwitchSessionStyle={sessionNoteStyle.handleSwitchSessionStyle}
+      onApplyLiveStyleNow={sessionNoteStyle.handleApplyLiveStyleNow}
       refinementStatus={displayRefinement}
       qaTurns={doc.state.qaTurns}
       onAskQuestion={supportsLectureQa ? handleAskQuestion : undefined}
@@ -3992,6 +4008,44 @@ function WorkspaceShellInner() {
                           />
                         </div>
                       ) : null}
+                      {activeLecture && sessionNoteStyle.lateRecoveryRefresh ? (
+                        <div className="px-4 pt-2" style={{ zIndex: 'var(--z-sticky)' }}>
+                          <div
+                            role="status"
+                            data-testid="late-recovery-refresh-chip"
+                            className="mx-auto flex w-full max-w-[760px] flex-col gap-2 rounded-[12px] px-3.5 py-2.5 text-[12.5px] sm:flex-row sm:items-center sm:justify-between"
+                            style={{
+                              backgroundColor: 'var(--bg-rail)',
+                              border: '1px solid var(--border-hairline)',
+                              color: 'var(--text-secondary)',
+                            }}
+                          >
+                            <span className="min-w-0 flex-1 leading-[1.45]">
+                              {sessionNoteStyle.lateRecoveryRefresh.rangeLabel
+                                ? t('styleSwitch.lateRecoveryRefreshRange', {
+                                    count: sessionNoteStyle.lateRecoveryRefresh.count,
+                                    range: sessionNoteStyle.lateRecoveryRefresh.rangeLabel,
+                                  })
+                                : t('styleSwitch.lateRecoveryRefresh', {
+                                    count: sessionNoteStyle.lateRecoveryRefresh.count,
+                                  })}
+                            </span>
+                            <CustomButton
+                              variant="secondary"
+                              size="sm"
+                              className="shrink-0 self-start sm:self-center"
+                              disabled={sessionNoteStyle.styleSwitching}
+                              onClick={() =>
+                                sessionNoteStyle.handleRefreshCompressedStyle(activeLecture.id)
+                              }
+                            >
+                              {sessionNoteStyle.styleSwitching
+                                ? t('styleSwitch.applying')
+                                : t('styleSwitch.refreshAction')}
+                            </CustomButton>
+                          </div>
+                        </div>
+                      ) : null}
                       {activeLecture && recoveredChip && recoveredChip.lectureId === activeLecture.id ? (
                         <div
                           className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3"
@@ -4344,6 +4398,12 @@ function WorkspaceShellInner() {
         meetingTabAudioHint={browserTabAudioSupport.shortHint}
         studioPreferences={preferences}
         onSaveStudioPreferences={savePreferences}
+        activeSessionStyle={sessionNoteStyle.activeSessionStyle}
+        sessionCustomPrompt={sessionNoteStyle.sessionCustomPrompt}
+        liveSwitchPending={sessionNoteStyle.liveSwitchPending}
+        styleSwitching={sessionNoteStyle.styleSwitching}
+        onSwitchSessionStyle={sessionNoteStyle.handleSwitchSessionStyle}
+        onApplyLiveStyleNow={sessionNoteStyle.handleApplyLiveStyleNow}
         onToggleStarred={handleToggleStarred}
         onClose={() => setStudioControlsOpen(false)}
         onChangeEditorMode={handleChangeEditorMode}

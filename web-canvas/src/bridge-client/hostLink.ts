@@ -467,6 +467,27 @@ export interface SecretPersistenceBridge {
   isHydrated(): boolean;
 }
 
+export interface LectureStyleState {
+  lectureId: string;
+  activeStyle: NoteSummaryStyle;
+  customPrompt: string;
+  liveSwitchPending: boolean;
+  hasCanonicalSnapshot: boolean;
+  lateRecoveryRefresh: {
+    count: number;
+    rangeLabel: string | null;
+  } | null;
+}
+
+export interface SwitchLectureStyleResult {
+  ok: boolean;
+  fromCache?: boolean;
+  appliedLiveBiasOnly?: boolean;
+  preservedUserEditCount?: number;
+  reason?: 'cannot_expand_compressed_without_snapshot' | 'busy' | 'not_found' | 'error';
+  message?: string;
+}
+
 export interface HostLink {
   send(frame: IntentRequest): void;
   subscribe(listener: (frame: HostToWebFrame) => void): () => void;
@@ -491,6 +512,15 @@ export interface HostLink {
   ): Promise<EndpointHealthResult>;
   hasCloudAuth?(): boolean;
   setCaptureStyleOverride?(style: NoteSummaryStyle | null): void;
+  getLectureStyleState?(lectureId: string): LectureStyleState;
+  switchLectureStyle?(
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ): Promise<SwitchLectureStyleResult>;
+  applyLiveStyleNow?(lectureId: string): Promise<SwitchLectureStyleResult>;
+  refreshCompressedStyleFromSnapshot?(lectureId: string): Promise<SwitchLectureStyleResult>;
+  subscribeLectureStyleState?(listener: () => void): () => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   getCloudBaseUrl?(): string | null;

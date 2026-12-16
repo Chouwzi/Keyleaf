@@ -12,6 +12,7 @@ import {
   type SelectOption,
 } from '../ui-primitives';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
+import { getLocalizedNoteStyleDescription } from './useStudioPreferences';
 
 export type NewLectureStartOptions = Readonly<{
   sessionStyleOverride?: NoteSummaryStyle | null;
@@ -62,11 +63,9 @@ export function NewLectureModeDialog({
     initialCourseId ?? courses[0]?.id ?? '',
   );
   const firstChoiceRef = useRef<HTMLButtonElement | null>(null);
-  const styleExplicitlyToggledRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
-    styleExplicitlyToggledRef.current = false;
     if (initialCourseId && courses.some((c) => c.id === initialCourseId)) {
       setSelectedCourseId(initialCourseId);
       return;
@@ -118,17 +117,12 @@ export function NewLectureModeDialog({
     return t('newLecture.styleAuto');
   };
 
-  const startWithSource = (sourceId: string, sourceKind?: CaptureSourceOption['kind']) => {
+  const startWithSource = (sourceId: string) => {
     if (!activeCourse || captureBusy) return;
-    // Guardrail S10: when summaryStyle is 'auto' and user picks Online Meeting without
-    // explicitly toggling style, apply a per-session 'meeting' override without overwriting
-    // persisted studioPreferences.summaryStyle = 'auto'.
-    const shouldOverrideToMeeting =
-      sourceKind === 'meeting' &&
-      summaryStyle === 'auto' &&
-      !styleExplicitlyToggledRef.current;
+    // Auto infers style organically from speech/captions rather than hijacking Tab Audio
+    // (which is frequently used for YouTube/Zoom lectures as well as meetings).
     onConfirmStart(activeCourse.id, sourceId, {
-      sessionStyleOverride: shouldOverrideToMeeting ? 'meeting' : null,
+      sessionStyleOverride: null,
     });
   };
 
@@ -167,7 +161,7 @@ export function NewLectureModeDialog({
               type="button"
               data-testid="new-lecture-mode-mic"
               disabled={captureBusy || !activeCourse}
-              onClick={() => startWithSource(micSource.id, micSource.kind)}
+              onClick={() => startWithSource(micSource.id)}
               className="kl-focus-ring group flex min-h-[72px] w-full cursor-pointer items-start gap-3.5 rounded-[12px] p-3.5 text-left transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-rail)] disabled:cursor-not-allowed disabled:opacity-60"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
@@ -278,7 +272,7 @@ export function NewLectureModeDialog({
                       size="sm"
                       className="w-full"
                       disabled={captureBusy || !activeCourse}
-                      onClick={() => startWithSource(micSource.id, micSource.kind)}
+                      onClick={() => startWithSource(micSource.id)}
                     >
                       <Icon name="mic" size={14} />
                       <span>{t('newLecture.recordMeetingWithMic')}</span>
@@ -300,7 +294,7 @@ export function NewLectureModeDialog({
                     : `new-lecture-mode-${source.id}`
                 }
                 disabled={captureBusy || !activeCourse}
-                onClick={() => startWithSource(source.id, source.kind)}
+                onClick={() => startWithSource(source.id)}
                 className="kl-focus-ring group flex min-h-[72px] w-full cursor-pointer items-start gap-3.5 rounded-[12px] p-3.5 text-left transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-rail)] disabled:cursor-not-allowed disabled:opacity-60"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
@@ -362,7 +356,6 @@ export function NewLectureModeDialog({
                   size="sm"
                   value={summaryStyle === 'custom' ? 'auto' : summaryStyle}
                   onChange={(style) => {
-                    styleExplicitlyToggledRef.current = true;
                     onChangeSummaryStyle(style);
                   }}
                   options={QUICK_STYLES.map((style) => ({
@@ -371,6 +364,13 @@ export function NewLectureModeDialog({
                     testId: `new-lecture-style-${style}`,
                   }))}
                 />
+                <span
+                  data-testid="new-lecture-style-desc"
+                  className="text-[11.5px] leading-[1.4]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {getLocalizedNoteStyleDescription(t, summaryStyle)}
+                </span>
               </div>
             ) : null}
 

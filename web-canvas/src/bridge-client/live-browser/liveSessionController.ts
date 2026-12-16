@@ -7,7 +7,11 @@ import {
   readPrivateNoteSnapshot,
 } from '../../shared/notePrivacy';
 import { validateImportedAudioFile } from '../audioImportValidation';
-import type { HostErrorCode } from '../hostLink';
+import type {
+  HostErrorCode,
+  LectureStyleState,
+  SwitchLectureStyleResult,
+} from '../hostLink';
 import type { NotebookStore } from '../notebookStore';
 import type { HostedSynthesisBridge } from '../pwa/hostedSynthesisBridge';
 import type { RefinementStatus } from '../transport';
@@ -18,6 +22,7 @@ import type {
   Lecture,
   LectureStatus,
   NoteBlock,
+  NoteSummaryStyle,
   PermissionStatus,
 } from '../types';
 import {
@@ -25,6 +30,14 @@ import {
   RECOVERY_STOP_DRAIN_CAP_MS,
 } from './audioRecoveryScheduler';
 import { AudioRecoveryStore } from './audioRecoveryStore';
+import {
+  CanonicalSnapshotStore,
+  canSwitchStyleWithoutSnapshot,
+  computeCanonicalSourceSignature,
+  isCompressedSummaryStyle,
+  reconcileUserEditsAcrossStyleSwitch,
+  type UserEditOrigin,
+} from './canonicalSnapshotStore';
 import { auditDocumentRedundancy } from './liveDedupEngine';
 import type { ConsolidateStreamEvent } from './pcAiClient';
 import {
@@ -74,6 +87,7 @@ import {
   saveLectureAudioSegment,
   truncateLectureAudioSegments,
 } from './sessionAudioStore';
+import { SessionTranscriptStore } from './sessionTranscriptStore';
 
 const ELLIPSIS_ONLY_RE = /^(?:\.{2,}|…+)$/;
 const MAX_COMMITTED_CHUNK_WINDOWS_PER_LECTURE = 64;
@@ -229,6 +243,8 @@ export interface LiveSessionControllerOptions {
   aiClient: PcAiClientLike;
   hosted?: HostedSessionAdapter;
   audioRecoveryStore?: AudioRecoveryStore;
+  transcriptStore?: SessionTranscriptStore;
+  snapshotStore?: CanonicalSnapshotStore;
   enableWebSpeechPreview: boolean;
   clock: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -285,8 +301,14 @@ export class LiveSessionController {
   private readonly hosted?: HostedSessionAdapter;
   private readonly synthesisAiClient: PcAiClientLike;
   private synthesis: LiveNoteSynthesisEngine;
+  private readonly transcriptStore: SessionTranscriptStore;
+  private readonly snapshotStore: CanonicalSnapshotStore;
   private readonly hostedTranscriptsByLecture = new Map<string, string[]>();
   private readonly committedChunkWindows = new Map<string, Set<string>>();
+  private readonly sessionStyleByLecture = new Map<string, NoteSummaryStyle>();
+  private readonly sessionCustomPromptByLecture = new Map<string, string>();
+  private readonly liveSwitchPendingByLecture = new Map<string, boolean>();
+  private readonly styleStateListeners = new Set<() => void>();
   private userScopeEpoch = 0;
   private readonly enableWebSpeechPreview: boolean;
   private readonly clock: () => number;
@@ -353,6 +375,8 @@ export class LiveSessionController {
     this.sleeper = createCancelableSleeper(options.sleep);
     this.delegate = options.delegate;
     this.recovery = new PipelineRecoveryTracker(() => this.clock());
+    this.transcriptStore = options.transcriptStore ?? new SessionTranscriptStore({ clock: this.clock });
+    this.snapshotStore = options.snapshotStore ?? new CanonicalSnapshotStore({ clock: this.clock });
 
     const synthesisAiClient: PcAiClientLike = {
       testConnection: (settings) => this.aiClient.testConnection(settings),
@@ -465,6 +489,52 @@ export class LiveSessionController {
       setResolvedInterceptor: (interceptor) =>
         this.audioRecoveryScheduler.setResolvedInterceptor(interceptor),
     };
+
+    // Wire PR 1 late audio-recovery resolution into PR 2 Canonical Snapshot + Session Transcripts:
+    // - Chronological views (auto/study) splice in-place AND update canonical snapshot + transcripts.
+    // - Compressed views (concise/meeting) intercept raw splice so Brief stays clean, splice silently
+    //   into canonical snapshot + transcripts, retract the bookmark, and surface the calm refresh chip.
+    this.audioRecoveryScheduler.setResolvedInterceptor((event) => {
+      if (event.outcome !== 'spliced') return undefined;
+      if (this.recordingLectureId === event.lectureId) return undefined;
+      const snap = this.snapshotStore.getRecordSync(event.lectureId);
+      if (!snap || snap.canonicalBlocks.length === 0) return undefined;
+      const activeStyle = this.getEffectiveStyleForLecture(
+        event.lectureId,
+        snap.activeStyle ?? this.delegate.getCapturePreferences().summaryStyle,
+      );
+      if (!isCompressedSummaryStyle(activeStyle)) return undefined;
+      return { handledByConsumer: true };
+    });
+
+    this.audioRecoveryScheduler.observeResolved((event) => {
+      if (event.outcome !== 'spliced' || this.disposed) return;
+      const expectedScopeEpoch = this.userScopeEpoch;
+      const formatMmSs = (ms: number): string => {
+        const totalSec = Math.max(0, Math.floor(ms / 1000));
+        const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+        const ss = String(totalSec % 60).padStart(2, '0');
+        return `${mm}:${ss}`;
+      };
+      const rangeLabel = `${formatMmSs(event.startMs)}–${formatMmSs(event.endMs)}`;
+      const recoveredTranscripts =
+        event.verbatimTranscript && isMeaningfulTranscriptLine(event.verbatimTranscript)
+          ? [
+              {
+                startMs: event.startMs,
+                endMs: event.endMs,
+                verbatimHeard: event.verbatimTranscript.trim(),
+              },
+            ]
+          : undefined;
+      if (this.userScopeEpoch !== expectedScopeEpoch) return;
+      void this.recordLateAudioRecovery(event.lectureId, event.insertedBlocks, {
+        retractedBookmarkIds: [event.bookmarkBlockId],
+        rangeLabel,
+        clipCount: 1,
+        recoveredTranscripts,
+      });
+    });
   }
 
   get isSilenced(): boolean {
@@ -571,7 +641,13 @@ export class LiveSessionController {
     this.hostedTranscriptsByLecture.clear();
     this.committedChunkWindows.clear();
     this.lectureConsolidationTokens.clear();
+    this.sessionStyleByLecture.clear();
+    this.sessionCustomPromptByLecture.clear();
+    this.liveSwitchPendingByLecture.clear();
+    this.transcriptStore.setUserScope(options.nextUserId);
+    this.snapshotStore.setUserScope(options.nextUserId);
     this.synthesis = new LiveNoteSynthesisEngine({ aiClient: this.synthesisAiClient });
+    this.notifyStyleStateListeners();
 
     if (!this.disposed) {
       this.delegate.onCapturePendingChange(0);
@@ -680,25 +756,44 @@ export class LiveSessionController {
     lectureId: string,
     deltas: readonly BlockDelta[],
     protectedBlockIds: ReadonlySet<string>,
+    style: NoteSummaryStyle = 'auto',
+    sourceCorpus?: string,
   ): number {
     let appliedCount = 0;
     if (deltas.length > 0) {
       const currentBlocks = this.store.getBlocks(lectureId);
-      const beforeAudit = auditDocumentRedundancy(currentBlocks, protectedBlockIds);
+      const beforeAudit = auditDocumentRedundancy(currentBlocks, protectedBlockIds, { style });
       const simBlocks = simulateHostedBlockDeltas(currentBlocks, deltas, protectedBlockIds);
-      const afterAudit = auditDocumentRedundancy(simBlocks, protectedBlockIds);
-      if (passesMonotonicGate(beforeAudit, afterAudit)) {
+      const afterAudit = auditDocumentRedundancy(simBlocks, protectedBlockIds, { style });
+      if (
+        passesMonotonicGate(beforeAudit, afterAudit, {
+          style,
+          sourceCorpus,
+          beforeBlocks: currentBlocks,
+          candidateBlocks: simBlocks,
+        })
+      ) {
         appliedCount += this.commitHostedBlockDeltas(lectureId, deltas);
       }
     }
 
     const latestBlocks = this.store.getBlocks(lectureId);
-    const cleanupOps = runDeterministicCleanupOps(latestBlocks, protectedBlockIds);
+    const cleanupOps = runDeterministicCleanupOps(latestBlocks, protectedBlockIds, undefined, {
+      style,
+      enforceAntiSlop: true,
+    });
     if (cleanupOps.length > 0) {
-      const beforeCleanup = auditDocumentRedundancy(latestBlocks, protectedBlockIds);
+      const beforeCleanup = auditDocumentRedundancy(latestBlocks, protectedBlockIds, { style });
       const simClean = applySanitizedOpsToBlocks(lectureId, latestBlocks, 1, cleanupOps);
-      const afterCleanup = auditDocumentRedundancy(simClean.blocks, protectedBlockIds);
-      if (passesMonotonicGate(beforeCleanup, afterCleanup)) {
+      const afterCleanup = auditDocumentRedundancy(simClean.blocks, protectedBlockIds, { style });
+      if (
+        passesMonotonicGate(beforeCleanup, afterCleanup, {
+          style,
+          sourceCorpus,
+          beforeBlocks: latestBlocks,
+          candidateBlocks: simClean.blocks,
+        })
+      ) {
         appliedCount += this.commitSanitizedOps(lectureId, cleanupOps, { renameSession: false });
       }
     }
@@ -746,6 +841,409 @@ export class LiveSessionController {
     void this.activeSession?.stop().catch(() => undefined);
     this.activeSession = null;
     this.audioRecoveryScheduler.dispose();
+    this.transcriptStore.close();
+    this.snapshotStore.close();
+    this.styleStateListeners.clear();
+  }
+
+  bindInitialSessionStyle(lectureId: string, style: NoteSummaryStyle): void {
+    this.sessionStyleByLecture.set(lectureId, style);
+    void this.snapshotStore.setActiveStyle(lectureId, style).catch(() => undefined);
+    this.notifyStyleStateListeners();
+  }
+
+  recordUserBlockEdit(lectureId: string, blockId: string, origin: UserEditOrigin): void {
+    if (!lectureId || !blockId) return;
+    void this.snapshotStore.recordUserEditOrigin(lectureId, blockId, origin).catch(() => undefined);
+  }
+
+  subscribeLectureStyleState(listener: () => void): () => void {
+    this.styleStateListeners.add(listener);
+    return () => {
+      this.styleStateListeners.delete(listener);
+    };
+  }
+
+  private notifyStyleStateListeners(): void {
+    for (const listener of this.styleStateListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  }
+
+  getEffectiveStyleForLecture(
+    lectureId: string,
+    fallbackStyle: NoteSummaryStyle,
+  ): NoteSummaryStyle {
+    return (
+      this.sessionStyleByLecture.get(lectureId) ??
+      this.snapshotStore.getRecordSync(lectureId)?.activeStyle ??
+      fallbackStyle
+    );
+  }
+
+  getEffectiveCustomPromptForLecture(lectureId: string, fallbackPrompt: string): string {
+    return this.sessionCustomPromptByLecture.get(lectureId) ?? fallbackPrompt;
+  }
+
+  private resolvePreferencesForLecture(lectureId: string): StudioCapturePreferences {
+    const base = this.delegate.getCapturePreferences();
+    return {
+      ...base,
+      summaryStyle: this.getEffectiveStyleForLecture(lectureId, base.summaryStyle),
+      customSummaryPrompt: this.getEffectiveCustomPromptForLecture(
+        lectureId,
+        base.customSummaryPrompt,
+      ),
+    };
+  }
+
+  getLectureStyleState(lectureId: string): LectureStyleState {
+    const base = this.delegate.getCapturePreferences();
+    const snap = this.snapshotStore.getRecordSync(lectureId);
+    return {
+      lectureId,
+      activeStyle: this.getEffectiveStyleForLecture(lectureId, base.summaryStyle),
+      customPrompt: this.getEffectiveCustomPromptForLecture(lectureId, base.customSummaryPrompt),
+      liveSwitchPending: this.liveSwitchPendingByLecture.get(lectureId) === true,
+      hasCanonicalSnapshot: Boolean(snap && snap.canonicalBlocks.length > 0),
+      lateRecoveryRefresh: snap?.lateRecoveryRefresh
+        ? {
+            count: snap.lateRecoveryRefresh.count,
+            rangeLabel: snap.lateRecoveryRefresh.rangeLabel,
+          }
+        : null,
+    };
+  }
+
+  hydrateLectureStyleState(lectureId: string): void {
+    if (!lectureId || this.disposed) return;
+    if (this.snapshotStore.getRecordSync(lectureId)) return;
+    const expectedScopeEpoch = this.userScopeEpoch;
+    void this.snapshotStore
+      .getRecord(lectureId)
+      .then((rec) => {
+        if (rec && !this.disposed && this.userScopeEpoch === expectedScopeEpoch) {
+          this.notifyStyleStateListeners();
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  async recordLateAudioRecovery(
+    lectureId: string,
+    recoveredBlocks: readonly NoteBlock[],
+    options: {
+      retractedBookmarkIds?: readonly string[];
+      rangeLabel?: string | null;
+      clipCount?: number;
+      recoveredTranscripts?: ReadonlyArray<{
+        startMs: number;
+        endMs: number;
+        verbatimHeard: string;
+      }>;
+    } = {},
+  ): Promise<void> {
+    const expectedScopeEpoch = this.userScopeEpoch;
+    if (this.disposed || !this.store.getLectures().some((l) => l.id === lectureId)) return;
+    if (options.recoveredTranscripts && options.recoveredTranscripts.length > 0) {
+      await this.transcriptStore
+        .insertSegmentsSorted(lectureId, options.recoveredTranscripts)
+        .catch(() => undefined);
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    }
+    const segs = await this.transcriptStore.getSegments(lectureId).catch(() => []);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    const prefs = this.resolvePreferencesForLecture(lectureId);
+    await this.snapshotStore
+      .recordLateBackfillIntoSnapshot(lectureId, recoveredBlocks, {
+        retractedBookmarkIds: options.retractedBookmarkIds,
+        rangeLabel: options.rangeLabel,
+        clipCount: options.clipCount,
+        transcriptSegmentCount: segs.length,
+        noteLanguage: prefs.noteLanguage,
+      })
+      .catch(() => undefined);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    this.notifyStyleStateListeners();
+  }
+
+  async switchLectureStyle(
+    lectureId: string,
+    nextStyle: NoteSummaryStyle,
+    options: { customPrompt?: string } = {},
+  ): Promise<SwitchLectureStyleResult> {
+    const expectedScopeEpoch = this.userScopeEpoch;
+    if (this.disposed) return { ok: false, reason: 'error' };
+    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
+    if (!lecture) return { ok: false, reason: 'not_found' };
+
+    const basePrefs = this.delegate.getCapturePreferences();
+    const nextCustomPrompt =
+      options.customPrompt !== undefined
+        ? options.customPrompt
+        : this.getEffectiveCustomPromptForLecture(lectureId, basePrefs.customSummaryPrompt);
+    if (options.customPrompt !== undefined) {
+      this.sessionCustomPromptByLecture.set(lectureId, options.customPrompt);
+    }
+
+    const isLiveThisLecture =
+      this.recordingLectureId === lectureId &&
+      (this.captureState === 'RECORDING' || this.captureState === 'PAUSED');
+    if (isLiveThisLecture) {
+      this.sessionStyleByLecture.set(lectureId, nextStyle);
+      this.liveSwitchPendingByLecture.set(lectureId, true);
+      void this.snapshotStore.setActiveStyle(lectureId, nextStyle).catch(() => undefined);
+      this.notifyStyleStateListeners();
+      return { ok: true, appliedLiveBiasOnly: true };
+    }
+
+    if (this.isBusyForPolish(true)) {
+      return { ok: false, reason: 'busy' };
+    }
+    if (this.activeStopFinalize) {
+      await this.activeStopFinalize;
+    }
+    while (this.activeConsolidation && this.consolidationKind === 'pass2') {
+      await this.activeConsolidation;
+    }
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    if (this.isBusyForPolish(false)) {
+      return { ok: false, reason: 'busy' };
+    }
+
+    const existingSnap = await this.snapshotStore.getRecord(lectureId);
+    const persistedSegs = await this.transcriptStore.getSegments(lectureId).catch(() => []);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    const currentStyle =
+      this.sessionStyleByLecture.get(lectureId) ??
+      existingSnap?.activeStyle ??
+      basePrefs.summaryStyle;
+    const currentBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+
+    if (!existingSnap || existingSnap.canonicalBlocks.length === 0) {
+      const guard = canSwitchStyleWithoutSnapshot(currentStyle, nextStyle);
+      if (!guard.allowed) {
+        return { ok: false, reason: guard.reason };
+      }
+    }
+
+    const snap =
+      existingSnap && existingSnap.canonicalBlocks.length > 0
+        ? existingSnap
+        : await this.snapshotStore.ensureCanonicalSnapshot(lectureId, currentBlocks, {
+            activeStyle: currentStyle,
+            transcriptSegmentCount: persistedSegs.length,
+            noteLanguage: basePrefs.noteLanguage,
+          });
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+
+    const currentViewSig =
+      currentStyle === 'custom'
+        ? computeCanonicalSourceSignature(snap.canonicalBlocks, {
+            transcriptSegmentCount: persistedSegs.length,
+            noteLanguage: basePrefs.noteLanguage,
+            customPrompt: this.getEffectiveCustomPromptForLecture(
+              lectureId,
+              basePrefs.customSummaryPrompt,
+            ),
+          })
+        : snap.sourceSignature;
+
+    if (!snap.styleViews[currentStyle]) {
+      await this.snapshotStore.saveStyleView(lectureId, {
+        style: currentStyle,
+        sourceSignature: currentViewSig,
+        blocks: currentBlocks,
+        userLockedPreservedCount: 0,
+      });
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
+    }
+
+    const targetViewSig =
+      nextStyle === 'custom'
+        ? computeCanonicalSourceSignature(snap.canonicalBlocks, {
+            transcriptSegmentCount: persistedSegs.length,
+            noteLanguage: basePrefs.noteLanguage,
+            customPrompt: nextCustomPrompt,
+          })
+        : snap.sourceSignature;
+
+    const cachedView = await this.snapshotStore.getCachedStyleView(
+      lectureId,
+      nextStyle,
+      targetViewSig,
+    );
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    const protectedIdsForSwitch = this.getProtectedBlockIds(lectureId, currentBlocks);
+    if (cachedView) {
+      const reconciled = reconcileUserEditsAcrossStyleSwitch(
+        cachedView.blocks,
+        currentBlocks,
+        snap.userEditOriginMap,
+        protectedIdsForSwitch,
+      );
+      this.store.setBlocks(lectureId, reconciled.blocks);
+      this.sessionStyleByLecture.set(lectureId, nextStyle);
+      this.liveSwitchPendingByLecture.delete(lectureId);
+      await this.snapshotStore.setActiveStyle(lectureId, nextStyle);
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
+      this.delegate.onNotebookReset(null);
+      this.notifyStyleStateListeners();
+      return {
+        ok: true,
+        fromCache: true,
+        preservedUserEditCount: reconciled.preservedUserEditCount,
+      };
+    }
+
+    if (!hasMutableLectureBlocks(snap.canonicalBlocks)) {
+      this.sessionStyleByLecture.set(lectureId, nextStyle);
+      this.liveSwitchPendingByLecture.delete(lectureId);
+      await this.snapshotStore.setActiveStyle(lectureId, nextStyle);
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
+      this.notifyStyleStateListeners();
+      return { ok: true, fromCache: true, preservedUserEditCount: 0 };
+    }
+
+    const rollbackBlocks = currentBlocks.map((b) => ({ ...b }));
+    const prevStyle = currentStyle;
+    const restored = reconcileUserEditsAcrossStyleSwitch(
+      snap.canonicalBlocks,
+      currentBlocks,
+      snap.userEditOriginMap,
+      protectedIdsForSwitch,
+    );
+    this.store.setBlocks(lectureId, restored.blocks);
+    this.sessionStyleByLecture.set(lectureId, nextStyle);
+    this.liveSwitchPendingByLecture.delete(lectureId);
+
+    const nextPrefs: StudioCapturePreferences = {
+      ...basePrefs,
+      summaryStyle: nextStyle,
+      customSummaryPrompt: nextCustomPrompt,
+    };
+
+    try {
+      await this.runMasterReviewPass(lectureId, nextPrefs, false, true, {
+        canonicalSourceBlocks: snap.canonicalBlocks,
+        targetViewSignature: targetViewSig,
+      });
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
+      const finalBlocks = this.store.getBlocks(lectureId);
+      const latestProtectedIds = this.getProtectedBlockIds(lectureId, finalBlocks);
+      const reconciledAfter = reconcileUserEditsAcrossStyleSwitch(
+        finalBlocks,
+        currentBlocks,
+        snap.userEditOriginMap,
+        new Set([...protectedIdsForSwitch, ...latestProtectedIds]),
+      );
+      if (reconciledAfter.preservedUserEditCount > 0 || latestProtectedIds.size > 0) {
+        this.store.setBlocks(lectureId, reconciledAfter.blocks);
+      }
+      await this.snapshotStore.saveStyleView(lectureId, {
+        style: nextStyle,
+        sourceSignature: targetViewSig,
+        blocks: this.store.getBlocks(lectureId),
+        userLockedPreservedCount: reconciledAfter.preservedUserEditCount,
+      });
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
+      this.delegate.onNotebookReset(null);
+      this.notifyStyleStateListeners();
+      return {
+        ok: true,
+        fromCache: false,
+        preservedUserEditCount: reconciledAfter.preservedUserEditCount,
+      };
+    } catch (err) {
+      if (!this.disposed && this.userScopeEpoch === expectedScopeEpoch) {
+        this.store.setBlocks(lectureId, rollbackBlocks);
+        this.sessionStyleByLecture.set(lectureId, prevStyle);
+        this.delegate.onNotebookReset(null);
+        this.notifyStyleStateListeners();
+      }
+      const classified = this.classifyError(err);
+      return {
+        ok: false,
+        reason: 'error',
+        message: classified.userMessage || 'Could not update note style right now.',
+      };
+    }
+  }
+
+  async applyLiveStyleNow(lectureId: string): Promise<SwitchLectureStyleResult> {
+    const expectedScopeEpoch = this.userScopeEpoch;
+    if (this.disposed) return { ok: false, reason: 'error' };
+    if (this.recordingLectureId !== lectureId) {
+      const style = this.getEffectiveStyleForLecture(
+        lectureId,
+        this.delegate.getCapturePreferences().summaryStyle,
+      );
+      return this.switchLectureStyle(lectureId, style);
+    }
+    if (this.consolidating) {
+      return { ok: false, reason: 'busy' };
+    }
+    const currentBlocks = this.store.getBlocks(lectureId);
+    const persistedSegs = await this.transcriptStore.getSegments(lectureId).catch(() => []);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    const prefs = this.resolvePreferencesForLecture(lectureId);
+    await this.snapshotStore.ensureCanonicalSnapshot(lectureId, currentBlocks, {
+      activeStyle: prefs.summaryStyle,
+      transcriptSegmentCount: persistedSegs.length,
+      noteLanguage: prefs.noteLanguage,
+    });
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    this.liveSwitchPendingByLecture.delete(lectureId);
+    this.notifyStyleStateListeners();
+    await this.tryIdleConsolidation(lectureId, 1, 1);
+    return { ok: true, fromCache: false };
+  }
+
+  async refreshCompressedStyleFromSnapshot(lectureId: string): Promise<SwitchLectureStyleResult> {
+    const expectedScopeEpoch = this.userScopeEpoch;
+    if (this.disposed) return { ok: false, reason: 'error' };
+    const snap = await this.snapshotStore.getRecord(lectureId);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    if (!snap || snap.canonicalBlocks.length === 0) {
+      return { ok: false, reason: 'not_found' };
+    }
+    await this.snapshotStore.clearLateRecoveryRefresh(lectureId);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+      return { ok: false, reason: 'error' };
+    }
+    const activeStyle = this.getEffectiveStyleForLecture(
+      lectureId,
+      snap.activeStyle ?? this.delegate.getCapturePreferences().summaryStyle,
+    );
+    return this.switchLectureStyle(lectureId, activeStyle);
   }
 
   grantAllPermissions(): void {
@@ -772,9 +1270,15 @@ export class LiveSessionController {
     this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lectureId);
     this.synthesis.clearLecture(lectureId);
     this.hostedTranscriptsByLecture.delete(lectureId);
+    this.sessionStyleByLecture.delete(lectureId);
+    this.sessionCustomPromptByLecture.delete(lectureId);
+    this.liveSwitchPendingByLecture.delete(lectureId);
     this.clearCommittedChunkWindows(lectureId);
     clearAskSuggestions(lectureId);
     void this.audioRecoveryScheduler.cancelAndPurgeLectures([lectureId]);
+    void this.transcriptStore.deleteLecture(lectureId).catch(() => undefined);
+    void this.snapshotStore.deleteLecture(lectureId).catch(() => undefined);
+    this.notifyStyleStateListeners();
     if (this.recordingLectureId === lectureId) {
       void this.stopRecordingSession(lectureId, false, true);
       return;
@@ -1110,7 +1614,7 @@ export class LiveSessionController {
     try {
       const updated = await this.runMasterReviewPass(
         lectureId,
-        this.delegate.getCapturePreferences(),
+        this.resolvePreferencesForLecture(lectureId),
         emitToastResult,
         !emitToastResult,
       );
@@ -1936,7 +2440,7 @@ export class LiveSessionController {
       return;
     }
 
-    const prefs = this.delegate.getCapturePreferences();
+    const prefs = this.resolvePreferencesForLecture(lectureId);
     if (prefs.finalReviewDepth !== 'off') {
       await this.runMasterReviewPass(lectureId, prefs, false, false);
       return;
@@ -1982,6 +2486,10 @@ export class LiveSessionController {
     prefs: NoteCapturePreferences,
     emitToastResult: boolean,
     rethrowOnError: boolean,
+    snapshotContext?: {
+      canonicalSourceBlocks?: readonly NoteBlock[];
+      targetViewSignature?: string;
+    },
   ): Promise<boolean> {
     if (this.disposed || this.consolidating || this.recordingLectureId === lectureId) return false;
     const lecture = this.store.getLectures().find((l) => l.id === lectureId);
@@ -1994,15 +2502,19 @@ export class LiveSessionController {
     }
 
     const cancelToken = this.consolidationCancelToken;
+    const expectedScopeEpoch = this.userScopeEpoch;
     const lecToken = this.getLectureConsolidationToken(lectureId);
     const isCancelled = () =>
       this.disposed ||
+      this.userScopeEpoch !== expectedScopeEpoch ||
       this.recordingLectureId === lectureId ||
       this.consolidationCancelToken !== cancelToken ||
       this.getLectureConsolidationToken(lectureId) !== lecToken ||
       !this.store.getLectures().some((l) => l.id === lectureId);
 
     const { promise: activePromise, resolve: resolveConsolidation } = createDeferredVoid();
+    // Acquire the single-flight consolidation lock synchronously BEFORE any async IDB awaits
+    // so concurrent polishLecture / switchLectureStyle calls observe busy immediately.
     this.consolidating = true;
     this.consolidationKind = 'master_review';
     this.consolidationLectureId = lectureId;
@@ -2013,7 +2525,50 @@ export class LiveSessionController {
 
     const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
     const protectedBlockIds = this.getProtectedBlockIds(lectureId);
+
     try {
+      const persistedSegments =
+        typeof indexedDB === 'undefined'
+          ? this.transcriptStore.getSegmentsSync(lectureId)
+          : await this.transcriptStore.getSegments(lectureId).catch(() => []);
+      if (isCancelled()) return false;
+      if (persistedSegments.length > 0) {
+        this.synthesis.hydrateTranscriptSegments(lectureId, persistedSegments);
+        if ((this.hostedTranscriptsByLecture.get(lectureId)?.length ?? 0) === 0) {
+          const lines = persistedSegments
+            .map((seg) => seg.verbatimHeard.trim())
+            .filter(isMeaningfulTranscriptLine);
+          if (lines.length > 0) {
+            this.hostedTranscriptsByLecture.set(lectureId, lines.slice(-60));
+          }
+        }
+      }
+
+      const preReviewBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+      const snapPromise = this.snapshotStore
+        .ensureCanonicalSnapshot(
+          lectureId,
+          snapshotContext?.canonicalSourceBlocks ?? preReviewBlocks,
+          {
+            activeStyle: prefs.summaryStyle,
+            transcriptSegmentCount: persistedSegments.length,
+            noteLanguage: prefs.noteLanguage,
+          },
+        )
+        .catch(() => null);
+
+      const sourceCorpusBlocks =
+        snapshotContext?.canonicalSourceBlocks ??
+        this.snapshotStore.getRecordSync(lectureId)?.canonicalBlocks ??
+        preReviewBlocks;
+      const transcriptLines = this.getRecentTranscripts(lectureId);
+      const sourceCorpus = [
+        ...transcriptLines,
+        ...sourceCorpusBlocks
+          .filter((b) => b.status !== 'retracted' && !protectedBlockIds.has(b.id))
+          .map((b) => b.contentMd),
+      ].join('\n');
+
       let updated = 0;
       if (this.isHostedModeActive() && this.hosted) {
         const recentTranscripts = this.getRecentTranscripts(lectureId);
@@ -2033,6 +2588,8 @@ export class LiveSessionController {
             lectureId,
             polishRes.deltas,
             this.getProtectedBlockIds(lectureId),
+            prefs.summaryStyle,
+            sourceCorpus,
           );
           if (polishRes.suggestedQuestions && polishRes.suggestedQuestions.length > 0) {
             setAskSuggestions(lectureId, polishRes.suggestedQuestions);
@@ -2062,6 +2619,28 @@ export class LiveSessionController {
             this.reportMasterReviewProgress(lectureId, progressPercent, isCancelled);
           },
         });
+      }
+      const snapRecord = await snapPromise;
+      if (!isCancelled() && snapRecord) {
+        const effectiveViewSig =
+          snapshotContext?.targetViewSignature ??
+          (prefs.summaryStyle === 'custom'
+            ? computeCanonicalSourceSignature(snapRecord.canonicalBlocks, {
+                transcriptSegmentCount: persistedSegments.length,
+                noteLanguage: prefs.noteLanguage,
+                customPrompt: prefs.customSummaryPrompt,
+              })
+            : snapRecord.sourceSignature);
+        await this.snapshotStore
+          .saveStyleView(lectureId, {
+            style: prefs.summaryStyle,
+            sourceSignature: effectiveViewSig,
+            blocks: this.store.getBlocks(lectureId),
+            userLockedPreservedCount: 0,
+          })
+          .catch(() => undefined);
+        this.liveSwitchPendingByLecture.delete(lectureId);
+        this.notifyStyleStateListeners();
       }
       return this.finalizeMasterReviewSuccess(lectureId, updated, emitToastResult, isCancelled);
     } catch (err) {
@@ -2239,7 +2818,7 @@ export class LiveSessionController {
           glossaryHint: course?.glossaryHint ?? '',
           settings: this.store.getInternalSettings(),
           getSettings: () => this.store.getInternalSettings(),
-          preferences: this.delegate.getCapturePreferences(),
+          preferences: this.resolvePreferencesForLecture(lectureId),
           protectedBlockIds,
           speechChunks: decoded.chunks,
           getCurrentBlocks: () => this.store.getBlocks(lectureId),
@@ -2262,6 +2841,12 @@ export class LiveSessionController {
           sleep: (ms) => this.sleeper.sleep(ms),
           isCancelled,
         });
+        const rebuiltSegments = this.synthesis.getTranscriptSegments(lectureId);
+        if (rebuiltSegments.length > 0) {
+          await this.transcriptStore
+            .insertSegmentsSorted(lectureId, rebuiltSegments)
+            .catch(() => undefined);
+        }
       }
 
       if (this.disposed) {
@@ -2482,7 +3067,7 @@ export class LiveSessionController {
             startMs: chunk.startMs,
             endMs: chunk.endMs,
             settings,
-            preferences: this.delegate.getCapturePreferences(),
+            preferences: this.resolvePreferencesForLecture(chunk.lectureId),
             courseGlossary: course?.glossaryHint ?? '',
             transcriptHint: this.buildHostedTranscriptHint(chunk.lectureId),
             existingBlocks: this.store.getBlocks(chunk.lectureId),
@@ -2509,6 +3094,13 @@ export class LiveSessionController {
           ) {
             const cleanedTranscript = hostedResult.verbatimTranscript.trim();
             this.recordHostedTranscript(chunk.lectureId, cleanedTranscript);
+            void this.transcriptStore
+              .appendSegment(chunk.lectureId, {
+                startMs: chunk.startMs,
+                endMs: chunk.endMs,
+                verbatimHeard: cleanedTranscript,
+              })
+              .catch(() => undefined);
             this.sseCaptionLockUntilMs = this.clock() + 3500;
             this.delegate.onLiveCaption(chunk.lectureId, cleanedTranscript, chunk.endMs);
           }
@@ -2527,7 +3119,7 @@ export class LiveSessionController {
           lectureId: chunk.lectureId,
           glossaryHint: course?.glossaryHint ?? '',
           settings,
-          preferences: this.delegate.getCapturePreferences(),
+          preferences: this.resolvePreferencesForLecture(chunk.lectureId),
           getCurrentBlocks: () => this.store.getBlocks(chunk.lectureId),
           protectedBlockIds,
           wavBytes: chunk.wavBytes,
@@ -2554,6 +3146,17 @@ export class LiveSessionController {
         }
 
         this.recovery.reset();
+
+        const persistText = result.rawVerbatim ?? result.displayTranscript;
+        if (persistText && isMeaningfulTranscriptLine(persistText)) {
+          void this.transcriptStore
+            .appendSegment(chunk.lectureId, {
+              startMs: chunk.startMs,
+              endMs: chunk.endMs,
+              verbatimHeard: persistText.trim(),
+            })
+            .catch(() => undefined);
+        }
 
         if (result.displayTranscript && isMeaningfulTranscriptLine(result.displayTranscript)) {
           this.sseCaptionLockUntilMs = this.clock() + 3500;
@@ -2666,7 +3269,7 @@ export class LiveSessionController {
           startMs: chunk.startMs,
           endMs: chunk.endMs,
           settings: this.store.getInternalSettings(),
-          preferences: this.delegate.getCapturePreferences(),
+          preferences: this.resolvePreferencesForLecture(lectureId),
           courseGlossary: glossaryHint,
           transcriptHint: transcripts.slice(-3).join(' ') || undefined,
           existingBlocks: this.store.getBlocks(lectureId),
@@ -2678,6 +3281,13 @@ export class LiveSessionController {
           const cleaned = res.verbatimTranscript.trim();
           transcripts.push(cleaned);
           this.recordHostedTranscript(lectureId, cleaned);
+          void this.transcriptStore
+            .appendSegment(lectureId, {
+              startMs: chunk.startMs,
+              endMs: chunk.endMs,
+              verbatimHeard: cleaned,
+            })
+            .catch(() => undefined);
         }
         if (!isCancelled() && res.deltas.length > 0) {
           committedOps += this.commitHostedBlockDeltas(lectureId, res.deltas);
@@ -2698,7 +3308,16 @@ export class LiveSessionController {
     }
 
     if (!isCancelled() && !fatalError && failedChunks === 0 && committedOps > 0) {
-      const prefs = this.delegate.getCapturePreferences();
+      const prefs = this.resolvePreferencesForLecture(lectureId);
+      const rebuiltBlocks = this.store.getBlocks(lectureId);
+      await this.snapshotStore
+        .ensureCanonicalSnapshot(lectureId, rebuiltBlocks, {
+          activeStyle: prefs.summaryStyle,
+          transcriptSegmentCount: transcripts.length,
+          noteLanguage: prefs.noteLanguage,
+          forceReplace: true,
+        })
+        .catch(() => undefined);
       if (prefs.finalReviewDepth !== 'off') {
         try {
           const rebuildRes = await hosted.bridge.rebuildLecture({
@@ -2707,16 +3326,22 @@ export class LiveSessionController {
             preferences: prefs,
             courseGlossary: glossaryHint,
             fullTranscript: transcripts.join('\n') || undefined,
-            existingBlocks: this.store.getBlocks(lectureId),
+            existingBlocks: rebuiltBlocks,
             protectedBlockIds: this.getProtectedBlockIds(lectureId),
             nextRevision: this.store.getRevision() + 1,
           });
           hosted.onFallbackModel('deep', rebuildRes.fallbackModelUsed);
           if (!isCancelled()) {
+            const sourceCorpus = [
+              ...transcripts,
+              ...rebuiltBlocks.filter((b) => b.status !== 'retracted').map((b) => b.contentMd),
+            ].join('\n');
             this.commitHostedPolishDeltasWithGate(
               lectureId,
               rebuildRes.deltas,
               this.getProtectedBlockIds(lectureId),
+              prefs.summaryStyle,
+              sourceCorpus,
             );
           }
           if (!isCancelled() && rebuildRes.suggestedQuestions && rebuildRes.suggestedQuestions.length > 0) {
@@ -2780,6 +3405,7 @@ export class LiveSessionController {
 
     const glossaryHint =
       this.store.getCourses().find((c) => c.id === lecture.courseId)?.glossaryHint ?? '';
+    const lecturePrefs = this.resolvePreferencesForLecture(lectureId);
     const hosted = this.isHostedModeActive() ? this.hosted : undefined;
     let ownedPromise: Promise<void> | null = null;
     await runIdleConsolidationTask({
@@ -2787,7 +3413,7 @@ export class LiveSessionController {
       minDrafts,
       excludeTrailingCount,
       settings,
-      preferences: this.delegate.getCapturePreferences(),
+      preferences: lecturePrefs,
       glossaryHint,
       getBlocks: () => this.store.getBlocks(lectureId),
       commitOps: (ops: SanitizedPcOp[]) => {
@@ -2800,23 +3426,30 @@ export class LiveSessionController {
         ? async ({ isCancelled: cancelled }) => {
             const recentTranscripts = this.getRecentTranscripts(lectureId);
             const protectedBlockIds = this.getProtectedBlockIds(lectureId);
+            const currentBlocks = this.store.getBlocks(lectureId);
             const polishRes = await hosted.bridge.polishLecture({
               lectureId,
               settings,
-              preferences: this.delegate.getCapturePreferences(),
+              preferences: lecturePrefs,
               courseGlossary: glossaryHint,
               fullTranscript:
                 recentTranscripts.length > 0 ? recentTranscripts.join('\n') : undefined,
-              existingBlocks: this.store.getBlocks(lectureId),
+              existingBlocks: currentBlocks,
               protectedBlockIds,
               nextRevision: this.store.getRevision() + 1,
             });
             hosted.onFallbackModel('deep', polishRes.fallbackModelUsed);
             if (!cancelled()) {
+              const sourceCorpus = [
+                ...recentTranscripts,
+                ...currentBlocks.filter((b) => b.status !== 'retracted').map((b) => b.contentMd),
+              ].join('\n');
               this.commitHostedPolishDeltasWithGate(
                 lectureId,
                 polishRes.deltas,
                 this.getProtectedBlockIds(lectureId),
+                lecturePrefs.summaryStyle,
+                sourceCorpus,
               );
             }
             if (!cancelled() && polishRes.suggestedQuestions && polishRes.suggestedQuestions.length > 0) {

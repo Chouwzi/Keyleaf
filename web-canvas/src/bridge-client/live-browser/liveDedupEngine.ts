@@ -2,12 +2,16 @@ import type { BlockType, CalloutKind, NoteBlock } from '../types';
 import {
   parseMarkdownTable,
   tableToMarkdown,
+  type NoteSummaryStyle,
   type ParsedMarkdownTable,
 } from '../../shared/noteFormatting';
 import {
   cleanHeadingTitle,
+  countMetaPlaceholderLeaksInText,
+  demoteDegenerateTableToBullets,
   isTableDelimiterLine,
   normalizeOpContentToAtomicBlocks,
+  stripMetaPlaceholderPrefixes,
   type NormalizedAtomicBlock,
 } from '../../shared/markdownBlockNormalizer';
 
@@ -36,6 +40,17 @@ export interface DocumentRedundancyAudit {
   rawMarkdownDefectCount: number;
   chronologyInversions: number;
   criticalFactCount: number;
+  metaLeakageCount: number;
+  meetingHedgeViolations: number;
+}
+
+export interface DocumentAuditOptions {
+  style?: NoteSummaryStyle;
+}
+
+export interface DeterministicCleanupOptions {
+  style?: NoteSummaryStyle;
+  enforceAntiSlop?: boolean;
 }
 
 export interface LiveCandidateBlock {
@@ -1748,28 +1763,216 @@ function tryAuditDuplicateH2Section(
   };
 }
 
+const STUDY_TRAILING_RECAP_HEADINGS = new Set([
+  'on tap nhanh',
+  'tu kiem tra nhanh',
+  'tu kiem tra',
+  'quick review',
+  'self-check',
+  'self check',
+  'tong ket buoi hoc',
+  'study recap',
+]);
+
+const MEETING_SETTLED_HEADINGS = new Set([
+  'da chot',
+  'quyet dinh',
+  'decisions',
+  'decided',
+  'settled decisions',
+]);
+
+const MEETING_OUTCOME_BUCKET_HEADINGS = new Set([
+  ...MEETING_SETTLED_HEADINGS,
+  'viec can lam',
+  'hanh dong',
+  'action items',
+  'to do',
+  'todo',
+  'can lam ro them',
+  'can lam ro',
+  'needs clarification',
+  'open questions',
+  'phuong an da can nhac',
+  'options considered',
+]);
+
+const MEETING_HEDGE_PHRASES: readonly string[] = [
+  'de sau xem lai',
+  'de anh xem lai',
+  'de chi xem lai',
+  'de minh xem lai',
+  'de em xem lai',
+  'chac la',
+  'ai do lam',
+  'ai do se',
+  'ai do kiem tra',
+  'co the se',
+  'chua chot',
+  'tam thoi chua',
+  'maybe later',
+  'we will see',
+  "we'll see",
+  'someone should',
+  'not sure yet',
+  'to be decided',
+  'tbd',
+];
+
+function normalizeHeadingLookupKey(raw: string): string {
+  const cleaned = cleanHeadingTitle(raw).replace(/^\d+\.\s*/, '').trim();
+  return foldVietnameseDiacritics(cleaned).replace(/\s+/g, ' ').trim();
+}
+
+function isStudyTrailingRecapHeading(raw: string): boolean {
+  const key = normalizeHeadingLookupKey(raw);
+  if (STUDY_TRAILING_RECAP_HEADINGS.has(key)) return true;
+  return key.startsWith('on tap nhanh') || key.startsWith('quick review');
+}
+
+function isMeetingSettledHeading(raw: string): boolean {
+  return MEETING_SETTLED_HEADINGS.has(normalizeHeadingLookupKey(raw));
+}
+
+function isMeetingOutcomeHeading(raw: string): boolean {
+  return MEETING_OUTCOME_BUCKET_HEADINGS.has(normalizeHeadingLookupKey(raw));
+}
+
+function lineContainsMeetingHedge(text: string): boolean {
+  const folded = ` ${foldVietnameseDiacritics(text).replace(/\s+/g, ' ').trim()} `;
+  for (const phrase of MEETING_HEDGE_PHRASES) {
+    if (phrase === 'tbd') {
+      if (/(?:^|[^a-z0-9])tbd(?:[^a-z0-9]|$)/.test(folded)) return true;
+      continue;
+    }
+    if (folded.includes(phrase)) return true;
+  }
+  return false;
+}
+
 /**
- * Layer 4 Document Redundancy & Structural Integrity Auditor.
+ * Counts blocks inside the settled Decisions (`Đã chốt` / `Decisions`) section that
+ * contain unresolved hedge phrasing (violating `MEETING_HEDGE_RULE`).
+ */
+export function countMeetingHedgeViolations(blocks: readonly NoteBlock[]): number {
+  let inSettled = false;
+  let violations = 0;
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    if (b.type === 'h1' || b.type === 'h2') {
+      inSettled = b.type === 'h2' && isMeetingSettledHeading(b.contentMd);
+      continue;
+    }
+    if (!inSettled || b.type === 'divider' || b.type === 'audio_bookmark') continue;
+    if (lineContainsMeetingHedge(b.contentMd)) {
+      violations += 1;
+    }
+  }
+  return violations;
+}
+
+function extractGroundingSalientTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const normalized = text.normalize('NFC').toLowerCase();
+  const rawTokens = normalized.split(/[^\p{L}\p{N}_]+/u);
+  for (const raw of rawTokens) {
+    if (!raw) continue;
+    const isNumeric = /^\d+$/.test(raw);
+    if (!isNumeric && raw.length < 3 && !CJK_RE.test(raw)) continue;
+    if (STOP_WORDS.has(raw)) continue;
+    const folded = foldVietnameseDiacritics(raw);
+    if (STOP_WORDS.has(folded)) continue;
+    tokens.add(folded);
+  }
+  return tokens;
+}
+
+/**
+ * Computes the fraction (`0..1`) of salient content tokens in `candidateBlocks` that are
+ * grounded in `sourceCorpus` (canonical capture blocks + transcript ledger).
+ * Prevents a drifting model in `concise`/`meeting` mode from passing with generic fluff.
+ */
+export function computeSalientGroundingOverlap(
+  sourceCorpus: string,
+  candidateBlocks: readonly NoteBlock[],
+): number {
+  const sourceTokens = extractGroundingSalientTokens(sourceCorpus);
+  if (sourceTokens.size === 0) return 1;
+
+  const candidateText = candidateBlocks
+    .filter(
+      (b) =>
+        b.status !== 'retracted' &&
+        b.type !== 'divider' &&
+        b.type !== 'audio_bookmark',
+    )
+    .map((b) => b.contentMd)
+    .join('\n');
+  const candidateTokens = extractGroundingSalientTokens(candidateText);
+  if (candidateTokens.size === 0) return 0;
+
+  let matched = 0;
+  for (const tok of candidateTokens) {
+    if (sourceTokens.has(tok)) {
+      matched += 1;
+    }
+  }
+  return matched / candidateTokens.size;
+}
+
+/**
+ * Layer 4 Document Redundancy & Structural Integrity Auditor (Style-Aware).
  */
 export function auditDocumentRedundancy(
   blocks: readonly NoteBlock[],
   protectedBlockIds?: ReadonlySet<string>,
+  options?: DocumentAuditOptions,
 ): DocumentRedundancyAudit {
+  const style = options?.style ?? 'auto';
   const active = blocks.filter((b) => b.status !== 'retracted');
   let duplicatePairCount = 0;
   let rawMarkdownDefectCount = 0;
   let chronologyInversions = 0;
+  let metaLeakageCount = 0;
   const allFacts = new Set<string>();
   const seenInSection: LiveCandidateBlock[] = [];
   const tracker: SectionTrackerState = { seenH1: null, seenH2Sections: [], currentH2Section: null };
   let prevNonHeadingStartMs: number | null = null;
+  let seenFirstH2 = false;
+  let inStudyTrailingRecap = false;
 
   for (let i = 0; i < active.length; i += 1) {
     const b = active[i]!;
     const sig = extractBlockSignature(b.type, b.contentMd, b.calloutKind);
     recordCriticalFacts(sig, allFacts);
 
-    if (headingLevel(b.type) === 0 && b.audioStartMs > 0) {
+    if (
+      b.type !== 'code' &&
+      b.type !== 'math' &&
+      b.type !== 'divider' &&
+      b.type !== 'audio_bookmark' &&
+      headingLevel(b.type) === 0
+    ) {
+      metaLeakageCount += countMetaPlaceholderLeaksInText(b.contentMd);
+    }
+
+    if (b.type === 'h2') {
+      seenFirstH2 = true;
+      if (style === 'meeting' && isMeetingOutcomeHeading(b.contentMd)) {
+        // Meeting mode allows cross-timestamp bucketing across outcome sections while
+        // preserving chronology within each individual bucket.
+        prevNonHeadingStartMs = null;
+      }
+      if (style === 'study') {
+        inStudyTrailingRecap = isStudyTrailingRecapHeading(b.contentMd);
+      }
+    }
+
+    const skipChronologyForBlock =
+      (style === 'concise' && !seenFirstH2) ||
+      (style === 'study' && inStudyTrailingRecap);
+
+    if (!skipChronologyForBlock && headingLevel(b.type) === 0 && b.audioStartMs > 0) {
       if (prevNonHeadingStartMs !== null && b.audioStartMs + 30_000 < prevNonHeadingStartMs) {
         chronologyInversions += 1;
       }
@@ -1809,6 +2012,8 @@ export function auditDocumentRedundancy(
     rawMarkdownDefectCount,
     chronologyInversions,
     criticalFactCount: allFacts.size,
+    metaLeakageCount,
+    meetingHedgeViolations: style === 'meeting' ? countMeetingHedgeViolations(active) : 0,
   };
 }
 
@@ -1920,6 +2125,7 @@ function processCleanupCandidateBlock(
   tempCounter: { value: number },
   protectedBlockIds?: ReadonlySet<string>,
   scopeBlockIds?: ReadonlySet<string>,
+  options?: DeterministicCleanupOptions,
 ): void {
   if (hasRawMarkdownDefect(b)) {
     const expanded = normalizeOpContentToAtomicBlocks({
@@ -1927,6 +2133,8 @@ function processCleanupCandidateBlock(
       contentMd: b.contentMd,
       codeLang: b.codeLang,
       calloutKind: b.calloutKind,
+      style: options?.style,
+      demoteDegenerateTables: options?.enforceAntiSlop === true,
     });
     if (expanded.length === 0) {
       actions.push({ kind: 'retract', targetBlockId: b.id, reason: 'empty_after_normalize' });
@@ -1936,10 +2144,35 @@ function processCleanupCandidateBlock(
     return;
   }
 
-  const { workingMd, selfUpdated } = cleanSelfTableRows(b);
+  let workingType: BlockType = b.type;
+  let { workingMd, selfUpdated } = cleanSelfTableRows(b);
+
+  if (
+    workingType !== 'code' &&
+    workingType !== 'math' &&
+    workingType !== 'divider' &&
+    workingType !== 'audio_bookmark' &&
+    headingLevel(workingType) === 0
+  ) {
+    const metaStripped = stripMetaPlaceholderPrefixes(workingMd);
+    if (metaStripped.strippedCount > 0) {
+      workingMd = metaStripped.text;
+      selfUpdated = true;
+    }
+  }
+
+  if (options?.enforceAntiSlop && workingType === 'paragraph') {
+    const demoted = demoteDegenerateTableToBullets(workingMd, options.style);
+    if (demoted.demoted) {
+      workingType = demoted.type;
+      workingMd = demoted.contentMd;
+      selfUpdated = true;
+    }
+  }
+
   const resolution = resolveLiveCandidateDedup(
     {
-      type: b.type,
+      type: workingType,
       contentMd: workingMd,
       codeLang: b.codeLang,
       calloutKind: b.calloutKind,
@@ -1963,13 +2196,13 @@ function processCleanupCandidateBlock(
     actions.push({
       kind: 'update',
       targetBlockId: b.id,
-      type: b.type,
+      type: workingType,
       contentMd: workingMd,
       codeLang: b.codeLang,
       calloutKind: b.calloutKind,
     });
   }
-  simSeen.push(toCandidateSnapshot(b, workingMd));
+  simSeen.push({ ...toCandidateSnapshot(b, workingMd), type: workingType });
 }
 
 function applySingletonH1Cleanup(
@@ -2039,6 +2272,170 @@ function tryApplyDuplicateH2Cleanup(
   return children.length;
 }
 
+function calloutPriorityScore(kind: CalloutKind | null): number {
+  switch (kind) {
+    case 'warning':
+      return 4;
+    case 'exam_tip':
+      return 3;
+    case 'definition':
+      return 2;
+    case 'note':
+    default:
+      return 1;
+  }
+}
+
+function recordDemoteCalloutToParagraph(
+  entry: LiveCandidateBlock,
+  actions: CleanupAction[],
+): void {
+  entry.type = 'paragraph';
+  entry.calloutKind = null;
+  if (entry.id.startsWith('__cleanup_')) {
+    const ins = actions.find((a) => a.kind === 'insert_after' && a.tempId === entry.id);
+    if (ins && ins.kind === 'insert_after') {
+      ins.type = 'paragraph';
+      ins.calloutKind = null;
+    }
+    return;
+  }
+  const existingUpdate = actions.find(
+    (a) => a.kind === 'update' && a.targetBlockId === entry.id,
+  );
+  if (existingUpdate && existingUpdate.kind === 'update') {
+    existingUpdate.type = 'paragraph';
+    existingUpdate.calloutKind = null;
+    existingUpdate.contentMd = entry.contentMd;
+    return;
+  }
+  actions.push({
+    kind: 'update',
+    targetBlockId: entry.id,
+    type: 'paragraph',
+    contentMd: entry.contentMd,
+    codeLang: null,
+    calloutKind: null,
+  });
+}
+
+function canDemoteSimulatedCallout(
+  entry: LiveCandidateBlock,
+  protectedBlockIds?: ReadonlySet<string>,
+  scopeBlockIds?: ReadonlySet<string>,
+): boolean {
+  if (entry.type !== 'callout') return false;
+  if (entry.status === 'user_locked' || entry.status === 'retracted') return false;
+  if (protectedBlockIds?.has(entry.id)) return false;
+  if (scopeBlockIds && !entry.id.startsWith('__cleanup_') && !scopeBlockIds.has(entry.id)) {
+    return false;
+  }
+  return true;
+}
+
+function enforceCalloutRestraintOnPlan(
+  simSeen: LiveCandidateBlock[],
+  actions: CleanupAction[],
+  style: NoteSummaryStyle,
+  protectedBlockIds?: ReadonlySet<string>,
+  scopeBlockIds?: ReadonlySet<string>,
+): void {
+  // Rule 1: Zero adjacent same-kind callouts across ALL styles (demote the later mutable one)
+  for (let i = 1; i < simSeen.length; i += 1) {
+    const prev = simSeen[i - 1]!;
+    const curr = simSeen[i]!;
+    if (
+      prev.type === 'callout' &&
+      curr.type === 'callout' &&
+      (prev.calloutKind ?? 'note') === (curr.calloutKind ?? 'note')
+    ) {
+      if (canDemoteSimulatedCallout(curr, protectedBlockIds, scopeBlockIds)) {
+        recordDemoteCalloutToParagraph(curr, actions);
+      } else if (canDemoteSimulatedCallout(prev, protectedBlockIds, scopeBlockIds)) {
+        recordDemoteCalloutToParagraph(prev, actions);
+      }
+    }
+  }
+
+  // Rule 2: Total AI callout cap for concise & meeting (<= 2 AI callouts; user_locked callouts are independent!)
+  if (style === 'concise' || style === 'meeting') {
+    const mutableCallouts = simSeen
+      .map((entry, idx) => ({ entry, idx }))
+      .filter(
+        ({ entry }) =>
+          entry.type === 'callout' &&
+          canDemoteSimulatedCallout(entry, protectedBlockIds, scopeBlockIds),
+      );
+    if (mutableCallouts.length > 2) {
+      const firstH2Idx = simSeen.findIndex((b) => b.type === 'h2');
+      const keepSet = new Set<number>();
+      // In concise mode, keep the top BLUF callout (before first H2) first
+      if (style === 'concise') {
+        const topBluf = mutableCallouts.find((c) => firstH2Idx < 0 || c.idx < firstH2Idx);
+        if (topBluf) keepSet.add(topBluf.idx);
+      }
+      // Fill remaining AI budget up to 2 prioritizing warning > exam_tip > definition > note
+      const remaining = mutableCallouts
+        .filter((c) => !keepSet.has(c.idx))
+        .sort(
+          (a, b) =>
+            calloutPriorityScore(b.entry.calloutKind) - calloutPriorityScore(a.entry.calloutKind) ||
+            a.idx - b.idx,
+        );
+      for (const candidate of remaining) {
+        if (keepSet.size >= 2) break;
+        keepSet.add(candidate.idx);
+      }
+      for (const c of mutableCallouts) {
+        if (!keepSet.has(c.idx)) {
+          recordDemoteCalloutToParagraph(c.entry, actions);
+        }
+      }
+    }
+    return;
+  }
+
+  // Rule 3: For auto/study/custom, enforce <= 1 callout per H2 section (preserving warning/exam_tip/definition over note)
+  const sections: Array<Array<{ entry: LiveCandidateBlock; idx: number }>> = [];
+  let currentSection: Array<{ entry: LiveCandidateBlock; idx: number }> = [];
+  for (let i = 0; i < simSeen.length; i += 1) {
+    const entry = simSeen[i]!;
+    if (entry.type === 'h2') {
+      if (currentSection.length > 0) sections.push(currentSection);
+      currentSection = [];
+      continue;
+    }
+    if (entry.type === 'callout') {
+      currentSection.push({ entry, idx: i });
+    }
+  }
+  if (currentSection.length > 0) sections.push(currentSection);
+
+  for (const secCallouts of sections) {
+    if (secCallouts.length <= 1) continue;
+    const locked = secCallouts.filter(
+      (c) => !canDemoteSimulatedCallout(c.entry, protectedBlockIds, scopeBlockIds),
+    );
+    let keeperIdx: number | null = locked.length > 0 ? locked[0]!.idx : null;
+    if (keeperIdx === null) {
+      const sorted = [...secCallouts].sort(
+        (a, b) =>
+          calloutPriorityScore(b.entry.calloutKind) - calloutPriorityScore(a.entry.calloutKind) ||
+          a.idx - b.idx,
+      );
+      keeperIdx = sorted[0]!.idx;
+    }
+    for (const c of secCallouts) {
+      if (
+        c.idx !== keeperIdx &&
+        canDemoteSimulatedCallout(c.entry, protectedBlockIds, scopeBlockIds)
+      ) {
+        recordDemoteCalloutToParagraph(c.entry, actions);
+      }
+    }
+  }
+}
+
 /**
  * Layer 4 Deterministic Self-Cleaning Pass (`runDeterministicCleanupOps` engine).
  * Strictly idempotent: running on already-clean blocks emits `[]`.
@@ -2048,6 +2445,7 @@ export function buildDeterministicCleanupPlan(
   blocks: readonly NoteBlock[],
   protectedBlockIds?: ReadonlySet<string>,
   scopeBlockIds?: ReadonlySet<string>,
+  options?: DeterministicCleanupOptions,
 ): CleanupAction[] {
   const active = blocks.filter((b) => b.status !== 'retracted');
   const actions: CleanupAction[] = [];
@@ -2088,10 +2486,28 @@ export function buildDeterministicCleanupPlan(
     }
 
     const prevSeenLen = simSeen.length;
-    processCleanupCandidateBlock(b, actions, simSeen, tempCounter, protectedBlockIds, scopeBlockIds);
+    processCleanupCandidateBlock(
+      b,
+      actions,
+      simSeen,
+      tempCounter,
+      protectedBlockIds,
+      scopeBlockIds,
+      options,
+    );
     for (let s = prevSeenLen; s < simSeen.length; s += 1) {
       recordCandidateInSectionTracker(tracker, simSeen[s]!);
     }
+  }
+
+  if (options?.enforceAntiSlop) {
+    enforceCalloutRestraintOnPlan(
+      simSeen,
+      actions,
+      options.style ?? 'auto',
+      protectedBlockIds,
+      scopeBlockIds,
+    );
   }
 
   return actions;
