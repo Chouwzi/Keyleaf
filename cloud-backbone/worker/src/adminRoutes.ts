@@ -8,6 +8,11 @@ import {
 } from './adminStore';
 import { hashPasswordPbkdf2 } from './auth';
 import {
+  GeminiKeyPool,
+  parseEnvGeminiKeys,
+  type AddProviderKeyInput,
+} from './geminiKeyPool';
+import {
   resolveDefaultModelIds,
   validateCreateModelInput,
   validatePatchModelInput,
@@ -29,6 +34,7 @@ import {
   type AccessMode,
   type AdminModelRecord,
   type AdminOverviewRange,
+  type AdminProviderKeyPoolResponse,
   type AdminSystemConfigResponse,
   type AuditOutcome,
   type ErrorSeverity,
@@ -57,6 +63,7 @@ export interface AdminRouteContext {
   store: ControlPlaneStore;
   syncEngine: OpLogSyncEngine;
   synthesisModule: NoteSynthesisModule;
+  geminiKeyPool?: GeminiKeyPool;
   bucket?: R2BucketLike;
   readJsonBody: () => Promise<Record<string, unknown>>;
   clock: () => number;
@@ -124,6 +131,7 @@ function parseOptionalBoolParam(raw: string | null): boolean | undefined {
 export function buildProviderStatusSummaries(
   env: WorkerEnv,
   models: readonly AdminModelRecord[],
+  geminiPool?: AdminProviderKeyPoolResponse,
 ): ProviderStatusSummary[] {
   const geminiMask = maskSecretHint(env.GEMINI_API_KEY);
   const openaiMask = maskSecretHint(env.OPENAI_API_KEY);
@@ -134,15 +142,32 @@ export function buildProviderStatusSummaries(
       m.enabled,
   ).length;
 
+  const fallbackEnvKeyCount = parseEnvGeminiKeys(env).length;
+  const geminiKeyCount = geminiPool ? geminiPool.summary.total : fallbackEnvKeyCount;
+  const geminiHealthyKeyCount = geminiPool ? geminiPool.summary.healthy : fallbackEnvKeyCount;
+  const geminiConfigured = geminiKeyCount > 0;
+  const geminiSecretHint = geminiMask.secretConfigured
+    ? geminiMask.secretHint
+    : (geminiPool?.items[0]?.maskedHint ?? null);
+  const geminiStatus: ProviderStatusSummary['status'] =
+    geminiKeyCount === 0
+      ? 'unconfigured'
+      : geminiHealthyKeyCount > 0
+        ? 'healthy'
+        : 'degraded';
+
   return [
     {
       id: 'gemini',
       displayName: 'Google Gemini',
       pinnedHost: 'generativelanguage.googleapis.com',
-      secretConfigured: geminiMask.secretConfigured,
-      secretHint: geminiMask.secretHint,
+      secretConfigured: geminiConfigured,
+      secretHint: geminiSecretHint,
       enabledModelCount: geminiEnabled,
-      status: geminiMask.secretConfigured ? 'healthy' : 'unconfigured',
+      status: geminiStatus,
+      keyCount: geminiKeyCount,
+      healthyKeyCount: geminiHealthyKeyCount,
+      strategy: geminiPool?.strategy ?? 'smart',
     },
     {
       id: 'openai',
@@ -325,10 +350,11 @@ function buildAdminConfigResponse(
   cfg: SystemConfigRecord,
   env: WorkerEnv,
   models: readonly AdminModelRecord[],
+  geminiPool: AdminProviderKeyPoolResponse,
 ): AdminSystemConfigResponse {
   return {
     ...cfg,
-    providers: buildProviderStatusSummaries(env, models),
+    providers: buildProviderStatusSummaries(env, models, geminiPool),
   };
 }
 
@@ -337,6 +363,7 @@ function buildAdminConfigResponse(
  */
 export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Response> {
   const { request, rawPath, url, env, actor, store, syncEngine, synthesisModule, bucket, clock } = ctx;
+  const keyPool = ctx.geminiKeyPool ?? new GeminiKeyPool({ store, env, clock });
   const method = request.method;
 
   // -------------------------------------------------------------------------
@@ -364,17 +391,18 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     if (rangeParam !== '24h' && rangeParam !== '7d' && rangeParam !== '30d' && rangeParam !== '90d') {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
-    const [models, dbAudio, r2Keys] = await Promise.all([
+    const [models, dbAudio, r2Keys, geminiPool] = await Promise.all([
       store.listModels(),
       store.listAudioObjects(),
       listAllR2AudioKeys(bucket),
+      keyPool.getPoolSnapshot(),
     ]);
     const dbKeySet = new Set(dbAudio.map((a) => a.r2Key));
     let orphanCount = 0;
     for (const k of r2Keys.keys()) {
       if (!dbKeySet.has(k)) orphanCount += 1;
     }
-    const providerStatus = buildProviderStatusSummaries(env, models);
+    const providerStatus = buildProviderStatusSummaries(env, models, geminiPool);
     const overview = await store.getOverview(
       rangeParam as AdminOverviewRange,
       providerStatus,
@@ -1184,12 +1212,175 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
   }
 
   // -------------------------------------------------------------------------
+  // 5b. Multi-Gemini Provider Key Pool CRUD (`/v1/admin/providers/gemini/*`)
+  // -------------------------------------------------------------------------
+  if (rawPath === '/v1/admin/providers/gemini/keys') {
+    if (method === 'GET') {
+      const snapshot = await keyPool.getPoolSnapshot();
+      return jsonResponse(snapshot);
+    }
+
+    if (method === 'POST') {
+      const body = await ctx.readJsonBody();
+      let inputs: AddProviderKeyInput[];
+      if (body['keys'] !== undefined) {
+        if (!Array.isArray(body['keys'])) {
+          throw new CloudApiError(400, 'INVALID_REQUEST');
+        }
+        inputs = body['keys'] as AddProviderKeyInput[];
+      } else {
+        inputs = [
+          {
+            apiKey: body['apiKey'],
+            label: body['label'],
+            weight: body['weight'],
+            enabled: body['enabled'],
+          },
+        ];
+      }
+
+      const result = await keyPool.addKeys(inputs);
+      await audit(ctx, {
+        action: 'provider_key.create',
+        targetType: 'provider_key',
+        targetId: result.created.length === 1 ? result.created[0]!.id : 'gemini',
+        outcome: 'success',
+        summary: `Added ${result.created.length} Gemini access key(s) (${result.skippedDuplicates} duplicate(s) skipped).`,
+        beforeState: null,
+        afterState: {
+          createdCount: result.created.length,
+          skippedDuplicates: result.skippedDuplicates,
+          ids: result.created.map((k) => k.id),
+          maskedHints: result.created.map((k) => k.maskedHint),
+        },
+      });
+      return jsonResponse(result, 201);
+    }
+
+    throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+  }
+
+  if (rawPath === '/v1/admin/providers/gemini/strategy') {
+    if (method !== 'PATCH') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const body = await ctx.readJsonBody();
+    const { before, after } = await keyPool.setStrategy(body['strategy']);
+    await audit(ctx, {
+      action: 'provider_key.update_strategy',
+      targetType: 'provider_key_pool',
+      targetId: 'gemini',
+      outcome: 'success',
+      summary: `Updated Gemini key rotation mode from ${before} to ${after}.`,
+      beforeState: { strategy: before },
+      afterState: { strategy: after },
+    });
+    return jsonResponse({ strategy: after });
+  }
+
+  if (rawPath.startsWith('/v1/admin/providers/gemini/keys/')) {
+    const rest = rawPath.slice('/v1/admin/providers/gemini/keys/'.length);
+    const segments = rest.split('/');
+    const keyId = segments[0] ?? '';
+    if (!isValidEntityId(keyId)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    if (segments.length === 2 && segments[1] === 'test') {
+      if (method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+      const probe = await keyPool.probeKeyById(keyId);
+      await audit(ctx, {
+        action: 'provider_key.test',
+        targetType: 'provider_key',
+        targetId: keyId,
+        outcome: probe.ok ? 'success' : 'error',
+        summary: probe.summary,
+        beforeState: null,
+        afterState: {
+          ok: probe.ok,
+          status: probe.status,
+          latencyMs: probe.latencyMs,
+          maskedHint: probe.maskedHint,
+        },
+      });
+      return jsonResponse({
+        keyId: probe.keyId,
+        ok: probe.ok,
+        status: probe.status,
+        latencyMs: probe.latencyMs,
+        checkedAt: probe.checkedAt,
+        summary: probe.summary,
+      });
+    }
+
+    if (segments.length === 1) {
+      if (method === 'PATCH') {
+        const body = await ctx.readJsonBody();
+        const { before, after } = await keyPool.updateKey(keyId, {
+          label: body['label'],
+          weight: body['weight'],
+          enabled: body['enabled'],
+          resetHealth: body['resetHealth'],
+        });
+        await audit(ctx, {
+          action: 'provider_key.update',
+          targetType: 'provider_key',
+          targetId: keyId,
+          outcome: 'success',
+          summary: `Updated Gemini access key ${after.maskedHint}.`,
+          beforeState: {
+            label: before.label,
+            weight: before.weight,
+            enabled: before.enabled,
+            status: before.status,
+            maskedHint: before.maskedHint,
+          },
+          afterState: {
+            label: after.label,
+            weight: after.weight,
+            enabled: after.enabled,
+            status: after.status,
+            maskedHint: after.maskedHint,
+          },
+        });
+        return jsonResponse({ key: after });
+      }
+
+      if (method === 'DELETE') {
+        const { before } = await keyPool.deleteKey(keyId);
+        await audit(ctx, {
+          action: 'provider_key.delete',
+          targetType: 'provider_key',
+          targetId: keyId,
+          outcome: 'success',
+          summary: `Deleted Gemini access key ${before.maskedHint}.`,
+          beforeState: {
+            id: before.id,
+            label: before.label,
+            maskedHint: before.maskedHint,
+            weight: before.weight,
+            enabled: before.enabled,
+          },
+          afterState: null,
+        });
+        return jsonResponse({ deleted: true, id: keyId });
+      }
+
+      throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    }
+
+    throw new CloudApiError(404, 'NOT_FOUND');
+  }
+
+  // -------------------------------------------------------------------------
   // 6. System Config, Provider Health, Audit Logs & Error Feed
   // -------------------------------------------------------------------------
   if (rawPath === '/v1/admin/system/config') {
     if (method === 'GET') {
-      const [cfg, models] = await Promise.all([store.getSystemConfig(), store.listModels()]);
-      return jsonResponse(buildAdminConfigResponse(cfg, env, models));
+      const [cfg, models, geminiPool] = await Promise.all([
+        store.getSystemConfig(),
+        store.listModels(),
+        keyPool.getPoolSnapshot(),
+      ]);
+      return jsonResponse(buildAdminConfigResponse(cfg, env, models, geminiPool));
     }
 
     if (method === 'PATCH') {
@@ -1197,7 +1388,10 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const body = await ctx.readJsonBody();
       const patch = validateSystemConfigPatch(body);
       const updated = await store.updateSystemConfig(patch, actor.userId);
-      const models = await store.listModels();
+      const [models, geminiPool] = await Promise.all([
+        store.listModels(),
+        keyPool.getPoolSnapshot(),
+      ]);
       await audit(ctx, {
         action: 'system.update_config',
         targetType: 'system_config',
@@ -1221,7 +1415,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
           features: updated.features,
         },
       });
-      return jsonResponse({ config: buildAdminConfigResponse(updated, env, models) });
+      return jsonResponse({ config: buildAdminConfigResponse(updated, env, models, geminiPool) });
     }
 
     throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');

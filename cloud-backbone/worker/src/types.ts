@@ -236,7 +236,9 @@ export interface WorkerEnv {
   MAX_AUDIO_UPLOAD_BYTES?: string;
   MAX_JSON_BODY_BYTES?: string;
   MAX_SYNTHESIS_BODY_BYTES?: string;
+  KEY_ENCRYPTION_SECRET?: string;
   GEMINI_API_KEY?: string;
+  GEMINI_API_KEYS?: string;
   OPENAI_API_KEY?: string;
 }
 
@@ -456,6 +458,82 @@ export interface SystemFeaturesConfig {
   maintenanceNotice: string;
 }
 
+export type KeyPoolStrategy = 'smart' | 'round_robin' | 'least_loaded';
+export type ProviderKeySource = 'db' | 'env';
+export type ProviderKeyStatus = 'healthy' | 'cooldown' | 'invalid' | 'disabled';
+
+export const VALID_KEY_POOL_STRATEGIES: ReadonlySet<KeyPoolStrategy> = new Set([
+  'smart',
+  'round_robin',
+  'least_loaded',
+]);
+
+export function isValidKeyPoolStrategy(value: unknown): value is KeyPoolStrategy {
+  return typeof value === 'string' && VALID_KEY_POOL_STRATEGIES.has(value as KeyPoolStrategy);
+}
+
+export interface StoredProviderKeyRecord {
+  id: string;
+  provider: 'gemini';
+  label: string;
+  maskedHint: string;
+  keyFingerprint: string;
+  encryptedSecret: string;
+  enabled: boolean;
+  weight: number;
+  status: ProviderKeyStatus;
+  cooldownUntil: number | null;
+  consecutiveErrors: number;
+  lastErrorCode: string | null;
+  lastUsedAt: number | null;
+  lastLatencyMs: number | null;
+  ewmaLatencyMs: number | null;
+  totalRequests: number;
+  totalErrors: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AdminProviderKeyRecord {
+  id: string;
+  provider: 'gemini';
+  label: string;
+  maskedHint: string;
+  source: ProviderKeySource;
+  enabled: boolean;
+  weight: number;
+  status: ProviderKeyStatus;
+  cooldownUntil: number | null;
+  consecutiveErrors: number;
+  lastErrorCode: string | null;
+  lastUsedAt: number | null;
+  lastLatencyMs: number | null;
+  ewmaLatencyMs: number | null;
+  totalRequests: number;
+  totalErrors: number;
+  rpmWindowCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AdminProviderKeyPoolSummary {
+  total: number;
+  active: number;
+  healthy: number;
+  cooldown: number;
+  invalid: number;
+  disabled: number;
+  totalRequests: number;
+  totalErrors: number;
+  avgLatencyMs: number;
+}
+
+export interface AdminProviderKeyPoolResponse {
+  strategy: KeyPoolStrategy;
+  summary: AdminProviderKeyPoolSummary;
+  items: AdminProviderKeyRecord[];
+}
+
 export interface SystemConfigRecord {
   corsAllowedOrigins: string[];
   allowedUpstreamHosts: string[];
@@ -463,6 +541,7 @@ export interface SystemConfigRecord {
   defaultUserQuotas: UserQuotas;
   uploadCaps: UploadCapsConfig;
   features: SystemFeaturesConfig;
+  keyPoolStrategy: KeyPoolStrategy;
   updatedAt: number;
   updatedBy: string | null;
 }
@@ -475,6 +554,9 @@ export interface ProviderStatusSummary {
   secretHint: string | null;
   enabledModelCount: number;
   status: 'healthy' | 'unconfigured' | 'degraded';
+  keyCount?: number;
+  healthyKeyCount?: number;
+  strategy?: KeyPoolStrategy;
 }
 
 export interface AdminSystemConfigResponse extends SystemConfigRecord {
@@ -679,6 +761,12 @@ export const USER_ERROR_MESSAGES = {
   USER_DUPLICATE: 'An account with this email already exists.',
   INVALID_CREDENTIALS: 'The email or password is not valid.',
   CONFIG_INVALID: 'One or more settings values are not valid.',
+  KEY_VAULT_UNAVAILABLE: 'Key storage encryption is not configured on this server.',
+  KEY_NOT_FOUND: 'The requested access key was not found.',
+  KEY_READ_ONLY: 'Environment-managed access keys cannot be edited or removed here.',
+  KEY_INVALID: 'Please enter a valid access key.',
+  KEY_POOL_LIMIT_EXCEEDED: 'You can import up to 50 access keys at once.',
+  KEY_POOL_EXHAUSTED: 'All access keys are temporarily cooling down. Please try again shortly.',
   SELF_ACTION_BLOCKED: 'You cannot pause, demote, or delete your own administrator account.',
   LAST_ADMIN_BLOCKED: 'At least one active administrator account must remain.',
   SERVICE_MAINTENANCE: 'The note service is undergoing maintenance. Please try again shortly.',

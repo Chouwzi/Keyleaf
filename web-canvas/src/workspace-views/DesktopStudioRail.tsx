@@ -1047,6 +1047,7 @@ function renderAskTabPanel(params: Readonly<{
   onSelectCitation?: (citation: QaCitation) => void;
   queuedQuestion: { id: number; text: string } | null;
   onQueuedQuestionConsumed?: () => void;
+  blocks: readonly NoteBlock[];
 }>): ReactNode {
   const {
     activeLecture,
@@ -1059,6 +1060,7 @@ function renderAskTabPanel(params: Readonly<{
     onSelectCitation,
     queuedQuestion,
     onQueuedQuestionConsumed,
+    blocks,
   } = params;
 
   if (activeLecture !== null && hasQaPanel && onAskQuestion && onClearQa) {
@@ -1073,6 +1075,8 @@ function renderAskTabPanel(params: Readonly<{
         onSelectCitation={onSelectCitation}
         queuedQuestion={queuedQuestion}
         onQueuedQuestionConsumed={onQueuedQuestionConsumed}
+        lecture={activeLecture}
+        blocks={blocks}
       />
     );
   }
@@ -1317,6 +1321,7 @@ export function DesktopStudioRail({
               onSelectCitation,
               queuedQuestion,
               onQueuedQuestionConsumed,
+              blocks,
             })}
           </div>
         )}

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { formatNumber, formatShortDate } from '../../utils/format';
 import { ChartKeyboardScrubber } from './ChartKeyboardScrubber';
+import { useMeasuredChartWidth } from './useMeasuredChartWidth';
 
 export interface StackedSeriesDef {
   id: string;
@@ -24,22 +25,26 @@ export function StackedBarChart({
   ariaLabel,
   series,
   points,
-  height = 200,
+  height = 204,
 }: StackedBarChartProps) {
+  const { containerRef, measuredWidth } = useMeasuredChartWidth(560);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const width = 560;
-  const padLeft = 40;
-  const padRight = 14;
+
+  const isCompact = measuredWidth < 460;
+  const width = Math.max(300, Math.min(680, measuredWidth));
+  const chartHeight = isCompact ? Math.max(185, Math.min(height, 200)) : height;
+  const padLeft = isCompact ? 34 : 40;
+  const padRight = 12;
   const padTop = 12;
   const padBottom = 28;
   const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
+  const plotH = chartHeight - padTop - padBottom;
 
   if (points.length === 0) {
     return (
       <div
         className="flex items-center justify-center rounded-[8px] text-[13px]"
-        style={{ height, color: 'var(--text-muted)', backgroundColor: 'var(--bg-subtle)' }}
+        style={{ height: chartHeight, color: 'var(--text-muted)', backgroundColor: 'var(--bg-subtle)' }}
       >
         No outcome events recorded.
       </div>
@@ -52,27 +57,32 @@ export function StackedBarChart({
   const maxTotal = Math.max(1, ...totals) * 1.15;
   const slotW = plotW / points.length;
   const barW = Math.max(5, Math.min(18, slotW * 0.64));
-  const labelStep = Math.max(1, Math.ceil(points.length / 6));
+  const maxLabels = Math.max(2, Math.floor(plotW / 76));
+  const labelStep = Math.max(
+    1,
+    Math.ceil(Math.max(1, points.length - 1) / Math.max(1, maxLabels - 1)),
+  );
   const activeIdx = hoverIdx !== null && hoverIdx < points.length ? hoverIdx : null;
 
   return (
     <div
-      className="select-none"
+      ref={containerRef}
+      className="min-w-0 select-none"
       onMouseLeave={() => setHoverIdx(null)}
     >
       <ChartKeyboardScrubber
         ariaLabel={`${ariaLabel}. Use left and right arrow keys to inspect daily bars.`}
         count={points.length}
-        buttonText="Inspect daily bars with arrow keys"
+        buttonText="Inspect bars with arrow keys"
         onSelectIndex={setHoverIdx}
       />
       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-3.5">
+        <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1">
           {series.map((s) => (
             <div key={s.id} className="inline-flex items-center gap-1.5 text-[12px]">
               <span
                 aria-hidden="true"
-                className="size-2.5 rounded-[2px]"
+                className="size-2.5 shrink-0 rounded-[2px]"
                 style={{ backgroundColor: s.color }}
               />
               <span style={{ color: 'var(--text-secondary)' }}>{s.label}</span>
@@ -82,7 +92,7 @@ export function StackedBarChart({
 
         {activeIdx !== null ? (
           <div
-            className="flex flex-wrap items-center gap-2.5 rounded-[6px] px-2.5 py-1 text-[11.5px] font-mono tabular-nums"
+            className="flex flex-wrap items-center gap-2.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               border: '1px solid var(--border-hairline)',
@@ -101,7 +111,7 @@ export function StackedBarChart({
       </div>
 
       <svg
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${width} ${chartHeight}`}
         className="block h-auto w-full"
         role="img"
         aria-label={ariaLabel}
@@ -122,11 +132,11 @@ export function StackedBarChart({
                 strokeWidth={1}
               />
               <text
-                x={padLeft - 8}
+                x={padLeft - 7}
                 y={y + 3.5}
                 textAnchor="end"
                 fill="var(--text-muted)"
-                fontSize="10.5"
+                fontSize="11"
                 fontFamily="var(--font-mono)"
               >
                 {Math.round(maxTotal * ratio)}
@@ -139,10 +149,20 @@ export function StackedBarChart({
           const x = padLeft + idx * slotW + (slotW - barW) / 2;
           let yBottom = padTop + plotH;
           const isHovered = activeIdx === idx;
+          const isFirst = idx === 0;
+          const isLast = idx === points.length - 1;
+          const centerX = padLeft + idx * slotW + slotW / 2;
+          const showLabel =
+            isFirst ||
+            isLast ||
+            (idx % labelStep === 0 &&
+              centerX - padLeft >= 68 &&
+              width - padRight - centerX >= 72);
           return (
             <g
               key={pt.date}
               onMouseEnter={() => setHoverIdx(idx)}
+              onClick={() => setHoverIdx((prev) => (prev === idx ? null : idx))}
               style={{ cursor: 'pointer' }}
             >
               <rect
@@ -171,13 +191,13 @@ export function StackedBarChart({
                   />
                 );
               })}
-              {idx % labelStep === 0 || idx === points.length - 1 ? (
+              {showLabel ? (
                 <text
-                  x={padLeft + idx * slotW + slotW / 2}
-                  y={height - 8}
-                  textAnchor="middle"
+                  x={isFirst ? padLeft : isLast ? width - padRight : centerX}
+                  y={chartHeight - 8}
+                  textAnchor={isFirst ? 'start' : isLast ? 'end' : 'middle'}
                   fill="var(--text-muted)"
-                  fontSize="10.5"
+                  fontSize="11"
                   fontFamily="var(--font-mono)"
                 >
                   {formatShortDate(pt.date)}

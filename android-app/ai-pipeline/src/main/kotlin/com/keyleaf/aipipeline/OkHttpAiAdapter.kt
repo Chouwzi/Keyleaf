@@ -3,12 +3,14 @@ package com.keyleaf.aipipeline
 import com.keyleaf.core.model.AiRawResponse
 import com.keyleaf.core.model.AppSettings
 import com.keyleaf.core.model.EndpointHealth
+import com.keyleaf.core.model.ThinkingEffortMode
 import com.keyleaf.core.port.AiCompletionPort
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -72,6 +74,7 @@ class OkHttpAiAdapter(
             buildJsonObject {
                 put("model", JsonPrimitive(model))
                 put("temperature", JsonPrimitive(0.2))
+                putThinkingOptions(this, settings, model)
                 if (includeResponseFormat) {
                     put("response_format", buildJsonObject { put("type", JsonPrimitive("json_object")) })
                 }
@@ -142,6 +145,7 @@ class OkHttpAiAdapter(
             buildJsonObject {
                 put("model", JsonPrimitive(model))
                 put("temperature", JsonPrimitive(0.2))
+                putThinkingOptions(this, settings, model)
                 if (includeResponseFormat) {
                     put("response_format", buildJsonObject { put("type", JsonPrimitive("json_object")) })
                 }
@@ -184,6 +188,7 @@ class OkHttpAiAdapter(
                 error = "Enter a valid server address.",
             )
         val model = settings.liveModel.trim()
+        val healthSettings = settings.copy(thinkingEffortMode = ThinkingEffortMode.MODEL_DEFAULT)
         if (model.isBlank()) {
             return EndpointHealth(
                 ok = false,
@@ -196,6 +201,7 @@ class OkHttpAiAdapter(
         val payloadBuilder: (Boolean) -> String = { _ ->
             buildJsonObject {
                 put("model", JsonPrimitive(model))
+                putThinkingOptions(this, healthSettings, model)
                 put(
                     "messages",
                     buildJsonArray {
@@ -257,13 +263,26 @@ class OkHttpAiAdapter(
             .build()
 
         val firstAttempt = executeSingleRequest(client, url, settings, payloadBuilder(true))
-        val finalResult = if (
+        // Track whether `response_format` had to be dropped so the later thinking
+        // retry does not silently re-send a format the host already rejected.
+        var wantsResponseFormat = true
+        var finalResult = if (
             firstAttempt.code == 400 &&
             firstAttempt.body.contains("response_format", ignoreCase = true)
         ) {
+            wantsResponseFormat = false
             executeSingleRequest(client, url, settings, payloadBuilder(false))
         } else {
             firstAttempt
+        }
+        if (finalResult.code == 400 || finalResult.code == 422) {
+            // Strip only the thinking options from the payload that just failed,
+            // keeping whatever `response_format` state the previous attempt settled on.
+            val base = payloadBuilder(wantsResponseFormat)
+            val withoutThinking = removeThinkingOptions(base)
+            if (withoutThinking != base) {
+                finalResult = executeSingleRequest(client, url, settings, withoutThinking)
+            }
         }
 
         val latencyMs = elapsedMs(startNs)
@@ -350,6 +369,50 @@ class OkHttpAiAdapter(
             )
         }
 
+    internal fun putThinkingOptions(builder: JsonObjectBuilder, settings: AppSettings, model: String) {
+        val level = when (settings.thinkingEffortMode) {
+            ThinkingEffortMode.LOW -> "low"
+            ThinkingEffortMode.MEDIUM -> "medium"
+            ThinkingEffortMode.HIGH -> "high"
+            ThinkingEffortMode.CUSTOM -> settings.customThinkingEffort.trim().take(48).takeIf { it.isNotEmpty() }
+            else -> null
+        } ?: return
+
+        val isGeminiApi = settings.baseUrl.trim().toHttpUrlOrNull()?.host == "generativelanguage.googleapis.com"
+        // Mirror `pcThinkingOptions.ts`: trim, lowercase and then drop a `models/` prefix so
+        // `Models/gemini-2.5-flash` and `models/gemini-2.5-flash` select the same branch.
+        val normalizedModel = model.trim().lowercase().removePrefix("models/")
+        if (isGeminiApi) {
+            if (normalizedModel.startsWith("gemini-2.5-", ignoreCase = true) && level.matches(Regex("-?\\d+"))) {
+                val budget = level.toIntOrNull()?.takeIf { it in -1..24576 } ?: return
+                builder.put(
+                    "extra_body",
+                    geminiThinkingExtraBody("thinking_budget", JsonPrimitive(budget)),
+                )
+                return
+            }
+            if (normalizedModel.startsWith("gemini-2.5-", ignoreCase = true)) {
+                builder.put("reasoning_effort", JsonPrimitive(level))
+                return
+            }
+            builder.put(
+                "extra_body",
+                geminiThinkingExtraBody("thinking_level", JsonPrimitive(level)),
+            )
+        } else {
+            builder.put("reasoning_effort", JsonPrimitive(level))
+        }
+    }
+
+    private fun geminiThinkingExtraBody(key: String, value: JsonPrimitive) = buildJsonObject {
+        put(
+            "google",
+            buildJsonObject {
+                put("thinking_config", buildJsonObject { put(key, value) })
+            },
+        )
+    }
+
     private fun parseCompletionResponse(
         bodyText: String,
         requestedModel: String,
@@ -402,6 +465,7 @@ class OkHttpAiAdapter(
         if (trimmed.isBlank()) return null
         val target = when {
             trimmed.endsWith("/chat/completions") -> trimmed
+            trimmed.endsWith("/v1beta/openai") -> "$trimmed/chat/completions"
             trimmed.endsWith("/v1") -> "$trimmed/chat/completions"
             else -> "$trimmed/v1/chat/completions"
         }
@@ -409,6 +473,35 @@ class OkHttpAiAdapter(
         if (parsed.scheme !in setOf("http", "https")) return null
         if (parsed.host.isBlank()) return null
         return parsed
+    }
+
+    private fun removeThinkingOptions(raw: String): String {
+        val body = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return raw
+        if ("reasoning_effort" !in body && "extra_body" !in body) return raw
+        val result = buildJsonObject {
+            body.forEach { (key, value) ->
+                when (key) {
+                    "reasoning_effort" -> Unit
+                    "extra_body" -> {
+                        val extra = value as? JsonObject ?: return@forEach
+                        val google = extra["google"] as? JsonObject
+                        val nextGoogle = google?.filterKeys { it != "thinking_config" }
+                        val nextExtra = buildJsonObject {
+                            extra.forEach { (extraKey, extraValue) ->
+                                if (extraKey != "google") put(extraKey, extraValue)
+                            }
+                            if (!nextGoogle.isNullOrEmpty()) put("google", JsonObject(nextGoogle))
+                        }
+                        // Dropping the whole key matters: a provider that does not accept
+                        // `extra_body` rejects it even when the object is empty, which is what
+                        // the TypeScript `withoutThinkingOptions` avoids by deleting the key.
+                        if (nextExtra.isNotEmpty()) put("extra_body", nextExtra)
+                    }
+                    else -> put(key, value)
+                }
+            }
+        }
+        return result.toString()
     }
 
     private fun elapsedMs(startNs: Long): Long =

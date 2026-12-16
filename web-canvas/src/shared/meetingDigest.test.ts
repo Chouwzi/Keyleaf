@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { NoteBlock } from '../bridge-client/types';
-import { block, makeLectureFixture } from './noteTestFixtures';
+import type { Lecture, NoteBlock } from '../bridge-client/types';
 import {
   buildMeetingDigest,
   formatMeetingChatRecap,
@@ -9,8 +8,9 @@ import {
   formatMeetingTaskList,
   MEETING_DIGEST_HEADINGS,
 } from './noteFormatting';
+import { block, makeLectureFixture } from './noteTestFixtures';
 
-const lecture = makeLectureFixture('Họp kế hoạch quý 3');
+const lecture: Lecture = makeLectureFixture('Họp kế hoạch quý 3');
 
 const meetingNotes = (): NoteBlock[] => [
   block('h2', '## Đã chốt'),
@@ -74,6 +74,27 @@ describe('meeting digest — separating settled work from open questions', () =>
     ]);
 
     expect(digest.sections['Đã chốt'][0]!.startMs).toBe(240_000);
+  });
+
+  it('does not turn a table inside a code block into discussion rows', () => {
+    const digest = buildMeetingDigest([
+      block('h2', '## Đã chốt'),
+      block('code', '| a | b |\n| --- | --- |\n| 1 | 2 |'),
+      block('bullet', '- Chốt phương án A'),
+    ]);
+
+    expect(digest.discussionRows).toHaveLength(0);
+    expect(digest.sections['Đã chốt']).toHaveLength(1);
+  });
+
+  it('matches a heading that arrives in decomposed Vietnamese', () => {
+    const decomposed = 'Đã chốt'.normalize('NFD');
+    const digest = buildMeetingDigest([
+      block('h2', decomposed),
+      block('bullet', '- Chốt phương án A'),
+    ]);
+
+    expect(digest.sections['Đã chốt']).toHaveLength(1);
   });
 });
 

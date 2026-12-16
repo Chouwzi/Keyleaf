@@ -1146,12 +1146,18 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
         try withDB { db in
             let (_, current) = try getThemeAndEndpointUnlocked(db)
             let next = current.applying(patch)
+            guard EndpointConfig.validThinkingModes.contains(next.thinkingEffortMode),
+                  next.customThinkingEffort.unicodeScalars.count <= 48 else {
+                throw SQLiteStoreError.validation("invalid endpoint thinking effort")
+            }
             let sql = """
             UPDATE endpoint_config
             SET base_url = ?1,
                 live_model = ?2,
                 consolidator_model = ?3,
-                cf_access_client_id = ?4
+                cf_access_client_id = ?4,
+                thinking_effort_mode = ?5,
+                custom_thinking_effort = ?6
             WHERE id = 1;
             """
             let stmt = try prepare(db, sql: sql)
@@ -1160,6 +1166,8 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
             try bindText(db, stmt, index: 2, value: next.liveModel)
             try bindText(db, stmt, index: 3, value: next.consolidatorModel)
             try bindText(db, stmt, index: 4, value: next.cfAccessClientId)
+            try bindText(db, stmt, index: 5, value: next.thinkingEffortMode)
+            try bindText(db, stmt, index: 6, value: next.customThinkingEffort)
             try stepDone(db, stmt)
             return next
         }
@@ -1288,7 +1296,9 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
             base_url TEXT NOT NULL,
             live_model TEXT NOT NULL,
             consolidator_model TEXT NOT NULL,
-            cf_access_client_id TEXT NOT NULL
+            cf_access_client_id TEXT NOT NULL,
+            thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default',
+            custom_thinking_effort TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS sync_outbox (
@@ -1301,6 +1311,19 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
         );
         """
         try execUnlocked(db, sql: ddl)
+
+        let columnsStmt = try prepare(db, sql: "PRAGMA table_info(endpoint_config);")
+        var endpointColumns = Set<String>()
+        while sqlite3_step(columnsStmt) == SQLITE_ROW {
+            endpointColumns.insert(readText(columnsStmt, col: 1) ?? "")
+        }
+        sqlite3_finalize(columnsStmt)
+        if !endpointColumns.contains("thinking_effort_mode") {
+            try execUnlocked(db, sql: "ALTER TABLE endpoint_config ADD COLUMN thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default';")
+        }
+        if !endpointColumns.contains("custom_thinking_effort") {
+            try execUnlocked(db, sql: "ALTER TABLE endpoint_config ADD COLUMN custom_thinking_effort TEXT NOT NULL DEFAULT '';")
+        }
 
         let defaults = StudioPreferences.defaultValue
         let seedPrefsSql = """
@@ -1689,7 +1712,7 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
 
     private func getThemeAndEndpointUnlocked(_ db: OpaquePointer) throws -> (AppTheme, EndpointConfig) {
         let sql = """
-        SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id
+        SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id, thinking_effort_mode, custom_thinking_effort
         FROM endpoint_config
         WHERE id = 1;
         """
@@ -1707,7 +1730,9 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
             baseUrl: readText(stmt, col: 1) ?? "",
             liveModel: readText(stmt, col: 2) ?? "",
             consolidatorModel: readText(stmt, col: 3) ?? "",
-            cfAccessClientId: readText(stmt, col: 4) ?? ""
+            cfAccessClientId: readText(stmt, col: 4) ?? "",
+            thinkingEffortMode: readText(stmt, col: 5) ?? "model-default",
+            customThinkingEffort: readText(stmt, col: 6) ?? ""
         )
         return (theme, endpoint)
     }

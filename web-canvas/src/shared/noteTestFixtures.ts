@@ -46,7 +46,6 @@ export function makeLectureFixture(title: string, overrides: Partial<Lecture> = 
 
 /** A short alias so a test reads as `block('h2', 'Đã chốt')`. */
 export const block = makeNoteBlock;
-
 /** An in-memory Storage stand-in for store-level tests. */
 export function makeMemStorage(): Storage {
   const map = new Map<string, string>();

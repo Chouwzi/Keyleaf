@@ -174,7 +174,9 @@ export const PWA_SQLITE_SCHEMA_STATEMENTS: readonly string[] = Object.freeze([
     base_url TEXT NOT NULL,
     live_model TEXT NOT NULL,
     consolidator_model TEXT NOT NULL,
-    cf_access_client_id TEXT NOT NULL
+    cf_access_client_id TEXT NOT NULL,
+    thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default',
+    custom_thinking_effort TEXT NOT NULL DEFAULT ''
   );`,
   `CREATE TABLE IF NOT EXISTS workspace_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -321,6 +323,8 @@ function createEmptySnapshot(defaults: NotebookPersistenceDefaults): NotebookPer
       liveModel: defaults.endpoint.liveModel,
       consolidatorModel: defaults.endpoint.consolidatorModel,
       cfAccessClientId: defaults.endpoint.cfAccessClientId,
+      thinkingEffortMode: defaults.endpoint.thinkingEffortMode ?? 'model-default',
+      customThinkingEffort: defaults.endpoint.customThinkingEffort ?? '',
     },
     preferences: normalizeStudioPreferences(defaults.preferences, DEFAULT_STUDIO_PREFERENCES),
     vaultStatus: 'ok',
@@ -347,6 +351,8 @@ function cloneNonSecretSnapshot(snapshot: NotebookPersistedSnapshot): NotebookPe
     liveModel: snapshot.endpoint.liveModel,
     consolidatorModel: snapshot.endpoint.consolidatorModel,
     cfAccessClientId: snapshot.endpoint.cfAccessClientId,
+    thinkingEffortMode: snapshot.endpoint.thinkingEffortMode ?? 'model-default',
+    customThinkingEffort: snapshot.endpoint.customThinkingEffort ?? '',
   };
   return {
     schemaVersion: snapshot.schemaVersion,
@@ -786,6 +792,14 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     for (const stmt of PWA_SQLITE_SCHEMA_STATEMENTS) {
       await driver.exec(stmt);
     }
+    const columns = await driver.query('PRAGMA table_info(endpoint_config)');
+    const names = new Set(columns.map((column) => String(column['name'])));
+    if (!names.has('thinking_effort_mode')) {
+      await driver.exec("ALTER TABLE endpoint_config ADD COLUMN thinking_effort_mode TEXT NOT NULL DEFAULT 'model-default'");
+    }
+    if (!names.has('custom_thinking_effort')) {
+      await driver.exec("ALTER TABLE endpoint_config ADD COLUMN custom_thinking_effort TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   private async hydrateCacheFromDriver(defaults: NotebookPersistenceDefaults): Promise<void> {
@@ -896,7 +910,7 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
       : normalizeStudioPreferences(defaults.preferences, DEFAULT_STUDIO_PREFERENCES);
 
     const endpointRows = await driver.query(
-      'SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id FROM endpoint_config WHERE id = 1',
+      'SELECT theme, base_url, live_model, consolidator_model, cf_access_client_id, thinking_effort_mode, custom_thinking_effort FROM endpoint_config WHERE id = 1',
     );
     const epRow = endpointRows[0];
     const theme: AppTheme =
@@ -917,6 +931,8 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
             epRow['cf_access_client_id'],
             defaults.endpoint.cfAccessClientId,
           ),
+          thinkingEffortMode: toStringVal(epRow['thinking_effort_mode'], 'model-default') as EndpointConfig['thinkingEffortMode'],
+          customThinkingEffort: toStringVal(epRow['custom_thinking_effort'], ''),
         }
       : { ...defaults.endpoint };
 
@@ -1136,20 +1152,24 @@ export class PwaSqliteNotebookPersistence implements NotebookPersistenceAdapter 
     operations.push(
       buildParameterizedQuery(
         `INSERT INTO endpoint_config (
-           id, theme, base_url, live_model, consolidator_model, cf_access_client_id
-         ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+           id, theme, base_url, live_model, consolidator_model, cf_access_client_id, thinking_effort_mode, custom_thinking_effort
+         ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
            theme = excluded.theme,
            base_url = excluded.base_url,
            live_model = excluded.live_model,
            consolidator_model = excluded.consolidator_model,
-           cf_access_client_id = excluded.cf_access_client_id`,
+           cf_access_client_id = excluded.cf_access_client_id,
+           thinking_effort_mode = excluded.thinking_effort_mode,
+           custom_thinking_effort = excluded.custom_thinking_effort`,
         [
           snapshot.theme,
           snapshot.endpoint.baseUrl,
           snapshot.endpoint.liveModel,
           snapshot.endpoint.consolidatorModel,
           snapshot.endpoint.cfAccessClientId,
+          snapshot.endpoint.thinkingEffortMode ?? 'model-default',
+          snapshot.endpoint.customThinkingEffort ?? '',
         ],
       ),
     );

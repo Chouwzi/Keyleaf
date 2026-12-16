@@ -26,10 +26,13 @@ import {
   type AudioObjectRecord,
   type AuditOutcome,
   type ErrorSeverity,
+  type KeyPoolStrategy,
   type PaginationMeta,
+  type ProviderKeyStatus,
   type ProviderStatusSummary,
   type RateLimitsConfig,
   type ServerErrorLogRow,
+  type StoredProviderKeyRecord,
   type StoredUserRecord,
   type SystemConfigRecord,
   type SystemFeaturesConfig,
@@ -80,6 +83,7 @@ export function createDefaultSystemConfig(nowMs: number = 1765450000000): System
     defaultUserQuotas: { ...DEFAULT_USER_QUOTAS },
     uploadCaps: { ...DEFAULT_UPLOAD_CAPS },
     features: { ...DEFAULT_SYSTEM_FEATURES },
+    keyPoolStrategy: 'smart',
     updatedAt: nowMs,
     updatedBy: null,
   };
@@ -204,6 +208,45 @@ export interface PatchSystemConfigInput {
   defaultUserQuotas?: Partial<UserQuotas>;
   uploadCaps?: Partial<UploadCapsConfig>;
   features?: Partial<SystemFeaturesConfig>;
+  keyPoolStrategy?: KeyPoolStrategy;
+}
+
+export interface CreateStoredProviderKeyInput {
+  id: string;
+  provider: 'gemini';
+  label: string;
+  maskedHint: string;
+  keyFingerprint: string;
+  encryptedSecret: string;
+  enabled: boolean;
+  weight: number;
+  status: ProviderKeyStatus;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface UpdateStoredProviderKeyInput {
+  label?: string;
+  weight?: number;
+  enabled?: boolean;
+  status?: ProviderKeyStatus;
+  cooldownUntil?: number | null;
+  consecutiveErrors?: number;
+  lastErrorCode?: string | null;
+  updatedAt: number;
+}
+
+export interface UpdateProviderKeyStatsInput {
+  status: ProviderKeyStatus;
+  cooldownUntil: number | null;
+  consecutiveErrors: number;
+  lastErrorCode: string | null;
+  lastUsedAt?: number | null;
+  lastLatencyMs?: number | null;
+  ewmaLatencyMs?: number | null;
+  requestsDelta: number;
+  errorsDelta: number;
+  updatedAt: number;
 }
 
 export interface RefreshTokenRecord {
@@ -324,6 +367,7 @@ export interface ControlPlaneStore {
     patch: PatchSystemConfigInput,
     updatedBy: string | null,
   ): Promise<SystemConfigRecord>;
+  setKeyPoolStrategy(strategy: KeyPoolStrategy): Promise<KeyPoolStrategy>;
   appendAuditLog(entry: AppendAuditLogInput): Promise<AdminAuditLogRow>;
   listAuditLogs(
     query: ListAuditLogsQuery,
@@ -332,6 +376,17 @@ export interface ControlPlaneStore {
   listErrorLogs(
     query: ListErrorLogsQuery,
   ): Promise<{ items: ServerErrorLogRow[]; pagination: PaginationMeta }>;
+
+  // Provider Key Pool (AES-256-GCM Encrypted Secrets)
+  listProviderKeys(provider: 'gemini'): Promise<StoredProviderKeyRecord[]>;
+  getProviderKey(id: string): Promise<StoredProviderKeyRecord | null>;
+  createProviderKey(input: CreateStoredProviderKeyInput): Promise<StoredProviderKeyRecord>;
+  updateProviderKey(
+    id: string,
+    patch: UpdateStoredProviderKeyInput,
+  ): Promise<StoredProviderKeyRecord>;
+  updateProviderKeyStats(id: string, stats: UpdateProviderKeyStatsInput): Promise<void>;
+  deleteProviderKey(id: string): Promise<boolean>;
 
   // Sliding-Window Rate Limit Counter
   incrementRateLimitBucket(
@@ -490,7 +545,19 @@ export function buildOverviewAlerts(params: {
       id: 'alert-provider-keys',
       severity: 'danger',
       title: `Provider secret missing for ${unconfiguredProviders.map((p) => p.displayName).join(', ')}`,
-      detail: 'Provision the provider secret in Cloudflare Workers before enabling hosted synthesis.',
+      detail: 'Add provider access keys in System settings or configure server secrets before enabling hosted synthesis.',
+      route: '/system',
+    });
+  }
+  const degradedProviders = params.providerStatus.filter(
+    (p) => p.secretConfigured && p.status === 'degraded' && p.enabledModelCount > 0,
+  );
+  if (degradedProviders.length > 0) {
+    recentAlerts.push({
+      id: 'alert-provider-keys-degraded',
+      severity: 'warning',
+      title: `No healthy keys available for ${degradedProviders.map((p) => p.displayName).join(', ')}`,
+      detail: 'Review cooling down, disabled, or invalid keys in System settings.',
       route: '/system',
     });
   }
@@ -876,6 +943,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     { windowStartMs: number; count: number; updatedAt: number; expiresAt: number }
   >();
   private readonly refreshTokens = new Map<string, RefreshTokenRecord>();
+  private readonly providerKeys = new Map<string, StoredProviderKeyRecord>();
   private systemConfig: SystemConfigRecord;
   private nextUsageId = 1;
   private nextAuditId = 1;
@@ -1662,6 +1730,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
       defaultUserQuotas: { ...this.systemConfig.defaultUserQuotas },
       uploadCaps: { ...this.systemConfig.uploadCaps },
       features: { ...this.systemConfig.features },
+      keyPoolStrategy: this.systemConfig.keyPoolStrategy,
       updatedAt: this.systemConfig.updatedAt,
       updatedBy: this.systemConfig.updatedBy,
     };
@@ -1694,11 +1763,118 @@ export class InMemoryAdminStore implements ControlPlaneStore {
         ...this.systemConfig.features,
         ...(patch.features ?? {}),
       },
+      keyPoolStrategy: patch.keyPoolStrategy ?? this.systemConfig.keyPoolStrategy,
       updatedAt: this.clock(),
       updatedBy,
     };
     this.systemConfig = next;
     return this.getSystemConfig();
+  }
+
+  async setKeyPoolStrategy(strategy: KeyPoolStrategy): Promise<KeyPoolStrategy> {
+    this.systemConfig = {
+      ...this.systemConfig,
+      keyPoolStrategy: strategy,
+      updatedAt: this.clock(),
+    };
+    return strategy;
+  }
+
+  async listProviderKeys(provider: 'gemini'): Promise<StoredProviderKeyRecord[]> {
+    return [...this.providerKeys.values()]
+      .filter((k) => k.provider === provider)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+      .map((k) => ({ ...k }));
+  }
+
+  async getProviderKey(id: string): Promise<StoredProviderKeyRecord | null> {
+    const found = this.providerKeys.get(id);
+    return found ? { ...found } : null;
+  }
+
+  async createProviderKey(input: CreateStoredProviderKeyInput): Promise<StoredProviderKeyRecord> {
+    for (const existing of this.providerKeys.values()) {
+      if (existing.keyFingerprint === input.keyFingerprint) {
+        throw new Error('UNIQUE constraint failed: provider_api_keys.key_fingerprint');
+      }
+    }
+    const rec: StoredProviderKeyRecord = {
+      id: input.id,
+      provider: input.provider,
+      label: input.label,
+      maskedHint: input.maskedHint,
+      keyFingerprint: input.keyFingerprint,
+      encryptedSecret: input.encryptedSecret,
+      enabled: input.enabled,
+      weight: input.weight,
+      status: input.status,
+      cooldownUntil: null,
+      consecutiveErrors: 0,
+      lastErrorCode: null,
+      lastUsedAt: null,
+      lastLatencyMs: null,
+      ewmaLatencyMs: null,
+      totalRequests: 0,
+      totalErrors: 0,
+      createdAt: input.createdAt,
+      updatedAt: input.updatedAt,
+    };
+    this.providerKeys.set(rec.id, rec);
+    return { ...rec };
+  }
+
+  async updateProviderKey(
+    id: string,
+    patch: UpdateStoredProviderKeyInput,
+  ): Promise<StoredProviderKeyRecord> {
+    const existing = this.providerKeys.get(id);
+    if (!existing) {
+      throw new CloudApiError(404, 'KEY_NOT_FOUND');
+    }
+    const updated: StoredProviderKeyRecord = {
+      ...existing,
+      ...(patch.label !== undefined ? { label: patch.label } : {}),
+      ...(patch.weight !== undefined ? { weight: patch.weight } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      ...(patch.cooldownUntil !== undefined ? { cooldownUntil: patch.cooldownUntil } : {}),
+      ...(patch.consecutiveErrors !== undefined
+        ? { consecutiveErrors: patch.consecutiveErrors }
+        : {}),
+      ...(patch.lastErrorCode !== undefined ? { lastErrorCode: patch.lastErrorCode } : {}),
+      updatedAt: patch.updatedAt,
+    };
+    this.providerKeys.set(id, updated);
+    return { ...updated };
+  }
+
+  async updateProviderKeyStats(id: string, stats: UpdateProviderKeyStatsInput): Promise<void> {
+    const existing = this.providerKeys.get(id);
+    if (!existing) return;
+    if (existing.updatedAt <= stats.updatedAt) {
+      const nextStatus: ProviderKeyStatus =
+        !existing.enabled && stats.status !== 'invalid' ? 'disabled' : stats.status;
+      existing.status = nextStatus;
+      existing.cooldownUntil = nextStatus === 'cooldown' ? stats.cooldownUntil : null;
+      existing.consecutiveErrors = Math.max(0, Math.floor(stats.consecutiveErrors));
+      existing.lastErrorCode = stats.lastErrorCode;
+      if (stats.lastUsedAt !== undefined && stats.lastUsedAt !== null) {
+        existing.lastUsedAt = stats.lastUsedAt;
+      }
+      if (stats.lastLatencyMs !== undefined && stats.lastLatencyMs !== null) {
+        existing.lastLatencyMs = stats.lastLatencyMs;
+      }
+      if (stats.ewmaLatencyMs !== undefined && stats.ewmaLatencyMs !== null) {
+        existing.ewmaLatencyMs = stats.ewmaLatencyMs;
+      }
+      existing.updatedAt = stats.updatedAt;
+    }
+    existing.totalRequests += Math.max(0, Math.floor(stats.requestsDelta));
+    existing.totalErrors += Math.max(0, Math.floor(stats.errorsDelta));
+  }
+
+  async deleteProviderKey(id: string): Promise<boolean> {
+    return this.providerKeys.delete(id);
   }
 
   async appendAuditLog(entry: AppendAuditLogInput): Promise<AdminAuditLogRow> {

@@ -104,3 +104,28 @@ export function useOverlayFocus({
     };
   }, [initialFocusRef, onDismiss, open, panelRef, respectFloating]);
 }
+
+let activeScrollLocks = 0;
+let savedBodyOverflow: string | null = null;
+
+/**
+ * Ref-counted body scroll lock for modals and slide-over drawers so nested overlays
+ * never scroll the background page or prematurely unlock on close.
+ */
+export function useBodyScrollLock(locked: boolean): void {
+  useEffect(() => {
+    if (!locked || typeof document === 'undefined') return;
+    if (activeScrollLocks === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    activeScrollLocks += 1;
+    return () => {
+      activeScrollLocks = Math.max(0, activeScrollLocks - 1);
+      if (activeScrollLocks === 0 && typeof document !== 'undefined') {
+        document.body.style.overflow = savedBodyOverflow ?? '';
+        savedBodyOverflow = null;
+      }
+    };
+  }, [locked]);
+}

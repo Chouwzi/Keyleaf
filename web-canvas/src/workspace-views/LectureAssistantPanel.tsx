@@ -17,8 +17,13 @@ import {
   type ParsedMarkdownTable,
 } from '../shared/noteFormatting';
 import { hasStudyRecapContent, parseStudyRecapFromBlocks } from '../shared/noteFormatting';
-import { filterPrivateNotesForExport } from '../shared/notePrivacy';
+import {
+  parsePrivateNoteSettings,
+  privateBlockIds,
+  readPrivateNoteSnapshot,
+} from '../shared/notePrivacy';
 import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
+import { usePrivateNotes } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 import { isStudyRecapPrompt } from './studyRecapPrompt';
 
@@ -450,52 +455,113 @@ function FormattedAnswerBody({
 /**
  * One-tap copies of a finished session. Each button builds its text from the
  * notes at the moment it is pressed, so it always reflects the latest edits.
+ * The copies only make sense for a meeting note — on a lecture they would
+ * hand the reader an empty client email — so the whole block is gated on the
+ * digest actually finding meeting content.
  */
 function MeetingQuickCopies({
+  lectureId,
   lecture,
   blocks,
 }: {
+  lectureId: string;
   lecture: Lecture | null;
   blocks: readonly NoteBlock[];
 }) {
   const [copiedKind, setCopiedKind] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyGenerationRef = useRef(0);
+  const effectiveLectureId = lecture?.id ?? lectureId;
+  // Private Notes arrive from a separate store, so these copies must re-run the
+  // same check `ExportShareModal` uses before anything reaches the clipboard.
+  // `unavailable` means the privacy store could not be read: fail closed and
+  // refuse to copy rather than risk handing out a note the reader locked.
+  const { ids: privateIds, unavailable: privacyUnavailable } = usePrivateNotes(
+    effectiveLectureId,
+    blocks,
+  );
 
   useEffect(
     () => () => {
+      copyGenerationRef.current += 1;
       if (timerRef.current !== null) clearTimeout(timerRef.current);
     },
     [],
   );
 
+  // A "Copied" badge must not follow the reader into the next session.
+  useEffect(() => {
+    copyGenerationRef.current += 1;
+    setCopiedKind(null);
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    return () => {
+      copyGenerationRef.current += 1;
+    };
+  }, [effectiveLectureId]);
+
+  // The digest drives both the copy buttons and this gate, so it is computed
+  // from the private-filtered blocks: a note whose only meeting content is
+  // private must not advertise a copy bar that would hand out an empty recap.
+  const isMeeting = useMemo(
+    () => buildMeetingDigest(blocks, privateIds).isMeeting,
+    [blocks, privateIds],
+  );
+
   const copies = useMemo(
-    () => {
-      // Private notes must never leave the device through a copy action.
-      const shareableBlocks = filterPrivateNotesForExport(lecture?.id, [...blocks]);
-      return [
-        { kind: 'chat', label: 'Copy recap for chat', build: () => formatMeetingChatRecap(lecture ?? undefined, shareableBlocks) },
-        { kind: 'email', label: 'Copy client email', build: () => formatMeetingClientEmail(lecture ?? undefined, shareableBlocks) },
-        { kind: 'tasks', label: 'Copy task list', build: () => formatMeetingTaskList(lecture ?? undefined, shareableBlocks) },
-      ];
-    },
+    () => [
+      {
+        kind: 'chat',
+        short: 'Chat',
+        label: 'Copy recap for chat',
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingChatRecap(lecture ?? undefined, blocks, excluded),
+      },
+      {
+        kind: 'email',
+        short: 'Email',
+        label: 'Copy client email',
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingClientEmail(lecture ?? undefined, blocks, excluded),
+      },
+      {
+        kind: 'tasks',
+        short: 'Tasks',
+        label: 'Copy task list',
+        build: (excluded: ReadonlySet<string>) =>
+          formatMeetingTaskList(lecture ?? undefined, blocks, excluded),
+      },
+    ],
     [lecture, blocks],
   );
 
-  const hasNotes = blocks.some((block) => block.status !== 'retracted');
-  // These copies are meeting-shaped: they say "Đã chốt", "Việc cần làm", and
-  // "client email". Offering them on a lecture would be confusing, so they only
-  // appear when the note is actually a meeting note.
-  const isMeeting = useMemo(() => buildMeetingDigest(blocks).isMeeting, [blocks]);
-
-  const handleCopy = (kind: string, build: () => string) => {
+  const handleCopy = (kind: string, build: (excluded: ReadonlySet<string>) => string) => {
+    if (privacyUnavailable) return;
     if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
-    const text = build();
+    // Re-read private note state right at press time so a same-tick privacy
+    // change before React re-renders can never leak into the clipboard.
+    let freshPrivateIds: ReadonlySet<string>;
+    try {
+      const { marked, publicIds } = parsePrivateNoteSettings(
+        readPrivateNoteSnapshot(effectiveLectureId),
+      );
+      freshPrivateIds = privateBlockIds(blocks, marked, publicIds);
+    } catch {
+      return;
+    }
+    if (!buildMeetingDigest(blocks, freshPrivateIds).isMeeting) return;
+    const text = build(freshPrivateIds);
+    const generation = copyGenerationRef.current;
     void navigator.clipboard
       .writeText(text)
       .then(() => {
+        if (generation !== copyGenerationRef.current) return;
         setCopiedKind(kind);
         if (timerRef.current !== null) clearTimeout(timerRef.current);
         timerRef.current = setTimeout(() => {
+          if (generation !== copyGenerationRef.current) return;
           setCopiedKind(null);
           timerRef.current = null;
         }, 1600);
@@ -505,26 +571,48 @@ function MeetingQuickCopies({
       });
   };
 
-  if (!hasNotes || !isMeeting) return null;
+  // An unreadable privacy store reports every block as private, so `isMeeting`
+  // would be false and the bar would vanish with no explanation. Keep it
+  // visible in that one case (disabled) so the reader learns why copying is off.
+  if (!isMeeting && !privacyUnavailable) return null;
 
   return (
-    <div className="flex flex-col gap-1" data-testid="meeting-quick-copies">
+    <div
+      className="mt-2 flex shrink-0 flex-col gap-1.5 pt-2.5"
+      // A divider keeps the scrolled messages from running into the label with
+      // no gap at all, which is what a bare stack of buttons looked like.
+      style={{ borderTop: '1px solid var(--border-hairline)' }}
+      data-testid="meeting-quick-copies"
+    >
       <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
         Copy the session
       </span>
-      {copies.map((copy) => (
-        <CustomButton
-          key={copy.kind}
-          variant="ghost"
-          size="sm"
-          aria-label={copy.label}
-          onClick={() => handleCopy(copy.kind, copy.build)}
-          pillClassName="justify-start"
-        >
-          <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
-          <span>{copiedKind === copy.kind ? 'Copied' : copy.label}</span>
-        </CustomButton>
-      ))}
+      <span role="status" aria-live="polite" className="sr-only">
+        {copiedKind ? `Copied ${copiedKind}` : ''}
+      </span>
+      {privacyUnavailable ? (
+        <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+          Copies are off until private notes can be checked on this device.
+        </span>
+      ) : null}
+      {/* One row, not a column: three stacked buttons took 162px away from the
+          transcript on a 1280x800 dialog and squeezed the reading area to 172px. */}
+      <div className="grid grid-cols-3 gap-1">
+        {copies.map((copy) => (
+          <CustomButton
+            key={copy.kind}
+            variant="ghost"
+            visualSize="sm"
+            disabled={privacyUnavailable}
+            aria-label={copiedKind === copy.kind ? `${copy.label} — Copied` : copy.label}
+            onClick={() => handleCopy(copy.kind, copy.build)}
+            pillClassName="w-full justify-center gap-1 whitespace-nowrap px-1.5"
+          >
+            <Icon name={copiedKind === copy.kind ? 'check' : 'copy'} size={13} />
+            <span className="truncate">{copiedKind === copy.kind ? 'Copied' : copy.short}</span>
+          </CustomButton>
+        ))}
+      </div>
     </div>
   );
 }
@@ -692,8 +780,6 @@ export function LectureAssistantPanel({
                 </CustomButton>
               ))}
             </div>
-
-            <MeetingQuickCopies lecture={lecture} blocks={blocks} />
           </div>
         ) : (
           <>
@@ -832,6 +918,10 @@ export function LectureAssistantPanel({
         )}
       </div>
 
+      {/* Outside the scroll area: the copies stay reachable after the reader
+          has scrolled through the whole transcript. */}
+      <MeetingQuickCopies lectureId={lectureId} lecture={lecture} blocks={blocks} />
+
       {errorText ? (
         <p
           role="alert"
@@ -874,7 +964,7 @@ export function LectureAssistantPanel({
             >
               <button
                 type="button"
-                className="inline-flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-3 text-left text-[13px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="inline-flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-lg border-0 bg-transparent px-3 text-left text-[13px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 onClick={() => {
                   setActionsOpen(false);
                   void onBuildStudyRecap(lecture.id).catch(() => undefined);

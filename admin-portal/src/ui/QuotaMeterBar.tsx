@@ -20,9 +20,11 @@ export function QuotaMeterBar({
 
   return (
     <div className="flex flex-col gap-1">
-      <div className="flex items-baseline justify-between gap-2 text-[11.5px]">
-        <span style={{ color: 'var(--text-secondary)' }}>{label}</span>
-        <span className="font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
+      <div className="flex items-baseline justify-between gap-2 text-[11.5px] whitespace-nowrap">
+        <span className="shrink-0" style={{ color: 'var(--text-secondary)' }}>
+          {label}
+        </span>
+        <span className="shrink-0 font-mono tabular-nums" style={{ color: 'var(--text-primary)' }}>
           {usedLabel}
           <span style={{ color: 'var(--text-muted)' }}> / {limitLabel}</span>
         </span>

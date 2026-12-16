@@ -1376,6 +1376,25 @@ pub struct EndpointConfig {
     pub live_model: String,
     pub consolidator_model: String,
     pub cf_access_client_id: String,
+    #[serde(default = "default_thinking_effort_mode")]
+    pub thinking_effort_mode: String,
+    #[serde(default)]
+    pub custom_thinking_effort: String,
+}
+
+fn default_thinking_effort_mode() -> String {
+    "model-default".to_string()
+}
+
+fn validate_thinking_fields(mode: &str, custom: &str) -> Result<(), HostLinkError> {
+    if !matches!(mode, "model-default" | "low" | "medium" | "high" | "custom")
+        || custom.chars().count() > 48
+    {
+        return Err(HostLinkError::Validation(
+            "invalid endpoint thinking effort".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 impl Default for EndpointConfig {
@@ -1385,11 +1404,17 @@ impl Default for EndpointConfig {
             live_model: DEFAULT_AI_MODEL.to_string(),
             consolidator_model: DEFAULT_AI_MODEL.to_string(),
             cf_access_client_id: String::new(),
+            thinking_effort_mode: default_thinking_effort_mode(),
+            custom_thinking_effort: String::new(),
         }
     }
 }
 
 impl EndpointConfig {
+    pub fn validate(&self) -> Result<(), HostLinkError> {
+        validate_thinking_fields(&self.thinking_effort_mode, &self.custom_thinking_effort)
+    }
+
     pub fn apply_patch(&self, patch: &EndpointConfigPatch) -> Self {
         Self {
             base_url: patch
@@ -1408,6 +1433,14 @@ impl EndpointConfig {
                 .cf_access_client_id
                 .clone()
                 .unwrap_or_else(|| self.cf_access_client_id.clone()),
+            thinking_effort_mode: patch
+                .thinking_effort_mode
+                .clone()
+                .unwrap_or_else(|| self.thinking_effort_mode.clone()),
+            custom_thinking_effort: patch
+                .custom_thinking_effort
+                .clone()
+                .unwrap_or_else(|| self.custom_thinking_effort.clone()),
         }
     }
 }
@@ -1423,6 +1456,38 @@ pub struct EndpointConfigPatch {
     pub consolidator_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cf_access_client_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub thinking_effort_mode: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_non_null"
+    )]
+    pub custom_thinking_effort: Option<String>,
+}
+
+impl EndpointConfigPatch {
+    pub fn validate(&self) -> Result<(), HostLinkError> {
+        if let Some(mode) = &self.thinking_effort_mode {
+            validate_thinking_fields(mode, self.custom_thinking_effort.as_deref().unwrap_or(""))?;
+        } else if self
+            .custom_thinking_effort
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .count()
+            > 48
+        {
+            return Err(HostLinkError::Validation(
+                "invalid endpoint thinking effort".to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Tri-state patch for write-only secrets:
@@ -1553,7 +1618,8 @@ pub struct VaultProjection {
 
 impl VaultProjection {
     pub fn validate(&self) -> Result<(), HostLinkError> {
-        self.preferences.validate()
+        self.preferences.validate()?;
+        self.endpoint.validate()
     }
 }
 
@@ -1578,6 +1644,9 @@ pub struct VaultDeltaPatch {
 
 impl VaultDeltaPatch {
     pub fn validate(&self) -> Result<(), HostLinkError> {
+        if let Some(endpoint) = &self.endpoint {
+            endpoint.validate()?;
+        }
         if let Some(preferences) = &self.preferences {
             preferences.validate()?;
         }
@@ -1965,12 +2034,16 @@ impl IntentOp {
             Self::PlaybackSetSpeed(p) => ensure_positive_finite("payload.speed", p.speed),
             Self::VaultUpdatePreferences(p) => p.validate(),
             Self::VaultUpdateEndpoint(p) => {
+                p.config.validate()?;
                 if let Some(secrets) = &p.write_only_secrets {
                     secrets.validate()?;
                 }
                 Ok(())
             }
             Self::VaultTestEndpoint(p) => {
+                if let Some(config) = &p.config {
+                    config.validate()?;
+                }
                 if let Some(secrets) = &p.write_only_secrets {
                     secrets.validate()?;
                 }

@@ -22,9 +22,9 @@ export function DonutRingChart({
 }: DonutRingChartProps) {
   const [activeId, setActiveId] = useState<string | null>(null);
   const total = slices.reduce((acc, s) => acc + Math.max(0, s.value), 0);
-  const radius = 58;
-  const strokeWidth = 18;
-  const size = 160;
+  const radius = 50;
+  const strokeWidth = 15;
+  const size = 138;
   const cx = size / 2;
   const cy = size / 2;
   const circumference = 2 * Math.PI * radius;
@@ -41,7 +41,7 @@ export function DonutRingChart({
   const activeSlice = arcs.find((a) => a.id === activeId) ?? null;
 
   return (
-    <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-center">
+    <div className="flex flex-col items-center gap-4 2xl:flex-row 2xl:items-center">
       <div className="relative shrink-0">
         <svg
           width={size}
@@ -76,15 +76,16 @@ export function DonutRingChart({
                 style={{ cursor: 'pointer', transition: 'stroke-width 150ms ease' }}
                 onMouseEnter={() => setActiveId(arc.id)}
                 onMouseLeave={() => setActiveId(null)}
+                onClick={() => setActiveId((prev) => (prev === arc.id ? null : arc.id))}
               />
             );
           })}
           <text
             x={cx}
-            y={cy - 3}
+            y={cy - 2}
             textAnchor="middle"
             fill="var(--text-primary)"
-            fontSize="20"
+            fontSize="18"
             fontWeight="600"
             fontFamily="var(--font-mono)"
           >
@@ -92,7 +93,7 @@ export function DonutRingChart({
           </text>
           <text
             x={cx}
-            y={cy + 16}
+            y={cy + 15}
             textAnchor="middle"
             fill="var(--text-secondary)"
             fontSize="11"
@@ -103,7 +104,7 @@ export function DonutRingChart({
         </svg>
       </div>
 
-      <div className="flex w-full min-w-0 flex-1 flex-col gap-2">
+      <div className="flex w-full min-w-0 flex-1 flex-col gap-1.5">
         {arcs.map((arc) => {
           const pct = Math.round(arc.share * 100);
           const isHovered = activeId === arc.id;
@@ -115,7 +116,8 @@ export function DonutRingChart({
               onMouseLeave={() => setActiveId(null)}
               onFocus={() => setActiveId(arc.id)}
               onBlur={() => setActiveId(null)}
-              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[8px] border-0 px-2.5 py-1.5 text-left transition-colors"
+              onClick={() => setActiveId((prev) => (prev === arc.id ? null : arc.id))}
+              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2.5 rounded-[8px] border-0 px-2.5 py-1.5 text-left transition-colors"
               style={{
                 backgroundColor: isHovered ? 'var(--bg-subtle)' : 'transparent',
               }}

@@ -126,7 +126,20 @@ export const MEETING_OUTCOME_SECTIONS = [
   '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
   '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
   '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+  '  Write each of the three headings as a plain "h2" block whose content_md is just the heading text — no leading "##" and no other words on that line.',
 ].join('\n');
+
+/**
+ * The one rule that keeps a hedge out of the settled section. It is shared by
+ * the live and the consolidation passes: if only the live pass knew it, the
+ * end-of-session cleanup could promote an "ai đó làm" line into "Đã chốt".
+ */
+const MEETING_HEDGE_RULE =
+  'Put a decision under "Đã chốt" only when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.';
+
+function meetingRuleFor(prefs?: Partial<NoteCapturePreferences>): string {
+  return prefs?.summaryStyle === 'meeting' ? MEETING_HEDGE_RULE : '';
+}
 
 /**
  * The group-discussion template: options weighed side by side, the rejected
@@ -166,7 +179,6 @@ export const STUDY_RECAP_DIRECTIVE = [
   `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
   `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
 ].join('\n');
-
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
@@ -178,11 +190,11 @@ export function buildLiveSystemPrompt(
   const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // Only a meeting note separates settled work from open questions; other
   // styles keep the shared rules unchanged.
-  const meetingRule = isMeeting
-    ? '\n7. Meeting: Put a decision only under "Đã chốt" when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.'
+  const meetingRule = meetingRuleFor(prefs)
+    ? `\n7. Meeting: ${MEETING_HEDGE_RULE}`
     : '';
 
-  return `Real-time synthesizer for lectures, meetings, Q&A, discussions. Strict JSON patches (Vietnamese diacritics + English technical terms).
+  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
 ${styleBlock}${discussionBlock}
 TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
 Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
@@ -193,7 +205,7 @@ RULES:
 3. Fidelity: Keep exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, action items (owners/deadlines). Fuse Q&A -> Answer -> Reasoning.
 4. Self-Heal RECENT_BLOCKS: Use short IDs (b1,b2...) in "target_id"/"after_id". Fix misheard terms, proper nouns, or cut thoughts via "update_block"; drop duplicates via "retract_block". Never edit locked blocks.
 5. Overlap (640ms): Use LAST_BOUNDARY_TAIL/RECENT_BLOCKS to skip repeats and mid-word cut hallucinations; complete open blocks/open_construct_target_id via "update_block"/"append_lines" without "...".
-6. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact - NEVER phonetically transliterate English into Vietnamese.${meetingRule}
+6. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.${meetingRule}
 
 JSON ONLY:
 {"verbatim_heard":"transcript","no_lecture_content":false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
@@ -208,6 +220,10 @@ export function buildConsolidationSystemPrompt(
   const styleBlock = buildStyleDirective(prefs);
   const discussionBlock =
     prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
+  // The cleanup pass must honour the same three sections as the live pass.
+  const meetingRule = meetingRuleFor(prefs)
+    ? `\n7. MEETING: ${MEETING_HEDGE_RULE} Keep the three headings as plain "h2" blocks without "##".`
+    : '';
 
   return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.
 ${styleBlock}${discussionBlock}
@@ -224,7 +240,7 @@ RULES:
    - SVG ("type":"code","code_lang":"svg"): Only when a concept truly needs a diagram (graph, tree, flowchart, timeline, architecture, state machine). Emit standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', semantic colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
    - Charts ("type":"code","code_lang":"chart"): Only from spoken numbers. Strict JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
 5. BILINGUAL: Keep English terms ("machine learning", "code", "API") exact — NEVER phonetically transliterate into Vietnamese; keep native Vietnamese consistent ("vectơ").
-6. Promote cleaned blocks to "target_status":"stable".
+6. Promote cleaned blocks to "target_status":"stable".${meetingRule}
 
 JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id from draft_blocks>","after_id":"<anchor id>","before_id":"<anchor id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"cleaned markdown","target_status":"stable"}]}${hint}`;
 }

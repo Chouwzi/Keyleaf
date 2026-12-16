@@ -13,6 +13,7 @@ import {
   type PersonalDiscoveredModel,
   type ProbePersonalModelsResult,
   type TestConnectionResultPayload,
+  type ThinkingEffortMode,
 } from '../bridge-client';
 import {
   CustomButton,
@@ -26,6 +27,14 @@ import { sanitizePlainError } from './plainErrors';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 
 const CUSTOM_MODE_SENTINEL = '__custom_mode__';
+
+const THINKING_EFFORT_OPTIONS: SelectOption[] = [
+  { value: 'model-default', label: 'Automatic' },
+  { value: 'low', label: 'Fast (Low)' },
+  { value: 'medium', label: 'Balanced (Medium)' },
+  { value: 'high', label: 'Deep (High)' },
+  { value: 'custom', label: 'Custom' },
+];
 
 const DEFAULT_CAPABILITIES: HostCapabilities = {
   cloudSync: false,
@@ -702,6 +711,37 @@ export function NoteServerSettingsSection({
               }
             />
           )}
+
+          <CustomSelect
+            id="settings-thinking-effort"
+            label="AI thinking"
+            value={settingsForm.thinkingEffortMode ?? 'model-default'}
+            options={THINKING_EFFORT_OPTIONS}
+            onChange={(val) =>
+              onChangeSettings((prev) => ({
+                ...prev,
+                thinkingEffortMode: val as ThinkingEffortMode,
+              }))
+            }
+          />
+          <p className="m-0 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+            Automatic lets the model choose. Fast responds sooner; Deep may take longer. Some
+            models do not support every level.
+          </p>
+          {settingsForm.thinkingEffortMode === 'custom' ? (
+            <CustomInput
+              id="settings-custom-thinking-effort"
+              label="Custom thinking level"
+              helperText="Enter a level your model supports, such as xhigh or minimal. For Gemini 2.5, enter a budget number."
+              placeholder="xhigh"
+              monospace
+              maxLength={48}
+              value={settingsForm.customThinkingEffort ?? ''}
+              onChange={(e) =>
+                onChangeSettings((prev) => ({ ...prev, customThinkingEffort: e.target.value }))
+              }
+            />
+          ) : null}
 
           <div
             className="rounded-lg"

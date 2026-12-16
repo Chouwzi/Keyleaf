@@ -16,7 +16,7 @@ flowchart LR
         WC_BR["HostRuntime + ProjectionCore + Android/Tauri/WebKit/Worker HostLinks"]
     end
 
-    subgraph Android["android-app (Gradle 8.14 + AGP 8.13.2 + Kotlin 2.2 + JDK 21+)"]
+    subgraph Android["android-app (Gradle 9.7.1 + AGP 9.5.3 + Kotlin 2.2 + JDK 21+)"]
         A_CM[":core-model (JVM wire models)"]
         A_NS[":notebook-store (Room + SQLite FTS5)"]
         A_AC[":audio-capture (NDK 27 + CMake + xiph/opus v1.5.2)"]
@@ -71,7 +71,7 @@ flowchart LR
 | Surface | Path | Runtime / Build | Fast Verification Command | Scoped Agent Guide |
 | :--- | :--- | :--- | :--- | :--- |
 | **Web Canvas (PWA)** | `web-canvas/` | Bun 1.3+, Vite 8, Vitest 5, Playwright, OPFS/SQLite FTS5 | `bun run typecheck && bun run test && bun run build` | `web-canvas/AGENTS.md` |
-| **Android App** | `android-app/` | JDK 21+ HotSpot (Temurin 21/23), Gradle 8.14, AGP 8.13.2, NDK 27, CMake 3.22.1, `xiph/opus v1.5.2` | `./gradlew :core-model:test testDebugUnitTest --no-daemon --console=plain` | `android-app/AGENTS.md` |
+| **Android App** | `android-app/` | JDK 21+ HotSpot (Temurin 21/23), Gradle 9.7.1, AGP 9.5.3, NDK 27, CMake 3.22.1, `xiph/opus v1.5.2` | `./gradlew :core-model:test testDebugUnitTest --no-daemon --console=plain` | `android-app/AGENTS.md` |
 | **Desktop App (Win + macOS)** | `desktop-app/` | Rust `>= 1.92` edition 2024, Cargo workspace, Tauri v2, Swift 6 (`macos-audio-tap`) | `cargo test --manifest-path desktop-app/Cargo.toml --workspace` | `desktop-app/AGENTS.md` |
 | **Apple iOS App** | `apple-app/` | Swift 6 strict concurrency, SwiftUI + `WKWebView`, XcodeGen (`apple-app/project.yml`) | `swift test --package-path apple-app/KeyleafCore` (macOS / `macos-15` CI) | `apple-app/AGENTS.md` |
 | **Cloud Backbone** | `cloud-backbone/` | Bun 1.3+ (zero runtime deps), Supabase Postgres RLS SQL, Cloudflare Workers Paid & R2 | `bun test` (in `cloud-backbone/`) / `node scripts/verify.mjs --cloud` | `cloud-backbone/AGENTS.md` |

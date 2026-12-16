@@ -7,6 +7,14 @@ export { CustomInput, type CustomInputProps } from './CustomInput';
 export { CustomSelect, type CustomSelectProps, type SelectOption } from './CustomSelect';
 export { CustomSwitch, type CustomSwitchProps } from './CustomSwitch';
 export { CustomTextarea, type CustomTextareaProps } from './CustomTextarea';
+export {
+  CustomTooltip,
+  InfoTooltip,
+  type CustomTooltipProps,
+  type InfoTooltipProps,
+  type TooltipPlacement,
+} from './CustomTooltip';
+export { useBodyScrollLock, useOverlayFocus } from './focusTrap';
 export { Icon, type IconName, type IconProps } from './Icon';
 export { KEYLEAF_MARK_PATH, KeyleafLogo, type KeyleafLogoProps } from './KeyleafLogo';
 export { QuotaMeterBar, type QuotaMeterBarProps } from './QuotaMeterBar';

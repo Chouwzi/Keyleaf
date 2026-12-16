@@ -1191,6 +1191,8 @@ mod tests {
             live_model: "gemini-2.5-flash".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            thinking_effort_mode: "model-default".to_string(),
+            custom_thinking_effort: String::new(),
         };
 
         for bad_key in [
@@ -1265,6 +1267,7 @@ mod tests {
             live_model: "fast-mode".to_string(),
             consolidator_model: "deep-mode".to_string(),
             cf_access_client_id: "cf-client-id-1".to_string(),
+            ..Default::default()
         };
         let secrets = make_secrets(Some("sk-test-secret-xyz"), Some("cf-secret-xyz"));
         let answer = client
@@ -1312,6 +1315,7 @@ mod tests {
             live_model: "gemini-2.5-flash".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         let g_secrets = make_secrets(Some("AIzaTestKey123"), None);
         let synth = client
@@ -1349,6 +1353,7 @@ mod tests {
             live_model: "fast-mode".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         let health = client.probe(&p_ep, &secrets);
         assert!(health.ok);
@@ -1368,6 +1373,7 @@ mod tests {
             live_model: "fast-mode".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         let oa_synth = client
             .synthesize_audio_chunk(&oa_ep, &secrets, b"OggS", "audio/ogg", "Transcribe")
@@ -1395,6 +1401,7 @@ mod tests {
             live_model: "fast-mode".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         let err = client
             .run_assistant(&r_ep, &secrets, "hello", "")
@@ -1457,6 +1464,7 @@ mod tests {
             live_model: "gemini-2.5-flash".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         let gm_health = DesktopAiClient::new().test_connection(&gm_ep, &secrets);
         assert!(gm_health.ok, "expected Gemini MAX_TOKENS probe to pass");
@@ -1476,6 +1484,7 @@ mod tests {
             live_model: "reasoning-mode".to_string(),
             consolidator_model: String::new(),
             cf_access_client_id: String::new(),
+            ..Default::default()
         };
         assert!(DesktopAiClient::new().test_connection(&oe_ep, &secrets).ok);
         oe_handle.join().unwrap();
@@ -1493,6 +1502,7 @@ mod tests {
                 live_model: "gemini-2.5-flash".to_string(),
                 consolidator_model: String::new(),
                 cf_access_client_id: String::new(),
+                ..Default::default()
             };
             let b_health = DesktopAiClient::new().test_connection(&b_ep, &secrets);
             assert!(!b_health.ok, "expected bogus body {bogus} to fail probe");

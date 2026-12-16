@@ -2074,6 +2074,8 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
     public let liveModel: String
     public let consolidatorModel: String
     public let cfAccessClientId: String
+    public let thinkingEffortMode: String
+    public let customThinkingEffort: String
 
     public static let empty = EndpointConfig(
         baseUrl: "",
@@ -2090,7 +2092,7 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
     )
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case baseUrl, liveModel, consolidatorModel, cfAccessClientId
+        case baseUrl, liveModel, consolidatorModel, cfAccessClientId, thinkingEffortMode, customThinkingEffort
         static var allKeyNames: Set<String> { Set(allCases.map(\.rawValue)) }
     }
 
@@ -2098,12 +2100,16 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
         baseUrl: String = "",
         liveModel: String = "",
         consolidatorModel: String = "",
-        cfAccessClientId: String = ""
+        cfAccessClientId: String = "",
+        thinkingEffortMode: String = "model-default",
+        customThinkingEffort: String = ""
     ) {
         self.baseUrl = baseUrl
         self.liveModel = liveModel
         self.consolidatorModel = consolidatorModel
         self.cfAccessClientId = cfAccessClientId
+        self.thinkingEffortMode = thinkingEffortMode
+        self.customThinkingEffort = customThinkingEffort
     }
 
     public init(from decoder: any Decoder) throws {
@@ -2113,6 +2119,11 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
         self.liveModel = try c.decode(String.self, forKey: .liveModel)
         self.consolidatorModel = try c.decode(String.self, forKey: .consolidatorModel)
         self.cfAccessClientId = try c.decode(String.self, forKey: .cfAccessClientId)
+        self.thinkingEffortMode = try decodeOptionalNonNull(String.self, from: c, forKey: .thinkingEffortMode) ?? "model-default"
+        self.customThinkingEffort = try decodeOptionalNonNull(String.self, from: c, forKey: .customThinkingEffort) ?? ""
+        guard Self.validThinkingModes.contains(thinkingEffortMode), customThinkingEffort.unicodeScalars.count <= 48 else {
+            throw DecodingError.dataCorruptedError(forKey: .thinkingEffortMode, in: c, debugDescription: "Invalid thinking effort")
+        }
     }
 
     public func applying(_ patch: EndpointConfigPatch) -> EndpointConfig {
@@ -2120,9 +2131,13 @@ public struct EndpointConfig: Sendable, Equatable, Codable {
             baseUrl: patch.baseUrl ?? baseUrl,
             liveModel: patch.liveModel ?? liveModel,
             consolidatorModel: patch.consolidatorModel ?? consolidatorModel,
-            cfAccessClientId: patch.cfAccessClientId ?? cfAccessClientId
+            cfAccessClientId: patch.cfAccessClientId ?? cfAccessClientId,
+            thinkingEffortMode: patch.thinkingEffortMode ?? thinkingEffortMode,
+            customThinkingEffort: patch.customThinkingEffort ?? customThinkingEffort
         )
     }
+
+    public static let validThinkingModes: Set<String> = ["model-default", "low", "medium", "high", "custom"]
 }
 
 public struct EndpointConfigPatch: Sendable, Equatable, Codable {
@@ -2130,9 +2145,11 @@ public struct EndpointConfigPatch: Sendable, Equatable, Codable {
     public let liveModel: String?
     public let consolidatorModel: String?
     public let cfAccessClientId: String?
+    public let thinkingEffortMode: String?
+    public let customThinkingEffort: String?
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case baseUrl, liveModel, consolidatorModel, cfAccessClientId
+        case baseUrl, liveModel, consolidatorModel, cfAccessClientId, thinkingEffortMode, customThinkingEffort
         static var allKeyNames: Set<String> { Set(allCases.map(\.rawValue)) }
     }
 
@@ -2140,12 +2157,16 @@ public struct EndpointConfigPatch: Sendable, Equatable, Codable {
         baseUrl: String? = nil,
         liveModel: String? = nil,
         consolidatorModel: String? = nil,
-        cfAccessClientId: String? = nil
+        cfAccessClientId: String? = nil,
+        thinkingEffortMode: String? = nil,
+        customThinkingEffort: String? = nil
     ) {
         self.baseUrl = baseUrl
         self.liveModel = liveModel
         self.consolidatorModel = consolidatorModel
         self.cfAccessClientId = cfAccessClientId
+        self.thinkingEffortMode = thinkingEffortMode
+        self.customThinkingEffort = customThinkingEffort
     }
 
     public init(from decoder: any Decoder) throws {
@@ -2155,6 +2176,12 @@ public struct EndpointConfigPatch: Sendable, Equatable, Codable {
         self.liveModel = try decodeOptionalNonNull(String.self, from: c, forKey: .liveModel)
         self.consolidatorModel = try decodeOptionalNonNull(String.self, from: c, forKey: .consolidatorModel)
         self.cfAccessClientId = try decodeOptionalNonNull(String.self, from: c, forKey: .cfAccessClientId)
+        self.thinkingEffortMode = try decodeOptionalNonNull(String.self, from: c, forKey: .thinkingEffortMode)
+        self.customThinkingEffort = try decodeOptionalNonNull(String.self, from: c, forKey: .customThinkingEffort)
+        guard thinkingEffortMode.map({ EndpointConfig.validThinkingModes.contains($0) }) ?? true,
+              customThinkingEffort.map({ $0.unicodeScalars.count <= 48 }) ?? true else {
+            throw DecodingError.dataCorruptedError(forKey: .thinkingEffortMode, in: c, debugDescription: "Invalid thinking effort")
+        }
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -2163,6 +2190,8 @@ public struct EndpointConfigPatch: Sendable, Equatable, Codable {
         if let liveModel { try c.encode(liveModel, forKey: .liveModel) }
         if let consolidatorModel { try c.encode(consolidatorModel, forKey: .consolidatorModel) }
         if let cfAccessClientId { try c.encode(cfAccessClientId, forKey: .cfAccessClientId) }
+        if let thinkingEffortMode { try c.encode(thinkingEffortMode, forKey: .thinkingEffortMode) }
+        if let customThinkingEffort { try c.encode(customThinkingEffort, forKey: .customThinkingEffort) }
     }
 }
 
