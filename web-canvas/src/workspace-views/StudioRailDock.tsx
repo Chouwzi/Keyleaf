@@ -1,5 +1,5 @@
 import { useCallback, useState, type ReactNode } from 'react';
-import { RecorderPill, type RecorderPillProps } from './RecorderPill';
+import type { RecorderPillProps } from './RecorderPill';
 
 const STORAGE_KEY = 'kl-studio-rail-open';
 
@@ -12,9 +12,7 @@ function readOpen(): boolean {
 }
 
 /**
- * Shared state for the studio panel (the recording form).
- * true  = form open (pill collapsed away, its toggle lives inside the form)
- * false = form closed, expanded pill floats over the chat/editor
+ * Shared state for the studio panel (the recording inspector rail).
  */
 export function useStudioRailOpen(): readonly [boolean, (next: boolean) => void] {
   const [open, setOpenState] = useState<boolean>(readOpen);
@@ -31,19 +29,14 @@ export function useStudioRailOpen(): readonly [boolean, (next: boolean) => void]
 
 export type StudioRailDockProps = Readonly<{
   open: boolean;
-  onOpenChange: (open: boolean) => void;
-  pill: Omit<RecorderPillProps, 'open' | 'onOpenChange' | 'orientation' | 'defaultOpen'>;
-  /** The full studio panel (status, mic/meeting, outline, Ask AI). */
+  onOpenChange?: (open: boolean) => void;
+  /** Retained optional for compatibility; DesktopEditDock owns the single desktop RecorderPill. */
+  pill?: Omit<RecorderPillProps, 'open' | 'onOpenChange' | 'orientation' | 'defaultOpen'>;
+  /** The full studio panel (status, mic/meeting, outline, tasks, Ask AI). */
   children: ReactNode;
 }>;
 
-/**
- * Right-edge dock. The pill is the collapsed form of the studio panel:
- * - form open   -> no pill; a collapse button inside the form header closes it
- * - form closed -> the expanded pill floats above the chat/editor (higher
- *   z-index, takes no layout space); its X button reopens the form
- */
-export function StudioRailDock({ open, onOpenChange, pill, children }: StudioRailDockProps) {
+export function StudioRailDock({ open, children }: StudioRailDockProps) {
   return (
     <div className="kl-rail-dock flex h-full shrink-0" data-open={open ? 'true' : 'false'}>
       <div
@@ -54,16 +47,6 @@ export function StudioRailDock({ open, onOpenChange, pill, children }: StudioRai
       >
         <div className="kl-rail-panel-inner">{children}</div>
       </div>
-      {open ? null : (
-        <div className="kl-rail-pillcol" data-floating="true">
-          <RecorderPill
-            {...pill}
-            orientation="vertical"
-            open
-            onOpenChange={(pillOpen) => onOpenChange(!pillOpen)}
-          />
-        </div>
-      )}
     </div>
   );
 }

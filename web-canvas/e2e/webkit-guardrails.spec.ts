@@ -32,7 +32,8 @@ test.describe('Phase 1A.4 WebKit guardrails, IME deferral, BYOK secret hygiene &
     expect(Math.abs(metrics.rootHeight - Math.round(metrics.visualHeight))).toBeLessThanOrEqual(1);
     expect(metrics.hasHorizontalOverflow).toBe(false);
 
-    // Compact sidebar search input must render >= 16px
+    // Compact sidebar search input must render >= 16px (reachable via Studio controls -> Show sidebar)
+    await page.getByRole('button', { name: 'Studio controls' }).click();
     await page.getByRole('button', { name: 'Show sidebar' }).click();
     const sidebarSearchFontSize = await page
       .locator('#sidebar-search')

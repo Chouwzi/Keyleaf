@@ -941,7 +941,7 @@ export class NotebookStore {
       lectureId,
       sortKey: nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
       type: 'audio_bookmark',
-      contentMd: 'Saved audio clip (tap timestamp to listen)',
+      contentMd: 'Audio clip',
       codeLang: null,
       calloutKind: null,
       audioStartMs: startMs,

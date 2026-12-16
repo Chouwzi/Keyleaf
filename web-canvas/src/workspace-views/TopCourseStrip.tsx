@@ -32,6 +32,8 @@ export type TopCourseStripProps = Readonly<{
   exportDisabled?: boolean;
   exportResult?: ExportResultPayload | null;
   suppressSearchDropdown?: boolean;
+  studioRailOpen?: boolean;
+  onToggleStudioRail?: () => void;
   onOpenHome?: () => void;
   onOpenCourseDetail?: (courseId: string) => void;
   onOpenGlobalSearch?: (initialQuery?: string) => void;
@@ -65,6 +67,8 @@ export function TopCourseStrip({
   exportDisabled = false,
   exportResult = null,
   suppressSearchDropdown = false,
+  studioRailOpen = false,
+  onToggleStudioRail,
   onOpenHome,
   onOpenCourseDetail,
   onOpenGlobalSearch,
@@ -216,6 +220,7 @@ export function TopCourseStrip({
             <Tooltip content={t('topCourseStrip.backToHome')} placement="bottom">
               <button
                 type="button"
+                data-testid="nav-crumb-home"
                 aria-label="Keyleaf home"
                 onClick={onOpenHome}
                 className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
@@ -227,7 +232,7 @@ export function TopCourseStrip({
                     color: 'var(--text-primary)',
                   }}
                 >
-                  <Icon name="arrow-left" size={13} />
+                  <Icon name="home" size={14} />
                   <span>{t('topCourseStrip.home')}</span>
                 </span>
               </button>
@@ -237,61 +242,86 @@ export function TopCourseStrip({
 
         {activeCourse ? (
           <>
-            <span
+            <Icon
+              name="chevron-right"
+              size={13}
               aria-hidden="true"
-              className="shrink-0 px-0.5 text-[13px]"
+              className="shrink-0"
               style={{ color: 'var(--text-muted)' }}
-            >
-              /
-            </span>
+            />
 
-            <Tooltip
-              content="Switch course or view details"
-              placement="bottom"
-              disabled={courseMenuOpen}
-              wrapperClassName="min-w-0 shrink"
-            >
-              <button
-                ref={courseMenuBtnRef}
-                type="button"
-                data-testid="top-course-switcher"
-                aria-label="Switch course"
-                aria-haspopup="dialog"
-                aria-expanded={courseMenuOpen}
-                onClick={() => {
-                  setLectureMenuOpen(false);
-                  setCourseMenuOpen((prev) => !prev);
-                }}
-                className="group inline-flex min-h-[44px] min-w-[44px] max-w-[180px] xl:max-w-[220px] w-full cursor-pointer items-center bg-transparent p-0"
+            <div className="inline-flex min-w-0 shrink items-center">
+              <Tooltip
+                content={t('nav.openCourse', { course: activeCourse.title })}
+                placement="bottom"
+                wrapperClassName="min-w-0 shrink"
               >
-                <span
-                  className="inline-flex h-[30px] max-w-full items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
-                  style={
-                    courseMenuOpen
-                      ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
-                      : { color: 'var(--text-secondary)' }
-                  }
+                <button
+                  type="button"
+                  data-testid="nav-crumb-course"
+                  aria-label={t('nav.openCourse', { course: activeCourse.title })}
+                  onClick={() => {
+                    setLectureMenuOpen(false);
+                    setCourseMenuOpen(false);
+                    if (onOpenCourseDetail) {
+                      onOpenCourseDetail(activeCourse.id);
+                    } else {
+                      setCourseMenuOpen((prev) => !prev);
+                    }
+                  }}
+                  className="group inline-flex min-h-[44px] min-w-[44px] max-w-[160px] xl:max-w-[200px] cursor-pointer items-center bg-transparent p-0"
                 >
                   <span
-                    aria-hidden="true"
-                    className="size-[8px] shrink-0 rounded-full"
-                    style={{ backgroundColor: activeCourse.colorHex }}
-                  />
-                  <span className="truncate">{activeCourse.title}</span>
-                  <Icon name="chevron-down" size={13} className="shrink-0 opacity-75" />
-                </span>
-              </button>
-            </Tooltip>
+                    className="inline-flex h-[30px] max-w-full items-center gap-1.5 rounded-l-[8px] px-2.5 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-[8px] shrink-0 rounded-full"
+                      style={{ backgroundColor: activeCourse.colorHex }}
+                    />
+                    <span className="truncate">{activeCourse.title}</span>
+                  </span>
+                </button>
+              </Tooltip>
+
+              <Tooltip content="Switch course" placement="bottom" disabled={courseMenuOpen}>
+                <button
+                  ref={courseMenuBtnRef}
+                  type="button"
+                  data-testid="top-course-switcher"
+                  aria-label="Switch course"
+                  aria-haspopup="dialog"
+                  aria-expanded={courseMenuOpen}
+                  onClick={() => {
+                    setLectureMenuOpen(false);
+                    setCourseMenuOpen((prev) => !prev);
+                  }}
+                  className="group -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+                >
+                  <span
+                    className="inline-flex h-[30px] w-[28px] items-center justify-center rounded-r-[8px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
+                    style={
+                      courseMenuOpen
+                        ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                        : { color: 'var(--text-secondary)' }
+                    }
+                  >
+                    <Icon name="chevron-down" size={13} className="shrink-0" />
+                  </span>
+                </button>
+              </Tooltip>
+            </div>
 
             {activeLecture ? (
               <>
-                <span
+                <Icon
+                  name="chevron-right"
+                  size={13}
                   aria-hidden="true"
-                  className="shrink-0 px-0.5 text-[13px]"
+                  className="shrink-0"
                   style={{ color: 'var(--text-muted)' }}
-                >
-                  /
-                </span>
+                />
 
                 <Tooltip
                   content="Switch lecture in this course"
@@ -460,6 +490,26 @@ export function TopCourseStrip({
             <Icon name="settings" size={16} />
           </CustomButton>
         </Tooltip>
+
+        {onToggleStudioRail ? (
+          <Tooltip content={t('topCourseStrip.toggleStudioPanel')} placement="bottom">
+            <CustomButton
+              variant="icon"
+              visualSize="sm"
+              data-testid="top-studio-rail-toggle"
+              aria-label={t('topCourseStrip.toggleStudioPanel')}
+              aria-pressed={studioRailOpen}
+              onClick={onToggleStudioRail}
+              style={
+                studioRailOpen
+                  ? { color: 'var(--accent-text)' }
+                  : { color: 'var(--text-secondary)' }
+              }
+            >
+              <Icon name="panel-right" size={16} />
+            </CustomButton>
+          </Tooltip>
+        ) : null}
       </div>
 
       {/* Searchable Course Switcher Popover */}

@@ -33,5 +33,17 @@ export {
 } from './sync/blockMapper';
 export { DiffEngine, type DiffEngineOptions } from './motion/diffEngine';
 export { ScrollAnchorController, type ScrollAnchorOptions } from './scroll/scrollAnchor';
-export { formatTimestampMs, type EditorMode, type LivingEditorProps } from './types';
+export {
+  formatTimestampMs,
+  type EditorMode,
+  type LivingEditorInstance,
+  type LivingEditorProps,
+} from './types';
+export {
+  MOBILE_TS_PEEK_CONFIG,
+  computeRubberBandPeekPx,
+  isInsideHorizontalScrollContainer,
+  useMobileTimestampPeek,
+  type UseMobileTimestampPeekOptions,
+} from './useMobileTimestampPeek';
 export { LectureVisuals } from './LectureVisuals';

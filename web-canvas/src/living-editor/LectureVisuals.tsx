@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent } from 'react';
+import { useI18n } from '../i18n';
 import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
@@ -19,6 +20,9 @@ interface Props {
   onSeek: (id: string, ms: number) => void;
   onVocabulary: (terms: readonly string[]) => Promise<boolean>;
   onInsertNote: VisualNoteWriter;
+  variant?: 'inline' | 'rail-tool';
+  expanded?: boolean;
+  onExpandedChange?: (open: boolean) => void;
 }
 
 interface Preview {
@@ -36,10 +40,35 @@ function showError(error: unknown): string {
 }
 
 export function LectureVisuals({
-  courseId, lectureId, recordingId, isCollectionAvailable, readRecordingMs, onSeek, onVocabulary, onInsertNote,
+  courseId,
+  lectureId,
+  recordingId,
+  isCollectionAvailable,
+  readRecordingMs,
+  onSeek,
+  onVocabulary,
+  onInsertNote,
+  variant = 'inline',
+  expanded,
+  onExpandedChange,
 }: Props) {
+  const { t } = useI18n();
+  const panelId = useId();
   const staged = 'next:' + courseId;
   const collection = recordingId ?? lectureId;
+  const [internalExpanded, setInternalExpanded] = useState(false);
+  const isExpanded = expanded ?? internalExpanded;
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
+  const setIsExpanded = useCallback((next: boolean) => {
+    if (onExpandedChangeRef.current) {
+      onExpandedChangeRef.current(next);
+    } else {
+      setInternalExpanded(next);
+    }
+  }, []);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const triggerBtnRef = useRef<HTMLButtonElement | null>(null);
   const [visuals, setVisuals] = useState<LectureVisual[]>([]);
   const [revision, setRevision] = useState(0);
   const [feedback, setFeedback] = useState('');
@@ -264,6 +293,36 @@ export function LectureVisuals({
     ? visiblePreview.url + '#page=' + visiblePreview.page + (zoomed ? '&zoom=150' : '&view=Fit')
     : undefined;
   const captureAvailable = typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+
+  useEffect(() => {
+    if (variant !== 'rail-tool' || !isExpanded || visiblePreview !== null) return;
+    const isInsideForeignModal = (target: Node | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const modal = target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]');
+      return Boolean(modal && sectionRef.current && !modal.contains(sectionRef.current));
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target || sectionRef.current?.contains(target) || isInsideForeignModal(target)) return;
+      setIsExpanded(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const openDialog = document.querySelector('[role="dialog"], [role="alertdialog"]');
+      if (openDialog && sectionRef.current && !openDialog.contains(sectionRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setIsExpanded(false);
+      triggerBtnRef.current?.focus();
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isExpanded, setIsExpanded, variant, visiblePreview]);
+
   const vocabularyReview = suggestions && (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2">
       <p className="m-0 text-sm">Suggested vocabulary from {suggestions.name} · {suggestions.terms.join(', ')}</p>
@@ -279,63 +338,128 @@ export function LectureVisuals({
     </div>
   );
 
+  const attachmentBody = (
+    <>
+      <div className="flex flex-wrap gap-2">
+        <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => pdfInput.current?.click()}>Add Slide PDF</CustomButton>
+        {recordingId && captureAvailable && (
+          <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
+            const target = { id: recordingId, ms: readRecordingMs(recordingId) };
+            void run(async (signal) => {
+              const image = await takeLectureScreenshot();
+              await addImage(image, { ...target, ms: Math.max(target.ms, readRecordingMs(target.id)) }, signal);
+            });
+          }}>Capture Screen</CustomButton>
+        )}
+        {recordingId && (
+          <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
+            pickingImageAt.current = { id: recordingId, ms: readRecordingMs(recordingId) };
+            imageInput.current?.click();
+          }}>Take or Add Photo</CustomButton>
+        )}
+      </div>
+      {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
+      <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
+      {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
+      {!visiblePreview && vocabularyReview}
+      {entries.length > 0 && (
+        <ul className="m-0 grid list-none gap-2 p-0">
+          {entries.map(({ visual, page, atMs, index }) => (
+            <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2">
+              <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
+                onClick={() => void showVisual(visual, page, atMs)}>
+                {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
+              </button>
+              {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
+                <button type="button" className="min-h-[44px] min-w-[44px] text-xs tabular-nums"
+                  aria-label={'Seek to ' + formatExportTimestampMs(atMs)}
+                  onClick={() => onSeek(visual.collection, atMs)}>{formatExportTimestampMs(atMs)}</button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+
   return (
     <>
-      <section aria-label="Slide and image attachments"
-        className="mt-1 w-full shrink-0 overflow-hidden py-2 [scrollbar-gutter:stable_both-edges] [&~main_.vn-canvas-scroll]:[scrollbar-gutter:stable_both-edges]">
-        <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
-          <details className="group/attachments rounded-xl border border-[var(--border-hairline)]">
-            <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3 font-medium [&::-webkit-details-marker]:hidden">
-              <span>Slides &amp; Images{entries.length ? ' (' + entries.length + ')' : ''}</span>
-              <Icon name="chevron-down" aria-hidden="true" size={16}
-                className="shrink-0 text-[var(--text-secondary)] group-open/attachments:rotate-180 motion-safe:transition-transform motion-safe:duration-150" />
-            </summary>
-            <div className="flex max-h-[min(40dvh,18rem)] flex-col gap-2 overflow-y-auto border-t border-[var(--border-hairline)] px-3 py-2">
-              <div className="flex flex-wrap gap-2">
-                <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => pdfInput.current?.click()}>Add Slide PDF</CustomButton>
-                {recordingId && captureAvailable && (
-                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
-                    const target = { id: recordingId, ms: readRecordingMs(recordingId) };
-                    void run(async (signal) => {
-                      const image = await takeLectureScreenshot();
-                      await addImage(image, { ...target, ms: Math.max(target.ms, readRecordingMs(target.id)) }, signal);
-                    });
-                  }}>Capture Screen</CustomButton>
-                )}
-                {recordingId && (
-                  <CustomButton variant="secondary" size="sm" disabled={working} onClick={() => {
-                    pickingImageAt.current = { id: recordingId, ms: readRecordingMs(recordingId) };
-                    imageInput.current?.click();
-                  }}>Take or Add Photo</CustomButton>
-                )}
-              </div>
-              <input ref={pdfInput} aria-label="Choose a slide PDF" type="file" accept="application/pdf,.pdf" hidden onChange={takePdf} />
-              <input ref={imageInput} aria-label="Choose a photo" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" hidden onChange={takeImage} />
-              {!recordingId && <p className="text-xs text-[var(--text-secondary)]">New slides will attach when you start the next recording.</p>}
-              <p className="text-xs text-[var(--text-secondary)]">Keyleaf sends the PDF to Gemini to read course vocabulary.</p>
-              {!visiblePreview && (feedback || working) && <p role="status" className="text-sm">{feedback || 'Working on the attachment…'}</p>}
-              {!visiblePreview && vocabularyReview}
-              {entries.length > 0 && (
-                <ul className="m-0 grid list-none gap-2 p-0">
-                  {entries.map(({ visual, page, atMs, index }) => (
-                    <li key={visual.id + ':' + index} className="flex items-center gap-2 rounded-lg border border-[var(--border-hairline)] px-2">
-                      <button type="button" className="min-h-[44px] min-w-0 flex-1 truncate text-left text-sm font-medium"
-                        onClick={() => void showVisual(visual, page, atMs)}>
-                        {visual.name}{visual.kind === 'pdf' ? ' · Slide ' + page : ''}
-                      </button>
-                      {visual.collection === staged ? <span className="text-xs">Next recording</span> : (
-                        <button type="button" className="min-h-[44px] min-w-[44px] text-xs tabular-nums"
-                          aria-label={'Seek to ' + formatExportTimestampMs(atMs)}
-                          onClick={() => onSeek(visual.collection, atMs)}>{formatExportTimestampMs(atMs)}</button>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
+      {variant === 'rail-tool' ? (
+        <section ref={sectionRef} aria-label="Slide and image attachments" className="min-w-0">
+          <input ref={pdfInput} aria-label="Choose a slide PDF" type="file" accept="application/pdf,.pdf" hidden onChange={takePdf} />
+          <input ref={imageInput} aria-label="Choose a photo" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" hidden onChange={takeImage} />
+          <button
+            ref={triggerBtnRef}
+            type="button"
+            aria-expanded={isExpanded}
+            aria-controls={isExpanded ? panelId : undefined}
+            onClick={() => setIsExpanded(!isExpanded)}
+            className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-1.5 rounded-[12px] px-2.5 text-left text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{
+              backgroundColor: isExpanded ? 'var(--accent-soft)' : 'var(--bg-card)',
+              color: isExpanded ? 'var(--accent-text)' : 'var(--text-primary)',
+              border: `1px solid ${isExpanded ? 'var(--accent-surface-border)' : 'var(--border-hairline)'}`,
+            }}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Icon
+                name="paperclip"
+                size={14}
+                className="shrink-0"
+                style={{ color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+              />
+              <span className="truncate">{t('desktopStudioRail.slidesAndImages')}</span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1">
+              {entries.length > 0 ? (
+                <span
+                  className="rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
+                  style={{
+                    backgroundColor: isExpanded ? 'var(--bg-elevated)' : 'var(--bg-subtle)',
+                    color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)',
+                  }}
+                >
+                  {entries.length}
+                </span>
+              ) : null}
+              <Icon
+                name="chevron-down"
+                aria-hidden="true"
+                size={14}
+                className={`shrink-0 motion-safe:transition-transform motion-safe:duration-150 ${isExpanded ? 'rotate-180' : ''}`}
+                style={{ color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+              />
+            </span>
+          </button>
+          {isExpanded ? (
+            <div
+              id={panelId}
+              className="kl-glass-surface absolute left-0 right-0 top-full mt-1.5 flex max-h-[min(52dvh,360px)] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[14px] p-3"
+              style={{ zIndex: 'var(--z-popover)' }}
+            >
+              {attachmentBody}
             </div>
-          </details>
-        </div>
-      </section>
+          ) : null}
+        </section>
+      ) : (
+        <section aria-label="Slide and image attachments"
+          className="mt-1 w-full shrink-0 overflow-hidden py-2 [scrollbar-gutter:stable_both-edges] [&~main_.vn-canvas-scroll]:[scrollbar-gutter:stable_both-edges]">
+          <input ref={pdfInput} aria-label="Choose a slide PDF" type="file" accept="application/pdf,.pdf" hidden onChange={takePdf} />
+          <input ref={imageInput} aria-label="Choose a photo" type="file" accept="image/png,image/jpeg,image/webp" capture="environment" hidden onChange={takeImage} />
+          <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
+            <details className="group/attachments rounded-xl border border-[var(--border-hairline)]">
+              <summary className="flex min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 rounded-xl px-3 font-medium [&::-webkit-details-marker]:hidden">
+                <span>Slides &amp; Images{entries.length ? ' (' + entries.length + ')' : ''}</span>
+                <Icon name="chevron-down" aria-hidden="true" size={16}
+                  className="shrink-0 text-[var(--text-secondary)] group-open/attachments:rotate-180 motion-safe:transition-transform motion-safe:duration-150" />
+              </summary>
+              <div className="flex max-h-[min(40dvh,18rem)] flex-col gap-2 overflow-y-auto border-t border-[var(--border-hairline)] px-3 py-2">
+                {attachmentBody}
+              </div>
+            </details>
+          </div>
+        </section>
+      )}
 
       <CustomDialog open={visiblePreview !== null} onClose={closePreview}
         title={visiblePreview?.visual.name ?? 'Attachment'} maxWidthClass="max-w-[960px]">

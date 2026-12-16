@@ -297,9 +297,14 @@ export class BrowserLiveHostLink implements HostLink {
       cloudSync: Boolean(this.hostedBridge),
     };
 
-    this.player = new PcAudioPlayerController((progress) => {
-      this.handlePlayerProgress(progress);
-    });
+    this.player = new PcAudioPlayerController(
+      (progress) => {
+        this.handlePlayerProgress(progress);
+      },
+      {
+        resolveLiveAudio: (lectureId) => this.sessionController.getLiveAudioSegments(lectureId),
+      },
+    );
 
     this.sessionController = new LiveSessionController({
       store: this.store,
@@ -353,6 +358,9 @@ export class BrowserLiveHostLink implements HostLink {
         onRefinementStatus: (status) => {
           const stored = this.store.setRefinement(status);
           this.emitNotebookDelta({ refinement: stored });
+        },
+        onAudioUpdated: (lectureId) => {
+          this.player.invalidateLectureMedia(lectureId);
         },
         onPipelineNotice: (code, userMessage) => {
           this.captureNoticeSeq += 1;
@@ -703,7 +711,26 @@ export class BrowserLiveHostLink implements HostLink {
         const lec = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
         void this.player
           .seek(frame.payload.lectureId, frame.payload.positionMs, lec?.durationMs ?? 60_000)
-          .finally(() => this.replyOk(frame.intentId));
+          .then(
+            (ok) => {
+              if (ok) {
+                this.replyOk(frame.intentId);
+              } else {
+                this.replyError(
+                  frame.intentId,
+                  'NOT_FOUND',
+                  'No recorded audio is saved for this session on this device.',
+                );
+              }
+            },
+            () => {
+              this.replyError(
+                frame.intentId,
+                'INTERNAL_ERROR',
+                'Could not play audio for this session right now.',
+              );
+            },
+          );
         return;
       }
 
@@ -714,7 +741,26 @@ export class BrowserLiveHostLink implements HostLink {
         const lec = this.store.getLectures().find((l) => l.id === (targetId || activeId));
         void this.player
           .togglePlayPause(targetId ?? null, activeId, lec?.durationMs ?? 60_000)
-          .finally(() => this.replyOk(frame.intentId));
+          .then(
+            (ok) => {
+              if (ok) {
+                this.replyOk(frame.intentId);
+              } else {
+                this.replyError(
+                  frame.intentId,
+                  'NOT_FOUND',
+                  'No recorded audio is saved for this session on this device.',
+                );
+              }
+            },
+            () => {
+              this.replyError(
+                frame.intentId,
+                'INTERNAL_ERROR',
+                'Could not play audio for this session right now.',
+              );
+            },
+          );
         return;
       }
 

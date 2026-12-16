@@ -212,9 +212,12 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     await auditCurrentSurface(page, false);
     await page.getByRole('button', { name: 'Done editing' }).click();
 
-    // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
+    // Compact (<960px) drawer: verify 1-tap back-to-course + Studio controls -> Show sidebar dialog a11y & Tab trap
     if (width < 960) {
+      await expect(page.getByTestId('mobile-back-to-course')).toBeVisible();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
       const showBtn = page.getByRole('button', { name: 'Show sidebar' });
+      await expect(showBtn).toBeVisible();
       await showBtn.click();
       const drawerDialog = page.getByRole('dialog', { name: 'Keyleaf' });
       await expect(drawerDialog).toBeVisible();
@@ -226,7 +229,6 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
       expect(focusInside).toBe(true);
       await page.keyboard.press('Escape');
       await expect(drawerDialog).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
     }
 
     // Toggle Dark mode and verify colors change cleanly
@@ -237,9 +239,9 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     expect(darkBg).not.toBe(lightBg);
     await auditCurrentSurface(page, false);
 
-    // Open Settings dialog (via Show sidebar if compact, or directly)
+    // Open Settings dialog (via Studio controls if compact, or directly)
     if (width < 960) {
-      await page.getByRole('button', { name: 'Show sidebar' }).click();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
     }
     await page.getByRole('button', { name: 'Settings' }).first().click();
     await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();

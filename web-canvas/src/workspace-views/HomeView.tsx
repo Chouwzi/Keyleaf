@@ -6,6 +6,7 @@ import {
   type ChangeEvent,
 } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
+import { useI18n } from '../i18n';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   CustomButton,
@@ -16,7 +17,11 @@ import {
   useToast,
   type SelectOption,
 } from '../ui-primitives';
-import { LibraryCourseSidebar, MobileCoursesSheet } from './LibraryCourseSidebar';
+import {
+  buildSortedCourseEntries,
+  LibraryCourseSidebar,
+  MobileCoursesSheet,
+} from './LibraryCourseSidebar';
 import type { UserProfile } from './useWorkspaceStorage';
 
 export type HomeViewProps = Readonly<{
@@ -115,6 +120,7 @@ export function HomeView({
   onNewBlankNote: _onNewBlankNote,
   onAskAiPrompt: _onAskAiPrompt,
 }: HomeViewProps) {
+  const { t } = useI18n();
   const { pushToast } = useToast();
   const [libraryTab, setLibraryTab] = useState<HomeLibraryTab>(initialLibraryTab);
 
@@ -147,6 +153,11 @@ export function HomeView({
     }
     return map;
   }, [courses]);
+
+  const sortedCourses = useMemo(
+    () => buildSortedCourseEntries(courses, lectures),
+    [courses, lectures],
+  );
 
   const filteredLectures = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -269,12 +280,17 @@ export function HomeView({
         aria-label="Home navigation"
         className={
           isCompact
-            ? 'flex h-[54px] shrink-0 items-center justify-between gap-2 px-4'
+            ? 'kl-glass-surface flex h-[52px] shrink-0 items-center justify-between gap-2 px-4'
             : 'flex h-[52px] shrink-0 items-center justify-between gap-3 px-5'
         }
         style={{
           zIndex: 'var(--z-chrome)',
-          backgroundColor: 'var(--bg-rail)',
+          backgroundColor: isCompact ? undefined : 'var(--bg-rail)',
+          borderTop: 0,
+          borderLeft: 0,
+          borderRight: 0,
+          borderRadius: 0,
+          boxShadow: 'none',
           borderBottom: '1px solid var(--border-hairline)',
         }}
       >
@@ -387,17 +403,17 @@ export function HomeView({
         ) : null}
 
         <main
-          className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-4 pb-[104px]' : 'px-8 pt-8 pb-[72px]'}`}
+          className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-4 pb-[max(32px,env(safe-area-inset-bottom))]' : 'px-8 pt-8 pb-[72px]'}`}
         >
-          <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-3.5' : 'max-w-[1040px] gap-5'}`}>
+          <div className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[1040px] gap-5'}`}>
             {/* Header Row */}
             <div className="flex flex-wrap items-end justify-between gap-4">
               <div className="min-w-0">
                 <h1
                   className={
                     isCompact
-                      ? 'm-0 text-[22px] font-semibold leading-[1.2] text-balance'
-                      : 'm-0 text-[26px] font-semibold leading-[1.2] text-balance'
+                      ? 'm-0 text-[24px] font-semibold leading-[1.2] tracking-[-0.025em] text-balance'
+                      : 'm-0 text-[26px] font-semibold leading-[1.2] tracking-[-0.02em] text-balance'
                   }
                   style={{ color: 'var(--text-primary)' }}
                 >
@@ -423,7 +439,7 @@ export function HomeView({
                     onClick={handleTriggerImportClick}
                   >
                     <Icon name="upload" size={15} />
-                    <span>Import Audio</span>
+                    <span>{t('courseDetail.importAudio')}</span>
                   </CustomButton>
                   <CustomButton
                     variant="primary"
@@ -437,9 +453,9 @@ export function HomeView({
               ) : null}
             </div>
 
-            {/* Mobile Search + Compact Courses Sheet Bar */}
+            {/* Mobile Search + 2-Button Action Row + Visible Apple Inset-Grouped Courses Section */}
             {isCompact ? (
-              <div className="flex flex-col gap-2.5">
+              <div className="flex flex-col gap-3">
                 <div
                   className="kl-focus-ring flex h-[40px] items-center gap-2 rounded-[10px] border border-transparent px-3"
                   style={{
@@ -479,16 +495,137 @@ export function HomeView({
                   ) : null}
                 </div>
 
-                <div className="flex items-center justify-between gap-2">
+                {/* Consistent 2-Button Primary Action Row (Zero Floating Bottom Dock) */}
+                <div className="flex items-center gap-2">
+                  <CustomButton
+                    variant="primary"
+                    visualSize="md"
+                    className="flex-1"
+                    pillClassName="w-full justify-center"
+                    onClick={handleTriggerNewLecture}
+                  >
+                    <Icon name="plus" size={15} />
+                    <span>New Lecture</span>
+                  </CustomButton>
+                  <CustomButton
+                    variant="secondary"
+                    visualSize="md"
+                    onClick={handleTriggerImportClick}
+                  >
+                    <Icon name="upload" size={15} />
+                    <span>{t('courseDetail.importAudio')}</span>
+                  </CustomButton>
+                </div>
+
+                {/* Visible Apple Inset-Grouped Courses Section on Mobile */}
+                {courses.length > 0 ? (
+                  <section
+                    aria-label={t('nav.courses')}
+                    data-testid="home-mobile-courses"
+                    className="flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span
+                        className="text-[11.5px] font-semibold uppercase tracking-[0.06em]"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        {t('nav.courses')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onNewCourse}
+                        className="-my-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1 border-0 bg-transparent px-1 text-[12.5px] font-medium"
+                        style={{ color: 'var(--accent-text)' }}
+                      >
+                        <Icon name="plus" size={13} />
+                        <span>New Course</span>
+                      </button>
+                    </div>
+
+                    <div
+                      className="overflow-hidden rounded-[14px]"
+                      style={{
+                        backgroundColor: 'var(--bg-card)',
+                        border: '1px solid var(--border-hairline)',
+                      }}
+                    >
+                      {sortedCourses.slice(0, 5).map(({ course, lectureCount }, idx) => (
+                        <button
+                          key={course.id}
+                          type="button"
+                          aria-label={`Open course ${course.title}`}
+                          onClick={() => onOpenCourseDetail(course.id)}
+                          className="flex min-h-[52px] w-full cursor-pointer items-center justify-between gap-3 border-0 bg-transparent px-3.5 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                          style={
+                            idx > 0
+                              ? { borderTop: '1px solid var(--border-subtle)' }
+                              : undefined
+                          }
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <span
+                              aria-hidden="true"
+                              className="size-2.5 shrink-0 rounded-full"
+                              style={{ backgroundColor: course.colorHex }}
+                            />
+                            <span
+                              className="truncate text-[14.5px] font-medium"
+                              style={{ color: 'var(--text-primary)' }}
+                            >
+                              {course.title}
+                            </span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5">
+                            <span
+                              className="text-[13px] tabular-nums"
+                              style={{ color: 'var(--text-muted)' }}
+                            >
+                              {lectureCount}
+                            </span>
+                            <Icon
+                              name="chevron-right"
+                              size={15}
+                              style={{ color: 'var(--text-muted)' }}
+                            />
+                          </span>
+                        </button>
+                      ))}
+                      {courses.length > 5 ? (
+                        <button
+                          type="button"
+                          aria-label="Browse all courses"
+                          onClick={() => setMobileCoursesOpen(true)}
+                          className="flex min-h-[48px] w-full cursor-pointer items-center justify-between gap-2 border-0 bg-transparent px-3.5 py-2 text-left text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                          style={{
+                            borderTop: '1px solid var(--border-subtle)',
+                            color: 'var(--accent-text)',
+                          }}
+                        >
+                          <span>{t('nav.seeAllCourses', { count: courses.length })}</span>
+                          <Icon name="chevron-right" size={15} />
+                        </button>
+                      ) : null}
+                    </div>
+                  </section>
+                ) : null}
+
+                {/* Filter Pills Above Recent Lectures */}
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span
+                    className="px-1 text-[11.5px] font-semibold uppercase tracking-[0.06em]"
+                    style={{ color: 'var(--text-muted)' }}
+                  >
+                    Recent Lectures
+                  </span>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       aria-pressed={libraryTab === 'all'}
                       onClick={() => setLibraryTab('all')}
-                      className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center bg-transparent p-0"
+                      className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center border-0 bg-transparent p-0"
                     >
                       <span
-                        className="inline-flex h-[32px] items-center rounded-full px-3.5 text-[12.5px] font-medium transition-colors duration-150"
+                        className="inline-flex h-[30px] items-center rounded-full px-3 text-[12px] font-medium transition-colors duration-150"
                         style={
                           libraryTab === 'all'
                             ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
@@ -503,41 +640,21 @@ export function HomeView({
                       type="button"
                       aria-pressed={libraryTab === 'starred'}
                       onClick={() => setLibraryTab('starred')}
-                      className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center bg-transparent p-0"
+                      className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center border-0 bg-transparent p-0"
                     >
                       <span
-                        className="inline-flex h-[32px] items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-colors duration-150"
+                        className="inline-flex h-[30px] items-center gap-1 rounded-full px-3 text-[12px] font-medium transition-colors duration-150"
                         style={
                           libraryTab === 'starred'
                             ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
                             : { backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }
                         }
                       >
-                        <Icon name="star" size={13} filled={libraryTab === 'starred'} />
+                        <Icon name="star" size={12} filled={libraryTab === 'starred'} />
                         <span>Starred</span>
                       </span>
                     </button>
                   </div>
-
-                  <button
-                    type="button"
-                    aria-label="Browse all courses"
-                    onClick={() => setMobileCoursesOpen(true)}
-                    className="-my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center bg-transparent p-0"
-                  >
-                    <span
-                      className="inline-flex h-[32px] items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-colors duration-150"
-                      style={{
-                        backgroundColor: 'var(--bg-subtle)',
-                        color: 'var(--text-primary)',
-                        border: '1px solid var(--border-hairline)',
-                      }}
-                    >
-                      <Icon name="book" size={13} />
-                      <span className="tabular-nums">Courses ({courses.length})</span>
-                      <Icon name="chevron-down" size={13} />
-                    </span>
-                  </button>
                 </div>
               </div>
             ) : null}
@@ -625,14 +742,106 @@ export function HomeView({
                   </CustomButton>
                 </div>
               </div>
+            ) : isCompact ? (
+              <section
+                aria-label="Recent lectures"
+                className="overflow-hidden rounded-[14px]"
+                style={{
+                  backgroundColor: 'var(--bg-card)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                {filteredLectures.map((lecture, idx) => {
+                  const course = courseById.get(lecture.courseId);
+                  const durationBadge = formatLectureDurationBadge(lecture);
+                  const statusLabel = getLectureStatusLabel(lecture);
+                  const subtitle = getLectureSubtitle(lecture);
+                  const isStarred = starredLectureIds.has(lecture.id);
+
+                  return (
+                    <article
+                      key={lecture.id}
+                      data-lecture-card={lecture.id}
+                      className="flex min-h-[58px] items-center gap-2 px-3.5 py-2.5 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                      style={
+                        idx > 0
+                          ? { borderTop: '1px solid var(--border-subtle)' }
+                          : undefined
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onSelectLecture(lecture.id)}
+                        className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left"
+                      >
+                        <h2
+                          className="m-0 line-clamp-1 text-[14.5px] font-semibold leading-[1.3]"
+                          style={{ color: 'var(--text-primary)' }}
+                        >
+                          {lecture.title}
+                        </h2>
+                        <div
+                          className="flex flex-wrap items-center gap-1.5 text-[12px] tabular-nums"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {course ? (
+                            <span className="inline-flex max-w-[140px] items-center gap-1 truncate">
+                              <span
+                                aria-hidden="true"
+                                className="size-1.5 shrink-0 rounded-full"
+                                style={{ backgroundColor: course.colorHex }}
+                              />
+                              <span className="truncate">{course.title}</span>
+                            </span>
+                          ) : null}
+                          <span aria-hidden="true">·</span>
+                          <span>{durationBadge === 'Notes' ? statusLabel : durationBadge}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{formatRelativeDate(lecture.startedAt)}</span>
+                        </div>
+                        {subtitle ? (
+                          <p
+                            className="m-0 line-clamp-1 text-[12px]"
+                            style={{ color: 'var(--text-secondary)' }}
+                          >
+                            {subtitle}
+                          </p>
+                        ) : null}
+                      </button>
+
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          aria-label={
+                            isStarred
+                              ? `Remove star from ${lecture.title}`
+                              : `Star ${lecture.title}`
+                          }
+                          aria-pressed={isStarred}
+                          onClick={() => onToggleStarred(lecture.id)}
+                          className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                          style={{
+                            color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
+                          }}
+                        >
+                          <Icon name="star" size={15} filled={isStarred} />
+                        </button>
+                        <Icon
+                          name="chevron-right"
+                          size={15}
+                          aria-hidden="true"
+                          className="shrink-0"
+                          style={{ color: 'var(--text-muted)' }}
+                        />
+                      </div>
+                    </article>
+                  );
+                })}
+              </section>
             ) : (
               <section
                 aria-label="Recent lectures"
-                className={
-                  isCompact
-                    ? 'flex flex-col gap-2.5'
-                    : 'grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3'
-                }
+                className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3"
               >
                 {filteredLectures.map((lecture) => {
                   const course = courseById.get(lecture.courseId);
@@ -789,53 +998,6 @@ export function HomeView({
           onSelectCourse={onOpenCourseDetail}
           onNewCourse={onNewCourse}
         />
-      ) : null}
-
-      {/* Mobile Floating 2-Button Dock */}
-      {isCompact ? (
-        <div
-          className="pointer-events-none fixed inset-x-4 flex justify-center"
-          style={{
-            bottom: 'max(16px, env(safe-area-inset-bottom))',
-            zIndex: 'var(--z-chrome)',
-          }}
-        >
-          <nav
-            aria-label="Home quick actions"
-            className="pointer-events-auto flex w-full max-w-[358px] items-center justify-between gap-2 rounded-full p-1.5 backdrop-blur-[16px]"
-            style={{
-              backgroundColor: 'var(--bg-dock)',
-              border: '1px solid var(--border-hairline)',
-              boxShadow: 'var(--shadow-float)',
-            }}
-          >
-            <button
-              type="button"
-              onClick={handleTriggerImportClick}
-              className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium whitespace-nowrap transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-primary)',
-              }}
-            >
-              <Icon name="upload" size={15} />
-              <span>Import</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleTriggerNewLecture}
-              className="inline-flex min-h-[44px] min-w-[44px] flex-[1.35] items-center justify-center gap-1.5 rounded-full px-4 text-[13.5px] font-semibold whitespace-nowrap transition-colors duration-150"
-              style={{
-                backgroundColor: 'var(--accent)',
-                color: 'var(--on-accent)',
-              }}
-            >
-              <Icon name="plus" size={15} />
-              <span>New Lecture</span>
-            </button>
-          </nav>
-        </div>
       ) : null}
     </div>
   );

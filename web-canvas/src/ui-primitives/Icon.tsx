@@ -59,7 +59,11 @@ export type IconName =
   | 'scissors'
   | 'clipboard'
   | 'list-ordered'
-  | 'eraser';
+  | 'eraser'
+  | 'clock'
+  | 'paperclip'
+  | 'lock'
+  | 'panel-right';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -493,6 +497,31 @@ function renderPaths(name: IconName) {
           <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
           <path d="M22 21H7" />
           <path d="m5 11 9 9" />
+        </>
+      );
+    case 'clock':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 2" />
+        </>
+      );
+    case 'paperclip':
+      return (
+        <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+      );
+    case 'lock':
+      return (
+        <>
+          <rect x="5" y="11" width="14" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </>
+      );
+    case 'panel-right':
+      return (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M15 4v16" />
         </>
       );
   }

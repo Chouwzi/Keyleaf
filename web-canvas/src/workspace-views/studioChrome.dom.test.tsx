@@ -272,9 +272,15 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Does NOT flood top bar with 20 horizontal tabs
     expect(el.querySelectorAll('[data-course-tab="true"]')).toHaveLength(0);
 
-    // Course breadcrumb switcher opens searchable popover with explicit Course details action
+    // Split Course breadcrumb: clicking course name navigates directly to Course Detail; chevron opens 20-course switcher
+    const courseCrumb = el.querySelector('[data-testid="nav-crumb-course"]') as HTMLButtonElement;
+    expect(courseCrumb).not.toBeNull();
+    expect(courseCrumb.textContent).toContain('Data Structures & Algorithms');
+    act(() => courseCrumb.click());
+    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+
     const courseSwitcher = el.querySelector('[data-testid="top-course-switcher"]') as HTMLButtonElement;
-    expect(courseSwitcher.textContent).toContain('Data Structures & Algorithms');
+    expect(courseSwitcher).not.toBeNull();
     act(() => courseSwitcher.click());
 
     const courseDetailBtn = document.body.querySelector(
@@ -282,7 +288,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     ) as HTMLButtonElement;
     expect(courseDetailBtn).not.toBeNull();
     act(() => courseDetailBtn.click());
-    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+    expect(onOpenCourseDetail).toHaveBeenCalledTimes(2);
 
     // Re-open Course switcher -> filter 20 courses -> select Operating Systems
     act(() => courseSwitcher.click());
@@ -666,7 +672,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Zero native range or select controls
     expect(el.querySelectorAll('input[type="range"], select')).toHaveLength(0);
     expect(el.querySelector('[role="region"][aria-label="Audio player"]')?.getAttribute('data-layout')).toBe(
-      'mobile-two-row',
+      'mobile-pill',
     );
     expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
 

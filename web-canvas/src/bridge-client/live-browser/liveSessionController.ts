@@ -1,3 +1,4 @@
+import { clearAskSuggestions, setAskSuggestions } from '../../shared/askSuggestionsStore';
 import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
 import { validateImportedAudioFile } from '../audioImportValidation';
 import type { HostErrorCode } from '../hostLink';
@@ -51,6 +52,7 @@ import {
 } from './pipelineRetry';
 import {
   deleteLectureAudio,
+  type LectureAudioSegment,
   loadCombinedLectureAudioBlob,
   loadLectureAudioSegments,
   saveLectureAudioSegment,
@@ -126,6 +128,7 @@ export interface LiveSessionHostDelegate {
   onLectureListChanged(): void;
   onLiveCaption(lectureId: string, text: string, timestampMs: number): void;
   onRefinementStatus(status: RefinementStatus): void;
+  onAudioUpdated?(lectureId: string): void;
   onToast?(ok: boolean, message: string): void;
   onPipelineNotice?(code: HostErrorCode, userMessage: string): void;
 }
@@ -429,6 +432,7 @@ export class LiveSessionController {
     this.chunkQueue = this.chunkQueue.filter((c) => c.lectureId !== lectureId);
     this.synthesis.clearLecture(lectureId);
     this.hostedTranscriptsByLecture.delete(lectureId);
+    clearAskSuggestions(lectureId);
     if (this.recordingLectureId === lectureId) {
       void this.stopRecordingSession(lectureId, false, true);
       return;
@@ -519,6 +523,22 @@ export class LiveSessionController {
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {
     return loadCombinedLectureAudioBlob(lectureId);
+  }
+
+  async getLiveAudioSegments(lectureId: string): Promise<LectureAudioSegment[] | null> {
+    if (this.recordingLectureId !== lectureId || !this.activeSession?.getLiveAudioSnapshot) {
+      return null;
+    }
+    const [saved, snapshot] = await Promise.all([
+      loadLectureAudioSegments(lectureId).catch(() => []),
+      this.activeSession.getLiveAudioSnapshot().catch(() => null),
+    ]);
+    if (!snapshot || snapshot.blob.size === 0) {
+      return saved.length > 0 ? saved : null;
+    }
+    const merged = saved.slice(0, this.activeSegmentIndex);
+    merged.push({ blob: snapshot.blob, durationMs: snapshot.durationMs });
+    return merged;
   }
 
   // ─── Capture Lifecycle ─────────────────────────────────────────────────────
@@ -1014,7 +1034,13 @@ export class LiveSessionController {
     if (!currentLec) return;
     const safeSegMs = Math.max(0, Math.round(segElapsedMs));
     if (this.delegate.shouldKeepLocalAudio?.() ?? true) {
-      void saveLectureAudioSegment(lectureId, segmentIndex, blob, safeSegMs).catch(() => undefined);
+      void saveLectureAudioSegment(lectureId, segmentIndex, blob, safeSegMs)
+        .then(() => {
+          if (!this.disposed) {
+            this.delegate.onAudioUpdated?.(lectureId);
+          }
+        })
+        .catch(() => undefined);
     }
     const nextDurationMs = Math.max(currentLec.durationMs, totalElapsedMs);
     if (nextDurationMs > currentLec.durationMs) {
@@ -1410,6 +1436,7 @@ export class LiveSessionController {
     } else if (!this.disposed && blob && blob.size > 0) {
       const segDurationMs = Math.max(0, Math.round(elapsed - baseOffset));
       await saveLectureAudioSegment(lectureId, segIndex, blob, segDurationMs);
+      this.delegate.onAudioUpdated?.(lectureId);
     }
 
     if (this.recordingLectureId === lectureId) {
@@ -1597,6 +1624,9 @@ export class LiveSessionController {
         this.hosted.onFallbackModel('deep', polishRes.fallbackModelUsed);
         if (!isCancelled()) {
           updated = this.commitHostedBlockDeltas(lectureId, polishRes.deltas);
+          if (polishRes.suggestedQuestions && polishRes.suggestedQuestions.length > 0) {
+            setAskSuggestions(lectureId, polishRes.suggestedQuestions);
+          }
         }
       } else {
         updated = await this.synthesis.runMasterReview({
@@ -1609,6 +1639,11 @@ export class LiveSessionController {
           commitOps: (ops) => {
             if (!isCancelled()) {
               this.commitSanitizedOps(lectureId, ops);
+            }
+          },
+          onSuggestedQuestions: (questions) => {
+            if (!isCancelled()) {
+              setAskSuggestions(lectureId, questions);
             }
           },
           isCancelled,
@@ -1794,6 +1829,10 @@ export class LiveSessionController {
           commitOps: (ops) => {
             if (this.activeConsolidation !== activePromise || isCancelled()) return;
             committedOps += this.commitSanitizedOps(lectureId, ops);
+          },
+          onSuggestedQuestions: (questions) => {
+            if (this.activeConsolidation !== activePromise || isCancelled()) return;
+            setAskSuggestions(lectureId, questions);
           },
           onPendingChunksChange: (pendingChunks) => {
             if (this.activeConsolidation !== activePromise || isCancelled()) return;
@@ -2154,6 +2193,9 @@ export class LiveSessionController {
           if (!isCancelled() && rebuildRes.deltas.length > 0) {
             this.commitHostedBlockDeltas(lectureId, rebuildRes.deltas);
           }
+          if (!isCancelled() && rebuildRes.suggestedQuestions && rebuildRes.suggestedQuestions.length > 0) {
+            setAskSuggestions(lectureId, rebuildRes.suggestedQuestions);
+          }
         } catch {
           reviewFailed = true;
         }
@@ -2245,8 +2287,19 @@ export class LiveSessionController {
             if (!cancelled() && polishRes.deltas.length > 0) {
               this.commitHostedBlockDeltas(lectureId, polishRes.deltas);
             }
+            if (!cancelled() && polishRes.suggestedQuestions && polishRes.suggestedQuestions.length > 0) {
+              setAskSuggestions(lectureId, polishRes.suggestedQuestions);
+            }
           }
-        : (args) => this.synthesis.consolidateWindow(args),
+        : (args) =>
+            this.synthesis.consolidateWindow({
+              ...args,
+              onSuggestedQuestions: (questions) => {
+                if (!args.isCancelled()) {
+                  setAskSuggestions(lectureId, questions);
+                }
+              },
+            }),
       setActive: (promise) => {
         ownedPromise = promise;
         this.activeConsolidation = promise;
@@ -2363,6 +2416,7 @@ export class LiveSessionController {
         durationMs,
         audioPath: filename,
       });
+      this.delegate.onAudioUpdated?.(lectureId);
       return true;
     } catch {
       this.store.deleteLecture(lectureId);

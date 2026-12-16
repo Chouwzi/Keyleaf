@@ -441,17 +441,18 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await expect(
       overviewRail.getByText('Recording continues uninterrupted while you ask.'),
     ).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Explain key points' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Check formulas' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Practice questions' })).toBeVisible();
+    await expect(overviewRail.getByTestId('ask-dynamic-suggestion')).toHaveCount(0);
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
     await assertCustomControlsOnly(page);
     await assertTouchTargets(page);
 
-    // Trigger 1-click starter question during active recording -> renders KaTeX math + citation without pausing
-    await overviewRail.getByRole('button', { name: 'Check formulas' }).click();
+    // Submit question during active recording -> renders KaTeX math + citation without pausing
+    await overviewRail
+      .getByPlaceholder('Ask a question about this session...')
+      .fill('Check formulas');
+    await overviewRail.getByRole('button', { name: 'Send question' }).click();
     await expect(overviewRail.locator('.katex').first()).toBeVisible({ timeout: 10_000 });
     await expect(overviewRail.locator('.katex-error')).toHaveCount(0);
     await expect(overviewRail.getByRole('button', { name: /Jump to 00:00/i })).toBeVisible();

@@ -137,6 +137,7 @@ export interface SynthesisResult {
   citations: SynthesisCitation[];
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  suggestedQuestions?: string[];
   usage?: SynthesisUsageMeta;
 }
 
@@ -286,10 +287,15 @@ function buildSystemInstruction(
 
   const actionNote =
     action === 'polish' || action === 'rebuild'
-      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.'
+      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
       : action === 'ask'
         ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
         : '';
+
+  const expectedKeys =
+    action === 'polish' || action === 'rebuild'
+      ? 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations, suggestedQuestions.'
+      : 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.';
 
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
@@ -300,7 +306,7 @@ function buildSystemInstruction(
     'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
     actionNote,
     lockedNote,
-    'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
+    expectedKeys,
   ];
   return lines.filter((line) => line.length > 0).join('\n');
 }
@@ -594,6 +600,31 @@ export function sanitizeAiMutations(
     skippedLockedBlockIds: [...skippedLocked],
     absorbedBlockIdMap,
   };
+}
+
+function sanitizeSuggestedQuestions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item
+      .replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, '')
+      .replace(/[*_`~#]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(?:[-*•–—]|\d+[.)])\s+/, '')
+      .trim()
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+      .trim();
+    if (cleaned.length < 6 || cleaned.length > 120) continue;
+    const key = cleaned.normalize('NFC').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 2) break;
+  }
+  return out;
 }
 
 function sanitizeCitations(
@@ -977,6 +1008,10 @@ export class NoteSynthesisModule {
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
     const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
     const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
+    const suggestedQuestions =
+      params.input.action === 'polish' || params.input.action === 'rebuild'
+        ? sanitizeSuggestedQuestions(parsed['suggestedQuestions'] ?? parsed['suggested_questions'])
+        : [];
 
     return {
       action: params.input.action,
@@ -989,6 +1024,7 @@ export class NoteSynthesisModule {
       citations,
       mutations,
       skippedLockedBlockIds,
+      ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
       usage: {
         inputTokens: params.inputTokens,
         outputTokens: params.outputTokens,

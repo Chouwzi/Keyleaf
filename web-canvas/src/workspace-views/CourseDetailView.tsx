@@ -1,5 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type ChangeEvent } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
+import { useI18n } from '../i18n';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   CustomAlertDialog,
@@ -28,6 +29,7 @@ export type CourseDetailViewProps = Readonly<{
   onNewCourse?: () => void;
   onSelectLecture: (lectureId: string) => void;
   onStartNewLecture: (courseId: string) => void;
+  onImportAudioFile?: (courseId: string, file: File) => void;
   onAskAiForCourse: (courseId: string) => void;
   onEditCourse: (course: Course) => void;
   onDeleteCourse: (course: Course) => void;
@@ -120,6 +122,7 @@ export function CourseDetailView({
   onNewCourse,
   onSelectLecture,
   onStartNewLecture,
+  onImportAudioFile,
   onAskAiForCourse,
   onEditCourse,
   onDeleteCourse,
@@ -129,6 +132,7 @@ export function CourseDetailView({
   onToggleTheme,
   onOpenSettings,
 }: CourseDetailViewProps) {
+  const { t } = useI18n();
   const { pushToast } = useToast();
   const [filterKey, setFilterKey] = useState<CourseFilterKey>('all');
   const [sortKey, setSortKey] = useState<CourseSortKey>('newest');
@@ -139,6 +143,19 @@ export function CourseDetailView({
   const [pendingDeleteLecture, setPendingDeleteLecture] = useState<Lecture | null>(null);
 
   const courseMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleImportFileChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file || !onImportAudioFile) return;
+    pushToast({
+      kind: 'info',
+      title: 'Importing audio',
+      description: file.name,
+    });
+    onImportAudioFile(course.id, file);
+  };
 
   const courseLectures = useMemo(
     () => lectures.filter((lecture) => lecture.courseId === course.id),
@@ -230,7 +247,7 @@ export function CourseDetailView({
   const filterChips: ReadonlyArray<{ key: CourseFilterKey; label: string; count: number }> = [
     { key: 'all', label: 'All', count: stats.total },
     { key: 'recorded', label: 'Recorded', count: stats.recordedCount },
-    { key: 'audio', label: 'With Audio', count: stats.withAudioCount },
+    { key: 'audio', label: isCompact ? 'Audio' : 'With Audio', count: stats.withAudioCount },
     { key: 'starred', label: 'Starred', count: stats.starredCount },
   ];
 
@@ -245,42 +262,53 @@ export function CourseDetailView({
         color: 'var(--text-primary)',
       }}
     >
+      {onImportAudioFile ? (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="audio/*"
+          aria-label="Import audio file"
+          data-testid="course-import-audio-input"
+          style={{ display: 'none' }}
+          onChange={handleImportFileChange}
+        />
+      ) : null}
+
       {/* Top Bar */}
       <header
         aria-label="Course navigation"
         className={
           isCompact
-            ? 'flex h-[54px] shrink-0 items-center justify-between gap-2 px-3.5'
+            ? 'kl-glass-surface flex h-[52px] shrink-0 items-center justify-between gap-2 px-2.5'
             : 'flex h-[52px] shrink-0 items-center justify-between gap-2 px-5'
         }
         style={{
           zIndex: 'var(--z-chrome)',
-          backgroundColor: 'var(--bg-rail)',
+          backgroundColor: isCompact ? undefined : 'var(--bg-rail)',
+          borderTop: 0,
+          borderLeft: 0,
+          borderRight: 0,
+          borderRadius: 0,
+          boxShadow: 'none',
           borderBottom: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {isCompact ? (
             <>
               <button
                 type="button"
+                data-testid="mobile-back-home"
                 aria-label="Back to Home"
                 onClick={onBackHome}
-                className="-ml-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center gap-0.5 rounded-lg border-0 bg-transparent px-1 text-[14px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--accent-text)' }}
               >
-                <span
-                  className="inline-flex h-[32px] items-center gap-1 rounded-[8px] px-2 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                  style={{
-                    backgroundColor: 'var(--bg-subtle)',
-                    color: 'var(--text-primary)',
-                  }}
-                >
-                  <Icon name="arrow-left" size={14} />
-                  <span>Home</span>
-                </span>
+                <Icon name="chevron-left" size={18} className="shrink-0" />
+                <span>{t('topCourseStrip.home')}</span>
               </button>
               <span
-                className="truncate text-[14.5px] font-semibold"
+                className="min-w-0 flex-1 truncate text-center text-[15px] font-semibold"
                 style={{ color: 'var(--text-primary)' }}
               >
                 {course.title}
@@ -296,28 +324,29 @@ export function CourseDetailView({
               />
               <button
                 type="button"
+                data-testid="nav-crumb-home"
                 onClick={onBackHome}
                 aria-label="Back to Home"
-                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0"
               >
                 <span
-                  className="inline-flex h-[32px] items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  className="inline-flex h-[30px] items-center gap-1.5 rounded-[8px] px-2.5 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                   style={{
                     backgroundColor: 'var(--bg-subtle)',
                     color: 'var(--text-primary)',
                   }}
                 >
-                  <Icon name="arrow-left" size={14} />
-                  <span>All Lectures</span>
+                  <Icon name="home" size={14} />
+                  <span>{t('topCourseStrip.home')}</span>
                 </span>
               </button>
-              <span
+              <Icon
+                name="chevron-right"
+                size={13}
                 aria-hidden="true"
-                className="text-[13px]"
+                className="shrink-0"
                 style={{ color: 'var(--text-muted)' }}
-              >
-                /
-              </span>
+              />
               <span className="flex min-w-0 items-center gap-2">
                 <span
                   aria-hidden="true"
@@ -336,19 +365,6 @@ export function CourseDetailView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {isCompact && courses && courses.length > 1 && onSelectCourse ? (
-            <Tooltip content="Switch course" placement="bottom">
-              <CustomButton
-                variant="icon"
-                visualSize="md"
-                aria-label="Switch course"
-                onClick={() => setMobileCoursesOpen(true)}
-              >
-                <Icon name="book" size={17} />
-              </CustomButton>
-            </Tooltip>
-          ) : null}
-
           {!isCompact && courseLectures.length > 0 ? (
             <div
               className="kl-focus-ring flex h-[32px] w-[220px] items-center gap-1.5 rounded-[8px] border border-transparent pl-2.5 pr-1.5"
@@ -405,16 +421,28 @@ export function CourseDetailView({
             </CustomButton>
           </Tooltip>
 
-          <Tooltip content="Settings" placement="bottom">
+          {isCompact ? (
             <CustomButton
+              ref={courseMenuBtnRef}
               variant="icon"
-              visualSize={isCompact ? 'md' : 'sm'}
-              aria-label="Settings"
-              onClick={onOpenSettings}
+              visualSize="md"
+              aria-label={`Course actions for ${course.title}`}
+              onClick={() => setCourseMenuOpen((prev) => !prev)}
             >
-              <Icon name="settings" size={isCompact ? 18 : 16} />
+              <Icon name="more-horizontal" size={18} />
             </CustomButton>
-          </Tooltip>
+          ) : (
+            <Tooltip content="Settings" placement="bottom">
+              <CustomButton
+                variant="icon"
+                visualSize="sm"
+                aria-label="Settings"
+                onClick={onOpenSettings}
+              >
+                <Icon name="settings" size={16} />
+              </CustomButton>
+            </Tooltip>
+          )}
         </div>
       </header>
 
@@ -434,228 +462,108 @@ export function CourseDetailView({
         ) : null}
 
       <main
-        className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-3.5 pt-4 pb-[104px]' : 'px-8 py-8 pb-16'}`}
+        className={`min-h-0 flex-1 overflow-y-auto ${isCompact ? 'px-4 pt-4 pb-[max(32px,env(safe-area-inset-bottom))]' : 'px-8 py-8 pb-16'}`}
       >
         <div
-          className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[980px] gap-6'}`}
+          className={`mx-auto flex w-full flex-col ${isCompact ? 'gap-4' : 'max-w-[980px] gap-5'}`}
         >
-          {/* Course Hero (PC) vs Overview Card (Mobile) */}
-          {isCompact ? (
-            <section
-              aria-label="Course overview"
-              className="flex flex-col gap-3.5 rounded-[14px] p-4"
-              style={{
-                backgroundColor: 'var(--bg-rail)',
-                border: '1px solid var(--border-hairline)',
-              }}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span
-                      aria-hidden="true"
-                      className="size-2.5 shrink-0 rounded-full"
-                      style={{ backgroundColor: course.colorHex }}
-                    />
-                    <h1
-                      className="m-0 truncate text-[19px] font-semibold leading-[1.25] tracking-[-0.02em]"
-                      style={{ color: 'var(--text-primary)' }}
-                    >
-                      {course.title}
-                    </h1>
-                  </div>
-                  <p
-                    className="m-0 mt-1 text-[12.5px]"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    {course.glossaryHint.trim() || `${totalAudioText} recorded audio`}
-                  </p>
-                </div>
-                <button
-                  ref={courseMenuBtnRef}
-                  type="button"
-                  aria-label={`Course actions for ${course.title}`}
-                  onClick={() => setCourseMenuOpen((prev) => !prev)}
-                  className="-mt-2 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-[10px] bg-transparent p-0 transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  <Icon name="more-horizontal" size={18} />
-                </button>
-              </div>
-
-              {/* 3-Stat Card Grid */}
-              <div className="grid grid-cols-3 gap-2" data-testid="course-stats-grid">
-                <div
-                  className="rounded-[10px] px-2 py-2.5 text-center"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <div
-                    className="font-mono text-[14px] font-semibold tabular-nums"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {stats.total}
-                  </div>
-                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    Lectures
-                  </div>
-                </div>
-
-                <div
-                  className="rounded-[10px] px-2 py-2.5 text-center"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <div
-                    className="font-mono text-[14px] font-semibold tabular-nums"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {totalAudioText}
-                  </div>
-                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    Recorded
-                  </div>
-                </div>
-
-                <div
-                  className="rounded-[10px] px-2 py-2.5 text-center"
-                  style={{
-                    backgroundColor: 'var(--bg-canvas)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <div
-                    className="font-mono text-[14px] font-semibold tabular-nums"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {stats.withAudioCount}
-                  </div>
-                  <div className="mt-0.5 text-[11px]" style={{ color: 'var(--text-secondary)' }}>
-                    With Audio
-                  </div>
-                </div>
-              </div>
-
-              {/* Mobile Secondary Actions Row (primary Record lives on the floating dock) */}
-              <div className="flex flex-wrap items-center gap-2">
-                <CustomButton
-                  variant="secondary"
-                  size="sm"
-                  className="flex-1 rounded-[10px] text-[13px] font-medium"
-                  onClick={() => onStartNewLecture(course.id)}
-                >
-                  <Icon name="plus" size={14} />
-                  <span>New Lecture</span>
-                </CustomButton>
-
-                {supportsLectureQa && courseLectures.length > 0 ? (
-                  <CustomButton
-                    variant="outline"
-                    size="sm"
-                    className="rounded-[10px] px-3 text-[13px]"
-                    onClick={() => onAskAiForCourse(course.id)}
-                  >
-                    <Icon name="sparkles" size={14} />
-                    <span>Ask AI</span>
-                  </CustomButton>
-                ) : null}
-
-                {courseLectures.length > 0 ? (
-                  <CustomButton
-                    variant="outline"
-                    size="sm"
-                    className="rounded-[10px] px-3 text-[13px]"
-                    onClick={() => onOpenExportForCourse(course.id)}
-                  >
-                    <Icon name="export" size={14} />
-                    <span>Export</span>
-                  </CustomButton>
-                ) : null}
-              </div>
-            </section>
-          ) : (
-            <section
-              aria-label="Course overview"
-              className="flex flex-wrap items-end justify-between gap-5 pb-6"
-              style={{ borderBottom: '1px solid var(--border-hairline)' }}
-            >
-              <div className="min-w-0 flex-1">
-                <div
-                  className="mb-2.5 inline-flex items-center gap-2 rounded-full px-3 py-1 text-[12px] font-semibold"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    color: 'var(--accent-text)',
-                  }}
-                >
-                  <span
-                    aria-hidden="true"
-                    className="size-2 shrink-0 rounded-full"
-                    style={{ backgroundColor: course.colorHex }}
-                  />
-                  <span>{courseCode}</span>
-                </div>
+          {/* Borderless Apple Notes / Voice Memos Course Header */}
+          <section
+            aria-label="Course overview"
+            className={
+              isCompact
+                ? 'flex flex-col gap-3'
+                : 'flex flex-wrap items-end justify-between gap-5 pb-5'
+            }
+            style={
+              isCompact
+                ? undefined
+                : { borderBottom: '1px solid var(--border-hairline)' }
+            }
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="size-2.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: course.colorHex }}
+                />
                 <h1
-                  className="m-0 text-[28px] font-semibold leading-[1.2] tracking-[-0.025em]"
+                  className={
+                    isCompact
+                      ? 'm-0 truncate text-[24px] font-semibold leading-[1.2] tracking-[-0.025em]'
+                      : 'm-0 truncate text-[28px] font-semibold leading-[1.2] tracking-[-0.025em]'
+                  }
                   style={{ color: 'var(--text-primary)' }}
                 >
                   {course.title}
                 </h1>
-                <div
-                  data-testid="course-stats-summary"
-                  className="mt-2 flex flex-wrap items-center gap-3 text-[13.5px] tabular-nums"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  <span>
-                    {stats.total} {stats.total === 1 ? 'lecture' : 'lectures'}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {stats.withAudioCount} with audio ({totalAudioText})
-                  </span>
-                  {stats.notesOnlyCount > 0 ? (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
-                      </span>
-                    </>
-                  ) : stats.starredCount > 0 ? (
-                    <>
-                      <span aria-hidden="true">·</span>
-                      <span>{stats.starredCount} starred</span>
-                    </>
-                  ) : null}
-                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {supportsLectureQa && courseLectures.length > 0 ? (
-                  <CustomButton
-                    variant="secondary"
-                    visualSize="md"
-                    pillClassName="h-[38px] rounded-[9px]"
-                    onClick={() => onAskAiForCourse(course.id)}
-                  >
-                    <span>Ask AI ({courseCode})</span>
-                  </CustomButton>
+              <div
+                data-testid="course-stats-summary"
+                className="mt-1.5 flex flex-wrap items-center gap-2 text-[13.5px] tabular-nums"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <span>
+                  {stats.total} {stats.total === 1 ? 'lecture' : 'lectures'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {stats.withAudioCount} with audio ({totalAudioText})
+                </span>
+                {stats.notesOnlyCount > 0 ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {stats.notesOnlyCount} {stats.notesOnlyCount === 1 ? 'note' : 'notes'}
+                    </span>
+                  </>
+                ) : stats.starredCount > 0 ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>{stats.starredCount} starred</span>
+                  </>
                 ) : null}
+              </div>
+            </div>
 
-                {courseLectures.length > 0 ? (
-                  <CustomButton
-                    variant="primary"
-                    visualSize="md"
-                    pillClassName="h-[38px] rounded-[9px] px-4"
-                    onClick={() => onStartNewLecture(course.id)}
-                  >
-                    <Icon name="plus" size={15} />
-                    <span>New Lecture</span>
-                  </CustomButton>
-                ) : null}
+            <div className={isCompact ? 'flex items-center gap-2' : 'flex flex-wrap items-center gap-2'}>
+              <CustomButton
+                variant="primary"
+                visualSize="md"
+                className={isCompact ? 'flex-1' : undefined}
+                pillClassName={isCompact ? 'w-full justify-center' : 'h-[38px] rounded-[9px] px-4'}
+                onClick={() => onStartNewLecture(course.id)}
+              >
+                <Icon name="plus" size={15} />
+                <span>New Lecture</span>
+              </CustomButton>
 
+              {onImportAudioFile ? (
+                <CustomButton
+                  variant="secondary"
+                  visualSize="md"
+                  pillClassName={isCompact ? undefined : 'h-[38px] rounded-[9px]'}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Icon name="upload" size={15} />
+                  <span>{t('courseDetail.importAudio')}</span>
+                </CustomButton>
+              ) : null}
+
+              {!isCompact && supportsLectureQa && courseLectures.length > 0 ? (
+                <CustomButton
+                  variant="secondary"
+                  visualSize="md"
+                  pillClassName="h-[38px] rounded-[9px]"
+                  onClick={() => onAskAiForCourse(course.id)}
+                >
+                  <span>Ask AI ({courseCode})</span>
+                </CustomButton>
+              ) : null}
+
+              {!isCompact ? (
                 <Tooltip content="Course options" placement="bottom" disabled={courseMenuOpen}>
                   <CustomButton
                     ref={courseMenuBtnRef}
@@ -667,9 +575,9 @@ export function CourseDetailView({
                     <Icon name="more-horizontal" size={16} />
                   </CustomButton>
                 </Tooltip>
-              </div>
-            </section>
-          )}
+              ) : null}
+            </div>
+          </section>
 
           {/* Filter Chips & Ghost Sort Selector (only shown when course has lectures) */}
           {courseLectures.length > 0 ? (
@@ -679,7 +587,7 @@ export function CourseDetailView({
                 aria-label="Filter lectures"
                 className={
                   isCompact
-                    ? 'kl-scroll-none flex w-full flex-nowrap items-center gap-1.5 overflow-x-auto overflow-y-hidden'
+                    ? 'kl-scroll-fade-x flex w-full flex-nowrap items-center gap-1.5 pr-6'
                     : 'flex flex-wrap items-center gap-1.5'
                 }
               >
@@ -694,8 +602,8 @@ export function CourseDetailView({
                       onClick={() => setFilterKey(chip.key)}
                       className={
                         isCompact
-                          ? 'inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0'
-                          : '-my-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0'
+                          ? 'inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0'
+                          : '-my-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0'
                       }
                     >
                       <span
@@ -704,13 +612,15 @@ export function CourseDetailView({
                           backgroundColor: pressed ? 'var(--accent-soft)' : 'var(--bg-rail)',
                           color: pressed ? 'var(--accent-text)' : 'var(--text-secondary)',
                           border: pressed
-                            ? '1px solid transparent'
+                            ? '1px solid var(--accent-surface-border)'
                             : '1px solid var(--border-hairline)',
                         }}
                       >
                         <span>{chip.label}</span>
-                        {isCompact ? (
-                          <span className="font-mono text-[11px] tabular-nums">({chip.count})</span>
+                        {isCompact && chip.count > 0 ? (
+                          <span className="font-mono text-[11px] tabular-nums opacity-75">
+                            {chip.count}
+                          </span>
                         ) : null}
                       </span>
                     </button>
@@ -775,177 +685,99 @@ export function CourseDetailView({
               </div>
             </div>
           ) : (
-            <section aria-label="Course lectures" className="flex flex-col gap-2.5">
-              {visibleLectures.map((lecture) => {
+            <section
+              aria-label="Course lectures"
+              className="overflow-hidden rounded-[14px]"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              {visibleLectures.map((lecture, idx) => {
                 const isStarred = starredLectureIds.has(lecture.id);
                 const badgeText = getLectureBadgeText(lecture);
                 const hasAudio = lectureHasAudio(lecture);
                 const durationText = hasAudio
                   ? formatExportTimestampMs(lecture.durationMs)
                   : 'Text only';
+                const preview = getLecturePreviewText(lecture);
 
-                return isCompact ? (
+                return (
                   <article
                     key={lecture.id}
                     data-course-lecture={lecture.id}
-                    className="flex flex-col gap-2 rounded-[13px] px-3.5 py-[13px] transition-colors duration-150 hover:bg-[var(--bg-rail)]"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => onSelectLecture(lecture.id)}
-                        className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start gap-1 text-left"
-                      >
-                        <h2
-                          className="m-0 text-[14.5px] font-semibold leading-[1.3]"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          {lecture.title}
-                        </h2>
-                        {(() => {
-                          const preview = getLecturePreviewText(lecture);
-                          return preview ? (
-                            <p
-                              className="m-0 line-clamp-2 text-[12.5px] leading-[1.45] text-pretty"
-                              style={{ color: 'var(--text-secondary)' }}
-                            >
-                              {preview}
-                            </p>
-                          ) : null;
-                        })()}
-                      </button>
-
-                      <button
-                        type="button"
-                        aria-label={
-                          isStarred
-                            ? `Remove star from ${lecture.title}`
-                            : `Star ${lecture.title}`
-                        }
-                        aria-pressed={isStarred}
-                        onClick={() => onToggleStarred(lecture.id)}
-                        className="-mt-1.5 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent p-0 transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                        style={{
-                          color: isStarred ? 'var(--warning)' : 'var(--text-secondary)',
-                        }}
-                      >
-                        <Icon name="star" size={16} filled={isStarred} />
-                      </button>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="rounded-full px-2 py-[3px] text-[11px] font-medium"
-                        style={{
-                          backgroundColor: 'var(--bg-subtle)',
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        {badgeText}
-                      </span>
-
-                      <div
-                        className="flex items-center gap-1.5 font-mono text-[11.5px] tabular-nums"
-                        style={{ color: 'var(--text-secondary)' }}
-                      >
-                        <span>{formatShortDate(lecture.startedAt)}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{durationText}</span>
-                      </div>
-                    </div>
-                  </article>
-                ) : (
-                  <article
-                    key={lecture.id}
-                    data-course-lecture={lecture.id}
-                    className="group flex flex-row items-center justify-between gap-4 rounded-[12px] px-[18px] py-4 transition-colors duration-150 hover:border-[var(--accent-text)]"
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
+                    className={`group flex items-center justify-between gap-3 transition-colors duration-150 hover:bg-[var(--bg-hover)] ${
+                      isCompact ? 'min-h-[58px] px-3.5 py-2.5' : 'min-h-[62px] px-4 py-3'
+                    }`}
+                    style={
+                      idx > 0
+                        ? { borderTop: '1px solid var(--border-subtle)' }
+                        : undefined
+                    }
                   >
                     <button
                       type="button"
                       onClick={() => onSelectLecture(lecture.id)}
-                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-1 text-left"
+                      className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer flex-col items-start justify-center gap-0.5 border-0 bg-transparent p-0 text-left"
                     >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h2
-                          className="m-0 text-[15px] font-semibold leading-[1.35]"
-                          style={{ color: 'var(--text-primary)' }}
-                        >
-                          {lecture.title}
-                        </h2>
-                        <span
-                          className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                          style={{
-                            backgroundColor: 'var(--bg-subtle)',
-                            color: 'var(--text-secondary)',
-                          }}
-                        >
-                          {badgeText}
-                        </span>
-                      </div>
-                      {(() => {
-                        const preview = getLecturePreviewText(lecture);
-                        return preview ? (
-                          <p
-                            className="m-0 line-clamp-1 text-[13px] leading-[1.45] text-pretty"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {preview}
-                          </p>
-                        ) : null;
-                      })()}
-                    </button>
-
-                    <div className="flex shrink-0 items-center gap-2">
+                      <h2
+                        className={
+                          isCompact
+                            ? 'm-0 line-clamp-1 text-[14.5px] font-semibold leading-[1.3]'
+                            : 'm-0 line-clamp-1 text-[15px] font-semibold leading-[1.35]'
+                        }
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {lecture.title}
+                      </h2>
                       <div
-                        className="flex items-center gap-2.5 font-mono text-[12px] tabular-nums"
+                        className="flex flex-wrap items-center gap-1.5 text-[12px] tabular-nums"
                         style={{ color: 'var(--text-secondary)' }}
                       >
+                        <span>{badgeText}</span>
+                        <span aria-hidden="true">·</span>
                         <span>{formatShortDate(lecture.startedAt)}</span>
-                        <span>{durationText}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono text-[11.5px]">{durationText}</span>
                       </div>
-
-                      <div className="flex items-center gap-0.5">
-                        <Tooltip
-                          content={isStarred ? 'Remove star' : 'Star lecture'}
-                          placement="top"
+                      {preview ? (
+                        <p
+                          className="m-0 line-clamp-1 text-[12px] leading-[1.45] text-pretty"
+                          style={{ color: 'var(--text-secondary)' }}
                         >
-                          <CustomButton
-                            variant="icon"
-                            visualSize="xs"
-                            aria-label={
-                              isStarred
-                                ? `Remove star from ${lecture.title}`
-                                : `Star ${lecture.title}`
-                            }
-                            aria-pressed={isStarred}
-                            onClick={() => onToggleStarred(lecture.id)}
-                            className={
-                              isStarred
-                                ? 'opacity-100'
-                                : 'opacity-55 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100'
-                            }
-                            style={{
-                              color: isStarred ? 'var(--warning)' : 'var(--text-secondary)',
-                            }}
-                          >
-                            <Icon name="star" size={14} filled={isStarred} />
-                          </CustomButton>
-                        </Tooltip>
+                          {preview}
+                        </p>
+                      ) : null}
+                    </button>
 
-                        <span
-                          aria-hidden="true"
-                          className="mx-0.5 h-3.5 w-px opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
-                          style={{ backgroundColor: 'var(--border-hairline)' }}
-                        />
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <Tooltip
+                        content={isStarred ? 'Remove star' : 'Star lecture'}
+                        placement="top"
+                      >
+                        <button
+                          type="button"
+                          aria-label={
+                            isStarred
+                              ? `Remove star from ${lecture.title}`
+                              : `Star ${lecture.title}`
+                          }
+                          aria-pressed={isStarred}
+                          onClick={() => onToggleStarred(lecture.id)}
+                          className={`inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg border-0 bg-transparent p-0 transition-opacity duration-150 hover:bg-[var(--bg-subtle)] ${
+                            isStarred || isCompact
+                              ? 'opacity-100'
+                              : 'opacity-55 group-hover:opacity-100 group-focus-within:opacity-100'
+                          }`}
+                          style={{
+                            color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
+                          }}
+                        >
+                          <Icon name="star" size={isCompact ? 15 : 14} filled={isStarred} />
+                        </button>
+                      </Tooltip>
 
+                      {!isCompact ? (
                         <Tooltip content="Delete lecture" placement="top">
                           <CustomButton
                             variant="icon"
@@ -959,7 +791,15 @@ export function CourseDetailView({
                             <Icon name="trash" size={14} />
                           </CustomButton>
                         </Tooltip>
-                      </div>
+                      ) : null}
+
+                      <Icon
+                        name="chevron-right"
+                        size={15}
+                        aria-hidden="true"
+                        className="shrink-0"
+                        style={{ color: 'var(--text-muted)' }}
+                      />
                     </div>
                   </article>
                 );
@@ -985,64 +825,6 @@ export function CourseDetailView({
         />
       ) : null}
 
-      {/* Mobile Floating Bottom Dock */}
-      {isCompact ? (
-        <div
-          className="pointer-events-none fixed inset-x-4 flex justify-center"
-          style={{
-            bottom: 'max(14px, env(safe-area-inset-bottom))',
-            zIndex: 'var(--z-chrome)',
-          }}
-        >
-          <nav
-            aria-label="Course quick navigation"
-            className="pointer-events-auto flex items-center gap-1.5 rounded-full p-1.5 backdrop-blur-[16px]"
-            style={{
-              backgroundColor: 'var(--bg-dock)',
-              border: '1px solid var(--border-hairline)',
-              boxShadow: 'var(--shadow-float)',
-            }}
-          >
-            <button
-              type="button"
-              onClick={onBackHome}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              <Icon name="home" size={16} />
-              <span>Home</span>
-            </button>
-
-            <button
-              type="button"
-              data-active="true"
-              aria-current="page"
-              className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium"
-              style={{
-                backgroundColor: 'var(--accent-soft)',
-                color: 'var(--accent-text)',
-              }}
-            >
-              <Icon name="book" size={16} />
-              <span>Course</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onStartNewLecture(course.id)}
-              className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-full px-4 text-[13px] font-semibold"
-              style={{
-                backgroundColor: 'var(--accent)',
-                color: 'var(--on-accent)',
-              }}
-            >
-              <Icon name="mic" size={15} />
-              <span>Record</span>
-            </button>
-          </nav>
-        </div>
-      ) : null}
-
       {/* Course Options Popover */}
       <Popover
         open={courseMenuOpen}
@@ -1053,6 +835,20 @@ export function CourseDetailView({
         className="w-[220px]"
       >
         <div className="flex flex-col gap-1">
+          {isCompact && supportsLectureQa && courseLectures.length > 0 ? (
+            <CustomButton
+              variant="ghost"
+              className="w-full justify-start"
+              onClick={() => {
+                setCourseMenuOpen(false);
+                onAskAiForCourse(course.id);
+              }}
+            >
+              <Icon name="sparkles" size={16} />
+              <span>Ask AI</span>
+            </CustomButton>
+          ) : null}
+
           <CustomButton
             variant="ghost"
             className="w-full justify-start"

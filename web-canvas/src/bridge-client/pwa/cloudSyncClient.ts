@@ -523,6 +523,7 @@ export interface CloudSynthesisResult {
   citations: CloudSynthesisCitation[];
   mutations: CloudSanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  suggestedQuestions?: string[];
 }
 
 const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CloudSynthesisAction>([

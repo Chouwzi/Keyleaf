@@ -11,7 +11,8 @@ export interface PopoverProps {
   arrowAnchorRef?: RefObject<HTMLElement | null>;
   ariaLabel: string;
   align?: 'start' | 'center' | 'end';
-  placement?: 'bottom' | 'top';
+  placement?: 'bottom' | 'top' | 'left' | 'right';
+  offsetPx?: number;
   focusFirst?: boolean;
   showArrow?: boolean;
   floating?: boolean;
@@ -29,6 +30,7 @@ export function Popover({
   ariaLabel,
   align = 'end',
   placement = 'bottom',
+  offsetPx,
   focusFirst = false,
   showArrow = false,
   floating = false,
@@ -39,7 +41,7 @@ export function Popover({
   const [coords, setCoords] = useState<{
     top: number;
     left: number;
-    resolvedPlacement: 'bottom' | 'top';
+    resolvedPlacement: 'bottom' | 'top' | 'left' | 'right';
     arrowLeft: number;
   }>({ top: 16, left: 16, resolvedPlacement: placement, arrowLeft: 24 });
 
@@ -50,9 +52,27 @@ export function Popover({
     const vw = window.visualViewport?.width || window.innerWidth || 1024;
     const vh = window.visualViewport?.height || window.innerHeight || 768;
     const margin = 12;
-    const gap = showArrow ? 10 : 6;
+    const gap = offsetPx ?? (showArrow ? 10 : 6);
     const width = panelRect.width || 240;
     const height = panelRect.height || 120;
+
+    if (placement === 'left' || placement === 'right') {
+      let resolvedPlacement: 'left' | 'right' = placement;
+      let left =
+        placement === 'left' ? anchorRect.left - width - gap : anchorRect.right + gap;
+      if (placement === 'left' && left < margin && anchorRect.right + gap + width <= vw - margin) {
+        left = anchorRect.right + gap;
+        resolvedPlacement = 'right';
+      } else if (placement === 'right' && left + width > vw - margin && anchorRect.left - gap - width >= margin) {
+        left = anchorRect.left - width - gap;
+        resolvedPlacement = 'left';
+      }
+      left = Math.max(margin, Math.min(left, vw - width - margin));
+      const centeredTop = anchorRect.top + anchorRect.height / 2 - height / 2;
+      const top = Math.max(margin, Math.min(centeredTop, vh - height - margin));
+      setCoords({ top, left, resolvedPlacement, arrowLeft: 24 });
+      return;
+    }
 
     let resolvedPlacement: 'bottom' | 'top' = placement;
     let top =
@@ -77,7 +97,7 @@ export function Popover({
     const anchorCenterX = arrowRect.left + arrowRect.width / 2;
     const arrowLeft = Math.max(18, Math.min(width - 18, anchorCenterX - left));
     setCoords({ top, left, resolvedPlacement, arrowLeft });
-  }, [open, anchorRef, arrowAnchorRef, align, placement, showArrow]);
+  }, [open, anchorRef, arrowAnchorRef, align, placement, offsetPx, showArrow]);
 
   useLayoutEffect(() => {
     if (!open || !focusFirst) return;
@@ -156,7 +176,7 @@ export function Popover({
         boxShadow: 'var(--shadow-popover)',
       }}
     >
-      {showArrow ? (
+      {showArrow && (coords.resolvedPlacement === 'bottom' || coords.resolvedPlacement === 'top') ? (
         <svg
           aria-hidden="true"
           focusable="false"

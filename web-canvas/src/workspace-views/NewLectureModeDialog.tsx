@@ -203,7 +203,7 @@ export function NewLectureModeDialog({
                   style={{
                     backgroundColor: 'var(--warning-bg)',
                     color: 'var(--warning-text)',
-                    border: '1px solid var(--warning-border)',
+                    border: '1px solid var(--warning-surface-border)',
                   }}
                 >
                   <div className="flex items-start gap-3">
@@ -212,7 +212,7 @@ export function NewLectureModeDialog({
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         color: 'var(--warning-text)',
-                        border: '1px solid var(--warning-border)',
+                        border: '1px solid var(--warning-surface-border)',
                       }}
                     >
                       <Icon name="monitor" size={18} />

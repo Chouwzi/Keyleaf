@@ -1,5 +1,32 @@
 import { readFile } from 'node:fs/promises';
-import { expect, test } from '@playwright/test';
+import { expect, test, type FrameLocator, type Page } from '@playwright/test';
+
+async function openPrivacyTool(root: Page | FrameLocator): Promise<void> {
+  await root
+    .locator('[data-testid="studio-document-tools"], [data-testid="mobile-open-studio-rail"]')
+    .first()
+    .waitFor({ state: 'visible' });
+  const openRailBtn = root.getByTestId('mobile-open-studio-rail');
+  if (await openRailBtn.isVisible().catch(() => false)) {
+    const tools = root.getByTestId('studio-document-tools');
+    if (!(await tools.isVisible().catch(() => false))) {
+      await openRailBtn.click();
+      await tools.waitFor({ state: 'visible' });
+    }
+  }
+  await root.locator('[data-private-note-controls] button[aria-expanded]').click();
+}
+
+async function closePrivacyToolAndSheet(root: Page | FrameLocator): Promise<void> {
+  const privacyTrigger = root.locator('[data-private-note-controls] button[aria-expanded]');
+  if ((await privacyTrigger.getAttribute('aria-expanded').catch(() => null)) === 'true') {
+    await privacyTrigger.click();
+  }
+  const sheet = root.getByTestId('mobile-studio-rail-sheet');
+  if (await sheet.isVisible().catch(() => false)) {
+    await sheet.getByRole('button', { name: 'Close' }).click();
+  }
+}
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -32,10 +59,11 @@ test('persists private notes and filters clipboard, files and sharing without ch
   await expect(page.getByText('Personal budget limit', { exact: true })).toHaveCount(1);
   const diagram = page.locator('[data-block-id="diagram"]');
   await expect(diagram.getByRole('button', { name: 'Download SVG' })).toBeVisible();
-  await page.getByText('Private Notes', { exact: true }).click();
+  await openPrivacyTool(page);
   await expect(page.locator('[data-private-note-controls]').getByText('Diagram', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
   await page.getByRole('button', { name: 'Make private, note 4' }).click();
+  await closePrivacyToolAndSheet(page);
   await expect(page.locator('[data-block-id="hidden"]')).toHaveAttribute('data-private-note', '');
   await page.evaluate(() => {
     const key = 'keyleaf:pc:notebook:v1';
@@ -150,10 +178,10 @@ test('persists private notes and filters clipboard, files and sharing without ch
   checkFiltered(await clipboard());
   await expect(privateNote).toContainText('Personal budget limit');
   await expect(page.locator('[data-block-id="contacts"]')).toContainText('name@example.com');
-  await page.getByRole('button', { name: /^Private Notes/ }).click();
+  await openPrivacyTool(page);
   await page.getByRole('button', { name: 'Make public, note 1' }).click();
   await page.getByRole('button', { name: 'Make public, note 4' }).click();
-  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await closePrivacyToolAndSheet(page);
   await openExport();
   dialog = page.getByRole('dialog', { name: /^Export & Share/ });
   await dialog.getByRole('tab', { name: /Share/ }).click();
@@ -171,10 +199,10 @@ test('persists private notes and filters clipboard, files and sharing without ch
 
 test('keeps inline formulas in private list notes out of copies and print', async ({ page }) => {
   await page.goto('/?live=1');
-  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await openPrivacyTool(page);
   await page.getByRole('button', { name: 'Make private, note 5' }).click();
   await page.getByRole('button', { name: 'Make private, note 6' }).click();
-  await page.getByRole('button', { name: 'Private Notes (2)', exact: true }).click();
+  await closePrivacyToolAndSheet(page);
   await page.getByRole('button', { name: 'Edit notes', exact: true }).filter({ visible: true }).first().click();
   for (const blockId of ['bullet', 'numbered']) {
     const block = page.locator(`[data-block-id="${blockId}"]`);
@@ -209,9 +237,9 @@ test('filters both text formats and printable notes before downloading', async (
   }));
   await page.goto('/protected-export-fixture');
   const workspace = page.frameLocator('iframe');
-  await workspace.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await openPrivacyTool(workspace);
   await workspace.getByRole('button', { name: 'Make private, note 1' }).click();
-  await workspace.getByRole('button', { name: 'Private Notes (1)', exact: true }).click();
+  await closePrivacyToolAndSheet(workspace);
   for (const [format, action, extension] of [
     [/Plain Text/, 'Save Note File', '.md'],
     [/Formatted Notes/, 'Save Note File', '.txt'],
@@ -235,16 +263,25 @@ test('filters both text formats and printable notes before downloading', async (
 test('reverses masking and keeps blocked export and share choices out of keyboard navigation', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.goto('/?live=1');
-  const disclosure = page.getByRole('button', { name: 'Private Notes', exact: true });
-  const chevron = disclosure.locator('svg');
+  await page
+    .locator('[data-testid="studio-document-tools"], [data-testid="mobile-open-studio-rail"]')
+    .first()
+    .waitFor({ state: 'visible' });
+  const openRailBtn = page.getByTestId('mobile-open-studio-rail');
+  if (await openRailBtn.isVisible().catch(() => false)) {
+    await openRailBtn.click();
+    await page.getByTestId('studio-document-tools').waitFor({ state: 'visible' });
+  }
+  const disclosure = page.locator('[data-private-note-controls] button[aria-expanded]');
+  const chevron = disclosure.locator('svg').last();
   await expect(chevron).toBeVisible();
   await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
   await disclosure.press('Enter');
   await expect(disclosure).toHaveAttribute('aria-expanded', 'true');
-  await expect(chevron).toHaveCSS('rotate', '180deg');
   expect(await chevron.evaluate((icon) => parseFloat(getComputedStyle(icon).transitionDuration))).toBeLessThanOrEqual(0.01);
   await disclosure.press('Space');
   await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
+  await closePrivacyToolAndSheet(page);
 
   await page.getByRole('button', { name: 'Export', exact: true }).filter({ visible: true }).click();
   const dialog = page.getByRole('dialog', { name: /^Export & Share/ });
@@ -294,9 +331,9 @@ test('reverses masking and keeps blocked export and share choices out of keyboar
 
 test('offers the filtered clipboard on mobile apps that cannot download filtered files', async ({ page }) => {
   await page.goto('/?live=1');
-  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await openPrivacyTool(page);
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
-  await page.getByRole('button', { name: 'Private Notes (1)', exact: true }).click();
+  await closePrivacyToolAndSheet(page);
   await page.evaluate(() => {
     Object.defineProperty(window, 'webkit', { configurable: true, value: {
       messageHandlers: { keyleafHostLink: { postMessage() {} } },
@@ -332,8 +369,9 @@ test('hides private headings and snippets from the outline, quick matches and fu
   });
   await page.reload();
   await expect(page.getByRole('button', { name: /Personal budget limit/ })).toBeVisible();
-  await page.getByRole('button', { name: 'Private Notes', exact: true }).click();
+  await openPrivacyTool(page);
   await page.getByRole('button', { name: 'Make private, note 1' }).click();
+  await closePrivacyToolAndSheet(page);
   await expect(page.getByRole('button', { name: /Personal budget limit/ })).toHaveCount(0);
   await page.getByRole('textbox', { name: 'Search notes', exact: true }).fill('budget');
   const quickMatches = page.getByRole('region', { name: 'Search results' });

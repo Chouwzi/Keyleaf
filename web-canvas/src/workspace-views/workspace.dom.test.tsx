@@ -505,7 +505,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       })),
     });
 
-    const { el } = mountShell(true);
+    const { el } = mountShell(false);
     const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
 
@@ -613,7 +613,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -1217,7 +1223,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -1710,8 +1722,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       await Promise.resolve();
     });
 
-    // 1. Open drawer and select course WITH lectures -> drawer MUST stay open for lecture picking
-    const showBtn = container.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    // 1. Open drawer (via Studio controls -> All courses & settings) and select course WITH lectures -> drawer MUST stay open
+    const controlsBtn = container.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    await act(async () => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
     await act(async () => {
       showBtn.click();

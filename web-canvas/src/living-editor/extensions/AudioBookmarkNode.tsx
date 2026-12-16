@@ -1,9 +1,21 @@
 import { mergeAttributes, Node } from '@tiptap/core';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
+import { useI18n } from '../../i18n';
 import { Icon } from '../../ui-primitives';
 import { formatTimestampMs } from '../types';
 import { createBlockIdGuardedNodeView } from './blockIdGuardedNodeView';
 import { stopInteractiveNodeViewEvent } from './stopInteractiveEvent';
+
+const LEGACY_AUDIO_CLIP_RE =
+  /^(?:Saved )?audio clip(?:\s*(?:\(tap timestamp[^)]*\)|[·-]\s*\d{1,2}:\d{2}(?::\d{2})?))?$/i;
+
+export function resolveBookmarkDisplayLabel(rawNote: string, defaultLabel: string): string {
+  const cleaned = rawNote.trim().replace(/\s*—\s*/g, ' - ');
+  if (!cleaned || LEGACY_AUDIO_CLIP_RE.test(cleaned)) {
+    return defaultLabel;
+  }
+  return cleaned;
+}
 
 export interface AudioBookmarkNodeOptions {
   onSeekAudio: (audioStartMs: number) => void;
@@ -11,10 +23,14 @@ export interface AudioBookmarkNodeOptions {
 }
 
 function AudioBookmarkView({ node, extension }: NodeViewProps) {
+  const { t } = useI18n();
   const blockId = String(node.attrs.blockId ?? '');
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
   const status = String(node.attrs.status ?? 'stable');
-  const note = String(node.attrs.note ?? '').trim().replace(/\s*—\s*/g, ' - ');
+  const displayLabel = resolveBookmarkDisplayLabel(
+    String(node.attrs.note ?? ''),
+    t('audioBookmark.clip'),
+  );
   const opts = extension.options as AudioBookmarkNodeOptions;
   const formattedTs = formatTimestampMs(audioStartMs);
 
@@ -23,6 +39,7 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
       as="div"
       className="vn-block"
       data-block-id={blockId}
+      data-block-kind="audio-bookmark"
       data-block-status={status}
       data-audio-start-ms={String(audioStartMs)}
     >
@@ -30,22 +47,35 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
         <button
           type="button"
           onClick={() => opts.onSeekAudio(audioStartMs)}
-          className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-lg px-3.5 py-2.5 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+          className="inline-flex min-h-[44px] max-w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
           style={{
-            backgroundColor: 'var(--bg-sidebar)',
+            backgroundColor: 'var(--bg-subtle)',
             border: '1px solid var(--border-hairline)',
             color: 'var(--text-primary)',
           }}
         >
-          <span className="flex min-w-0 items-center gap-2.5">
-            <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
-              <Icon name="bookmark" size={16} />
-            </span>
-            <span className="min-w-0 flex-1 truncate text-[14px] font-medium">
-              {note && note !== 'Audio saved - tap to listen'
-                ? note
-                : 'Audio saved - tap to listen'}
-            </span>
+          <span
+            aria-hidden="true"
+            className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full"
+            style={{
+              backgroundColor: 'var(--accent-soft)',
+              color: 'var(--accent-text)',
+            }}
+          >
+            <Icon name="play" size={11} />
+          </span>
+          <span className="min-w-0 truncate text-[13.5px] font-medium">
+            {displayLabel}
+          </span>
+          <span
+            aria-hidden="true"
+            className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
+          />
+          <span
+            className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {formattedTs}
           </span>
         </button>
       </div>

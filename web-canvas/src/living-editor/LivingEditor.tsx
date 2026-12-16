@@ -29,7 +29,8 @@ import {
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import { buildLivingEditorExtensions } from './createLivingEditor';
-import type { LivingEditorProps } from './types';
+import { formatTimestampMs, type LivingEditorProps } from './types';
+import { useMobileTimestampPeek } from './useMobileTimestampPeek';
 import {
   measureSlashMenuNaturalHeight,
   placeSlashMenu,
@@ -315,6 +316,10 @@ export function LivingEditor({
   restoreAnchorBlockId = null,
   headerSlot,
   bottomOverlayRef,
+  onEditorReady,
+  hideInlineToolbar = false,
+  showTimestamps = true,
+  enableMobileTimestampPeek = false,
   onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
@@ -328,8 +333,14 @@ export function LivingEditor({
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
+  const peekTrackRef = useRef<HTMLDivElement | null>(null);
   const diffEngineRef = useRef<DiffEngine | null>(null);
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const [selectedReadBlock, setSelectedReadBlock] = useState<{
+    blockId: string;
+    audioStartMs: number;
+    topPx: number;
+  } | null>(null);
 
   const [isPinned, setIsPinned] = useState(true);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
@@ -649,6 +660,105 @@ export function LivingEditor({
 
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
+
+  useEffect(() => {
+    onEditorReady?.(editor ?? null);
+    return () => {
+      onEditorReady?.(null);
+    };
+  }, [editor, onEditorReady]);
+
+  const lastPeekEndedAtRef = useMobileTimestampPeek({
+    proseRef: proseHostRef,
+    peekTrackRef,
+    enabled: enableMobileTimestampPeek && mode !== 'edit' && !showTimestamps,
+  });
+
+  useEffect(() => {
+    if (mode === 'edit') {
+      setSelectedReadBlock(null);
+    }
+  }, [mode, lectureId]);
+
+  useEffect(() => {
+    const track = peekTrackRef.current;
+    if (!track) return;
+    const prevSelected = track.querySelectorAll<HTMLElement>('[data-read-selected="true"]');
+    for (const el of prevSelected) {
+      if (!selectedReadBlock || el.getAttribute('data-block-id') !== selectedReadBlock.blockId) {
+        el.removeAttribute('data-read-selected');
+      }
+    }
+    if (selectedReadBlock) {
+      const target = Array.from(track.querySelectorAll<HTMLElement>('[data-block-id]')).find(
+        (el) => el.getAttribute('data-block-id') === selectedReadBlock.blockId,
+      );
+      if (target) {
+        target.setAttribute('data-read-selected', 'true');
+      }
+    }
+  }, [selectedReadBlock, blocks]);
+
+  useEffect(() => {
+    if (!selectedReadBlock) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-testid="block-inline-replay-pill"]')) return;
+      if (!peekTrackRef.current?.contains(target)) {
+        setSelectedReadBlock(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedReadBlock(null);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedReadBlock]);
+
+  const handleReadModeBlockClick = useCallback(
+    (event: React.MouseEvent<HTMLDivElement>) => {
+      if (mode === 'edit' || !lectureId) return;
+      if (Date.now() - lastPeekEndedAtRef.current < 260) return;
+      const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) return;
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (
+        target.closest(
+          'a, button, input, textarea, [role="button"], [role="checkbox"], [data-testid="block-inline-replay-pill"]',
+        )
+      ) {
+        return;
+      }
+      const blockEl = target.closest<HTMLElement>('.vn-block[data-block-id][data-audio-start-ms]');
+      if (!blockEl || blockEl.getAttribute('data-block-kind') === 'audio-bookmark') {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const blockId = blockEl.getAttribute('data-block-id');
+      const rawStart = Number(blockEl.getAttribute('data-audio-start-ms'));
+      if (!blockId || !Number.isFinite(rawStart) || rawStart < 0) {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const trackRect = peekTrackRef.current?.getBoundingClientRect();
+      const blockRect = blockEl.getBoundingClientRect();
+      const topPx = trackRect ? Math.max(0, blockRect.top - trackRect.top - 4) : 0;
+      setSelectedReadBlock((prev) =>
+        prev?.blockId === blockId
+          ? null
+          : { blockId, audioStartMs: Math.round(rawStart), topPx },
+      );
+    },
+    [lastPeekEndedAtRef, lectureId, mode],
+  );
 
   useEffect(() => {
     slashSelectionRef.current = null;
@@ -1691,18 +1801,52 @@ export function LivingEditor({
           >{label}</button>)}
         </div>
       ) : null}
-      {mode === 'edit' ? (
+      {mode === 'edit' && !hideInlineToolbar ? (
         <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
       ) : null}
       <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
-        <div ref={proseHostRef} className="vn-editor-prose">
+        <div
+          ref={proseHostRef}
+          className="vn-editor-prose"
+          data-timestamps={showTimestamps ? 'visible' : 'peek'}
+          data-ts-peeking="idle"
+        >
           {headerSlot}
-          <EditorEditableContext.Provider value={mode === 'edit'}>
-            <EditorThemeContext.Provider value={theme}>
-              <EditorContent editor={editor} />
-            </EditorThemeContext.Provider>
-          </EditorEditableContext.Provider>
+          <div
+            ref={peekTrackRef}
+            className="vn-ts-peek-track relative"
+            onClick={handleReadModeBlockClick}
+          >
+            <EditorEditableContext.Provider value={mode === 'edit'}>
+              <EditorThemeContext.Provider value={theme}>
+                <EditorContent editor={editor} />
+              </EditorThemeContext.Provider>
+            </EditorEditableContext.Provider>
+            {mode !== 'edit' && selectedReadBlock ? (
+              <button
+                type="button"
+                data-testid="block-inline-replay-pill"
+                aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
+                className="absolute right-0 z-20 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent p-0 focus-visible:outline-none"
+                style={{ top: `${Math.max(0, selectedReadBlock.topPx)}px` }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  if (lectureId) {
+                    onSeekAudio(lectureId, selectedReadBlock.audioStartMs);
+                  }
+                }}
+              >
+                <span
+                  className="kl-glass-surface inline-flex h-[30px] items-center gap-1.5 rounded-full px-2.5 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:opacity-95"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  <Icon name="play" size={11} />
+                  <span>{formatTimestampMs(selectedReadBlock.audioStartMs)}</span>
+                </span>
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
 

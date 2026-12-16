@@ -1,3 +1,4 @@
+import { sanitizeSuggestedQuestions } from '../../shared/askSuggestionsStore';
 import type {
   BlockDelta,
   BlockType,
@@ -62,6 +63,7 @@ export interface HostedPolishOutput {
   model: string;
   skippedLockedBlockIds: string[];
   fallbackModelUsed: string | null;
+  suggestedQuestions?: string[];
 }
 
 export interface HostedAskInput {
@@ -428,6 +430,8 @@ export class HostedSynthesisBridge {
       nowMs: this.clock(),
     });
 
+    const suggestedQuestions = sanitizeSuggestedQuestions(result.suggestedQuestions);
+
     return {
       deltas,
       model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
@@ -435,6 +439,7 @@ export class HostedSynthesisBridge {
         ? result.skippedLockedBlockIds
         : [],
       fallbackModelUsed,
+      ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
     };
   }
 

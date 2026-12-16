@@ -76,6 +76,16 @@ export type DesktopStudioRailProps = Readonly<{
   showInlineCaption?: boolean;
   showRecordingNotice?: boolean;
   taskOverviewSlot?: ReactNode;
+  renderSlidesTool?: (opts: {
+    expanded: boolean;
+    onExpandedChange: (open: boolean) => void;
+  }) => ReactNode;
+  renderPrivacyTool?: (opts: {
+    expanded: boolean;
+    onExpandedChange: (open: boolean) => void;
+  }) => ReactNode;
+  externalToolPanel?: 'slides' | 'privacy' | null;
+  onExternalToolPanelConsumed?: () => void;
   highlightedBlockId: string | null;
   emptyMode?: boolean;
   captureBusy?: boolean;
@@ -1521,14 +1531,14 @@ function renderRailMeetingNotice(params: Readonly<{
     return (
       <div
         role="status"
-        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        className="flex items-start gap-2 rounded-[12px] px-3 py-2 text-[12px] leading-[1.45]"
         style={{
           backgroundColor: 'var(--warning-bg)',
           color: 'var(--warning-text)',
-          borderLeft: '2.5px solid var(--warning-border)',
+          border: '1px solid var(--warning-surface-border)',
         }}
       >
-        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <Icon name="monitor" size={16} className="mt-0.5 shrink-0" />
         <span>
           Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
         </span>
@@ -1540,14 +1550,14 @@ function renderRailMeetingNotice(params: Readonly<{
       <div
         role="status"
         data-testid="studio-rail-meeting-unsupported"
-        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        className="flex items-start gap-2 rounded-[12px] px-3 py-2 text-[12px] leading-[1.45]"
         style={{
           backgroundColor: 'var(--warning-bg)',
           color: 'var(--warning-text)',
-          borderLeft: '2.5px solid var(--warning-border)',
+          border: '1px solid var(--warning-surface-border)',
         }}
       >
-        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <Icon name="monitor" size={16} className="mt-0.5 shrink-0" />
         <span>{params.unsupportedHint}</span>
       </div>
     );
@@ -1567,6 +1577,10 @@ export function DesktopStudioRail({
   showInlineCaption = false,
   showRecordingNotice = false,
   taskOverviewSlot,
+  renderSlidesTool,
+  renderPrivacyTool,
+  externalToolPanel = null,
+  onExternalToolPanelConsumed,
   highlightedBlockId,
   emptyMode = false,
   captureBusy = false,
@@ -1609,10 +1623,27 @@ export function DesktopStudioRail({
   const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
   const [studioTab, setStudioTab] = useState<StudioInspectorView>('outline');
+  const [activeToolPanel, setActiveToolPanel] = useState<'slides' | 'privacy' | null>(null);
   const [sessionMenuOpen, setSessionMenuOpen] = useState(false);
   const sessionBtnRef = useRef<HTMLButtonElement | null>(null);
   const railVisible = activeLecture !== null || emptyMode;
   const railResize = useStudioRailResize(railVisible && !fluid);
+
+  const prevLectureIdRef = useRef<string | null>(activeLecture?.id ?? null);
+  useEffect(() => {
+    const nextId = activeLecture?.id ?? null;
+    const prevId = prevLectureIdRef.current;
+    prevLectureIdRef.current = nextId;
+    if (prevId !== null && prevId !== nextId) {
+      setActiveToolPanel(null);
+    }
+  }, [activeLecture?.id]);
+
+  useEffect(() => {
+    if (!externalToolPanel) return;
+    setActiveToolPanel(externalToolPanel);
+    onExternalToolPanelConsumed?.();
+  }, [externalToolPanel, onExternalToolPanelConsumed]);
 
   useEffect(() => {
     if (!externalTab) return;
@@ -1800,6 +1831,27 @@ export function DesktopStudioRail({
           ) : null}
         </div>
       </section>
+
+      {renderSlidesTool || renderPrivacyTool ? (
+        <div
+          data-testid="studio-document-tools"
+          aria-label={t('desktopStudioRail.documentTools')}
+          className="relative grid shrink-0 grid-cols-2 gap-2"
+        >
+          {renderSlidesTool
+            ? renderSlidesTool({
+                expanded: activeToolPanel === 'slides',
+                onExpandedChange: (open) => setActiveToolPanel(open ? 'slides' : null),
+              })
+            : null}
+          {renderPrivacyTool
+            ? renderPrivacyTool({
+                expanded: activeToolPanel === 'privacy',
+                onExpandedChange: (open) => setActiveToolPanel(open ? 'privacy' : null),
+              })
+            : null}
+        </div>
+      ) : null}
 
       {/* Card 2: Unified Growing Outline / Tasks / Ask AI Card */}
       <section

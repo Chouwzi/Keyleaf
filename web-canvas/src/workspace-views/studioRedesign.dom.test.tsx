@@ -1,0 +1,552 @@
+// @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  BrowserLiveHostLink,
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  InMemoryNotebookPersistence,
+  NotebookStore,
+  type HostRuntime,
+} from '../bridge-client';
+import {
+  computeRubberBandPeekPx,
+  isInsideHorizontalScrollContainer,
+  MOBILE_TS_PEEK_CONFIG,
+} from '../living-editor';
+import { resolveBookmarkDisplayLabel } from '../living-editor/extensions/AudioBookmarkNode';
+import {
+  clearAskSuggestions,
+  getAskSuggestions,
+  MAX_ASK_SUGGESTIONS,
+  sanitizeSuggestedQuestions,
+  setAskSuggestions,
+} from '../shared/askSuggestionsStore';
+import { formatLecturePrintableHtml } from '../shared/noteFormatting';
+import { ToastProvider, ToastViewport, useToast, type ToastContextValue } from '../ui-primitives';
+import {
+  computeMagneticTargetY,
+  computeMaxPillOffsetY,
+  isPointerInEditZone,
+} from './useMagneticEdgePill';
+import { TranscriptStrip } from './TranscriptStrip';
+import { WorkspaceShell } from './WorkspaceShell';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let container: HTMLElement | null = null;
+let root: Root | null = null;
+let activeRuntime: HostRuntime | null = null;
+
+function mockViewport(widthPx: number, reducedMotion = false): void {
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: vi.fn().mockImplementation((query: string) => {
+      if (query.includes('prefers-reduced-motion')) {
+        return {
+          matches: reducedMotion,
+          media: query,
+          onchange: null,
+          addListener: vi.fn(),
+          removeListener: vi.fn(),
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+          dispatchEvent: vi.fn(),
+        };
+      }
+      const match = query.match(/min-width:\s*(\d+)px/);
+      const threshold = match ? Number(match[1]) : 0;
+      return {
+        matches: widthPx >= threshold,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      };
+    }),
+  });
+}
+
+function mountShell(options?: {
+  widthPx?: number;
+  reducedMotion?: boolean;
+  seedDemo?: boolean;
+  runtime?: HostRuntime;
+}): { el: HTMLElement; runtime: HostRuntime } {
+  mockViewport(options?.widthPx ?? 1440, options?.reducedMotion ?? false);
+  const runtime =
+    options?.runtime ??
+    createHostRuntime(
+      new InMemoryHostLink({
+        targetWindow: window,
+        autoInstallHook: true,
+        seedDemo: options?.seedDemo ?? true,
+      }),
+    );
+  activeRuntime = runtime;
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root!.render(
+      <HostRuntimeProvider runtime={runtime}>
+        <ToastProvider>
+          <WorkspaceShell />
+        </ToastProvider>
+      </HostRuntimeProvider>,
+    );
+  });
+  return { el: container, runtime };
+}
+
+function unmountAll(): void {
+  if (root) {
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+  }
+  activeRuntime?.dispose();
+  activeRuntime = null;
+  container?.remove();
+  container = null;
+}
+
+afterEach(() => {
+  unmountAll();
+  document.body.innerHTML = '';
+  window.localStorage.clear();
+  window.history.replaceState({}, '', '/');
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
+  vi.restoreAllMocks();
+});
+
+describe('Apple HIG Studio Redesign — Group 1: Magnetic Edge Pill Physics & Clamping', () => {
+  it('computes strict vertical travel clamp from editBarHeight and pillHeight', () => {
+    expect(computeMaxPillOffsetY(520, 180)).toBe(170);
+    expect(computeMaxPillOffsetY(200, 200)).toBe(0);
+    expect(computeMaxPillOffsetY(120, 200)).toBe(0);
+    expect(computeMaxPillOffsetY(Number.NaN, 180)).toBe(0);
+  });
+
+  it('tracks pointer Y strictly clamped inside edit bar and returns to center (0) on pill, canvas, or outside zone', () => {
+    const editRect = { top: 100, bottom: 600, left: 1320, right: 1376, height: 500 };
+    const pillHeight = 180;
+    const maxOffset = computeMaxPillOffsetY(editRect.height, pillHeight); // (500 - 180) / 2 = 160
+
+    // Inside edit bar -> active
+    expect(isPointerInEditZone(1348, 200, editRect)).toBe(true);
+    expect(computeMagneticTargetY(1348, 200, editRect, pillHeight)).toBe(-150);
+
+    // Extreme top/bottom inside edit bar -> strictly clamped to [-maxOffset, +maxOffset]
+    expect(computeMagneticTargetY(1348, 102, editRect, pillHeight)).toBe(-maxOffset);
+    expect(computeMagneticTargetY(1348, 598, editRect, pillHeight)).toBe(maxOffset);
+
+    // Moving onto RecorderPill (10px left gap; leftPaddingPx = 8 < 10) -> returns to exact center (0)
+    expect(isPointerInEditZone(1280, 320, editRect)).toBe(false);
+    expect(computeMagneticTargetY(1280, 320, editRect, pillHeight)).toBe(0);
+
+    // Moving onto notes canvas -> returns to 0
+    expect(computeMagneticTargetY(600, 250, editRect, pillHeight)).toBe(0);
+
+    // Outside vertical hysteresis -> returns to 0
+    expect(computeMagneticTargetY(1348, 20, editRect, pillHeight)).toBe(0);
+    expect(computeMagneticTargetY(1348, 700, editRect, pillHeight)).toBe(0);
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 2: Thanh Edit PC 3-State Choreography & Escape', () => {
+  it('auto-collapses studio rail on Edit entry, reveals desktop-edit-rail behind shifted RecorderPill, and restores rail on Escape', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+
+    // Rail starts open -> edge dock hidden (zero duplicate RecorderPill)
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
+    expect(el.querySelector('[data-testid="desktop-edit-stage"]')).toBeNull();
+
+    // Enter Edit Mode -> studio rail auto-collapses, edge dock appears with shifted pill + vertical Thanh edit PC
+    const editBtn = el.querySelector<HTMLButtonElement>('[data-testid="edit-notes-toggle"]');
+    expect(editBtn).not.toBeNull();
+    act(() => {
+      editBtn!.click();
+    });
+
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('false');
+    const edgeDock = el.querySelector<HTMLElement>('[data-testid="desktop-edit-stage"]');
+    expect(edgeDock).not.toBeNull();
+    expect(edgeDock!.querySelector('.kl-edge-pill-shift')?.getAttribute('data-editing')).toBe('true');
+    const editRail = edgeDock!.querySelector<HTMLElement>('[data-testid="desktop-edit-rail"]');
+    expect(editRail).not.toBeNull();
+    expect(editRail!.getAttribute('data-phase')).toBe('open');
+    expect(editRail!.querySelector('[data-testid="desktop-edit-done"]')).not.toBeNull();
+
+    // Press Escape -> exits edit mode and restores the auto-collapsed studio rail
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(el.querySelector('[data-testid="desktop-edit-rail"]')).toBeNull();
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 3: Mobile Swipe-Peek Timestamps & Persistent Toggle', () => {
+  it('applies 1:1 tracking up to naturalRevealPx and asymptotic rubber-band beyond, and skips horizontal scrollers', () => {
+    expect(computeRubberBandPeekPx(0)).toBe(0);
+    expect(computeRubberBandPeekPx(40)).toBe(40);
+    expect(computeRubberBandPeekPx(MOBILE_TS_PEEK_CONFIG.naturalRevealPx)).toBe(
+      MOBILE_TS_PEEK_CONFIG.naturalRevealPx,
+    );
+    const overdrag = computeRubberBandPeekPx(180);
+    expect(overdrag).toBeGreaterThan(MOBILE_TS_PEEK_CONFIG.naturalRevealPx);
+    expect(overdrag).toBeLessThan(
+      MOBILE_TS_PEEK_CONFIG.naturalRevealPx + MOBILE_TS_PEEK_CONFIG.rubberBandDimPx,
+    );
+
+    const rootWrap = document.createElement('div');
+    const tableScroll = document.createElement('div');
+    tableScroll.className = 'vn-table-scroll';
+    const cell = document.createElement('td');
+    tableScroll.appendChild(cell);
+    rootWrap.appendChild(tableScroll);
+    expect(isInsideHorizontalScrollContainer(cell, rootWrap)).toBe(true);
+
+    const normalPara = document.createElement('p');
+    rootWrap.appendChild(normalPara);
+    expect(isInsideHorizontalScrollContainer(normalPara, rootWrap)).toBe(false);
+  });
+
+  it('defaults mobile canvas to peek timestamps and toggles/persists pinned timestamps via quick clock button & controls switch', () => {
+    const { el } = mountShell({ widthPx: 390 });
+
+    const prose = el.querySelector<HTMLElement>('.vn-editor-prose');
+    expect(prose?.getAttribute('data-timestamps')).toBe('peek');
+    expect(prose?.getAttribute('data-ts-peeking')).toBe('idle');
+
+    // Quick clock toggle switches to visible (pinned)
+    const clockToggle = el.querySelector<HTMLButtonElement>('[data-testid="mobile-timestamps-toggle"]');
+    expect(clockToggle).not.toBeNull();
+    expect(clockToggle!.getAttribute('aria-pressed')).toBe('false');
+    act(() => {
+      clockToggle!.click();
+    });
+    expect(prose?.getAttribute('data-timestamps')).toBe('visible');
+    expect(clockToggle!.getAttribute('aria-pressed')).toBe('true');
+
+    // Controls sheet exposes synchronized CustomSwitch
+    const controlsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Studio controls"]');
+    act(() => {
+      controlsBtn!.click();
+    });
+    const tsSwitch = document.getElementById('mobile-show-timestamps') as HTMLButtonElement | null;
+    expect(tsSwitch).not.toBeNull();
+    expect(tsSwitch!.getAttribute('aria-checked')).toBe('true');
+    act(() => {
+      tsSwitch!.click();
+    });
+    expect(prose?.getAttribute('data-timestamps')).toBe('peek');
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 4: 1-Tap Ask AI on RecorderPill & Dynamic Suggestions', () => {
+  it('sanitizes and caps Deep Summary suggestions to 2 plain-text items and clears on delete', () => {
+    const cleaned = sanitizeSuggestedQuestions([
+      '  **How does AVL rotation** preserve height?  ',
+      'Why use a priority queue in Dijkstra? 🔥',
+      'Why use a priority queue in Dijkstra?',
+      'A third question that should be truncated by the 2-item cap',
+    ]);
+    expect(cleaned).toHaveLength(MAX_ASK_SUGGESTIONS);
+    expect(cleaned[0]).not.toContain('**');
+    expect(cleaned[1]).not.toContain('🔥');
+
+    setAskSuggestions('lec_test_1', cleaned);
+    expect(getAskSuggestions('lec_test_1')).toHaveLength(2);
+    clearAskSuggestions('lec_test_1');
+    expect(getAskSuggestions('lec_test_1')).toHaveLength(0);
+  });
+
+  it('opens anchored DesktopAskPopover from collapsed PC RecorderPill and focused MobileAskSheet on mobile', () => {
+    // Desktop: collapse studio rail -> 1-tap Ask AI on RecorderPill opens desktop-ask-popover
+    const desktop = mountShell({ widthPx: 1440 });
+    const railToggle = desktop.el.querySelector<HTMLButtonElement>(
+      '[data-testid="top-studio-rail-toggle"]',
+    );
+    expect(railToggle).not.toBeNull();
+    act(() => {
+      railToggle!.click();
+    });
+
+    const activeLectureId = desktop.runtime.read().document.activeLectureId!;
+    act(() => {
+      setAskSuggestions(activeLectureId, ['Explain left-right rotation']);
+    });
+
+    const pcAskBtn = desktop.el.querySelector<HTMLButtonElement>(
+      '[data-testid="recorder-pill-ask-ai"]',
+    );
+    expect(pcAskBtn).not.toBeNull();
+    expect(pcAskBtn!.disabled).toBe(false);
+    act(() => {
+      pcAskBtn!.click();
+    });
+    const popover = document.body.querySelector<HTMLElement>('[data-testid="desktop-ask-popover"]');
+    expect(popover).not.toBeNull();
+    expect(popover!.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(1);
+    expect(popover!.textContent).toContain('Explain left-right rotation');
+
+    unmountAll();
+    clearAskSuggestions(activeLectureId);
+
+    // Mobile: 1-tap Ask AI on RecorderPill opens focused mobile-ask-sheet (mode="ask-only")
+    const mobile = mountShell({ widthPx: 390 });
+    const mobAskBtn = mobile.el.querySelector<HTMLButtonElement>(
+      '[data-testid="recorder-pill-ask-ai"]',
+    );
+    expect(mobAskBtn).not.toBeNull();
+    act(() => {
+      mobAskBtn!.click();
+    });
+    const mobileSheet = document.body.querySelector<HTMLElement>('[data-testid="mobile-ask-sheet"]');
+    expect(mobileSheet).not.toBeNull();
+    expect(mobileSheet!.getAttribute('data-sheet-mode')).toBe('ask-only');
+    expect(mobileSheet!.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(0);
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 5: Canvas Liberation & Zero Thick Left-Edge Stripes', () => {
+  it('mounts zero stacked tools above main canvas and places Private Notes inside studio-document-tools', () => {
+    const { el } = mountShell({ widthPx: 1440 });
+
+    const main = el.querySelector('main#main-content') as HTMLElement;
+    expect(main).not.toBeNull();
+    // Zero inline Slides & Images, Open tasks collapsible, or Private Notes bar inside/above <main>
+    expect(main.querySelector('[data-private-note-controls]')).toBeNull();
+    expect(main.querySelector('[aria-label="Slide and image attachments"]')).toBeNull();
+
+    // Relocated cleanly inside DesktopStudioRail document tools row
+    const railTools = el.querySelector('[data-testid="studio-document-tools"]');
+    expect(railTools).not.toBeNull();
+    expect(railTools!.querySelector('[data-private-note-controls]')).not.toBeNull();
+  });
+
+  it('maintains zero thick border-left accent stripes in editor.css and exported HTML callouts', () => {
+    const editorCss = readFileSync(resolve(__dirname, '../styles/editor.css'), 'utf8');
+    expect(editorCss).not.toMatch(/border-left:\s*[2-9]px/i);
+    expect(editorCss).not.toMatch(/gradient\(/i);
+
+    const html = formatLecturePrintableHtml(
+      {
+        id: 'lec_1',
+        courseId: 'c_1',
+        title: 'Test',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 60_000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+      [
+        {
+          id: 'b1',
+          lectureId: 'lec_1',
+          sortKey: 'a0',
+          type: 'callout',
+          calloutKind: 'note',
+          contentMd: 'Important theorem',
+          codeLang: null,
+          audioStartMs: 0,
+          audioEndMs: 1000,
+          status: 'stable',
+          supersededBy: null,
+          revision: 1,
+          updatedAt: 1,
+        },
+      ],
+      { includeTimestamps: true, includeCallouts: true, includeAudioMoments: true },
+    );
+    expect(html).not.toMatch(/border-left:\s*[2-9]px/i);
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 6: Voice-Synced Orb, No Duplicate Orb & Minimalist Audio Clip', () => {
+  it('renders live FluidSoundVisualizer canvas inside RecorderPill orb and omits duplicate orb on TranscriptStrip pill', () => {
+    const { el } = mountShell({ widthPx: 390 });
+    expect(
+      el.querySelector('.kl-pill-orb canvas[data-testid="fluid-sound-visualizer"]'),
+    ).not.toBeNull();
+
+    // TranscriptStrip variant="pill" with showVisualizer={false} renders zero canvases
+    const stripHost = document.createElement('div');
+    document.body.appendChild(stripHost);
+    const stripRoot = createRoot(stripHost);
+    act(() => {
+      stripRoot.render(
+        <TranscriptStrip
+          visible={true}
+          variant="pill"
+          showVisualizer={false}
+          lectureId="lec_1"
+          active={true}
+          theme="light"
+          text="Live caption preview"
+        />,
+      );
+    });
+    expect(stripHost.querySelector('canvas')).toBeNull();
+    expect(stripHost.textContent).toContain('Live caption preview');
+    act(() => stripRoot.unmount());
+    stripHost.remove();
+  });
+
+  it('resolves clean minimalist audio clip labels while preserving explicit custom labels', () => {
+    expect(resolveBookmarkDisplayLabel('Saved audio clip · 00:04', 'Audio clip')).toBe('Audio clip');
+    expect(resolveBookmarkDisplayLabel('Audio clip', 'Audio clip')).toBe('Audio clip');
+    expect(resolveBookmarkDisplayLabel('Saved audio clip · Retry failed', 'Audio clip')).toBe(
+      'Saved audio clip · Retry failed',
+    );
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 7: Centered Toasts & 1-Tap Home/Course/Session Navigation', () => {
+  it('centers single-line toasts optically (items-center) and top-aligns multi-line toasts (items-start)', () => {
+    let api!: ToastContextValue;
+    function Harness() {
+      api = useToast();
+      return null;
+    }
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <Harness />
+          <ToastViewport isCompact={false} />
+        </ToastProvider>,
+      );
+    });
+    act(() => {
+      api.pushToast({ kind: 'success', title: 'Recording ended' });
+      api.pushToast({ kind: 'info', title: 'Export ready', description: 'Saved as Markdown' });
+    });
+
+    const single = document.querySelector('[data-toast-layout="singleline"]') as HTMLElement;
+    const multi = document.querySelector('[data-toast-layout="multiline"]') as HTMLElement;
+    expect(single.className).toContain('items-center');
+    expect(multi.className).toContain('items-start');
+  });
+
+  it('supports 1-tap Mobile Session -> Course -> Home navigation and exposes Import Audio inside Course Detail', () => {
+    const { el } = mountShell({ widthPx: 390 });
+
+    // Mobile Session top-left back button goes straight to Course Detail in 1 tap
+    const backCourseBtn = el.querySelector<HTMLButtonElement>(
+      '[data-testid="mobile-back-to-course"]',
+    );
+    expect(backCourseBtn).not.toBeNull();
+    act(() => {
+      backCourseBtn!.click();
+    });
+    const courseView = el.querySelector<HTMLElement>('[data-view="course"]');
+    expect(courseView).not.toBeNull();
+    expect(courseView!.querySelector('[data-testid="course-import-audio-input"]')).not.toBeNull();
+
+    // 1-tap < Home from Course Detail
+    const backHomeBtn = courseView!.querySelector<HTMLButtonElement>(
+      'button[aria-label="Back to Home"]',
+    );
+    expect(backHomeBtn).not.toBeNull();
+    act(() => {
+      backHomeBtn!.click();
+    });
+    expect(el.querySelector('[data-view="home"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="home-mobile-courses"]')).not.toBeNull();
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 8: Honest Playback Feedback, Choreographed Pill & Replay', () => {
+  it('surfaces the honest No saved audio yet toast when playback returns NOT_FOUND', async () => {
+    const persistence = new InMemoryNotebookPersistence();
+    const store = new NotebookStore({ persistence });
+    const savedCourse = store.saveCourse({
+      title: 'Algorithms',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+    });
+    const lec = store.createLecture(savedCourse.id, 'Silent Note');
+    store.updateLecture(lec.id, { status: 'COMPLETED', durationMs: 60_000 });
+    store.setBlocks(lec.id, [
+      {
+        id: 'blk_1',
+        lectureId: lec.id,
+        sortKey: 'a0',
+        type: 'paragraph',
+        contentMd: 'Key theorem without saved audio',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 4_000,
+        audioEndMs: 8_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1,
+      },
+    ]);
+
+    const link = new BrowserLiveHostLink({ store });
+    const runtime = createHostRuntime(link);
+    const { el } = mountShell({ widthPx: 1440, runtime });
+
+    const playPill = el.querySelector<HTMLButtonElement>('[data-testid="session-play-pill"]');
+    expect(playPill).not.toBeNull();
+    await act(async () => {
+      playPill!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const toast = document.querySelector('[data-testid="toast-viewport"]');
+    expect(toast?.textContent).toContain('No saved audio yet');
+  });
+
+  it('reveals Read Mode inline block replay pill and choreographs Mobile playback pill under lifted RecorderPill & MobileEditDock', () => {
+    const { el, runtime } = mountShell({ widthPx: 390 });
+
+    // Tapping a block in Read Mode reveals inline [ ▶ mm:ss ] replay pill
+    const block = el.querySelector<HTMLElement>('.vn-block[data-block-id]');
+    expect(block).not.toBeNull();
+    act(() => {
+      block!.click();
+    });
+    const inlineReplay = el.querySelector<HTMLButtonElement>(
+      '[data-testid="block-inline-replay-pill"]',
+    );
+    expect(inlineReplay).not.toBeNull();
+
+    // Tapping session-play-pill starts playback -> mobile player pill emerges & lifts RecorderPill
+    const playPill = el.querySelector<HTMLButtonElement>('[data-testid="session-play-pill"]');
+    expect(playPill).not.toBeNull();
+    act(() => {
+      playPill!.click();
+    });
+
+    expect(runtime.read().playback.lectureId).not.toBeNull();
+    expect(el.querySelector('[data-testid="mobile-audio-player-pill"]')).not.toBeNull();
+    expect(el.querySelector('.kl-mobile-pill-lift')?.getAttribute('data-lifted')).toBe('true');
+
+    // Entering Mobile Edit Mode while playing renders lifted MobileEditDock above playback pill
+    const mobileEditBtn = el.querySelector<HTMLButtonElement>('[data-testid="mobile-edit-toggle"]');
+    expect(mobileEditBtn).not.toBeNull();
+    act(() => {
+      mobileEditBtn!.click();
+    });
+    expect(el.querySelector('[data-testid="mobile-edit-dock"]')).not.toBeNull();
+    expect(el.querySelector('.kl-mobile-edit-shell')?.getAttribute('data-lifted')).toBe('true');
+  });
+});

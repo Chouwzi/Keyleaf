@@ -122,7 +122,7 @@ describe('ToastContext and ToastViewport', () => {
 
     const viewport = document.querySelector('[data-testid="toast-viewport"]') as HTMLElement;
     expect(viewport).not.toBeNull();
-    expect(viewport.className).toContain('right-6');
+    expect(viewport.className).toContain('left-6');
     expect(viewport.style.zIndex).toBe('var(--z-toast)');
 
     // Oldest ("Recording started") evicted so only 3 remain

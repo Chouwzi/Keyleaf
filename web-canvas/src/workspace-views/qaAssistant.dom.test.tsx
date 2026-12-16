@@ -374,17 +374,26 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     });
 
     expect(rail.textContent).toContain('Ask anything about this session');
-    expect(rail.textContent).toContain('Explain key points');
-    expect(rail.textContent).toContain('Check formulas');
-    expect(rail.textContent).toContain('Practice questions');
+    // Zero hardcoded starter chips when no dynamic Deep Summary suggestions exist
+    expect(rail.textContent).not.toContain('Explain key points');
+    expect(rail.textContent).not.toContain('Check formulas');
+    expect(rail.textContent).not.toContain('Practice questions');
+    expect(rail.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(0);
 
-    // Click 1-click starter question "Check formulas"
-    const checkFormulasBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Check formulas',
+    // Submit custom question "Check formulas" through Ask input
+    const askInput = rail.querySelector<HTMLInputElement>(
+      'input[placeholder="Ask a question about this session..."]',
     );
-    expect(checkFormulasBtn).toBeDefined();
+    expect(askInput).not.toBeNull();
+    const sendBtn = rail.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(askInput!, 'Check formulas');
+      askInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
-      checkFormulasBtn!.click();
+      sendBtn!.click();
     });
 
     await vi.waitFor(() => {

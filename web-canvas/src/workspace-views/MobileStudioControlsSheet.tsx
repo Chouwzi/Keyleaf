@@ -4,11 +4,13 @@ import type {
   Course,
   Lecture,
 } from '../bridge-client';
+import { useI18n } from '../i18n';
 import type { EditorMode } from '../living-editor';
 import {
   CustomButton,
   CustomDialog,
   CustomSelect,
+  CustomSwitch,
   CustomTextarea,
   Icon,
   SegmentedControl,
@@ -41,6 +43,9 @@ export type MobileStudioControlsSheetProps = Readonly<{
   onChangeEditorMode: (mode: EditorMode) => void;
   onSelectSource?: (sourceId: string) => void;
   onSetTheme: (theme: AppTheme) => void;
+  mobileShowTimestamps?: boolean;
+  onToggleMobileShowTimestamps?: (show: boolean) => void;
+  onOpenSidebar?: () => void;
   onOpenExportModal?: () => void;
   onOpenSettings: () => void;
 }>;
@@ -65,9 +70,13 @@ export function MobileStudioControlsSheet({
   onChangeEditorMode,
   onSelectSource,
   onSetTheme,
+  mobileShowTimestamps = false,
+  onToggleMobileShowTimestamps,
+  onOpenSidebar,
   onOpenExportModal,
   onOpenSettings,
 }: MobileStudioControlsSheetProps) {
+  const { t } = useI18n();
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
   const canExportLecture =
@@ -133,14 +142,14 @@ export function MobileStudioControlsSheet({
               <div
                 role="status"
                 data-testid="mobile-controls-meeting-unsupported"
-                className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+                className="flex items-start gap-2 rounded-[12px] px-3 py-2 text-[12px] leading-[1.45]"
                 style={{
                   backgroundColor: 'var(--warning-bg)',
                   color: 'var(--warning-text)',
-                  borderLeft: '2.5px solid var(--warning-border)',
+                  border: '1px solid var(--warning-surface-border)',
                 }}
               >
-                <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+                <Icon name="monitor" size={16} className="mt-0.5 shrink-0" />
                 <span>{meetingTabAudioHint}</span>
               </div>
             ) : null}
@@ -206,6 +215,18 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
+        {onToggleMobileShowTimestamps ? (
+          <div data-testid="mobile-timestamps-switch">
+            <CustomSwitch
+              id="mobile-show-timestamps"
+              label={t('studioControls.showTimestamps')}
+              description={t('studioControls.timestampsDesc')}
+              checked={mobileShowTimestamps}
+              onCheckedChange={onToggleMobileShowTimestamps}
+            />
+          </div>
+        ) : null}
+
         <div className="flex flex-col gap-1.5">
           <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
             Appearance
@@ -226,6 +247,20 @@ export function MobileStudioControlsSheet({
           className="flex flex-col gap-2 pt-2"
           style={{ borderTop: '1px solid var(--border-hairline)' }}
         >
+          {onOpenSidebar ? (
+            <CustomButton
+              variant="secondary"
+              aria-label="Show sidebar"
+              className="w-full justify-center"
+              onClick={() => {
+                onClose();
+                onOpenSidebar();
+              }}
+            >
+              <Icon name="menu" size={16} />
+              <span>{t('studioControls.libraryAndSettings')}</span>
+            </CustomButton>
+          ) : null}
           {canExportLecture ? (
             <CustomButton
               variant="secondary"

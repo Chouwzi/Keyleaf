@@ -6,6 +6,7 @@ import {
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
 } from '../bridge-client';
+import { useI18n } from '../i18n';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import { CustomButton, CustomSelect, CustomSlider, Icon } from '../ui-primitives';
 
@@ -44,7 +45,7 @@ export function AudioPlayerBar({
   playback,
   theme: _theme = 'light',
   isCompact = false,
-  label,
+  label: _label,
   reviewSegments = [],
   reviewInterruptKey = 0,
   onTogglePlayPause,
@@ -52,6 +53,7 @@ export function AudioPlayerBar({
   onChangeSpeed,
   onClose,
 }: AudioPlayerBarProps) {
+  const { t } = useI18n();
   const runtime = useOptionalHostRuntime();
   const [telemetry, setTelemetry] = useState<PlaybackTelemetryPayload | null>(() =>
     runtime?.getLatestTelemetry('playback') ?? null,
@@ -239,10 +241,6 @@ export function AudioPlayerBar({
 
   if (!lectureId) return null;
 
-  const statusText =
-    label ??
-    `${playback.isPlaying ? 'Playing' : 'Paused'} ${formatExportTimestampMs(position)} · Saved audio moment`;
-
   const playControl = (
     <button
       type="button"
@@ -251,10 +249,10 @@ export function AudioPlayerBar({
         stopReviewSequence();
         onTogglePlayPause(lectureId);
       }}
-      className="group -ml-2 inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+      className="group inline-flex size-11 min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
     >
       <span
-        className="inline-flex size-7 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
+        className="inline-flex size-8 items-center justify-center rounded-full transition-transform duration-150 ease-out group-active:scale-[0.95]"
         style={{
           backgroundColor: 'var(--accent)',
           color: 'var(--on-accent)',
@@ -279,8 +277,22 @@ export function AudioPlayerBar({
     </CustomButton>
   );
 
+  const forwardControl = (
+    <CustomButton
+      variant="icon"
+      visualSize="sm"
+      aria-label={t('playback.forward5s')}
+      onClick={() => {
+        stopReviewSequence();
+        onSeek(lectureId, Math.min(duration, position + 5_000));
+      }}
+    >
+      <span className="text-[11px] font-semibold">+5</span>
+    </CustomButton>
+  );
+
   const sliderControl = (
-    <div className={isCompact ? 'min-w-0 flex-1' : 'min-w-[76px] flex-1'}>
+    <div className={isCompact ? 'min-w-[48px] flex-1' : 'min-w-[84px] flex-1'}>
       <CustomSlider
         value={position}
         min={0}
@@ -300,10 +312,16 @@ export function AudioPlayerBar({
 
   const timeControl = (
     <span
-      className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
+      className={
+        isCompact
+          ? 'shrink-0 font-mono text-[11.5px] font-medium tabular-nums'
+          : 'shrink-0 font-mono text-[12px] font-medium tabular-nums'
+      }
       style={{ color: 'var(--text-secondary)' }}
     >
-      {formatExportTimestampMs(position)} / {formatExportTimestampMs(duration)}
+      {isCompact
+        ? formatExportTimestampMs(position)
+        : `${formatExportTimestampMs(position)} / ${formatExportTimestampMs(duration)}`}
     </span>
   );
 
@@ -349,60 +367,40 @@ export function AudioPlayerBar({
     </CustomButton>
   );
 
+  if (isCompact) {
+    return (
+      <div
+        role="region"
+        aria-label="Audio player"
+        data-testid="mobile-audio-player-pill"
+        data-layout="mobile-pill"
+        className="kl-mobile-player-pill kl-glass-surface"
+      >
+        {playControl}
+        {sliderControl}
+        {timeControl}
+        {speedControl}
+        {reviewControl}
+        {closeControl}
+      </div>
+    );
+  }
+
   return (
     <div
       role="region"
       aria-label="Audio player"
-      data-layout={isCompact ? 'mobile-two-row' : 'desktop-bar'}
-      className={
-        isCompact
-          ? 'kl-mobile-mini-player mx-3 mb-[calc(78px+env(safe-area-inset-bottom))] flex min-h-[94px] shrink-0 flex-col gap-1.5 rounded-[14px] px-2.5 py-1.5'
-          : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
-      }
-      style={{
-        zIndex: 'var(--z-chrome)',
-        backgroundColor: isCompact ? undefined : 'var(--bg-rail)',
-        borderTop: isCompact ? undefined : '1px solid var(--border-hairline)',
-      }}
+      data-layout="desktop-pill"
+      className="kl-desktop-player-pill kl-glass-surface"
     >
-      {isCompact ? (
-        <>
-          <div
-            data-audio-player-row="controls"
-            className="flex min-h-11 w-full min-w-0 items-center gap-1.5"
-          >
-            {playControl}
-            {rewindControl}
-            {speedControl}
-            <span className="min-w-0 flex-1" aria-hidden="true" />
-            {reviewControl}
-            {closeControl}
-          </div>
-          <div
-            data-audio-player-row="seek"
-            className="flex min-h-8 w-full min-w-0 items-center gap-2"
-          >
-            {sliderControl}
-            {timeControl}
-          </div>
-        </>
-      ) : (
-        <>
-          {playControl}
-          {rewindControl}
-          <span
-            className="hidden max-w-[230px] shrink-0 truncate text-[12.5px] font-medium tabular-nums xl:inline"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {statusText}
-          </span>
-          {sliderControl}
-          {timeControl}
-          {speedControl}
-          {reviewControl}
-          {closeControl}
-        </>
-      )}
+      {playControl}
+      {rewindControl}
+      {forwardControl}
+      {sliderControl}
+      {timeControl}
+      {speedControl}
+      {reviewControl}
+      {closeControl}
     </div>
   );
 }

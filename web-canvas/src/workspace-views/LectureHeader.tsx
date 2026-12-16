@@ -48,6 +48,12 @@ export type LectureHeaderProps = Readonly<{
   isStarred?: boolean;
   showSheetTitle?: boolean;
   hideEditDoneAction?: boolean;
+  hasToolsBadge?: boolean;
+  privateCount?: number;
+  canPlayAudio?: boolean;
+  isPlayingAudio?: boolean;
+  onOpenPrivacyTool?: () => void;
+  onPlaySessionAudio?: (lectureId: string) => void;
   onOpenSidebar: () => void;
   onOpenStudioControls?: () => void;
   /** Mobile only: opens the full studio rail (recorder, outline, Ask AI) as a sheet. */
@@ -464,6 +470,12 @@ export function LectureHeader({
   isStarred = false,
   showSheetTitle = false,
   hideEditDoneAction = false,
+  hasToolsBadge = false,
+  privateCount = 0,
+  canPlayAudio = false,
+  isPlayingAudio = false,
+  onOpenPrivacyTool,
+  onPlaySessionAudio,
   onOpenSidebar,
   onOpenStudioControls,
   onOpenStudioRail,
@@ -518,12 +530,33 @@ export function LectureHeader({
     return (
       <header
         data-studio-header="mobile"
-        className="kl-mobile-glass-header relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
-        style={{ zIndex: 'var(--z-chrome)' }}
+        className="kl-mobile-glass-header kl-glass-surface relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
+        style={{
+          zIndex: 'var(--z-chrome)',
+          borderTop: 0,
+          borderLeft: 0,
+          borderRight: 0,
+          borderRadius: 0,
+          boxShadow: 'none',
+        }}
       >
-        <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
-          <Icon name="menu" size={20} />
-        </CustomButton>
+        {activeCourse !== null && onOpenCourseDetail ? (
+          <button
+            type="button"
+            data-testid="mobile-back-to-course"
+            aria-label={t('nav.backToCourse', { course: activeCourse.title })}
+            onClick={() => onOpenCourseDetail(activeCourse.id)}
+            className="inline-flex min-h-[44px] min-w-[44px] max-w-[136px] shrink-0 cursor-pointer items-center gap-0.5 rounded-lg border-0 bg-transparent px-1 text-[14px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            <Icon name="chevron-left" size={18} className="shrink-0" />
+            <span className="truncate">{activeCourse.title}</span>
+          </button>
+        ) : (
+          <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
+            <Icon name="menu" size={20} />
+          </CustomButton>
+        )}
 
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
           <Tooltip content={mobileTitle} placement="bottom" wrapperClassName="min-w-0 max-w-full">
@@ -566,9 +599,17 @@ export function LectureHeader({
               variant="icon"
               data-testid="mobile-open-studio-rail"
               aria-label="Outline and Ask AI"
+              className="relative"
               onClick={onOpenStudioRail}
             >
-              <Icon name="list" size={19} />
+              <Icon name="panel-right" size={19} />
+              {hasToolsBadge ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute right-2 top-2 size-1.5 rounded-full"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                />
+              ) : null}
             </CustomButton>
           ) : null}
           {onOpenStudioControls ? (
@@ -619,6 +660,51 @@ export function LectureHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+          {activeLecture !== null && canPlayAudio && !isPlayingAudio && onPlaySessionAudio ? (
+            <button
+              type="button"
+              data-testid="session-play-pill"
+              aria-label={t('playback.playSession')}
+              onClick={() => onPlaySessionAudio(activeLecture.id)}
+              className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent py-1.5"
+            >
+              <span
+                className="inline-flex h-[30px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                <Icon name="play" size={11} />
+                <span>
+                  {activeLecture.durationMs >= 60_000
+                    ? `${Math.max(1, Math.round(activeLecture.durationMs / 60_000))}m`
+                    : activeLecture.durationMs > 0
+                      ? formatTimestampMs(activeLecture.durationMs)
+                      : t('playback.playSession')}
+                </span>
+              </span>
+            </button>
+          ) : null}
+          {privateCount > 0 && onOpenPrivacyTool ? (
+            <button
+              type="button"
+              aria-label={`${t('notePrivacy.title')} (${privateCount})`}
+              onClick={onOpenPrivacyTool}
+              className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent py-1.5"
+            >
+              <span
+                className="inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Icon name="lock" size={12} />
+                <span>{privateCount}</span>
+              </span>
+            </button>
+          ) : null}
           {renderDesktopHeaderRight({
             isCapturing,
             isEditing,

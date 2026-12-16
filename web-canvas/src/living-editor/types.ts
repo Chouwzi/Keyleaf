@@ -1,9 +1,11 @@
+import type { Editor } from '@tiptap/core';
 import type { ReactNode, RefObject } from 'react';
 import type { IntentPayloadForOp, IntentReply, PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
 
 export type EditorMode = 'live' | 'edit';
+export type LivingEditorInstance = Editor;
 
 export interface LivingEditorProps {
   lectureId: string | null;
@@ -24,6 +26,10 @@ export interface LivingEditorProps {
   restoreAnchorBlockId?: string | null;
   headerSlot?: ReactNode;
   bottomOverlayRef?: RefObject<HTMLElement | null>;
+  onEditorReady?: (editor: LivingEditorInstance | null) => void;
+  hideInlineToolbar?: boolean;
+  showTimestamps?: boolean;
+  enableMobileTimestampPeek?: boolean;
   onFinishEditing?: () => void;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;

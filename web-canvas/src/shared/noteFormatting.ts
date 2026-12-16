@@ -2022,7 +2022,7 @@ export function formatLecturePrintableHtml(
     'ul ul ul,ol ul ul,ul ol ul{list-style-type:square;}',
     'ol ol,ul ol{list-style-type:lower-alpha;margin-top:4px;}',
     'ol ol ol,ul ol ol,ol ul ol{list-style-type:lower-roman;}',
-    '.callout{background:#f8fafc;border-left:3px solid #2563eb;border-radius:6px;padding:10px 14px;margin:12px 0;}',
+    '.callout{background:#f8fafc;border:1px solid #bfdbfe;border-radius:12px;padding:10px 14px;margin:12px 0;}',
     '.callout-head{margin-bottom:4px;font-size:13px;}',
     '.callout p{margin:0;}',
     '.code-box,.math-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px;overflow-x:auto;font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13px;}',

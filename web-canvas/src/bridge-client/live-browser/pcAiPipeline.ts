@@ -10,6 +10,7 @@ import {
   type NoteCapturePreferences,
   type NoteSummaryStyle,
 } from '../../shared/noteFormatting';
+import { sanitizeSuggestedQuestions } from '../../shared/askSuggestionsStore';
 import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type {
   AppSettings,
@@ -228,22 +229,23 @@ export function buildConsolidationSystemPrompt(
 
   return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.
 ${styleBlock}${discussionBlock}
-SCOPE: Update/extend/retract ONLY draft_blocks; insert_before/insert_after anchors in draft_blocks or adjacent read-only section_context (never update/retract/append_lines section_context or duplicate headings/locked anchors). Never edit "<visual preserved ...>" blocks.
-FIDELITY: Keep 100% of spoken facts, hypotheses, numbers/coordinates, inequalities (<= vs <), formulas, Big-O bounds, code, Q&A conclusions, decisions, action items (owners/deadlines). Never invent facts absent from transcript_window/draft_blocks.
+SCOPE: Update/extend/retract ONLY draft_blocks; insert_before/insert_after anchors in draft_blocks or read-only section_context (never edit section_context or duplicate headings/locked anchors). Never edit "<visual preserved ...>" blocks.
+FIDELITY: Keep 100% of spoken facts, numbers/coordinates, inequalities (<= vs <), formulas, Big-O, code, Q&A conclusions, decisions, action items (owners/deadlines). Never invent facts absent from transcript_window/draft_blocks.
 
 RULES:
-1. SELF-HEAL: Cross-check draft_blocks with transcript_window. Fix phonetic guesses, wrong proper nouns, or dangling "..." fragments (e.g. "mê-ca-nô..." -> "Methadone") via "update_block"; retract redundant fragments via "retract_block".
-2. ZERO-OMISSION AUDIT: Cross-check draft_blocks against transcript_window and potentially_missed_facts. Recover every skipped formula, bound, number, decision, or action item via "update_block", "append_lines", "insert_after", or "insert_before".
-3. SYNTHESIZE & STRUCTURE: Build clear h1/h2/h3 hierarchy (insert missing section headings via insert_before/insert_after; never bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"). Merge adjacent fragmented "numbered" steps into one continuous numbered block and fuse fragmented Q&A/micro-bullets into cohesive blocks/callouts (definition|warning|exam_tip|note); retract merged duplicates and MC/host filler.
+1. SELF-HEAL: Cross-check draft_blocks with transcript_window. Fix phonetic guesses, proper nouns, or "..." fragments via "update_block"; retract duplicates via "retract_block".
+2. ZERO-OMISSION AUDIT: Check draft_blocks vs transcript_window and potentially_missed_facts; recover skipped formulas, numbers, decisions, or action items via "update_block", "append_lines", "insert_after", or "insert_before".
+3. STRUCTURE: Build h1/h2/h3 hierarchy (insert missing headings via insert_before/insert_after; never bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"). Merge adjacent "numbered" steps into one block and fuse micro-bullets into cohesive blocks/callouts (definition|warning|exam_tip|note); retract merged duplicates and filler.
 4. VISUALS (GROUNDED ONLY — NEVER FABRICATE DATA):
-   - Inline: ==highlight== or ==[amber|blue|green|rose|purple]text== sparingly on key terms/traps/decisions (never whole paragraphs); ~~strike~~ and <u>underline</u> supported.
-   - GFM Tables: Use GFM pipe tables (| col | + | --- |, type:"paragraph" or "table") for multi-row comparisons, traces, pros/cons, schedules.
-   - SVG ("type":"code","code_lang":"svg"): Only when a concept truly needs a diagram (graph, tree, flowchart, timeline, architecture, state machine). Emit standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', semantic colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
-   - Charts ("type":"code","code_lang":"chart"): Only from spoken numbers. Strict JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
+   - Inline: ==highlight== or ==[amber|blue|green|rose|purple]text== sparingly on key terms/traps (never whole paragraphs); ~~strike~~ and <u>underline</u>.
+   - GFM Tables: Pipe tables (| col | + | --- |, type:"paragraph"|"table") for multi-row comparisons, traces, schedules.
+   - SVG ("type":"code","code_lang":"svg"): Only when a diagram is needed. Standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
+   - Charts ("type":"code","code_lang":"chart"): Spoken numbers only. JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
 5. BILINGUAL: Keep English terms ("machine learning", "code", "API") exact — NEVER phonetically transliterate into Vietnamese; keep native Vietnamese consistent ("vectơ").
 6. Promote cleaned blocks to "target_status":"stable".${meetingRule}
+7. QUESTIONS: Opt "suggested_questions":<=2 plain-text follow-ups in lecture language (<=85ch, no markdown/emoji).
 
-JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id from draft_blocks>","after_id":"<anchor id>","before_id":"<anchor id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"cleaned markdown","target_status":"stable"}]}${hint}`;
+JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id>","after_id":"<id>","before_id":"<id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"markdown","target_status":"stable"}],"suggested_questions":["q1"]}${hint}`;
 }
 
 export function buildMasterReviewSystemPrompt(
@@ -299,6 +301,7 @@ export interface ParsedAiPatchResponse {
   verbatimHeard: string;
   noLectureContent: boolean;
   ops: ParsedAiOp[];
+  suggestedQuestions?: string[];
 }
 
 export interface SanitizeAiOpsOptions {
@@ -1086,7 +1089,15 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
     });
   }
 
-  return { verbatimHeard, noLectureContent, ops };
+  const suggestedQuestions = sanitizeSuggestedQuestions(
+    root.suggested_questions ?? root.suggestedQuestions,
+  );
+  return {
+    verbatimHeard,
+    noLectureContent,
+    ops,
+    ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
+  };
 }
 
 function extractCriticalParts(text: string) {
@@ -2226,6 +2237,7 @@ export interface WindowConsolidationInput {
   preferences?: Partial<NoteCapturePreferences>;
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onlyDrafts: boolean;
   minCandidates: number;
   excludeTrailingCount?: number;
@@ -2241,6 +2253,7 @@ export interface MasterReviewInput {
   preferences?: Partial<NoteCapturePreferences>;
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onProgress?: (progress: number) => void;
   isCancelled?: () => boolean;
 }
@@ -2255,6 +2268,7 @@ export interface RebuildFromChunksInput {
   speechChunks: ReadonlyArray<{ wavBytes: Uint8Array; startMs: number; endMs: number }>;
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
   onChunkError?: (err: unknown, failedCount: number, totalCount: number) => void;
   onReviewError?: (err: unknown) => void;
@@ -2704,6 +2718,7 @@ export class LiveNoteSynthesisEngine {
           systemPrompt,
           getCurrentBlocks: input.getCurrentBlocks,
           commitOps: input.commitOps,
+          onSuggestedQuestions: input.onSuggestedQuestions,
         })
       ) {
         appliedWindows += 1;
@@ -2762,6 +2777,7 @@ export class LiveNoteSynthesisEngine {
           systemPrompt,
           getCurrentBlocks: input.getCurrentBlocks,
           commitOps: input.commitOps,
+          onSuggestedQuestions: input.onSuggestedQuestions,
           extraPayload: { global_session_overview: globalOverview },
           modelOverride,
         })
@@ -2942,6 +2958,7 @@ export class LiveNoteSynthesisEngine {
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
               commitOps: input.commitOps,
+              onSuggestedQuestions: input.onSuggestedQuestions,
               isCancelled,
             });
           } else {
@@ -2952,6 +2969,7 @@ export class LiveNoteSynthesisEngine {
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
               commitOps: input.commitOps,
+              onSuggestedQuestions: input.onSuggestedQuestions,
               onlyDrafts: true,
               minCandidates: 2,
               isCancelled,
@@ -2982,6 +3000,7 @@ export class LiveNoteSynthesisEngine {
     systemPrompt: string;
     getCurrentBlocks: () => NoteBlock[];
     commitOps: (ops: SanitizedPcOp[]) => void;
+    onSuggestedQuestions?: (questions: readonly string[]) => void;
     extraPayload?: Record<string, unknown>;
     modelOverride?: { primary: string; fallback: string };
   }): Promise<boolean> {
@@ -3034,6 +3053,9 @@ export class LiveNoteSynthesisEngine {
       params.modelOverride,
     );
     const parsed = parseAiPatchJson(raw.rawContent);
+    if (parsed.suggestedQuestions && parsed.suggestedQuestions.length > 0) {
+      params.onSuggestedQuestions?.(parsed.suggestedQuestions);
+    }
     if (parsed.ops.length === 0) return false;
 
     const currentBlocks = params.getCurrentBlocks();

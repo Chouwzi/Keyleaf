@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { PrivateBlockIds } from '../living-editor/privateBlockIds';
 import { stripMarkdownForPreview } from '../shared/markdownText';
@@ -89,9 +89,15 @@ function notePreview(block: NoteBlock, index: number): string {
   return cleaned || `Note ${index + 1}`;
 }
 
-export function NotePrivacyControls({ lectureId, blocks, children }: {
+export function NotePrivacyControls({
+  lectureId,
+  blocks,
+  showInlineControls = true,
+  children,
+}: {
   lectureId: string | null;
   blocks: readonly NoteBlock[];
+  showInlineControls?: boolean;
   children: ReactNode;
 }) {
   const { t } = useI18n();
@@ -102,7 +108,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
   const { pushToast } = useToast();
   const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
   const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
-  const showControls = Boolean(lectureId && visibleBlocks.length);
+  const showControls = Boolean(showInlineControls && lectureId && visibleBlocks.length);
   const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
   const { expanded, setExpanded } = useDismissibleDisclosure({
     containerRef: controlsRef,
@@ -186,7 +192,7 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
       ref={host}
       className="vn-private-notes flex min-h-0 flex-1 flex-col"
     >
-      {lectureId && visibleBlocks.length ? (
+      {showControls && lectureId ? (
         <div ref={controlsRef} data-private-note-controls className="relative w-full shrink-0">
           <div className="w-full overflow-hidden pt-2 pb-1.5 [scrollbar-gutter:stable_both-edges]">
             <div className="mx-auto w-full max-w-[72ch] px-5 min-[960px]:max-w-[760px] min-[960px]:px-10">
@@ -251,6 +257,177 @@ export function NotePrivacyControls({ lectureId, blocks, children }: {
         </div>
       ) : null}
       <PrivateBlockIds.Provider value={ids}>{children}</PrivateBlockIds.Provider>
+    </div>
+  );
+}
+
+export interface NotePrivacyToolProps {
+  lectureId: string | null;
+  blocks: readonly NoteBlock[];
+  expanded?: boolean;
+  onExpandedChange?: (open: boolean) => void;
+}
+
+export function NotePrivacyTool({
+  lectureId,
+  blocks,
+  expanded: controlledExpanded,
+  onExpandedChange,
+}: NotePrivacyToolProps) {
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+  const controlsRef = useRef<HTMLDivElement>(null);
+  const toggleBtnRef = useRef<HTMLButtonElement>(null);
+  const panelId = useId();
+  const [internalExpanded, setInternalExpanded] = useState(false);
+  const isExpanded = controlledExpanded ?? internalExpanded;
+  const onExpandedChangeRef = useRef(onExpandedChange);
+  onExpandedChangeRef.current = onExpandedChange;
+  const setIsExpanded = useCallback((next: boolean) => {
+    if (onExpandedChangeRef.current) {
+      onExpandedChangeRef.current(next);
+    } else {
+      setInternalExpanded(next);
+    }
+  }, []);
+
+  const { ids, unavailable } = usePrivateNotes(lectureId, blocks);
+  const visibleBlocks = blocks.filter(({ status, type }) => status !== 'retracted' && type !== 'divider');
+  const privateCount = ids.size ? visibleBlocks.filter(({ id }) => ids.has(id)).length : 0;
+  const enabled = Boolean(lectureId && visibleBlocks.length > 0);
+  const prevLectureIdRef = useRef(lectureId);
+
+  useEffect(() => {
+    if (prevLectureIdRef.current !== lectureId) {
+      prevLectureIdRef.current = lectureId;
+      setIsExpanded(false);
+    }
+  }, [lectureId, setIsExpanded]);
+
+  useEffect(() => {
+    if (!enabled && isExpanded) {
+      setIsExpanded(false);
+    }
+  }, [enabled, isExpanded, setIsExpanded]);
+
+  useEffect(() => {
+    if (!isExpanded || !enabled) return;
+    const isInsideForeignModal = (target: Node | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      const modal = target.closest('[role="dialog"], [role="alertdialog"]');
+      return Boolean(modal && controlsRef.current && !modal.contains(controlsRef.current));
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target || controlsRef.current?.contains(target) || isInsideForeignModal(target)) return;
+      setIsExpanded(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      const openDialog = document.querySelector('[role="dialog"], [role="alertdialog"]');
+      if (openDialog && controlsRef.current && !openDialog.contains(controlsRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setIsExpanded(false);
+      toggleBtnRef.current?.focus();
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [enabled, isExpanded, setIsExpanded]);
+
+  if (!enabled || !lectureId) return null;
+
+  return (
+    <div ref={controlsRef} data-private-note-controls className="min-w-0">
+      <button
+        ref={toggleBtnRef}
+        type="button"
+        aria-expanded={isExpanded}
+        aria-controls={isExpanded ? panelId : undefined}
+        onClick={() => setIsExpanded(!isExpanded)}
+        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-1.5 rounded-[12px] px-2.5 text-left text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+        style={{
+          backgroundColor: isExpanded ? 'var(--accent-soft)' : 'var(--bg-card)',
+          color: isExpanded ? 'var(--accent-text)' : 'var(--text-primary)',
+          border: `1px solid ${isExpanded ? 'var(--accent-surface-border)' : 'var(--border-hairline)'}`,
+        }}
+      >
+        <span className="flex min-w-0 items-center gap-1.5">
+          <Icon
+            name="lock"
+            size={14}
+            className="shrink-0"
+            style={{ color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+          />
+          <span className="truncate">{t('notePrivacy.title')}</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1">
+          {privateCount > 0 ? (
+            <span
+              className="rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums"
+              style={{
+                backgroundColor: isExpanded ? 'var(--bg-elevated)' : 'var(--bg-subtle)',
+                color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)',
+              }}
+            >
+              {privateCount}
+            </span>
+          ) : null}
+          <Icon
+            name="chevron-down"
+            aria-hidden="true"
+            size={14}
+            className={`shrink-0 motion-safe:transition-transform motion-safe:duration-150 ${isExpanded ? 'rotate-180' : ''}`}
+            style={{ color: isExpanded ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+          />
+        </span>
+      </button>
+      {isExpanded ? (
+        <div
+          id={panelId}
+          data-placement="bottom"
+          className="kl-glass-surface kl-scroll-subtle absolute left-0 right-0 top-full mt-1.5 max-h-[min(52dvh,360px)] overflow-y-auto overscroll-contain rounded-[14px] p-3"
+          style={{ zIndex: 'var(--z-popover)' }}
+        >
+          <p className="m-0 pb-2 text-xs leading-[1.45] text-[var(--text-secondary)]">
+            {t('notePrivacy.description')}
+          </p>
+          {unavailable ? (
+            <p role="status" className="text-sm">{t('notePrivacy.unavailable')}</p>
+          ) : (
+            visibleBlocks.map((block, index) => (
+              <div
+                key={block.id}
+                className="flex min-h-[48px] items-center justify-between gap-2 border-t border-[var(--border-subtle)]"
+              >
+                <span className="min-w-0 truncate text-sm">
+                  {ids.has(block.id)
+                    ? t('notePrivacy.privateNoteItem', { index: index + 1 })
+                    : notePreview(block, index)}
+                </span>
+                <CustomButton
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`${ids.has(block.id) ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')}, note ${index + 1}`}
+                  onClick={async () => {
+                    try {
+                      await setPrivateNote(lectureId, block.id, !ids.has(block.id));
+                    } catch {
+                      pushToast({ kind: 'error', title: 'Could not save privacy setting' });
+                    }
+                  }}
+                >
+                  {ids.has(block.id) ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')}
+                </CustomButton>
+              </div>
+            ))
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }

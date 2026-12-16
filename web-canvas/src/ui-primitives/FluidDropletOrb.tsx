@@ -186,7 +186,7 @@ export function FluidDropletOrb({
       const previewActive = now < previewUntilRef.current;
       let targetLevel = incomingLevel > 0.025 ? incomingLevel : 0.04;
 
-      if ((activeRef.current || previewActive) && incomingLevel <= 0.025) {
+      if (previewActive && incomingLevel <= 0.025) {
         const envelope =
           0.52 +
           0.24 * Math.sin(t * 5.2) +
