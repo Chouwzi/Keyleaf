@@ -224,20 +224,20 @@ export function MobileStudioControlsSheet({
             {isCapturing && liveSwitchPending && activeLecture ? (
               <div
                 data-testid="mobile-live-style-cue"
-                className="flex items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-[12px] leading-[1.4]"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-[12px] leading-[1.4]"
                 style={{
                   backgroundColor: 'var(--bg-subtle)',
                   color: 'var(--text-secondary)',
                 }}
               >
-                <span>{t('styleSwitch.liveCue')}</span>
+                <span className="min-w-0 flex-1">{t('styleSwitch.liveCue')}</span>
                 {onApplyLiveStyleNow ? (
                   <button
                     type="button"
                     data-testid="mobile-live-style-apply-now"
                     disabled={styleSwitching}
                     onClick={() => onApplyLiveStyleNow(activeLecture.id)}
-                    className="kl-focus-ring shrink-0 cursor-pointer rounded-md px-2 py-1 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    className="kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-md px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
                     style={{ color: 'var(--accent-text)' }}
                   >
                     {styleSwitching ? t('styleSwitch.applying') : t('styleSwitch.applyNow')}

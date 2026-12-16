@@ -663,16 +663,19 @@ export class CanonicalSnapshotStore {
         customPrompt: options.customPrompt,
       });
 
-      const addCount = Math.max(1, options.clipCount ?? 1);
+      const addCount = Math.max(0, options.clipCount ?? (recoveredBlocks.length > 0 ? 1 : 0));
       const prevCount = existing.lateRecoveryRefresh?.count ?? 0;
-      const nextRefresh: LateRecoveryRefreshState | null =
-        existing.activeStyle !== null && isCompressedSummaryStyle(existing.activeStyle)
+      const isCompressed =
+        existing.activeStyle !== null && isCompressedSummaryStyle(existing.activeStyle);
+      const nextRefresh: LateRecoveryRefreshState | null = !isCompressed
+        ? null
+        : recoveredBlocks.length > 0 && addCount > 0
           ? {
               count: prevCount + addCount,
               rangeLabel: options.rangeLabel ?? existing.lateRecoveryRefresh?.rangeLabel ?? null,
               updatedAt: this.clock(),
             }
-          : null;
+          : existing.lateRecoveryRefresh;
 
       const updated: LectureCanonicalSnapshotRecord = {
         ...existing,

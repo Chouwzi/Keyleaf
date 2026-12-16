@@ -117,6 +117,8 @@ export interface AudioRecoverySchedulerHost {
   hasLecture(lectureId: string): boolean;
   getLectureGlossary(lectureId: string): string;
   getBlocks(lectureId: string): readonly NoteBlock[];
+  /** Optional chronological canonical blocks for compressed-style views where raw bookmarks live off-canvas. */
+  getCanonicalBlocks?(lectureId: string): readonly NoteBlock[] | null;
   getProtectedBlockIds(lectureId: string): ReadonlySet<string>;
   getInternalSettings(): AppSettings;
   getCapturePreferences(): NoteCapturePreferences & { noiseSuppression?: boolean };
@@ -1988,9 +1990,13 @@ export class AudioRecoveryScheduler {
       if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
       this.lockDeferredUntilByBlockId.delete(blockId);
 
-      // Verify bookmark still exists and is NOT Private (fail-closed) before reading WAV / calling AI
+      // Verify bookmark still exists (on active canvas or compressed-view canonical snapshot)
+      // and is NOT Private (fail-closed) before reading WAV / calling AI
       const currentBlocks = this.host.getBlocks(lectureId);
-      const bookmark = currentBlocks.find((b) => b.id === blockId);
+      const canonicalBlocks = this.host.getCanonicalBlocks?.(lectureId) ?? null;
+      const bookmark =
+        currentBlocks.find((b) => b.id === blockId) ??
+        canonicalBlocks?.find((b) => b.id === blockId);
       if (!bookmark || bookmark.status === 'retracted') {
         await this.store.deleteClip(blockId);
         if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
@@ -2173,7 +2179,11 @@ export class AudioRecoveryScheduler {
     candidates: BackfillCandidateBlock[];
   }> {
     const lectureId = record.lectureId;
-    const allBlocks = this.host.getBlocks(lectureId);
+    const canonicalBlocks = this.host.getCanonicalBlocks?.(lectureId) ?? null;
+    const allBlocks =
+      canonicalBlocks && canonicalBlocks.some((b) => b.id === record.bookmarkBlockId)
+        ? canonicalBlocks
+        : this.host.getBlocks(lectureId);
     const protectedBlockIds = this.host.getProtectedBlockIds(lectureId);
     const neighbors = selectBackfillNeighbors(allBlocks, record.bookmarkBlockId, protectedBlockIds);
     const settings = this.host.getInternalSettings();
@@ -2394,8 +2404,14 @@ export class AudioRecoveryScheduler {
     }
 
     const freshBlocks = this.host.getBlocks(lectureId);
+    const canonicalBlocks = this.host.getCanonicalBlocks?.(lectureId) ?? null;
+    const targetBlocks = freshBlocks.some((b) => b.id === bookmarkBlockId)
+      ? freshBlocks
+      : canonicalBlocks && canonicalBlocks.some((b) => b.id === bookmarkBlockId)
+        ? canonicalBlocks
+        : freshBlocks;
     const splice = buildPositionalSpliceDeltas({
-      allBlocks: freshBlocks,
+      allBlocks: targetBlocks,
       bookmarkBlockId,
       candidates,
       lectureId,
@@ -2433,7 +2449,7 @@ export class AudioRecoveryScheduler {
           { type: 'retract', blockId: bookmarkBlockId, reason: 'audio_recovery_deferred' },
         ]);
       }
-    } else if (splice.deltas.length > 0) {
+    } else if (targetBlocks === freshBlocks && splice.deltas.length > 0) {
       this.host.commitBlockDeltas(lectureId, splice.deltas);
     }
 
