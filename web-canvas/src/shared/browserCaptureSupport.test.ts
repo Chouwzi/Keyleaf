@@ -94,4 +94,14 @@ describe('browserCaptureSupport', () => {
     expect(isTabAudioUnsupportedNotice(CHROMIUM_TAB_AUDIO_MISSING_MESSAGE)).toBe(false);
     expect(isTabAudioUnsupportedNotice(null)).toBe(false);
   });
+
+  it('treats missing navigator.mediaDevices in an insecure HTTP context as display-media unavailable', () => {
+    const insecure = detectBrowserTabAudioSupport({
+      userAgent: 'Mozilla/5.0 Chrome/134.0.0.0 Safari/537.36',
+      isSecureContext: false,
+    });
+    expect(insecure.supported).toBe(false);
+    expect(insecure.reason).toBe('no_display_media');
+    expect(insecure.unsupportedMessage).toBe(DISPLAY_AUDIO_UNAVAILABLE_MESSAGE);
+  });
 });

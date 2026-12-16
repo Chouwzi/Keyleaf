@@ -13,6 +13,7 @@ export interface DetectBrowserTabAudioSupportOptions {
   userAgent?: string;
   isNativeHost?: boolean;
   hasGetDisplayMedia?: boolean;
+  isSecureContext?: boolean;
 }
 
 export const CHROMIUM_TAB_AUDIO_MISSING_MESSAGE =
@@ -66,6 +67,19 @@ export function isTabAudioUnsupportedNotice(message: string | null | undefined):
   return TAB_AUDIO_UNSUPPORTED_MESSAGES.has(message.trim());
 }
 
+function resolveHasGetDisplayMedia(options: DetectBrowserTabAudioSupportOptions): boolean {
+  if (options.hasGetDisplayMedia !== undefined) {
+    return options.hasGetDisplayMedia;
+  }
+  const isSecureContext =
+    options.isSecureContext ??
+    (typeof window !== 'undefined' ? window.isSecureContext : undefined);
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
+    return isSecureContext !== false;
+  }
+  return typeof navigator.mediaDevices.getDisplayMedia === 'function';
+}
+
 export function detectBrowserTabAudioSupport(
   options: DetectBrowserTabAudioSupportOptions = {},
 ): BrowserTabAudioSupport {
@@ -80,11 +94,7 @@ export function detectBrowserTabAudioSupport(
     };
   }
 
-  const hasDisplayMedia =
-    options.hasGetDisplayMedia ??
-    (typeof navigator === 'undefined' ||
-      !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getDisplayMedia === 'function');
+  const hasDisplayMedia = resolveHasGetDisplayMedia(options);
 
   if (!hasDisplayMedia) {
     return {

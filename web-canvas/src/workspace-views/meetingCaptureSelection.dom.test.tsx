@@ -6,12 +6,24 @@ import {
   BrowserLiveHostLink,
   createHostRuntime,
   HostRuntimeProvider,
+  InMemoryHostLink,
   InMemoryNotebookPersistence,
   NotebookStore,
+  useCaptureFacet,
+  type CaptureFacet,
+  type HostLink,
   type HostRuntime,
+  type HostToWebFrame,
+  type IntentRequest,
+  type SubmitOptions,
 } from '../bridge-client';
 import type { BrowserAudioSessionFactory } from '../bridge-client/live-browser/pcAudioEngine';
-import { FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE } from '../shared/browserCaptureSupport';
+import {
+  FIREFOX_TAB_AUDIO_SHORT_HINT,
+  FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE,
+} from '../shared/browserCaptureSupport';
+import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { NewLectureModeDialog } from './NewLectureModeDialog';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -636,5 +648,373 @@ describe('+ New Lecture capture mode selection flow', () => {
     } finally {
       restoreUa();
     }
+  });
+
+  it('resumes the SAME paused lecture via microphone when meeting resume fails, deduplicates double-clicks, and surfaces selectSource errors cleanly', async () => {
+    const restoreUa = stubNavigatorUserAgent(FIREFOX_UA);
+    try {
+      mockViewportWidth(1440);
+      const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+      const course = store.saveCourse({ title: 'Tư tưởng HCM', colorHex: '#2563EB', glossaryHint: '' });
+      const pausedLecture = store.createLecture(course.id, 'Paused Zoom Session');
+      store.updateLecture(pausedLecture.id, { status: 'PAUSED', durationMs: 42_000 });
+      store.selectLecture(pausedLecture.id);
+
+      const sentOps: Array<{ op: string; payload: unknown }> = [];
+      let selectSourceBehavior: 'ok' | 'pending' | 'error' = 'ok';
+      let resolvePendingSelectSource: (() => void) | null = null;
+      let resumeAttempt = 0;
+
+      const baseLink = new InMemoryHostLink({
+        store,
+        captureSources: [
+          { id: 'mic_default', label: 'Microphone', kind: 'mic' },
+          { id: 'meeting_tab', label: 'Online meeting', kind: 'meeting' },
+        ],
+        initialSourceId: 'meeting_tab',
+      });
+
+      const listeners = new Set<(frame: HostToWebFrame) => void>();
+      const emit = (frame: HostToWebFrame) => {
+        for (const l of listeners) l(frame);
+      };
+
+      const wrappedLink: HostLink = {
+        subscribe: (listener) => {
+          listeners.add(listener);
+          const unsub = baseLink.subscribe(listener);
+          return () => {
+            listeners.delete(listener);
+            unsub();
+          };
+        },
+        start: () => baseLink.start(),
+        dispose: () => baseLink.dispose(),
+        send: (frame: IntentRequest) => {
+          sentOps.push({ op: frame.op, payload: frame.payload });
+          if (frame.op === 'capture.resume') {
+            resumeAttempt += 1;
+            if (resumeAttempt === 1) {
+              emit({
+                frame: 'intent_res',
+                intentId: frame.intentId,
+                ok: false,
+                error: {
+                  code: 'PERMISSION_DENIED',
+                  userMessage: FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE,
+                },
+              });
+              return;
+            }
+          }
+          if (frame.op === 'capture.selectSource') {
+            if (selectSourceBehavior === 'error') {
+              emit({
+                frame: 'intent_res',
+                intentId: frame.intentId,
+                ok: false,
+                error: {
+                  code: 'VALIDATION_ERROR',
+                  userMessage: 'Selected audio source is not available.',
+                },
+              });
+              return;
+            }
+            if (selectSourceBehavior === 'pending') {
+              resolvePendingSelectSource = () => {
+                baseLink.send(frame);
+              };
+              return;
+            }
+          }
+          baseLink.send(frame);
+        },
+      };
+
+      const runtime = createHostRuntime(wrappedLink);
+      activeRuntime = runtime;
+      const hostEl = document.createElement('div');
+      container = hostEl;
+      document.body.appendChild(hostEl);
+      root = createRoot(hostEl);
+      act(() => {
+        root!.render(
+          <HostRuntimeProvider runtime={runtime}>
+            <WorkspaceShell />
+          </HostRuntimeProvider>,
+        );
+      });
+
+      // Trigger meeting resume via interrupted banner's Continue Recording -> fails with Firefox notice (target = resume pausedLecture.id)
+      const continueBannerBtn = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>('button'),
+      ).find((b) => b.textContent?.trim() === 'Continue Recording')!;
+      expect(continueBannerBtn).toBeDefined();
+
+      await act(async () => {
+        continueBannerBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const notice = hostEl.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
+      expect(notice).not.toBeNull();
+
+      // 1. selectSource returns !reply.ok -> surfaces clean error toast and resets pending lock
+      selectSourceBehavior = 'error';
+      const fallbackBtn1 = Array.from(notice.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.includes('Record with Microphone'),
+      )!;
+      await act(async () => {
+        fallbackBtn1.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hostEl.textContent).toContain('Could not continue recording');
+      expect(hostEl.textContent).toContain('Selected audio source is not available.');
+
+      // 2. selectSource transport rejection -> handled cleanly via .catch() with fallback error toast
+      const origSubmit = runtime.submit.bind(runtime);
+      const rejectOnceSpy = vi
+        .spyOn(runtime, 'submit')
+        .mockImplementation(((op, payload, opts) => {
+          if (op === 'capture.selectSource') {
+            rejectOnceSpy.mockRestore();
+            return Promise.reject(new Error('Raw socket disconnected'));
+          }
+          return origSubmit(op, payload as never, opts);
+        }) as HostRuntime['submit']);
+      resumeAttempt = 0;
+      await act(async () => {
+        const contBtn = Array.from(hostEl.querySelectorAll<HTMLButtonElement>('button')).find(
+          (b) => b.textContent?.trim() === 'Continue Recording',
+        )!;
+        contBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const fallbackBtnReject = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="meeting-capture-notice"] button'),
+      ).find((b) => b.textContent?.includes('Record with Microphone'))!;
+      await act(async () => {
+        fallbackBtnReject.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(hostEl.textContent).toContain('Could not continue this lecture right now.');
+
+      // 3. Re-trigger failed meeting resume, then double-click Record with Microphone while selectSource is pending -> deduplicated to 1 call, and resumes SAME paused lecture!
+      resumeAttempt = 0;
+      await act(async () => {
+        const contBtn = Array.from(hostEl.querySelectorAll<HTMLButtonElement>('button')).find(
+          (b) => b.textContent?.trim() === 'Continue Recording',
+        )!;
+        contBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      selectSourceBehavior = 'pending';
+      const selectCountBefore = sentOps.filter((o) => o.op === 'capture.selectSource').length;
+      const fallbackBtn2 = Array.from(
+        hostEl.querySelectorAll<HTMLButtonElement>('[data-testid="meeting-capture-notice"] button'),
+      ).find((b) => b.textContent?.includes('Record with Microphone'))!;
+
+      act(() => {
+        fallbackBtn2.click();
+        fallbackBtn2.click();
+      });
+      expect(sentOps.filter((o) => o.op === 'capture.selectSource').length).toBe(
+        selectCountBefore + 1,
+      );
+
+      await act(async () => {
+        resolvePendingSelectSource?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(runtime.read().capture.activeSourceId).toBe('mic_default');
+      expect(runtime.read().capture.captureState).toBe('RECORDING');
+      expect(runtime.read().capture.lectureId).toBe(pausedLecture.id);
+      expect(runtime.read().document.lectures).toHaveLength(1);
+    } finally {
+      restoreUa();
+    }
+  });
+
+  it('passes timeoutMs: 0 on capture.resume ONLY when captureState is IDLE and active source is meeting', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'CS101', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Lecture 1');
+    store.updateLecture(lecture.id, { status: 'PAUSED' });
+
+    const link = new InMemoryHostLink({
+      store,
+      captureSources: [
+        { id: 'mic_default', label: 'Microphone', kind: 'mic' },
+        { id: 'meeting_tab', label: 'Online meeting', kind: 'meeting' },
+      ],
+      initialSourceId: 'meeting_tab',
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    activeRuntime = runtime;
+
+    const submitSpy = vi.spyOn(runtime, 'submit');
+    let facet!: CaptureFacet;
+    function Harness() {
+      facet = useCaptureFacet();
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <HostRuntimeProvider runtime={runtime}>
+          <Harness />
+        </HostRuntimeProvider>,
+      );
+    });
+
+    // 1. IDLE + meeting_tab -> passes { timeoutMs: 0 }
+    act(() => {
+      void facet.resume(lecture.id);
+    });
+    expect(submitSpy).toHaveBeenLastCalledWith(
+      'capture.resume',
+      { lectureId: lecture.id },
+      { timeoutMs: 0 } satisfies SubmitOptions,
+    );
+
+    // 2. Active PAUSED + meeting_tab -> omits timeoutMs: 0
+    act(() => {
+      void facet.pause(lecture.id);
+    });
+    submitSpy.mockClear();
+    act(() => {
+      void facet.resume(lecture.id);
+    });
+    expect(submitSpy).toHaveBeenLastCalledWith(
+      'capture.resume',
+      { lectureId: lecture.id },
+      undefined,
+    );
+
+    // 3. Stop back to IDLE + switch to mic_default -> omits timeoutMs: 0
+    act(() => {
+      void facet.stop(lecture.id);
+      void facet.selectSource('mic_default');
+    });
+    submitSpy.mockClear();
+    act(() => {
+      void facet.resume(lecture.id);
+    });
+    expect(submitSpy).toHaveBeenLastCalledWith(
+      'capture.resume',
+      { lectureId: lecture.id },
+      undefined,
+    );
+  });
+
+  it('renders Firefox inline warning in MobileStudioControlsSheet only when Meeting source is active, and avoids mislabeling non-mic sources in NewLectureModeDialog', () => {
+    const course = {
+      id: 'course_1',
+      title: 'Algorithms',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const sources = [
+      { id: 'mic_default', label: 'Microphone', kind: 'mic' as const },
+      { id: 'meeting_tab', label: 'Online meeting', kind: 'meeting' as const },
+    ];
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(
+        <MobileStudioControlsSheet
+          open={true}
+          theme="light"
+          activeCourse={course}
+          activeLecture={null}
+          isCapturing={false}
+          editorMode="live"
+          captureSources={sources}
+          activeSourceId="meeting_tab"
+          meetingTabAudioHint={FIREFOX_TAB_AUDIO_SHORT_HINT}
+          onClose={vi.fn()}
+          onChangeEditorMode={vi.fn()}
+          onSelectSource={vi.fn()}
+          onSetTheme={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    expect(
+      document.querySelector('[data-testid="mobile-controls-meeting-unsupported"]')?.textContent,
+    ).toContain('Firefox does not support sharing browser tab audio');
+
+    act(() => {
+      root!.render(
+        <MobileStudioControlsSheet
+          open={true}
+          theme="light"
+          activeCourse={course}
+          activeLecture={null}
+          isCapturing={false}
+          editorMode="live"
+          captureSources={sources}
+          activeSourceId="mic_default"
+          meetingTabAudioHint={FIREFOX_TAB_AUDIO_SHORT_HINT}
+          onClose={vi.fn()}
+          onChangeEditorMode={vi.fn()}
+          onSelectSource={vi.fn()}
+          onSetTheme={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />,
+      );
+    });
+    expect(document.querySelector('[data-testid="mobile-controls-meeting-unsupported"]')).toBeNull();
+
+    // Non-mic captureSources in NewLectureModeDialog are never mislabeled as "In-person / Microphone"
+    act(() => {
+      root!.render(
+        <NewLectureModeDialog
+          open={true}
+          courses={[course]}
+          initialCourseId={course.id}
+          allowCourseChange={false}
+          captureSources={[
+            { id: 'system_audio', label: 'System Audio', kind: 'system' },
+            { id: 'app_zoom', label: 'Zoom Audio', kind: 'app' },
+          ]}
+          activeSourceId="system_audio"
+          tabAudioSupport={{
+            supported: true,
+            browser: 'native',
+            browserLabel: null,
+            reason: 'supported',
+            unsupportedMessage: null,
+            shortHint: null,
+          }}
+          onClose={vi.fn()}
+          onConfirmStart={vi.fn()}
+        />,
+      );
+    });
+    expect(document.querySelector('[data-testid="new-lecture-mode-mic"]')).toBeNull();
+    expect(document.querySelector('[data-testid="new-lecture-mode-system_audio"]')?.textContent).toContain(
+      'System Audio',
+    );
+    expect(document.querySelector('[data-testid="new-lecture-mode-app_zoom"]')?.textContent).toContain(
+      'Zoom Audio',
+    );
   });
 });

@@ -62,7 +62,7 @@ export function NewLectureModeDialog({
   const [selectedCourseId, setSelectedCourseId] = useState<string>(
     initialCourseId ?? courses[0]?.id ?? '',
   );
-  const micButtonRef = useRef<HTMLButtonElement | null>(null);
+  const firstChoiceRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -84,7 +84,7 @@ export function NewLectureModeDialog({
   );
 
   const micSource = useMemo(
-    () => captureSources.find((src) => src.kind === 'mic') ?? captureSources[0] ?? null,
+    () => captureSources.find((src) => src.kind === 'mic') ?? null,
     [captureSources],
   );
 
@@ -110,7 +110,7 @@ export function NewLectureModeDialog({
       onClose={onClose}
       title="Start a new lecture"
       description={dialogDescription}
-      initialFocusRef={micButtonRef}
+      initialFocusRef={firstChoiceRef}
       maxWidthClass="max-w-[464px]"
       footer={
         <CustomButton variant="secondary" size="sm" onClick={onClose}>
@@ -132,7 +132,7 @@ export function NewLectureModeDialog({
         <div className="flex flex-col gap-2.5">
           {micSource ? (
             <button
-              ref={micButtonRef}
+              ref={firstChoiceRef}
               type="button"
               data-testid="new-lecture-mode-mic"
               disabled={captureBusy || !activeCourse}
@@ -190,7 +190,7 @@ export function NewLectureModeDialog({
             </button>
           ) : null}
 
-          {secondarySources.map((source) => {
+          {secondarySources.map((source, index) => {
             const isUnsupportedBrowserMeeting =
               source.kind === 'meeting' && !tabAudioSupport.supported;
 
@@ -259,6 +259,7 @@ export function NewLectureModeDialog({
             return (
               <button
                 key={source.id}
+                ref={!micSource && index === 0 ? firstChoiceRef : undefined}
                 type="button"
                 data-testid={
                   source.kind === 'meeting'

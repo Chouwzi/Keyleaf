@@ -1240,15 +1240,53 @@ function WorkspaceShellInner() {
   const handleContinueWithMicrophone = useCallback(
     (lectureId: string) => {
       if (!micCaptureSource) return;
+      const captureSnap = runtime.read().capture;
+      if (
+        pendingCaptureOpRef.current !== null ||
+        captureSnap.captureState === 'FINALIZING'
+      ) {
+        return;
+      }
+      pendingCaptureOpRef.current = 'resume';
+      setPendingCaptureOp('resume');
       setMeetingCaptureNotice(null);
       setMeetingNoticeTarget(null);
-      void capture.selectSource(micCaptureSource.id).then((reply) => {
-        if (reply.ok) {
+      void capture
+        .selectSource(micCaptureSource.id)
+        .then((reply) => {
+          if (pendingCaptureOpRef.current === 'resume') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          if (!reply.ok) {
+            pushToast({
+              kind: 'error',
+              title: 'Could not continue recording',
+              description: sanitizePlainError(
+                reply.error?.userMessage,
+                'Could not continue this lecture right now.',
+              ),
+            });
+            return;
+          }
           handleResumeLecture(lectureId);
-        }
-      });
+        })
+        .catch((err) => {
+          if (pendingCaptureOpRef.current === 'resume') {
+            pendingCaptureOpRef.current = null;
+            setPendingCaptureOp(null);
+          }
+          pushToast({
+            kind: 'error',
+            title: 'Could not continue recording',
+            description: sanitizePlainError(
+              err instanceof Error ? err.message : undefined,
+              'Could not continue this lecture right now.',
+            ),
+          });
+        });
     },
-    [capture, handleResumeLecture, micCaptureSource],
+    [capture, handleResumeLecture, micCaptureSource, pushToast, runtime],
   );
 
   const handleFallbackToMicrophone = useCallback(() => {
