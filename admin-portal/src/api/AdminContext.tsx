@@ -15,6 +15,7 @@ import { SampleAdminDataStore } from './sampleDataStore';
 import type { AdminMeResponse } from './types';
 
 export type AdminSessionMode = 'signed_out' | 'live' | 'preview';
+export type AdminThemePreference = 'system' | 'light' | 'dark';
 
 export interface AdminContextValue {
   mode: AdminSessionMode;
@@ -22,6 +23,8 @@ export interface AdminContextValue {
   adminUser: AdminMeResponse | null;
   client: AdminDataSource;
   theme: 'light' | 'dark';
+  themePreference: AdminThemePreference;
+  setThemePreference: (pref: AdminThemePreference) => void;
   toggleTheme: () => void;
   signInWithPassword: (email: string, password: string, customApiBase?: string) => Promise<void>;
   signInWithCredential: (credential: string, customApiBase?: string) => Promise<void>;
@@ -34,7 +37,23 @@ export interface AdminContextValue {
 
 export const STORAGE_CREDENTIAL_KEY = 'keyleaf_admin_session_credential';
 export const STORAGE_API_BASE_KEY = 'keyleaf_admin_api_base';
-const STORAGE_THEME_KEY = 'keyleaf_admin_theme';
+export const STORAGE_THEME_KEY = 'keyleaf_admin_theme';
+
+function readSystemColorScheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return 'light';
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function readStoredThemePreference(): AdminThemePreference {
+  if (typeof window === 'undefined') return 'system';
+  const stored = window.localStorage.getItem(STORAGE_THEME_KEY);
+  if (stored === 'light' || stored === 'dark' || stored === 'system') {
+    return stored;
+  }
+  return 'system';
+}
 
 function getDefaultApiBase(): string {
   const fromEnv = (import.meta.env?.VITE_ADMIN_API_BASE as string | undefined) ?? '';
@@ -85,11 +104,11 @@ export function AdminProvider({
   fetchImpl,
 }: AdminProviderProps) {
   const { pushToast } = useToast();
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'light';
-    const stored = window.localStorage.getItem(STORAGE_THEME_KEY);
-    return stored === 'dark' ? 'dark' : 'light';
-  });
+  const [themePreference, setThemePreferenceState] = useState<AdminThemePreference>(
+    readStoredThemePreference,
+  );
+  const [systemTheme, setSystemTheme] = useState<'light' | 'dark'>(readSystemColorScheme);
+  const theme: 'light' | 'dark' = themePreference === 'system' ? systemTheme : themePreference;
 
   const [apiBase, setApiBase] = useState<string>(loadStoredApiBase);
   const [credential, setCredential] = useState<string | null>(() => {
@@ -117,17 +136,39 @@ export function AdminProvider({
   }
 
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = (matches: boolean) => setSystemTheme(matches ? 'dark' : 'light');
+    sync(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => sync(event.matches);
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
     if (typeof document !== 'undefined') {
       document.documentElement.setAttribute('data-theme', theme);
     }
-    if (typeof window !== 'undefined') {
-      window.localStorage.setItem(STORAGE_THEME_KEY, theme);
-    }
   }, [theme]);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
+  const setThemePreference = useCallback((pref: AdminThemePreference) => {
+    setThemePreferenceState(pref);
+    if (typeof window !== 'undefined') {
+      if (pref === 'system') {
+        window.localStorage.removeItem(STORAGE_THEME_KEY);
+      } else {
+        window.localStorage.setItem(STORAGE_THEME_KEY, pref);
+      }
+    }
   }, []);
+
+  const toggleTheme = useCallback(() => {
+    const next = theme === 'light' ? 'dark' : 'light';
+    setThemePreference(next);
+  }, [setThemePreference, theme]);
 
   const clearLocalSession = useCallback(() => {
     sessionEpochRef.current += 1;
@@ -352,6 +393,8 @@ export function AdminProvider({
       adminUser,
       client,
       theme,
+      themePreference,
+      setThemePreference,
       toggleTheme,
       signInWithPassword,
       signInWithCredential,
@@ -369,10 +412,12 @@ export function AdminProvider({
       lastRefreshedAt,
       mode,
       refreshNonce,
+      setThemePreference,
       signInWithCredential,
       signInWithPassword,
       signOut,
       theme,
+      themePreference,
       toggleTheme,
       triggerRefresh,
     ],

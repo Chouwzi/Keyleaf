@@ -3,6 +3,7 @@ import { useAdmin } from '../api/AdminContext';
 import { isAbortError } from '../api/adminApiClient';
 import type {
   AdminUserRecord,
+  UserAccessMode,
   UserDetailResponse,
   UserQuotas,
   UserRole,
@@ -112,6 +113,7 @@ export function UsersPage() {
   const [newName, setNewName] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('user');
+  const [newAccessMode, setNewAccessMode] = useState<UserAccessMode>('hosted');
   const [newReqLimit, setNewReqLimit] = useState('2000');
   const [newUnitLimit, setNewUnitLimit] = useState('4000000');
   const [newStorageGb, setNewStorageGb] = useState('5');
@@ -128,6 +130,7 @@ export function UsersPage() {
   const [editName, setEditName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('user');
   const [editStatus, setEditStatus] = useState<UserStatus>('active');
+  const [editAccessMode, setEditAccessMode] = useState<UserAccessMode>('hosted');
   const [editReason, setEditReason] = useState('');
   const [editReqLimit, setEditReqLimit] = useState('');
   const [editUnitLimit, setEditUnitLimit] = useState('');
@@ -140,6 +143,10 @@ export function UsersPage() {
   const [resetScope, setResetScope] = useState<'requests' | 'tokens' | 'all'>('all');
   const [resetReason, setResetReason] = useState('');
   const [resetting, setResetting] = useState(false);
+
+  // Revoke all sessions confirm
+  const [revokeTarget, setRevokeTarget] = useState<AdminUserRecord | null>(null);
+  const [revoking, setRevoking] = useState(false);
 
   // Suspend / Restore confirm
   const [suspendTarget, setSuspendTarget] = useState<AdminUserRecord | null>(null);
@@ -224,6 +231,7 @@ export function UsersPage() {
     setEditName(user.displayName);
     setEditRole(user.role);
     setEditStatus(user.status);
+    setEditAccessMode(user.accessMode);
     setEditReason(user.suspendedReason ?? '');
     setEditReqLimit(String(user.quotas.monthlyRequestLimit));
     setEditUnitLimit(String(user.quotas.monthlyTokenLimit));
@@ -255,6 +263,7 @@ export function UsersPage() {
         displayName: newName.trim() || undefined,
         password: newPassword || undefined,
         role: newRole,
+        accessMode: newAccessMode,
         quotas: parsedQuotas.quotas,
       });
       pushToast({
@@ -293,6 +302,7 @@ export function UsersPage() {
     try {
       const res = await client.updateUser(editTarget.id, {
         displayName: editName.trim(),
+        accessMode: editAccessMode,
         ...(isEditingSelf
           ? {}
           : {
@@ -347,6 +357,31 @@ export function UsersPage() {
       });
     } finally {
       setResetting(false);
+    }
+  };
+
+  const handleRevokeSessions = async () => {
+    if (!revokeTarget) return;
+    setRevoking(true);
+    try {
+      const res = await client.revokeUserSessions(revokeTarget.id);
+      pushToast({
+        kind: 'success',
+        title: 'Active sessions revoked',
+        description:
+          res.revokedCount > 0
+            ? `Signed out ${res.revokedCount} active ${res.revokedCount === 1 ? 'session' : 'sessions'} for ${revokeTarget.email}.`
+            : `No active sessions remained for ${revokeTarget.email}.`,
+      });
+      setRevokeTarget(null);
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not revoke sessions',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -631,7 +666,10 @@ export function UsersPage() {
                             className="mt-0.5 truncate font-mono text-[11px] tabular-nums"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            {shortId(user.id)} · {user.usage.courseCount}c · {user.usage.lectureCount}l
+                            {shortId(user.id)} · {user.usage.courseCount}{' '}
+                            {user.usage.courseCount === 1 ? 'course' : 'courses'} ·{' '}
+                            {user.usage.lectureCount}{' '}
+                            {user.usage.lectureCount === 1 ? 'lecture' : 'lectures'}
                           </div>
                         </button>
                       </td>
@@ -671,7 +709,7 @@ export function UsersPage() {
                       </td>
 
                       <td className="px-3.5 py-3.5 align-top">
-                        <div className="flex flex-nowrap items-center justify-end gap-0">
+                        <div className="flex flex-nowrap items-center justify-end gap-0.5">
                           <CustomButton
                             variant="outline"
                             visualSize="xs"
@@ -686,7 +724,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               onClick={() => openEditModal(user)}
                             >
                               <Icon name="edit" size={14} />
@@ -697,7 +734,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               aria-label={`Reset quota for ${user.email}`}
                               onClick={() => {
                                 setResetTarget(user);
@@ -705,6 +741,16 @@ export function UsersPage() {
                               }}
                             >
                               <Icon name="rotate-ccw" size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
+                          <CustomTooltip content={`Revoke all sessions for ${user.email}`}>
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              aria-label={`Revoke sessions for ${user.email}`}
+                              onClick={() => setRevokeTarget(user)}
+                            >
+                              <Icon name="logout" size={14} />
                             </CustomButton>
                           </CustomTooltip>
                           <CustomTooltip
@@ -720,7 +766,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               disabled={isSelf}
                               aria-label={
                                 user.status === 'active'
@@ -742,7 +787,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               disabled={isSelf}
                               aria-label={`Delete ${user.email}`}
                               onClick={() => {
@@ -848,6 +892,13 @@ export function UsersPage() {
                       <CustomButton
                         variant="ghost"
                         visualSize="xs"
+                        onClick={() => setRevokeTarget(user)}
+                      >
+                        Revoke Sessions
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
                         disabled={isSelf}
                         onClick={() => {
                           setSuspendTarget(user);
@@ -892,17 +943,24 @@ export function UsersPage() {
         footer={
           detail ? (
             <>
-              <CustomButton variant="outline" onClick={() => openEditModal(detail.user)}>
-                Edit Quotas & Role
+              <CustomButton
+                variant="danger-soft"
+                onClick={() => setRevokeTarget(detail.user)}
+              >
+                <Icon name="logout" size={14} />
+                <span>Revoke All Sessions</span>
               </CustomButton>
               <CustomButton
-                variant="primary"
+                variant="outline"
                 onClick={() => {
                   setResetTarget(detail.user);
                   setResetScope('all');
                 }}
               >
                 Reset Quota
+              </CustomButton>
+              <CustomButton variant="primary" onClick={() => openEditModal(detail.user)}>
+                Edit Account
               </CustomButton>
             </>
           ) : null
@@ -1093,16 +1151,29 @@ export function UsersPage() {
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
           />
-          <CustomSelect
-            id="add-user-role"
-            label="Account Role"
-            value={newRole}
-            onChange={(v) => setNewRole(v as UserRole)}
-            options={[
-              { value: 'user', label: 'Standard User' },
-              { value: 'admin', label: 'Administrator' },
-            ]}
-          />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <CustomSelect
+              id="add-user-role"
+              label="Account Role"
+              value={newRole}
+              onChange={(v) => setNewRole(v as UserRole)}
+              options={[
+                { value: 'user', label: 'Standard User' },
+                { value: 'admin', label: 'Administrator' },
+              ]}
+            />
+            <CustomSelect
+              id="add-user-access-mode"
+              label="Access Mode"
+              value={newAccessMode}
+              onChange={(v) => setNewAccessMode(v as UserAccessMode)}
+              options={[
+                { value: 'hosted', label: 'Keyleaf Hosted' },
+                { value: 'byok', label: 'Free Personal' },
+                { value: 'hybrid', label: 'Hybrid' },
+              ]}
+            />
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <CustomInput
               id="add-user-req-limit"
@@ -1172,7 +1243,7 @@ export function UsersPage() {
             value={editName}
             onChange={(e) => setEditName(e.target.value)}
           />
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <CustomSelect
               id="edit-user-role"
               label="Role"
@@ -1193,6 +1264,17 @@ export function UsersPage() {
               options={[
                 { value: 'active', label: 'Active' },
                 { value: 'suspended', label: 'Suspended' },
+              ]}
+            />
+            <CustomSelect
+              id="edit-user-access-mode"
+              label="Access Mode"
+              value={editAccessMode}
+              onChange={(v) => setEditAccessMode(v as UserAccessMode)}
+              options={[
+                { value: 'hosted', label: 'Keyleaf Hosted' },
+                { value: 'byok', label: 'Free Personal' },
+                { value: 'hybrid', label: 'Hybrid' },
               ]}
             />
           </div>
@@ -1332,6 +1414,24 @@ export function UsersPage() {
           ) : undefined
         }
         confirmLabel={suspendTarget?.status === 'active' ? 'Suspend Account' : 'Activate Account'}
+      />
+
+      {/* Revoke All Sessions Confirmation */}
+      <CustomAlertDialog
+        open={Boolean(revokeTarget)}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={() => {
+          void handleRevokeSessions();
+        }}
+        loading={revoking}
+        confirmVariant="danger"
+        title="Sign out all active sessions?"
+        description={
+          revokeTarget
+            ? `Revoke all active sign-in sessions for ${revokeTarget.email}. They will need to sign in again on all devices.`
+            : ''
+        }
+        confirmLabel="Revoke All Sessions"
       />
 
       {/* Delete User Confirmation */}

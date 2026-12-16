@@ -266,9 +266,9 @@ export function GeminiKeyPoolSection({
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, GeminiKeyTestResult>>({});
 
-  // Add / Bulk Add modal
+  // Add / Bulk Add modal — default to Single Key for effortless solo-admin onboarding
   const [addOpen, setAddOpen] = useState(false);
-  const [addMode, setAddMode] = useState<'single' | 'bulk'>('bulk');
+  const [addMode, setAddMode] = useState<'single' | 'bulk'>('single');
   const [singleKey, setSingleKey] = useState('');
   const [singleLabel, setSingleLabel] = useState('');
   const [bulkText, setBulkText] = useState('');
@@ -639,8 +639,8 @@ export function GeminiKeyPoolSection({
           {
             label: 'Avg Speed',
             value: summary?.avgLatencyMs != null ? `${formatNumber(summary.avgLatencyMs)} ms` : '—',
-            sub: 'EWMA response',
-            tooltip: 'Exponentially weighted average response time across active keys.',
+            sub: 'Average response',
+            tooltip: 'Weighted average response time across active keys.',
           },
         ].map((stat) => (
           <div key={stat.label} className="px-4 py-3.5" style={{ backgroundColor: 'var(--bg-card)' }}>
@@ -943,7 +943,7 @@ export function GeminiKeyPoolSection({
         }
       >
         <form id="add-gemini-keys-form" noValidate onSubmit={handleAddSubmit} className="flex flex-col gap-3.5">
-          <SegmentedControl<'bulk' | 'single'>
+          <SegmentedControl<'single' | 'bulk'>
             ariaLabel="Add key mode"
             fullWidth
             value={addMode}
@@ -952,8 +952,8 @@ export function GeminiKeyPoolSection({
               setAddError(null);
             }}
             options={[
-              { value: 'bulk', label: 'Bulk Paste' },
               { value: 'single', label: 'Single Key' },
+              { value: 'bulk', label: 'Bulk Paste' },
             ]}
           />
 

@@ -11,6 +11,7 @@ import type {
   AdminMeResponse,
   AdminModelRecord,
   AdminProviderKeyRecord,
+  AdminProvidersResponse,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
@@ -27,6 +28,8 @@ import type {
   ModelProvider,
   ModelsListResponse,
   ModelTestResult,
+  OAuthProviderKey,
+  OAuthProvidersMap,
   OrphanCleanupResponse,
   OverviewResponse,
   PaginationMeta,
@@ -34,6 +37,7 @@ import type {
   ProviderKeySource,
   ProviderKeyStatus,
   ProviderStatusSummary,
+  RevokeUserSessionsResponse,
   SystemConfigPatch,
   UpdateGeminiKeyPatch,
   UpdateModelInput,
@@ -154,6 +158,50 @@ function normalizeProviderSummary(raw: Record<string, unknown>): ProviderStatusS
     keyCount: typeof raw.keyCount === 'number' ? raw.keyCount : undefined,
     healthyKeyCount: typeof raw.healthyKeyCount === 'number' ? raw.healthyKeyCount : undefined,
     strategy: typeof raw.strategy === 'string' ? normalizeKeyPoolStrategy(raw.strategy) : undefined,
+  };
+}
+
+const DEFAULT_OAUTH_ENV_KEYS: Record<OAuthProviderKey, string[]> = {
+  google: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+  facebook: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'],
+  github: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+};
+
+export function normalizeOAuthProviders(raw: unknown): OAuthProvidersMap | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const map = raw as Record<string, unknown>;
+  const hasAny = 'google' in map || 'facebook' in map || 'github' in map;
+  if (!hasAny) return null;
+
+  const parseEntry = (key: OAuthProviderKey) => {
+    const entry = map[key];
+    if (!entry || typeof entry !== 'object') {
+      return { configured: false, envKeys: [...DEFAULT_OAUTH_ENV_KEYS[key]] };
+    }
+    const obj = entry as Record<string, unknown>;
+    const envKeys = Array.isArray(obj.envKeys)
+      ? obj.envKeys.map((item) => String(item).trim()).filter(Boolean)
+      : [...DEFAULT_OAUTH_ENV_KEYS[key]];
+    return {
+      configured: Boolean(obj.configured),
+      envKeys: envKeys.length > 0 ? envKeys : [...DEFAULT_OAUTH_ENV_KEYS[key]],
+    };
+  };
+
+  return {
+    google: parseEntry('google'),
+    facebook: parseEntry('facebook'),
+    github: parseEntry('github'),
+  };
+}
+
+export function normalizeAdminProvidersResponse(raw: Record<string, unknown>): AdminProvidersResponse {
+  const rawProviders = Array.isArray(raw.providers)
+    ? (raw.providers as Record<string, unknown>[])
+    : [];
+  return {
+    providers: rawProviders.map(normalizeProviderSummary),
+    oauth: normalizeOAuthProviders(raw.oauth),
   };
 }
 
@@ -690,6 +738,7 @@ export interface AdminDataSource {
     scope: 'requests' | 'tokens' | 'all',
     reason?: string,
   ): Promise<{ user: AdminUserRecord; resetAt: number | string }>;
+  revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse>;
   deleteUser(
     userId: string,
     purgeAudio: boolean,
@@ -759,6 +808,7 @@ export interface AdminDataSource {
 
   getSystemConfig(): Promise<AdminSystemConfig>;
   updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }>;
+  getProviders(signal?: AbortSignal): Promise<AdminProvidersResponse>;
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult>;
 
   listGeminiKeys(signal?: AbortSignal): Promise<GeminiKeyPoolResponse>;
@@ -782,6 +832,7 @@ export interface AdminDataSource {
   ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }>;
   listErrorLogs(
     filters?: {
+      search?: string;
       code?: string;
       route?: string;
       severity?: ErrorSeverity;
@@ -1110,6 +1161,19 @@ export class AdminApiClient implements AdminDataSource {
     };
   }
 
+  async revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse> {
+    const raw = await this.request<{ revoked?: boolean; userId?: string; revokedCount?: number }>(
+      'POST',
+      `/v1/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+      {},
+    );
+    return {
+      revoked: true,
+      userId: String(raw.userId ?? userId),
+      revokedCount: toNumber(raw.revokedCount),
+    };
+  }
+
   deleteUser(
     userId: string,
     purgeAudio: boolean,
@@ -1254,6 +1318,17 @@ export class AdminApiClient implements AdminDataSource {
     return { config: normalizeSystemConfig(payload) };
   }
 
+  async getProviders(signal?: AbortSignal): Promise<AdminProvidersResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      '/v1/admin/providers',
+      undefined,
+      true,
+      signal,
+    );
+    return normalizeAdminProvidersResponse(raw);
+  }
+
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
     return this.request<ProviderHealthCheckResult>(
       'POST',
@@ -1343,6 +1418,7 @@ export class AdminApiClient implements AdminDataSource {
 
   async listErrorLogs(
     filters?: {
+      search?: string;
       code?: string;
       route?: string;
       severity?: ErrorSeverity;

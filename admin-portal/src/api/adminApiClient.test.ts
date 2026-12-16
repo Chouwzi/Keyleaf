@@ -6,6 +6,7 @@ import {
   normalizeAdminAudio,
   normalizeAdminCourse,
   normalizeAdminLecture,
+  normalizeAdminProvidersResponse,
   normalizeAdminUser,
   normalizeAuditLogRow,
   normalizeErrorLogRow,
@@ -676,5 +677,81 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
     expect(normalized.strategy).toBe('round_robin');
     expect(normalized.items[0]?.weight).toBe(10);
     expect(normalized.summary.cooldown).toBe(1);
+  });
+
+  it('supports GET /v1/admin/providers (with and without oauth), POST revoke-sessions, PATCH accessMode, and GET /v1/admin/errors?search=', async () => {
+    const calls: Array<{ url: string; method: string; body: unknown }> = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          providers: [
+            {
+              id: 'gemini',
+              displayName: 'Google Gemini',
+              pinnedHost: 'generativelanguage.googleapis.com',
+              secretConfigured: true,
+              secretHint: '****1234',
+              enabledModelCount: 2,
+              status: 'healthy',
+            },
+          ],
+          oauth: {
+            google: { configured: true, envKeys: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'] },
+            facebook: { configured: false, envKeys: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'] },
+            github: { configured: true, envKeys: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'] },
+          },
+          revoked: true,
+          userId: 'u_123',
+          revokedCount: 3,
+          user: { id: 'u_123', email: 'test@keyleaf.dev', accessMode: 'hybrid' },
+          items: [],
+          pagination: { page: 1, pageSize: 25, total: 0, totalPages: 1 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new AdminApiClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthCredential: () => 'adm_tok',
+      fetchImpl: fetchSpy,
+    });
+
+    const prov = await client.getProviders();
+    expect(prov.oauth?.google.configured).toBe(true);
+    expect(prov.oauth?.facebook.configured).toBe(false);
+    expect(prov.oauth?.github.configured).toBe(true);
+
+    const revoked = await client.revokeUserSessions('u_123');
+    expect(revoked).toEqual({ revoked: true, userId: 'u_123', revokedCount: 3 });
+
+    const updated = await client.updateUser('u_123', { accessMode: 'hybrid' });
+    expect(updated.user.accessMode).toBe('hybrid');
+
+    await client.listErrorLogs({ search: 'req_abc', severity: 'error' });
+
+    expect(calls[0]).toMatchObject({ method: 'GET', url: 'https://api.keyleaf.dev/v1/admin/providers' });
+    expect(calls[1]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.keyleaf.dev/v1/admin/users/u_123/revoke-sessions',
+    });
+    expect(calls[2]).toMatchObject({
+      method: 'PATCH',
+      url: 'https://api.keyleaf.dev/v1/admin/users/u_123',
+      body: { accessMode: 'hybrid' },
+    });
+    expect(calls[3]).toMatchObject({
+      method: 'GET',
+      url: 'https://api.keyleaf.dev/v1/admin/errors?search=req_abc&severity=error',
+    });
+
+    // Older server omitting oauth field returns oauth: null without throwing
+    const legacy = normalizeAdminProvidersResponse({ providers: [] });
+    expect(legacy.oauth).toBeNull();
   });
 });

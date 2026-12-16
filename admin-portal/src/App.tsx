@@ -16,13 +16,17 @@ import { ToastProvider, ToastViewport } from './ui';
 export interface AppProps {
   initialMode?: AdminSessionMode;
   initialRoute?: AdminRoutePath;
+  initialTab?: string | null;
   dataSourceOverride?: AdminDataSource;
   fetchImpl?: typeof fetch;
 }
 
-function AdminPortalContent({ initialRoute }: Readonly<{ initialRoute?: AdminRoutePath }>) {
+function AdminPortalContent({
+  initialRoute,
+  initialTab,
+}: Readonly<{ initialRoute?: AdminRoutePath; initialTab?: string | null }>) {
   const { mode } = useAdmin();
-  const { route, navigate } = useAdminRouter(initialRoute);
+  const { route, tab, navigate, setTab } = useAdminRouter(initialRoute, initialTab);
   const [activeDefaultModel, setActiveDefaultModel] = useState('gemini-flash-lite-latest');
 
   if (mode === 'signed_out') {
@@ -39,16 +43,32 @@ function AdminPortalContent({ initialRoute }: Readonly<{ initialRoute?: AdminRou
         {route === '/' ? (
           <OverviewPage onNavigate={navigate} onDefaultsLoaded={setActiveDefaultModel} />
         ) : null}
-        {route === '/models' ? <ModelsPage onDefaultsChanged={setActiveDefaultModel} /> : null}
+        {route === '/models' ? (
+          <ModelsPage
+            activeTab={tab}
+            onTabChange={setTab}
+            onDefaultsChanged={setActiveDefaultModel}
+          />
+        ) : null}
         {route === '/users' ? <UsersPage /> : null}
-        {route === '/content' ? <ContentPage /> : null}
-        {route === '/system' ? <SystemPage /> : null}
+        {route === '/content' ? (
+          <ContentPage activeTab={tab} onTabChange={setTab} />
+        ) : null}
+        {route === '/system' ? (
+          <SystemPage activeTab={tab} onTabChange={setTab} />
+        ) : null}
       </AdminShell>
     </ErrorBoundary>
   );
 }
 
-export function App({ initialMode, initialRoute, dataSourceOverride, fetchImpl }: AppProps) {
+export function App({
+  initialMode,
+  initialRoute,
+  initialTab,
+  dataSourceOverride,
+  fetchImpl,
+}: AppProps) {
   return (
     <ErrorBoundary>
       <ToastProvider>
@@ -57,7 +77,7 @@ export function App({ initialMode, initialRoute, dataSourceOverride, fetchImpl }
           dataSourceOverride={dataSourceOverride}
           fetchImpl={fetchImpl}
         >
-          <AdminPortalContent initialRoute={initialRoute} />
+          <AdminPortalContent initialRoute={initialRoute} initialTab={initialTab} />
           <ToastViewport />
         </AdminProvider>
       </ToastProvider>

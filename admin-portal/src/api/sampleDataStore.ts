@@ -10,6 +10,7 @@ import type {
   AdminMeResponse,
   AdminModelRecord,
   AdminProviderKeyRecord,
+  AdminProvidersResponse,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
@@ -28,6 +29,7 @@ import type {
   OverviewResponse,
   PaginationMeta,
   ProviderHealthCheckResult,
+  RevokeUserSessionsResponse,
   SystemConfigPatch,
   UpdateGeminiKeyPatch,
   UpdateModelInput,
@@ -1349,7 +1351,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       displayName: input.displayName?.trim() || email.split('@')[0] || 'New User',
       role: input.role ?? 'user',
       status: 'active',
-      accessMode: 'hosted',
+      accessMode: input.accessMode ?? 'hosted',
       quotas: {
         monthlyRequestLimit:
           input.quotas?.monthlyRequestLimit ?? this.config.defaultUserQuotas.monthlyRequestLimit,
@@ -1392,11 +1394,13 @@ export class SampleAdminDataStore implements AdminDataSource {
       displayName: target.displayName,
       role: target.role,
       status: target.status,
+      accessMode: target.accessMode,
       quotas: { ...target.quotas },
     };
     if (patch.displayName !== undefined) target.displayName = patch.displayName.trim();
     if (patch.role !== undefined) target.role = patch.role;
     if (patch.status !== undefined) target.status = patch.status;
+    if (patch.accessMode !== undefined) target.accessMode = patch.accessMode;
     if (patch.suspendedReason !== undefined) target.suspendedReason = patch.suspendedReason;
     if (patch.quotas) {
       target.quotas = { ...target.quotas, ...patch.quotas };
@@ -1411,6 +1415,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         displayName: target.displayName,
         role: target.role,
         status: target.status,
+        accessMode: target.accessMode,
         quotas: { ...target.quotas },
       },
     );
@@ -1445,6 +1450,23 @@ export class SampleAdminDataStore implements AdminDataSource {
       },
     );
     return { user: { ...target }, resetAt };
+  }
+
+  async revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse> {
+    const target = this.users.find((u) => u.id === userId);
+    if (!target) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const revokedCount = target.status === 'active' ? 2 : 0;
+    this.appendAudit(
+      'user.revoke_sessions',
+      'user',
+      userId,
+      `Signed out all active sessions for ${target.email} (${revokedCount} revoked).`,
+      null,
+      { revokedCount },
+    );
+    return { revoked: true, userId, revokedCount };
   }
 
   async deleteUser(
@@ -1767,6 +1789,26 @@ export class SampleAdminDataStore implements AdminDataSource {
     return { config: structuredClone(this.config) };
   }
 
+  async getProviders(): Promise<AdminProvidersResponse> {
+    return {
+      providers: this.config.providers.map((p) => ({ ...p })),
+      oauth: {
+        google: {
+          configured: true,
+          envKeys: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+        },
+        facebook: {
+          configured: false,
+          envKeys: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'],
+        },
+        github: {
+          configured: false,
+          envKeys: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+        },
+      },
+    };
+  }
+
   async runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
     const provider = this.config.providers.find((p) => p.id === providerId);
     const responseMs = providerId === 'gemini' ? 274 : 392;
@@ -2047,17 +2089,30 @@ export class SampleAdminDataStore implements AdminDataSource {
   }
 
   async listErrorLogs(filters?: {
+    search?: string;
     code?: string;
     route?: string;
     severity?: ErrorSeverity;
     page?: number;
     pageSize?: number;
   }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
     const rows = this.errorLogs.filter((row) => {
       if (filters?.code && filters.code !== 'all' && row.errorCode !== filters.code) return false;
       if (filters?.severity && row.severity !== filters.severity) return false;
       if (filters?.route && !row.route.toLowerCase().includes(filters.route.toLowerCase()))
         return false;
+      if (
+        q &&
+        !row.requestId.toLowerCase().includes(q) &&
+        !row.route.toLowerCase().includes(q) &&
+        !row.errorCode.toLowerCase().includes(q) &&
+        !row.summary.toLowerCase().includes(q) &&
+        !(row.modelId ?? '').toLowerCase().includes(q) &&
+        !(row.userId ?? '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
     return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);

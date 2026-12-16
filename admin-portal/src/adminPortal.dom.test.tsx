@@ -269,13 +269,20 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     await flush();
     expect(document.body.textContent).toContain('Key health reset');
 
-    // Bulk add 2 keys and confirm secrets are masked & never leaked
+    // Open Add Keys modal — verify Single Key is default, then switch to Bulk Paste for 2 keys
     const addKeysBtn = findButton(el, /Add Keys/i);
     await act(async () => {
       addKeysBtn.click();
     });
     await flush();
     expect(document.body.textContent).toContain('Add Gemini Keys');
+    expect(document.body.querySelector<HTMLInputElement>('#gemini-single-key')).toBeTruthy();
+
+    // Switch to Bulk Paste tab and confirm secrets are masked & never leaked
+    await act(async () => {
+      findButton(document.body, /^Bulk Paste$/i).click();
+    });
+    await flush();
 
     const bulkArea = document.body.querySelector<HTMLTextAreaElement>('#gemini-bulk-keys')!;
     const taDescriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
@@ -297,6 +304,88 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     expect(el.textContent).toContain('Lab Pool B');
     expect(el.textContent).toContain('AIza...9988');
     expect(el.textContent).not.toContain('AIzaSyTestSecretOne9988');
+  });
+
+  it('deep-links from Overview Readiness Strip into unified Keys & Providers with OAuth readiness and supports inline model defaults', async () => {
+    const el = await mountPortal('preview', '/');
+    expect(el.textContent).toContain('AI Keys');
+    expect(el.textContent).toContain('Sign-In Providers');
+    expect(el.textContent).toContain('Email + Google');
+    expect(el.textContent).toContain('Service Mode');
+
+    // Click AI Keys readiness tile -> opens /models directly on Keys & Providers tab
+    await act(async () => {
+      findButton(el, /AI Keys/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Primary Studio Key');
+    expect(el.textContent).toContain('Social Sign-In Providers');
+    expect(el.textContent).toContain('GOOGLE_CLIENT_ID');
+    expect(el.textContent).toContain('FACEBOOK_APP_ID');
+    expect(el.textContent).toContain('GITHUB_CLIENT_ID');
+
+    // Switch to AI Models tab and verify inline Fast & Deep default model selectors
+    await act(async () => {
+      findButton(el, /AI Models/i).click();
+    });
+    await flush();
+    const fastSelect = el.querySelector<HTMLButtonElement>('#default-fast-model-select');
+    const deepSelect = el.querySelector<HTMLButtonElement>('#default-deep-model-select');
+    expect(fastSelect).toBeTruthy();
+    expect(deepSelect).toBeTruthy();
+  });
+
+  it('supports editing user accessMode, revoking all sessions, and inspecting/searching Error Feed', async () => {
+    const store = new SampleAdminDataStore();
+    const el = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/users',
+      dataSourceOverride: store,
+    });
+
+    // Open inspector for first user -> Edit Account is primary CTA, Revoke All Sessions opens confirmation
+    await act(async () => {
+      findButton(el, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Edit Account');
+    expect(document.body.textContent).toContain('Revoke All Sessions');
+
+    await act(async () => {
+      findButton(document.body, /Revoke All Sessions/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Sign out all active sessions?');
+    const alertDialog = document.body.querySelector('[role="alertdialog"]')!;
+    await act(async () => {
+      findButton(alertDialog, /Revoke All Sessions/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Active sessions revoked');
+
+    // Open Edit Account modal -> accessMode combobox is present
+    await act(async () => {
+      findButton(document.body, /^Edit Account$/i).click();
+    });
+    await flush();
+    expect(document.body.querySelector('#edit-user-access-mode')).toBeTruthy();
+    unmountTestPortal();
+
+    // Deep-link directly to System Error Feed tab, search by requestId, and open Error Event Inspector
+    const sysEl = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/system',
+      initialTab: 'errors',
+      dataSourceOverride: store,
+    });
+    const errSearch = sysEl.querySelector<HTMLInputElement>('#errors-search');
+    expect(errSearch).toBeTruthy();
+    await act(async () => {
+      findButton(sysEl, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Error Event Inspector');
+    expect(document.body.textContent).toContain('Copy Request ID');
   });
 
   it('HIGH-01: parses comma-separated multi-keys safely, blocks reversed key/label or secret labels, and flags >50 pasted keys', () => {

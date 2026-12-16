@@ -84,6 +84,8 @@ describe('admin-portal mechanical UX invariants', () => {
 
     const tokensCss = fs.readFileSync(path.join(SRC_ROOT, 'styles/tokens.css'), 'utf8');
     expect(tokensCss).toContain('@media (prefers-reduced-motion: reduce)');
+    expect(tokensCss).toContain('@media (prefers-reduced-transparency: reduce)');
+    expect(tokensCss).toContain('@media (prefers-contrast: more)');
     expect(tokensCss).toContain('::-webkit-scrollbar');
     expect(tokensCss).toContain('::-webkit-scrollbar-track');
     expect(tokensCss).toContain('::-webkit-scrollbar-thumb');
@@ -96,6 +98,7 @@ describe('admin-portal mechanical UX invariants', () => {
     const headersText = fs.readFileSync(headersPath, 'utf8');
     expect(headersText).toContain('X-Frame-Options: DENY');
     expect(headersText).toContain('X-Content-Type-Options: nosniff');
+    expect(headersText).toContain('Strict-Transport-Security: max-age=31536000; includeSubDomains');
     expect(headersText).toContain('Referrer-Policy: no-referrer');
     expect(headersText).toContain("Content-Security-Policy: default-src 'self'");
     expect(headersText).toContain("frame-ancestors 'none'");
@@ -132,8 +135,8 @@ describe('admin-portal mechanical UX invariants', () => {
         });
       }
 
-      // Also click through segmented tabs on /content and /system so hidden tabs are audited too
-      if (route === '/content' || route === '/system') {
+      // Also click through segmented tabs on /models, /content, and /system so hidden tabs are audited too
+      if (route === '/models' || route === '/content' || route === '/system') {
         const radios = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
         for (const radio of radios) {
           await act(async () => {

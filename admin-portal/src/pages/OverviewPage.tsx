@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useAdmin } from '../api/AdminContext';
-import type { AdminRange, AdminRoutePath, OverviewResponse } from '../api/types';
+import type {
+  AdminProvidersResponse,
+  AdminRange,
+  AdminSystemConfig,
+  OverviewResponse,
+} from '../api/types';
+import type { AdminNavigateFn } from '../router';
 import {
   AreaLineChart,
   type AreaSeriesConfig,
@@ -9,7 +15,7 @@ import { DonutRingChart } from '../components/charts/DonutRingChart';
 import { HorizontalBarChart } from '../components/charts/HorizontalBarChart';
 import { Sparkline } from '../components/charts/Sparkline';
 import { StackedBarChart } from '../components/charts/StackedBarChart';
-import { Badge, CustomButton, Icon, InfoTooltip, SegmentedControl } from '../ui';
+import { Badge, CustomButton, Icon, InfoTooltip, SegmentedControl, type IconName } from '../ui';
 import {
   formatBytes,
   formatCompactNumber,
@@ -22,7 +28,7 @@ type DailyMetricView = 'usage' | 'lectures' | 'sync';
 type ModelMetricView = 'requests' | 'units' | 'cost';
 
 export interface OverviewPageProps {
-  onNavigate: (route: AdminRoutePath) => void;
+  onNavigate: AdminNavigateFn;
   onDefaultsLoaded?: (fastModelId: string) => void;
 }
 
@@ -32,29 +38,48 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
   const [dailyView, setDailyView] = useState<DailyMetricView>('usage');
   const [modelView, setModelView] = useState<ModelMetricView>('requests');
   const [data, setData] = useState<OverviewResponse | null>(null);
+  const [systemConfig, setSystemConfig] = useState<AdminSystemConfig | null>(null);
+  const [providersInfo, setProvidersInfo] = useState<AdminProvidersResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
-    void client
-      .getOverview(range)
-      .then((res) => {
+
+    void Promise.allSettled([
+      client.getOverview(range),
+      client.getSystemConfig(),
+      client.getProviders(controller.signal),
+    ])
+      .then(([overviewRes, configRes, providersRes]) => {
         if (!active) return;
-        setData(res);
-        onDefaultsLoaded?.(res.activeDefaults.fastModelId);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load overview metrics.');
+        if (overviewRes.status === 'fulfilled') {
+          setData(overviewRes.value);
+          onDefaultsLoaded?.(overviewRes.value.activeDefaults.fastModelId);
+        } else {
+          setError(
+            overviewRes.reason instanceof Error
+              ? overviewRes.reason.message
+              : 'Unable to load overview metrics.',
+          );
+        }
+        if (configRes.status === 'fulfilled') {
+          setSystemConfig(configRes.value);
+        }
+        if (providersRes.status === 'fulfilled') {
+          setProvidersInfo(providersRes.value);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
       });
+
     return () => {
       active = false;
+      controller.abort();
     };
   }, [client, onDefaultsLoaded, range, refreshNonce]);
 
@@ -275,8 +300,163 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
     },
   ];
 
+  const providerList =
+    providersInfo && providersInfo.providers.length > 0
+      ? providersInfo.providers
+      : systemConfig?.providers && systemConfig.providers.length > 0
+        ? systemConfig.providers
+        : activeDefaults.providerStatus;
+
+  const configuredProviders = providerList.filter((p) => p.secretConfigured);
+  const geminiProvider = providerList.find((p) => p.id === 'gemini');
+  const aiKeysTone: 'success' | 'warning' | 'danger' =
+    configuredProviders.length === 0
+      ? 'danger'
+      : geminiProvider?.status === 'degraded' || configuredProviders.length < providerList.length
+        ? 'warning'
+        : 'success';
+  const aiKeysStatusLabel =
+    configuredProviders.length === 0
+      ? 'Setup Needed'
+      : geminiProvider && typeof geminiProvider.keyCount === 'number'
+        ? `${geminiProvider.healthyKeyCount ?? 0}/${geminiProvider.keyCount} Gemini Ready`
+        : `${configuredProviders.length}/${Math.max(1, providerList.length)} Connected`;
+  const aiKeysDetail = providerList
+    .map((p) => `${p.id === 'gemini' ? 'Gemini' : 'OpenAI'}: ${p.secretConfigured ? 'Ready' : 'Not set'}`)
+    .join(' · ');
+
+  const oauthMap = providersInfo?.oauth ?? null;
+  const oauthConfiguredNames = oauthMap
+    ? (
+        [
+          ['google', 'Google'],
+          ['facebook', 'Facebook'],
+          ['github', 'GitHub'],
+        ] as const
+      )
+        .filter(([key]) => oauthMap[key].configured)
+        .map(([, label]) => label)
+    : [];
+  const oauthTone: 'success' | 'neutral' = oauthConfiguredNames.length > 0 ? 'success' : 'neutral';
+  const oauthStatusLabel = oauthMap
+    ? oauthConfiguredNames.length > 0
+      ? `Email + ${oauthConfiguredNames.join(', ')}`
+      : 'Email Only'
+    : 'Email Ready';
+  const oauthDetail = oauthMap
+    ? oauthConfiguredNames.length === 3
+      ? 'All 3 social sign-in providers active'
+      : `${oauthConfiguredNames.length} of 3 social providers configured`
+    : 'Inspect social sign-in setup in AI & Keys';
+
+  const maintenanceActive = Boolean(systemConfig?.features.maintenanceMode);
+  const registrationOpen = systemConfig ? systemConfig.features.registrationEnabled : true;
+
+  const readinessTiles: Array<{
+    id: string;
+    label: string;
+    statusText: string;
+    detail: string;
+    tone: 'success' | 'warning' | 'danger' | 'neutral';
+    icon: IconName;
+    statusIcon: IconName;
+    onClick: () => void;
+  }> = [
+    {
+      id: 'ai-keys',
+      label: 'AI Keys',
+      statusText: aiKeysStatusLabel,
+      detail: aiKeysDetail || 'Manage Gemini pool and OpenAI access',
+      tone: aiKeysTone,
+      icon: 'key',
+      statusIcon: aiKeysTone === 'success' ? 'check-circle' : 'alert-triangle',
+      onClick: () => onNavigate('/models', 'keys'),
+    },
+    {
+      id: 'oauth',
+      label: 'Sign-In Providers',
+      statusText: oauthStatusLabel,
+      detail: oauthDetail,
+      tone: oauthTone,
+      icon: 'shield',
+      statusIcon: oauthConfiguredNames.length > 0 ? 'check-circle' : 'info',
+      onClick: () => onNavigate('/models', 'keys'),
+    },
+    {
+      id: 'audio',
+      label: 'Audio Storage',
+      statusText:
+        kpis.orphanAudioCount > 0
+          ? `${kpis.orphanAudioCount} Unreferenced`
+          : `${formatNumber(kpis.audioObjectCount)} Files Healthy`,
+      detail: `${formatBytes(kpis.r2StorageBytes)} stored across cloud recordings`,
+      tone: kpis.orphanAudioCount > 0 ? 'warning' : 'success',
+      icon: 'hard-drive',
+      statusIcon: kpis.orphanAudioCount > 0 ? 'alert-triangle' : 'check-circle',
+      onClick: () => onNavigate('/content', 'audio'),
+    },
+    {
+      id: 'service-mode',
+      label: 'Service Mode',
+      statusText: maintenanceActive ? 'Maintenance Active' : 'Live Service',
+      detail: maintenanceActive
+        ? 'Hosted calls paused for maintenance'
+        : registrationOpen
+          ? 'Open registration · Hosted synthesis on'
+          : 'Invite-only registration',
+      tone: maintenanceActive ? 'danger' : 'success',
+      icon: 'server',
+      statusIcon: maintenanceActive ? 'alert-triangle' : 'check-circle',
+      onClick: () => onNavigate('/system', 'settings'),
+    },
+  ];
+
   return (
     <div className="flex flex-col gap-5">
+      {/* Operational Readiness Strip — calm, icon + text, direct links to action */}
+      <section
+        aria-label="Operational readiness"
+        className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-4"
+      >
+        {readinessTiles.map((tile) => (
+          <button
+            key={tile.id}
+            type="button"
+            onClick={tile.onClick}
+            className="group flex min-h-[44px] w-full cursor-pointer items-start justify-between gap-3 rounded-[11px] p-3.5 text-left transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{
+              backgroundColor: 'var(--bg-card)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                <Icon name={tile.icon} size={14} className="shrink-0" />
+                <span className="truncate">{tile.label}</span>
+              </div>
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <Badge tone={tile.tone}>
+                  <Icon name={tile.statusIcon} size={12} />
+                  <span>{tile.statusText}</span>
+                </Badge>
+              </div>
+              <div
+                className="mt-1.5 truncate text-[11.5px]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                {tile.detail}
+              </div>
+            </div>
+            <span
+              className="mt-0.5 shrink-0 transition-transform duration-150 group-hover:translate-x-0.5"
+              style={{ color: 'var(--text-muted)' }}
+            >
+              <Icon name="chevron-right" size={15} />
+            </span>
+          </button>
+        ))}
+      </section>
+
       {/* Control bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
@@ -458,7 +638,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             <CustomButton
               variant="ghost"
               visualSize="xs"
-              onClick={() => onNavigate('/system')}
+              onClick={() => onNavigate('/system', 'settings')}
             >
               <span>Configure</span>
               <Icon name="chevron-right" size={14} />
@@ -519,7 +699,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             <CustomButton
               variant="ghost"
               visualSize="xs"
-              onClick={() => onNavigate('/content')}
+              onClick={() => onNavigate('/content', 'audio')}
             >
               <span>Inspect</span>
               <Icon name="chevron-right" size={14} />
@@ -573,7 +753,7 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
             <CustomButton
               variant="ghost"
               visualSize="xs"
-              onClick={() => onNavigate('/system')}
+              onClick={() => onNavigate('/system', 'errors')}
             >
               <span>Error Feed</span>
               <Icon name="chevron-right" size={14} />
@@ -643,7 +823,12 @@ export function OverviewPage({ onNavigate, onDefaultsLoaded }: OverviewPageProps
                   <button
                     key={alert.id}
                     type="button"
-                    onClick={() => onNavigate(alert.route)}
+                    onClick={() =>
+                      onNavigate(
+                        alert.route,
+                        alert.id === 'alert_orphans' ? 'audio' : undefined,
+                      )
+                    }
                     className="flex min-h-[44px] w-full cursor-pointer items-start justify-between gap-3 rounded-[8px] p-3 text-left transition-colors hover:bg-[var(--bg-subtle)]"
                     style={{
                       backgroundColor: 'var(--bg-canvas)',

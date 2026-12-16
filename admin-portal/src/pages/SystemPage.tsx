@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
 import { isAbortError } from '../api/adminApiClient';
 import type {
@@ -6,11 +6,13 @@ import type {
   AdminErrorLogRow,
   AdminSystemConfig,
   ErrorSeverity,
+  OAuthProvidersMap,
   PaginationMeta,
   ProviderHealthCheckResult,
 } from '../api/types';
 import { AdminTable, type AdminTableColumn } from '../components/AdminTable';
 import { GeminiKeyPoolSection } from '../components/GeminiKeyPoolSection';
+import { ProvidersSetupSection } from '../components/ProvidersSetupSection';
 import {
   Badge,
   CustomAlertDialog,
@@ -18,17 +20,36 @@ import {
   CustomInput,
   CustomSelect,
   CustomSwitch,
+  CustomTooltip,
   Icon,
   InfoTooltip,
   SegmentedControl,
   SlideOverDrawer,
   useToast,
 } from '../ui';
-import { formatTimestamp } from '../utils/format';
+import { formatBytes, formatNumber, formatTimestamp } from '../utils/format';
 import { useDebouncedValue } from '../utils/hooks';
 import { isPrivateOrBlockedHost, normalizeWebOrigin } from '../utils/url';
 
 type SystemTab = 'settings' | 'keypool' | 'providers' | 'audit' | 'errors';
+
+function resolveSystemTab(raw?: string | null): SystemTab {
+  if (
+    raw === 'settings' ||
+    raw === 'keypool' ||
+    raw === 'providers' ||
+    raw === 'audit' ||
+    raw === 'errors'
+  ) {
+    return raw;
+  }
+  return 'settings';
+}
+
+export interface SystemPageProps {
+  activeTab?: string | null;
+  onTabChange?: (tab: SystemTab) => void;
+}
 
 const MAX_RATE_LIMIT = 1_000_000;
 const MIN_UPLOAD_CAP_BYTES = 1024;
@@ -60,7 +81,19 @@ const ERROR_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'model', label: 'Model' },
   { key: 'response', label: 'Response Time' },
   { key: 'summary', label: 'Summary' },
+  { key: 'actions', label: 'Actions', className: 'text-right' },
 ];
+
+function serializeEditableConfig(cfg: AdminSystemConfig): string {
+  return JSON.stringify({
+    corsAllowedOrigins: cfg.corsAllowedOrigins,
+    allowedUpstreamHosts: cfg.allowedUpstreamHosts,
+    rateLimits: cfg.rateLimits,
+    defaultUserQuotas: cfg.defaultUserQuotas,
+    uploadCaps: cfg.uploadCaps,
+    features: cfg.features,
+  });
+}
 
 function parseNumericField(raw: string): number {
   if (raw.trim() === '') return Number.NaN;
@@ -157,11 +190,26 @@ export function collectHighImpactChanges(
   return warnings;
 }
 
-export function SystemPage() {
+export function SystemPage({ activeTab, onTabChange }: SystemPageProps) {
   const { client, refreshNonce } = useAdmin();
   const { pushToast } = useToast();
 
-  const [tab, setTab] = useState<SystemTab>('settings');
+  const [tab, setTabState] = useState<SystemTab>(() => resolveSystemTab(activeTab));
+
+  useEffect(() => {
+    if (activeTab !== undefined) {
+      setTabState(resolveSystemTab(activeTab));
+    }
+  }, [activeTab]);
+
+  const setTab = useCallback(
+    (next: SystemTab) => {
+      setTabState(next);
+      onTabChange?.(next);
+    },
+    [onTabChange],
+  );
+
   const [config, setConfig] = useState<AdminSystemConfig | null>(null);
   const [workingConfig, setWorkingConfig] = useState<AdminSystemConfig | null>(null);
   const [newOrigin, setNewOrigin] = useState('');
@@ -170,11 +218,18 @@ export function SystemPage() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [pendingImpactSummary, setPendingImpactSummary] = useState<string[] | null>(null);
 
-  // Provider health check state
+  // Progressive disclosure sections on Settings tab (Apple HIG settings.md)
+  const [rateLimitsOpen, setRateLimitsOpen] = useState(false);
+  const [quotasOpen, setQuotasOpen] = useState(false);
+  const [allowlistsOpen, setAllowlistsOpen] = useState(false);
+
+  // Provider health + OAuth readiness state
   const [checkingProvider, setCheckingProvider] = useState<string | null>(null);
   const [providerResults, setProviderResults] = useState<
     Record<string, ProviderHealthCheckResult>
   >({});
+  const [oauthProviders, setOauthProviders] = useState<OAuthProvidersMap | null>(null);
+  const [oauthUnavailable, setOauthUnavailable] = useState(false);
   const [geminiPoolCount, setGeminiPoolCount] = useState<number | undefined>(undefined);
 
   // Audit logs state
@@ -190,9 +245,13 @@ export function SystemPage() {
   // Error feed state
   const [errorLogs, setErrorLogs] = useState<AdminErrorLogRow[]>([]);
   const [errorPagination, setErrorPagination] = useState<PaginationMeta | null>(null);
+  const [errorSearch, setErrorSearch] = useState('');
+  const debouncedErrorSearch = useDebouncedValue(errorSearch, 250);
   const [errorCodeFilter, setErrorCodeFilter] = useState('all');
   const [errorSeverityFilter, setErrorSeverityFilter] = useState<'all' | ErrorSeverity>('all');
   const [errorPage, setErrorPage] = useState(1);
+  const [selectedError, setSelectedError] = useState<AdminErrorLogRow | null>(null);
+  const [copiedRequestId, setCopiedRequestId] = useState<string | null>(null);
 
   const configReqIdRef = useRef(0);
   const auditReqIdRef = useRef(0);
@@ -201,13 +260,23 @@ export function SystemPage() {
   const loadConfig = useCallback(async () => {
     const reqId = ++configReqIdRef.current;
     try {
-      const res = await client.getSystemConfig();
+      const [res, providersResult] = await Promise.all([
+        client.getSystemConfig(),
+        client.getProviders().catch(() => null),
+      ]);
       if (reqId !== configReqIdRef.current) return;
       setConfig(res);
       setWorkingConfig(structuredClone(res));
       const geminiProv = res.providers.find((p) => p.id === 'gemini');
       if (typeof geminiProv?.keyCount === 'number') {
         setGeminiPoolCount(geminiProv.keyCount);
+      }
+      if (providersResult) {
+        setOauthProviders(providersResult.oauth);
+        setOauthUnavailable(providersResult.oauth === null);
+      } else {
+        setOauthProviders(null);
+        setOauthUnavailable(true);
       }
     } catch (err) {
       if (reqId !== configReqIdRef.current || isAbortError(err)) return;
@@ -254,6 +323,7 @@ export function SystemPage() {
       try {
         const res = await client.listErrorLogs(
           {
+            search: debouncedErrorSearch.trim() || undefined,
             code: errorCodeFilter === 'all' ? undefined : errorCodeFilter,
             severity: errorSeverityFilter === 'all' ? undefined : errorSeverityFilter,
             page: errorPage,
@@ -273,7 +343,7 @@ export function SystemPage() {
         });
       }
     },
-    [client, errorCodeFilter, errorPage, errorSeverityFilter, pushToast],
+    [client, debouncedErrorSearch, errorCodeFilter, errorPage, errorSeverityFilter, pushToast],
   );
 
   useEffect(() => {
@@ -391,6 +461,10 @@ export function SystemPage() {
     const validationErr = validateSystemConfigBeforeSave(workingConfig);
     if (validationErr) {
       setConfigError(validationErr);
+      if (/Origin|Upstream Host/i.test(validationErr)) setAllowlistsOpen(true);
+      else if (/Synthesis \/|Sync ops|Audio uploads|Sign-in attempts|Admin requests|Global requests/i.test(validationErr))
+        setRateLimitsOpen(true);
+      else if (/Default |Max /i.test(validationErr)) setQuotasOpen(true);
       return;
     }
     const impacts = collectHighImpactChanges(config, workingConfig);
@@ -400,6 +474,34 @@ export function SystemPage() {
     }
     await commitSaveConfig();
   };
+
+  const handleCopyRequestId = async (requestId: string) => {
+    let copied = false;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(requestId);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopiedRequestId(requestId);
+      window.setTimeout(() => {
+        setCopiedRequestId((curr) => (curr === requestId ? null : curr));
+      }, 2000);
+    }
+    pushToast({
+      kind: copied ? 'success' : 'info',
+      title: copied ? 'Request ID copied' : 'Request ID',
+      description: requestId,
+    });
+  };
+
+  const isConfigDirty = useMemo(() => {
+    if (!config || !workingConfig) return false;
+    return serializeEditableConfig(config) !== serializeEditableConfig(workingConfig);
+  }, [config, workingConfig]);
 
   const handleHealthCheck = async (providerId: 'gemini' | 'openai') => {
     setCheckingProvider(providerId);
@@ -476,10 +578,79 @@ export function SystemPage() {
 
       {/* TAB 1: SERVICE SETTINGS */}
       {tab === 'settings' && workingConfig ? (
-        <form noValidate onSubmit={handleSaveConfig} className="flex flex-col gap-5">
-          {/* Feature Toggles */}
+        <form noValidate onSubmit={handleSaveConfig} className="flex flex-col gap-4">
+          {/* Sticky dirty-state Save bar — always reachable without scrolling */}
+          <div
+            className="sticky top-[62px] flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
+            style={{
+              zIndex: 'var(--z-sticky)',
+              backgroundColor: 'var(--bg-elevated)',
+              border: `1px solid ${isConfigDirty ? 'var(--accent)' : 'var(--border-hairline)'}`,
+              boxShadow: isConfigDirty ? 'var(--shadow-popover)' : undefined,
+            }}
+          >
+            <div className="flex items-center gap-2 text-[13px]">
+              {isConfigDirty ? (
+                <>
+                  <Badge tone="warning" dot>
+                    Unsaved changes
+                  </Badge>
+                  <span className="hidden sm:inline" style={{ color: 'var(--text-secondary)' }}>
+                    Review your updates before applying to live clients.
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Badge tone="success">
+                    <Icon name="check-circle" size={12} />
+                    <span>Up to date</span>
+                  </Badge>
+                  <span className="hidden sm:inline text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+                    Operational switches take effect immediately on save.
+                  </span>
+                </>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              {isConfigDirty ? (
+                <CustomButton
+                  variant="outline"
+                  visualSize="sm"
+                  disabled={savingConfig}
+                  onClick={() => {
+                    if (config) setWorkingConfig(structuredClone(config));
+                    setConfigError(null);
+                  }}
+                >
+                  Discard
+                </CustomButton>
+              ) : null}
+              <CustomButton
+                type="submit"
+                variant="primary"
+                visualSize="sm"
+                loading={savingConfig}
+                disabled={!isConfigDirty && !configError}
+              >
+                Save Settings
+              </CustomButton>
+            </div>
+          </div>
+
+          {configError ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-[10px] px-4 py-3 text-[13px]"
+              style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger-text)' }}
+            >
+              <Icon name="alert-triangle" size={16} className="mt-0.5 shrink-0" />
+              <span>{configError}</span>
+            </div>
+          ) : null}
+
+          {/* Feature Toggles — Primary grouped Apple Settings card (always open) */}
           <section
-            className="rounded-[10px] p-4 sm:p-5"
+            className="rounded-[12px] p-4 sm:p-5"
             style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
           >
             <div className="flex items-center gap-1.5">
@@ -489,96 +660,132 @@ export function SystemPage() {
                 content="Controls hosted synthesis, free personal service mode, new sign-ups, and maintenance pauses."
               />
             </div>
-            <div className="mt-4 flex flex-col gap-3">
-              <CustomSwitch
-                label="Hosted Server Mode"
-                labelSuffix={
-                  <InfoTooltip
-                    label="About hosted server mode"
-                    content="Allows accounts to generate notes using Keyleaf server-managed models and keys."
-                  />
-                }
-                checked={workingConfig.features.hostedSynthesisEnabled}
-                onCheckedChange={(checked) =>
-                  setWorkingConfig({
-                    ...workingConfig,
-                    features: { ...workingConfig.features, hostedSynthesisEnabled: checked },
-                  })
-                }
-              />
-              <CustomSwitch
-                label="Free Personal Service Mode"
-                labelSuffix={
-                  <InfoTooltip
-                    label="About free personal mode"
-                    content="Allows users to connect their own server address and access key with zero hosted cost."
-                  />
-                }
-                checked={workingConfig.features.byokAllowed}
-                onCheckedChange={(checked) =>
-                  setWorkingConfig({
-                    ...workingConfig,
-                    features: { ...workingConfig.features, byokAllowed: checked },
-                  })
-                }
-              />
-              <CustomSwitch
-                label="New Account Registration"
-                checked={workingConfig.features.registrationEnabled}
-                onCheckedChange={(checked) =>
-                  setWorkingConfig({
-                    ...workingConfig,
-                    features: { ...workingConfig.features, registrationEnabled: checked },
-                  })
-                }
-              />
-              <CustomSwitch
-                label="Maintenance Mode"
-                labelSuffix={
-                  <InfoTooltip
-                    label="About maintenance mode"
-                    content="Pauses hosted synthesis across clients and shows the maintenance banner."
-                  />
-                }
-                checked={workingConfig.features.maintenanceMode}
-                onCheckedChange={(checked) =>
-                  setWorkingConfig({
-                    ...workingConfig,
-                    features: { ...workingConfig.features, maintenanceMode: checked },
-                  })
-                }
-              />
-              {workingConfig.features.maintenanceMode ? (
-                <CustomInput
-                  id="maintenance-notice"
-                  label="Maintenance Notice"
-                  placeholder="Scheduled maintenance in progress."
-                  value={workingConfig.features.maintenanceNotice}
-                  onChange={(e) =>
+            <div className="mt-4 divide-y divide-[var(--border-hairline)]">
+              <div className="py-2.5 first:pt-0">
+                <CustomSwitch
+                  label="Hosted Server Mode"
+                  description="Allow accounts to generate notes with server-managed AI models."
+                  labelSuffix={
+                    <InfoTooltip
+                      label="About hosted server mode"
+                      content="Allows accounts to generate notes using Keyleaf server-managed models and keys."
+                    />
+                  }
+                  checked={workingConfig.features.hostedSynthesisEnabled}
+                  onCheckedChange={(checked) =>
                     setWorkingConfig({
                       ...workingConfig,
-                      features: { ...workingConfig.features, maintenanceNotice: e.target.value },
+                      features: { ...workingConfig.features, hostedSynthesisEnabled: checked },
                     })
                   }
                 />
+              </div>
+              <div className="py-2.5">
+                <CustomSwitch
+                  label="Free Personal Service Mode"
+                  description="Let users attach their own personal access key with zero hosted spend."
+                  labelSuffix={
+                    <InfoTooltip
+                      label="About free personal mode"
+                      content="Allows users to connect their own server address and access key with zero hosted cost."
+                    />
+                  }
+                  checked={workingConfig.features.byokAllowed}
+                  onCheckedChange={(checked) =>
+                    setWorkingConfig({
+                      ...workingConfig,
+                      features: { ...workingConfig.features, byokAllowed: checked },
+                    })
+                  }
+                />
+              </div>
+              <div className="py-2.5">
+                <CustomSwitch
+                  label="New Account Registration"
+                  description="Allow new learners to sign up with email or social providers."
+                  checked={workingConfig.features.registrationEnabled}
+                  onCheckedChange={(checked) =>
+                    setWorkingConfig({
+                      ...workingConfig,
+                      features: { ...workingConfig.features, registrationEnabled: checked },
+                    })
+                  }
+                />
+              </div>
+              <div className="pt-2.5">
+                <CustomSwitch
+                  label="Maintenance Mode"
+                  description="Temporarily pause hosted synthesis and display a notice banner."
+                  labelSuffix={
+                    <InfoTooltip
+                      label="About maintenance mode"
+                      content="Pauses hosted synthesis across clients and shows the maintenance banner."
+                    />
+                  }
+                  checked={workingConfig.features.maintenanceMode}
+                  onCheckedChange={(checked) =>
+                    setWorkingConfig({
+                      ...workingConfig,
+                      features: { ...workingConfig.features, maintenanceMode: checked },
+                    })
+                  }
+                />
+              </div>
+              {workingConfig.features.maintenanceMode ? (
+                <div className="pt-3">
+                  <CustomInput
+                    id="maintenance-notice"
+                    label="Maintenance Notice"
+                    placeholder="Scheduled maintenance in progress."
+                    value={workingConfig.features.maintenanceNotice}
+                    onChange={(e) =>
+                      setWorkingConfig({
+                        ...workingConfig,
+                        features: { ...workingConfig.features, maintenanceNotice: e.target.value },
+                      })
+                    }
+                  />
+                </div>
               ) : null}
             </div>
           </section>
 
-          {/* Rate Limits & Upload Caps */}
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <section
-              className="rounded-[10px] p-4 sm:p-5"
-              style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          {/* Disclosure 1: Rate Limits */}
+          <section
+            className="overflow-hidden rounded-[12px]"
+            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          >
+            <button
+              type="button"
+              aria-expanded={rateLimitsOpen}
+              onClick={() => setRateLimitsOpen((open) => !open)}
+              className="flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-3 border-0 bg-transparent px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-subtle)] sm:px-5"
+              style={{ color: 'var(--text-primary)' }}
             >
-              <div className="flex items-center gap-1.5">
-                <h2 className="m-0 text-[15px] font-semibold">Rate Limits</h2>
-                <InfoTooltip
-                  label="About rate limits"
-                  content="Per-user and global request pacing limits enforced at the server edge."
-                />
+              <div className="min-w-0">
+                <div className="text-[14.5px] font-semibold">Rate Limits</div>
+                <div className="mt-0.5 font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                  {Number.isFinite(workingConfig.rateLimits.synthesisPerMin) ? workingConfig.rateLimits.synthesisPerMin : '—'}/min synthesis ·{' '}
+                  {Number.isFinite(workingConfig.rateLimits.syncOpsPerMin) ? workingConfig.rateLimits.syncOpsPerMin : '—'}/min sync ·{' '}
+                  {Number.isFinite(workingConfig.rateLimits.globalPerMin) ? workingConfig.rateLimits.globalPerMin : '—'}/min global
+                </div>
               </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <span
+                className="inline-flex shrink-0 transition-transform duration-150"
+                style={{
+                  color: 'var(--text-secondary)',
+                  transform: rateLimitsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                }}
+              >
+                <Icon name="chevron-down" size={16} />
+              </span>
+            </button>
+
+            {rateLimitsOpen ? (
+              <div
+                className="grid grid-cols-1 gap-3 px-4 py-4 sm:grid-cols-2 sm:px-5 lg:grid-cols-3"
+                style={{ borderTop: '1px solid var(--border-hairline)' }}
+              >
                 <CustomInput
                   id="rl-synth-min"
                   label="Synthesis / min / user"
@@ -706,20 +913,47 @@ export function SystemPage() {
                   }
                 />
               </div>
-            </section>
+            ) : null}
+          </section>
 
-            <section
-              className="rounded-[10px] p-4 sm:p-5"
-              style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          {/* Disclosure 2: Default User Quotas & Upload Caps */}
+          <section
+            className="overflow-hidden rounded-[12px]"
+            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          >
+            <button
+              type="button"
+              aria-expanded={quotasOpen}
+              onClick={() => setQuotasOpen((open) => !open)}
+              className="flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-3 border-0 bg-transparent px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-subtle)] sm:px-5"
+              style={{ color: 'var(--text-primary)' }}
             >
-              <div className="flex items-center gap-1.5">
-                <h2 className="m-0 text-[15px] font-semibold">Default User Quotas & Upload Caps</h2>
-                <InfoTooltip
-                  label="About default quotas and caps"
-                  content="Applied to newly registered hosted accounts and per-request upload size checks."
-                />
+              <div className="min-w-0">
+                <div className="text-[14.5px] font-semibold">Default User Quotas & Upload Caps</div>
+                <div className="mt-0.5 font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                  {Number.isFinite(workingConfig.defaultUserQuotas.monthlyRequestLimit)
+                    ? `${formatNumber(workingConfig.defaultUserQuotas.monthlyRequestLimit)} req/mo`
+                    : '—'}{' '}
+                  · {formatBytes(workingConfig.defaultUserQuotas.r2StorageLimitBytes || 0)} storage ·{' '}
+                  {formatBytes(workingConfig.uploadCaps.maxAudioUploadBytes || 0)} max audio
+                </div>
               </div>
-              <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <span
+                className="inline-flex shrink-0 transition-transform duration-150"
+                style={{
+                  color: 'var(--text-secondary)',
+                  transform: quotasOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                }}
+              >
+                <Icon name="chevron-down" size={16} />
+              </span>
+            </button>
+
+            {quotasOpen ? (
+              <div
+                className="grid grid-cols-1 gap-3 px-4 py-4 sm:grid-cols-2 sm:px-5 lg:grid-cols-3"
+                style={{ borderTop: '1px solid var(--border-hairline)' }}
+              >
                 <CustomInput
                   id="dq-req"
                   label="Default Monthly Requests"
@@ -848,137 +1082,145 @@ export function SystemPage() {
                   }}
                 />
               </div>
-            </section>
-          </div>
+            ) : null}
+          </section>
 
-          {/* Allowed Origins & Upstream Hosts */}
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-            <section
-              className="rounded-[10px] p-4 sm:p-5"
-              style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          {/* Disclosure 3: Allowed Web Origins & Upstream Hosts */}
+          <section
+            className="overflow-hidden rounded-[12px]"
+            style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
+          >
+            <button
+              type="button"
+              aria-expanded={allowlistsOpen}
+              onClick={() => setAllowlistsOpen((open) => !open)}
+              className="flex min-h-[56px] w-full cursor-pointer items-center justify-between gap-3 border-0 bg-transparent px-4 py-3.5 text-left transition-colors hover:bg-[var(--bg-subtle)] sm:px-5"
+              style={{ color: 'var(--text-primary)' }}
             >
-              <div className="flex items-center gap-1.5">
-                <h2 className="m-0 text-[15px] font-semibold">Allowed Web Origins</h2>
-                <InfoTooltip
-                  label="About allowed web origins"
-                  content="Strict browser CORS allowlist. Explicit HTTPS or localhost origins only; wildcards are rejected."
-                />
+              <div className="min-w-0">
+                <div className="text-[14.5px] font-semibold">
+                  Allowed Web Origins & Upstream Hosts
+                </div>
+                <div className="mt-0.5 font-mono text-[12px] tabular-nums" style={{ color: 'var(--text-secondary)' }}>
+                  {workingConfig.corsAllowedOrigins.length} web{' '}
+                  {workingConfig.corsAllowedOrigins.length === 1 ? 'origin' : 'origins'} ·{' '}
+                  {workingConfig.allowedUpstreamHosts.length} upstream{' '}
+                  {workingConfig.allowedUpstreamHosts.length === 1 ? 'host' : 'hosts'}
+                </div>
               </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {workingConfig.corsAllowedOrigins.map((origin) => (
-                  <span
-                    key={origin}
-                    className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
-                    style={{
-                      backgroundColor: 'var(--bg-subtle)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
-                  >
-                    <span className="truncate">{origin}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove origin ${origin}`}
-                      onClick={() => handleRemoveOrigin(origin)}
-                      className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      <Icon name="x" size={13} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <div className="mt-3 flex items-end gap-2">
-                <CustomInput
-                  id="add-web-origin"
-                  label="Add Web Origin"
-                  placeholder="https://studio.keyleaf.dev"
-                  monospace
-                  className="min-w-0 flex-1"
-                  value={newOrigin}
-                  onChange={(e) => setNewOrigin(e.target.value)}
-                />
-                <CustomButton variant="outline" onClick={handleAddOrigin}>
-                  Add
-                </CustomButton>
-              </div>
-            </section>
+              <span
+                className="inline-flex shrink-0 transition-transform duration-150"
+                style={{
+                  color: 'var(--text-secondary)',
+                  transform: allowlistsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                }}
+              >
+                <Icon name="chevron-down" size={16} />
+              </span>
+            </button>
 
-            <section
-              className="rounded-[10px] p-4 sm:p-5"
-              style={{ backgroundColor: 'var(--bg-card)', border: '1px solid var(--border-hairline)' }}
-            >
-              <div className="flex items-center gap-1.5">
-                <h2 className="m-0 text-[15px] font-semibold">Allowed Upstream Hosts</h2>
-                <InfoTooltip
-                  label="About upstream hosts"
-                  content="Pinned public AI provider domains permitted for outbound server synthesis."
-                />
-              </div>
-              <div className="mt-3 flex flex-wrap gap-2">
-                {workingConfig.allowedUpstreamHosts.map((host) => (
-                  <span
-                    key={host}
-                    className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
-                    style={{
-                      backgroundColor: 'var(--bg-subtle)',
-                      border: '1px solid var(--border-hairline)',
-                    }}
-                  >
-                    <span className="truncate">{host}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove host ${host}`}
-                      disabled={workingConfig.allowedUpstreamHosts.length <= 1}
-                      onClick={() => handleRemoveHost(host)}
-                      className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      <Icon name="x" size={13} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-              <div className="mt-3 flex items-end gap-2">
-                <CustomInput
-                  id="add-upstream-host"
-                  label="Add Upstream Host"
-                  placeholder="generativelanguage.googleapis.com"
-                  monospace
-                  className="min-w-0 flex-1"
-                  value={newHost}
-                  onChange={(e) => setNewHost(e.target.value)}
-                />
-                <CustomButton variant="outline" onClick={handleAddHost}>
-                  Add
-                </CustomButton>
-              </div>
-            </section>
-          </div>
+            {allowlistsOpen ? (
+              <div
+                className="grid grid-cols-1 gap-5 px-4 py-4 sm:px-5 lg:grid-cols-2"
+                style={{ borderTop: '1px solid var(--border-hairline)' }}
+              >
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="m-0 text-[14px] font-semibold">Allowed Web Origins</h3>
+                    <InfoTooltip
+                      label="About allowed web origins"
+                      content="Strict browser CORS allowlist. Explicit HTTPS or localhost origins only; wildcards are rejected."
+                    />
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {workingConfig.corsAllowedOrigins.map((origin) => (
+                      <span
+                        key={origin}
+                        className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <span className="truncate">{origin}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove origin ${origin}`}
+                          onClick={() => handleRemoveOrigin(origin)}
+                          className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <Icon name="x" size={13} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex items-end gap-2">
+                    <CustomInput
+                      id="add-web-origin"
+                      label="Add Web Origin"
+                      placeholder="https://studio.keyleaf.dev"
+                      monospace
+                      className="min-w-0 flex-1"
+                      value={newOrigin}
+                      onChange={(e) => setNewOrigin(e.target.value)}
+                    />
+                    <CustomButton variant="outline" onClick={handleAddOrigin}>
+                      Add
+                    </CustomButton>
+                  </div>
+                </div>
 
-          {configError ? (
-            <div
-              role="alert"
-              className="rounded-[8px] px-4 py-3 text-[13px]"
-              style={{ backgroundColor: 'var(--danger-soft)', color: 'var(--danger-text)' }}
-            >
-              {configError}
-            </div>
-          ) : null}
-
-          <div className="flex items-center justify-end gap-2">
-            <CustomButton
-              variant="outline"
-              onClick={() => {
-                if (config) setWorkingConfig(structuredClone(config));
-                setConfigError(null);
-              }}
-            >
-              Reset Changes
-            </CustomButton>
-            <CustomButton type="submit" variant="primary" loading={savingConfig}>
-              Save Settings
-            </CustomButton>
-          </div>
+                <div>
+                  <div className="flex items-center gap-1.5">
+                    <h3 className="m-0 text-[14px] font-semibold">Allowed Upstream Hosts</h3>
+                    <InfoTooltip
+                      label="About upstream hosts"
+                      content="Pinned public AI provider domains permitted for outbound server synthesis."
+                    />
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    {workingConfig.allowedUpstreamHosts.map((host) => (
+                      <span
+                        key={host}
+                        className="inline-flex max-w-full items-center gap-1 rounded-[7px] py-1 pr-1.5 pl-2.5 font-mono text-[12px]"
+                        style={{
+                          backgroundColor: 'var(--bg-subtle)',
+                          border: '1px solid var(--border-hairline)',
+                        }}
+                      >
+                        <span className="truncate">{host}</span>
+                        <button
+                          type="button"
+                          aria-label={`Remove host ${host}`}
+                          disabled={workingConfig.allowedUpstreamHosts.length <= 1}
+                          onClick={() => handleRemoveHost(host)}
+                          className="-my-2 -mr-2.5 -ml-1 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-40"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          <Icon name="x" size={13} />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex items-end gap-2">
+                    <CustomInput
+                      id="add-upstream-host"
+                      label="Add Upstream Host"
+                      placeholder="generativelanguage.googleapis.com"
+                      monospace
+                      className="min-w-0 flex-1"
+                      value={newHost}
+                      onChange={(e) => setNewHost(e.target.value)}
+                    />
+                    <CustomButton variant="outline" onClick={handleAddHost}>
+                      Add
+                    </CustomButton>
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </section>
         </form>
       ) : null}
 
@@ -993,125 +1235,20 @@ export function SystemPage() {
         />
       ) : null}
 
-      {/* TAB 3: PROVIDER HEALTH */}
+      {/* TAB 3: PROVIDER HEALTH & SOCIAL SIGN-IN */}
       {tab === 'providers' && config ? (
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-          {config.providers.map((provider) => {
-            const liveCheck = providerResults[provider.id];
-            return (
-              <section
-                key={provider.id}
-                className="flex flex-col justify-between gap-4 rounded-[10px] p-4 sm:p-5"
-                style={{
-                  backgroundColor: 'var(--bg-card)',
-                  border: '1px solid var(--border-hairline)',
-                }}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="m-0 text-[15.5px] font-semibold">{provider.displayName}</h2>
-                      <Badge
-                        tone={
-                          provider.status === 'healthy'
-                            ? 'success'
-                            : provider.status === 'degraded'
-                              ? 'warning'
-                              : 'danger'
-                        }
-                        dot
-                      >
-                        {provider.status === 'healthy'
-                          ? 'Healthy'
-                          : provider.status === 'degraded'
-                            ? 'Degraded'
-                            : 'Unconfigured'}
-                      </Badge>
-                    </div>
-                    <div
-                      className="mt-1 break-all font-mono text-[12px]"
-                      style={{ color: 'var(--text-secondary)' }}
-                    >
-                      {provider.pinnedHost} · {provider.enabledModelCount} enabled{' '}
-                      {provider.enabledModelCount === 1 ? 'model' : 'models'}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {provider.id === 'gemini' ? (
-                      <CustomButton
-                        variant="ghost"
-                        visualSize="sm"
-                        onClick={() => setTab('keypool')}
-                      >
-                        <Icon name="key" size={14} />
-                        <span>Key Pool</span>
-                      </CustomButton>
-                    ) : null}
-                    <CustomButton
-                      variant="outline"
-                      visualSize="sm"
-                      loading={checkingProvider === provider.id}
-                      onClick={() => {
-                        void handleHealthCheck(provider.id);
-                      }}
-                    >
-                      <Icon name="activity" size={14} />
-                      <span>Run Health Check</span>
-                    </CustomButton>
-                  </div>
-                </div>
-
-                <div
-                  className="grid grid-cols-1 gap-3 rounded-[8px] p-3.5 text-[12.5px] sm:grid-cols-2"
-                  style={{
-                    backgroundColor: 'var(--bg-sidebar)',
-                    border: '1px solid var(--border-hairline)',
-                  }}
-                >
-                  <div>
-                    <div style={{ color: 'var(--text-secondary)' }}>
-                      {provider.id === 'gemini' && provider.keyCount !== undefined
-                        ? 'Gemini Key Pool'
-                        : 'Provider Secret'}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2">
-                      <Badge tone={provider.secretConfigured ? 'success' : 'danger'}>
-                        {provider.id === 'gemini' && provider.keyCount !== undefined
-                          ? `${provider.healthyKeyCount ?? 0}/${provider.keyCount} Healthy`
-                          : provider.secretConfigured
-                            ? 'Configured'
-                            : 'Not configured'}
-                      </Badge>
-                      {provider.secretHint ? (
-                        <span className="font-mono text-[11.5px]" style={{ color: 'var(--text-muted)' }}>
-                          {provider.secretHint}
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                  <div>
-                    <div style={{ color: 'var(--text-secondary)' }}>Last Health Check</div>
-                    <div className="mt-1 font-mono font-medium tabular-nums">
-                      {liveCheck ? `${liveCheck.responseMs} ms` : 'Run check to measure'}
-                    </div>
-                  </div>
-                </div>
-
-                {liveCheck ? (
-                  <div
-                    className="rounded-[8px] px-3 py-2 text-[12.5px]"
-                    style={{
-                      backgroundColor: liveCheck.ok ? 'var(--success-soft)' : 'var(--warning-soft)',
-                      color: liveCheck.ok ? 'var(--success-text)' : 'var(--warning-text)',
-                    }}
-                  >
-                    {liveCheck.summary}
-                  </div>
-                ) : null}
-              </section>
-            );
-          })}
-        </div>
+        <ProvidersSetupSection
+          providers={config.providers}
+          oauth={oauthProviders}
+          oauthUnavailable={oauthUnavailable}
+          checkingProvider={checkingProvider}
+          providerResults={providerResults}
+          onRunHealthCheck={(providerId) => {
+            void handleHealthCheck(providerId);
+          }}
+          onOpenGeminiPool={() => setTab('keypool')}
+          showGeminiCard
+        />
       ) : null}
 
       {/* TAB 4: AUDIT LOG */}
@@ -1275,39 +1412,55 @@ export function SystemPage() {
       {/* TAB 5: ERROR FEED */}
       {tab === 'errors' ? (
         <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2.5">
-            <CustomSelect
-              id="errors-code-filter"
-              ariaLabel="Filter by error code"
-              value={errorCodeFilter}
-              onChange={(v) => {
-                setErrorCodeFilter(v);
-                setErrorPage(1);
-              }}
-              options={[
-                { value: 'all', label: 'All error codes' },
-                { value: 'RATE_LIMITED', label: 'Rate Limited' },
-                { value: 'QUOTA_EXCEEDED', label: 'Quota Exceeded' },
-                { value: 'SYNTHESIS_UNAVAILABLE', label: 'Synthesis Unavailable' },
-                { value: 'KEY_POOL_EXHAUSTED', label: 'Key Pool Cooling Down' },
-                { value: 'ADMIN_FORBIDDEN', label: 'Admin Forbidden' },
-              ]}
-            />
-            <CustomSelect
-              id="errors-severity-filter"
-              ariaLabel="Filter by severity"
-              value={errorSeverityFilter}
-              onChange={(v) => {
-                setErrorSeverityFilter(v as 'all' | ErrorSeverity);
-                setErrorPage(1);
-              }}
-              options={[
-                { value: 'all', label: 'All severities' },
-                { value: 'error', label: 'Error' },
-                { value: 'warn', label: 'Warning' },
-                { value: 'info', label: 'Info' },
-              ]}
-            />
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center">
+            <div className="w-full sm:max-w-[300px]">
+              <CustomInput
+                id="errors-search"
+                label="Search error feed"
+                hideLabelVisually
+                leadingIcon="search"
+                placeholder="Search request ID, route, code, or summary..."
+                value={errorSearch}
+                onChange={(e) => {
+                  setErrorSearch(e.target.value);
+                  setErrorPage(1);
+                }}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+              <CustomSelect
+                id="errors-code-filter"
+                ariaLabel="Filter by error code"
+                value={errorCodeFilter}
+                onChange={(v) => {
+                  setErrorCodeFilter(v);
+                  setErrorPage(1);
+                }}
+                options={[
+                  { value: 'all', label: 'All error codes' },
+                  { value: 'RATE_LIMITED', label: 'Rate Limited' },
+                  { value: 'QUOTA_EXCEEDED', label: 'Quota Exceeded' },
+                  { value: 'SYNTHESIS_UNAVAILABLE', label: 'Synthesis Unavailable' },
+                  { value: 'KEY_POOL_EXHAUSTED', label: 'Key Pool Cooling Down' },
+                  { value: 'ADMIN_FORBIDDEN', label: 'Admin Forbidden' },
+                ]}
+              />
+              <CustomSelect
+                id="errors-severity-filter"
+                ariaLabel="Filter by severity"
+                value={errorSeverityFilter}
+                onChange={(v) => {
+                  setErrorSeverityFilter(v as 'all' | ErrorSeverity);
+                  setErrorPage(1);
+                }}
+                options={[
+                  { value: 'all', label: 'All severities' },
+                  { value: 'error', label: 'Error' },
+                  { value: 'warn', label: 'Warning' },
+                  { value: 'info', label: 'Info' },
+                ]}
+              />
+            </div>
           </div>
 
           <AdminTable
@@ -1318,7 +1471,7 @@ export function SystemPage() {
             itemLabel="error events"
             onPageChange={setErrorPage}
             mobileCards={errorLogs.map((row) => (
-              <div key={row.id} className="flex flex-col gap-2 p-4">
+              <div key={row.id} className="flex flex-col gap-2.5 p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Badge
@@ -1347,8 +1500,29 @@ export function SystemPage() {
                 <div className="text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
                   {row.summary}
                 </div>
-                <div className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
-                  {formatTimestamp(row.createdAt)} · {row.modelId ?? '—'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                    {formatTimestamp(row.createdAt)} · {row.requestId}
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <CustomButton
+                      variant="ghost"
+                      visualSize="xs"
+                      onClick={() => {
+                        void handleCopyRequestId(row.requestId);
+                      }}
+                    >
+                      <Icon name={copiedRequestId === row.requestId ? 'check' : 'copy'} size={13} />
+                      <span>{copiedRequestId === row.requestId ? 'Copied' : 'Copy ID'}</span>
+                    </CustomButton>
+                    <CustomButton
+                      variant="outline"
+                      visualSize="xs"
+                      onClick={() => setSelectedError(row)}
+                    >
+                      Inspect
+                    </CustomButton>
+                  </div>
                 </div>
               </div>
             ))}
@@ -1396,7 +1570,30 @@ export function SystemPage() {
                 <td className="px-3 py-3 font-mono text-[12px] whitespace-nowrap tabular-nums">
                   {row.latencyMs} ms
                 </td>
-                <td className="px-4 py-3 text-[12.5px]">{row.summary}</td>
+                <td className="max-w-[260px] px-3 py-3 text-[12.5px]">{row.summary}</td>
+                <td className="px-4 py-3 text-right">
+                  <div className="flex flex-nowrap items-center justify-end gap-1">
+                    <CustomTooltip content={`Copy Request ID ${row.requestId}`}>
+                      <CustomButton
+                        variant="icon"
+                        visualSize="xs"
+                        aria-label={`Copy Request ID ${row.requestId}`}
+                        onClick={() => {
+                          void handleCopyRequestId(row.requestId);
+                        }}
+                      >
+                        <Icon name={copiedRequestId === row.requestId ? 'check' : 'copy'} size={14} />
+                      </CustomButton>
+                    </CustomTooltip>
+                    <CustomButton
+                      variant="outline"
+                      visualSize="xs"
+                      onClick={() => setSelectedError(row)}
+                    >
+                      Inspect
+                    </CustomButton>
+                  </div>
+                </td>
               </tr>
             ))}
           </AdminTable>
@@ -1430,6 +1627,97 @@ export function SystemPage() {
         }
         confirmLabel="Apply Changes"
       />
+
+      {/* Error Event Inspector Drawer */}
+      <SlideOverDrawer
+        open={Boolean(selectedError)}
+        onClose={() => setSelectedError(null)}
+        title="Error Event Inspector"
+        subtitle={selectedError ? `${selectedError.errorCode} · ${selectedError.requestId}` : undefined}
+        footer={
+          selectedError ? (
+            <CustomButton
+              variant="primary"
+              onClick={() => {
+                void handleCopyRequestId(selectedError.requestId);
+              }}
+            >
+              <Icon name={copiedRequestId === selectedError.requestId ? 'check' : 'copy'} size={14} />
+              <span>
+                {copiedRequestId === selectedError.requestId ? 'Copied Request ID' : 'Copy Request ID'}
+              </span>
+            </CustomButton>
+          ) : null
+        }
+      >
+        {selectedError ? (
+          <div className="flex flex-col gap-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                tone={
+                  selectedError.severity === 'error'
+                    ? 'danger'
+                    : selectedError.severity === 'warn'
+                      ? 'warning'
+                      : 'neutral'
+                }
+                mono
+              >
+                {selectedError.errorCode}
+              </Badge>
+              <Badge tone="neutral" mono>
+                Status {selectedError.statusCode}
+              </Badge>
+              <Badge tone="neutral" mono>
+                {selectedError.latencyMs} ms
+              </Badge>
+            </div>
+
+            <div
+              className="rounded-[9px] p-3.5 text-[13px] leading-[1.5]"
+              style={{
+                backgroundColor: 'var(--bg-sidebar)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              {selectedError.summary}
+            </div>
+
+            <dl
+              className="m-0 divide-y divide-[var(--border-hairline)] overflow-hidden rounded-[9px]"
+              style={{
+                backgroundColor: 'var(--bg-card)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              {[
+                { label: 'Request ID', value: selectedError.requestId, mono: true },
+                { label: 'Route', value: selectedError.route, mono: true },
+                { label: 'Timestamp (UTC)', value: formatTimestamp(selectedError.createdAt), mono: true },
+                { label: 'Model', value: selectedError.modelId ?? 'None', mono: true },
+                { label: 'Account ID', value: selectedError.userId ?? 'Unauthenticated', mono: true },
+                { label: 'Response Time', value: `${selectedError.latencyMs} ms`, mono: true },
+              ].map((entry) => (
+                <div key={entry.label} className="flex flex-col gap-0.5 px-3.5 py-2.5">
+                  <dt className="text-[11.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                    {entry.label}
+                  </dt>
+                  <dd
+                    className={
+                      entry.mono
+                        ? 'm-0 break-all font-mono text-[12.5px] tabular-nums'
+                        : 'm-0 text-[13px]'
+                    }
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {entry.value}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ) : null}
+      </SlideOverDrawer>
 
       {/* Audit Before / After Diff Drawer */}
       <SlideOverDrawer

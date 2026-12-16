@@ -5,11 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   STORAGE_API_BASE_KEY,
   STORAGE_CREDENTIAL_KEY,
+  STORAGE_THEME_KEY,
 } from './api/AdminContext';
 import type { AdminDataSource } from './api/adminApiClient';
 import { SampleAdminDataStore } from './api/sampleDataStore';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { normalizeRoute } from './router';
+import { buildAdminUrl, normalizeRoute, normalizeRouteTab } from './router';
 import {
   findButtonByText,
   findSwitchByLabel,
@@ -34,11 +35,20 @@ afterEach(() => {
 });
 
 describe('Router sanitization & ErrorBoundary recovery', () => {
-  it('sanitizes malformed routes and recovers from unexpected render errors', async () => {
+  it('sanitizes malformed routes, handles /admin/ base prefix and ?tab= allowlist, and recovers from unexpected render errors', async () => {
     expect(normalizeRoute('/models///')).toBe('/models');
+    expect(normalizeRoute('/admin')).toBe('/');
+    expect(normalizeRoute('/admin/')).toBe('/');
+    expect(normalizeRoute('/admin/models///')).toBe('/models');
+    expect(normalizeRoute('/admin/system')).toBe('/system');
     expect(normalizeRoute('/users?nearQuota=true')).toBe('/');
     expect(normalizeRoute('https://evil.example/admin')).toBe('/');
     expect(normalizeRoute('/unknown/path')).toBe('/');
+    expect(normalizeRouteTab('/system', 'errors')).toBe('errors');
+    expect(normalizeRouteTab('/system', 'evil-tab')).toBeNull();
+    expect(buildAdminUrl('/system', 'errors', '/admin')).toBe('/admin/system?tab=errors');
+    expect(buildAdminUrl('/models', 'keys', '/admin')).toBe('/admin/models?tab=keys');
+    expect(buildAdminUrl('/', null, '/admin')).toBe('/admin/');
 
     let shouldThrow = true;
     function FaultyView() {
@@ -83,12 +93,12 @@ describe('Auth lifecycle, customApiBase validation, and LoginPage controls', () 
     const fetchSpy = vi.fn();
     const el = await mountTestPortal({ initialMode: 'signed_out', fetchImpl: fetchSpy as unknown as typeof fetch });
 
-    // Switch to Admin Session Key tab and verify autocomplete/spellcheck hardening
-    const keyTab = Array.from(el.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find((b) =>
-      /Admin Session Key/i.test(b.textContent ?? ''),
-    );
+    // Expand Alternative Sign-In Options, switch to Admin Session Key, and verify hardening
     await act(async () => {
-      keyTab?.click();
+      findButtonByText(el, /Alternative Sign-In Options/i).click();
+    });
+    await act(async () => {
+      findButtonByText(el, /Use Admin Session Key/i).click();
     });
     const sessionInput = el.querySelector<HTMLInputElement>('#login-session-key');
     expect(sessionInput?.getAttribute('autocomplete')).toBe('off');
@@ -96,7 +106,7 @@ describe('Auth lifecycle, customApiBase validation, and LoginPage controls', () 
 
     // Open Server Address override and submit cleartext http:// remote URL
     await act(async () => {
-      findButtonByText(el, /Set custom Server Address/i).click();
+      findButtonByText(el, /Set Custom Server Address/i).click();
     });
     await setFieldValue(sessionInput!, 'signed_cred_123');
     await setFieldValue(
@@ -196,7 +206,10 @@ describe('Auth lifecycle, customApiBase validation, and LoginPage controls', () 
     await setFieldValue(el3.querySelector<HTMLInputElement>('#login-email')!, 'admin@keyleaf.dev');
     await setFieldValue(el3.querySelector<HTMLInputElement>('#login-password')!, 'StrongPass123!');
     await act(async () => {
-      findButtonByText(el3, /Set custom Server Address/i).click();
+      findButtonByText(el3, /Alternative Sign-In Options/i).click();
+    });
+    await act(async () => {
+      findButtonByText(el3, /Set Custom Server Address/i).click();
     });
     await setFieldValue(
       el3.querySelector<HTMLInputElement>('#login-server-address')!,
@@ -221,6 +234,31 @@ describe('Auth lifecycle, customApiBase validation, and LoginPage controls', () 
     expect(window.sessionStorage.getItem(STORAGE_CREDENTIAL_KEY)).toBeNull();
     expect(window.sessionStorage.getItem(STORAGE_API_BASE_KEY)).toBeNull();
     expect(logoutCalls.length).toBe(0);
+  });
+
+  it('respects OS prefers-color-scheme: dark by default on LoginPage when no explicit theme override is stored', async () => {
+    window.localStorage.removeItem(STORAGE_THEME_KEY);
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) =>
+      ({
+        matches: query.includes('prefers-color-scheme: dark'),
+        media: query,
+        onchange: null,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        dispatchEvent: () => false,
+      }) as unknown as MediaQueryList) as typeof window.matchMedia;
+
+    try {
+      await mountTestPortal({ initialMode: 'signed_out' });
+      expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    } finally {
+      window.matchMedia = origMatchMedia;
+      window.localStorage.removeItem(STORAGE_THEME_KEY);
+      document.documentElement.setAttribute('data-theme', 'light');
+    }
   });
 });
 
@@ -323,9 +361,13 @@ describe('SystemPage validation, unsaved-config preservation, confirmations, and
     // Tab badge shows pagination.total (42), not items.length (1)
     expect(el.textContent).toContain('42');
 
-    // Edit rate limit unsaved in Service Settings
+    // Expand Rate Limits disclosure and edit rate limit unsaved in Service Settings
+    await act(async () => {
+      findButtonByText(el, /^Rate Limits/i).click();
+    });
     const synthMinInput = el.querySelector<HTMLInputElement>('#rl-synth-min')!;
     await setFieldValue(synthMinInput, '77');
+    expect(el.textContent).toContain('Unsaved changes');
 
     // Switch to Audit Log, type search, paginate -> getSystemConfig MUST NOT re-run
     await act(async () => {
@@ -348,6 +390,11 @@ describe('SystemPage validation, unsaved-config preservation, confirmations, and
     });
     await flushMicrotasks();
     expect(el.querySelector<HTMLInputElement>('#rl-synth-min')?.value).toBe('77');
+
+    // Expand Allowed Web Origins & Upstream Hosts disclosure
+    await act(async () => {
+      findButtonByText(el, /Allowed Web Origins & Upstream Hosts/i).click();
+    });
 
     // Origin with credentials/path rejected
     await setFieldValue(

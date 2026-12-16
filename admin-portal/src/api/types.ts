@@ -275,6 +275,7 @@ export interface CreateUserInput {
   displayName?: string;
   password?: string;
   role?: UserRole;
+  accessMode?: UserAccessMode;
   quotas?: Partial<UserQuotas>;
 }
 
@@ -282,8 +283,15 @@ export interface UpdateUserInput {
   displayName?: string;
   role?: UserRole;
   status?: UserStatus;
+  accessMode?: UserAccessMode;
   suspendedReason?: string | null;
   quotas?: Partial<UserQuotas>;
+}
+
+export interface RevokeUserSessionsResponse {
+  revoked: true;
+  userId: string;
+  revokedCount: number;
 }
 
 export interface AdminCourseRow {
@@ -362,6 +370,20 @@ export interface ProviderStatusSummary {
   keyCount?: number;
   healthyKeyCount?: number;
   strategy?: KeyPoolStrategy;
+}
+
+export type OAuthProviderKey = 'google' | 'facebook' | 'github';
+
+export interface OAuthProviderStatus {
+  configured: boolean;
+  envKeys: string[];
+}
+
+export type OAuthProvidersMap = Record<OAuthProviderKey, OAuthProviderStatus>;
+
+export interface AdminProvidersResponse {
+  providers: ProviderStatusSummary[];
+  oauth: OAuthProvidersMap | null;
 }
 
 export interface AdminProviderKeyRecord {
