@@ -81,6 +81,15 @@ internal class AudioImportPicker(
             saveAudioLecture(courseId, directory, audio, media)
         }
 
+    suspend fun attachSelectedAudio(
+        lectureId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): LectureMedia = useSelectedFile(selectionId, true, onProgress) { directory, _, media ->
+        if (media.durationMs == null) throw MediaImportException("This file has no readable audio.")
+        val attachment = media.copy(id = selectionId)
+        mediaStore.save(lectureId, directory, attachment)
+        attachment
+    }
+
     suspend fun <T> summarizeSelectedFile(
         selectionId: String,
         onProgress: (AndroidImportProgress) -> Unit,

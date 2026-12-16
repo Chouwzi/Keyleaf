@@ -65,6 +65,7 @@ import {
 } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { AndroidSavedAudioActions } from './AndroidSavedAudioActions';
+import { AndroidLectureAudio, useAndroidLectureAudio } from './AndroidLectureAudio';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseDetailView } from './CourseDetailView';
 import { CourseDialog } from './CourseDialog';
@@ -622,6 +623,14 @@ function WorkspaceShellInner() {
     () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
     [doc.state.lectures, doc.state.activeLectureId],
   );
+  const attachedAudio = useAndroidLectureAudio(runtime,
+    isAndroidFileImportAvailable && activeLecture?.status === 'COMPLETED' ? activeLecture.id : null,
+    doc.generation);
+  const playingAttachment = playback.state.lectureId === activeLecture?.id
+    ? attachedAudio.tracks.find((track) => track.id === playback.state.mediaId)
+    : undefined;
+  const mobileAudioDuration = playingAttachment?.durationMs ?? activeLecture?.durationMs ?? 0;
+  const lectureAudioDuration = mobileAudioDuration || attachedAudio.tracks[0]?.durationMs || 0;
 
   const interruptedLecture = useMemo(() => {
     if (capture.state.captureState !== 'IDLE') return null;
@@ -2335,7 +2344,9 @@ function WorkspaceShellInner() {
             className="shrink-0 font-mono text-[12px] font-medium tabular-nums"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {mins}m
+            {isAndroidFileImportAvailable && activeLecture.status === 'COMPLETED'
+              ? lectureAudioDuration > 0 ? formatTimestampMs(lectureAudioDuration) : 'Notes only'
+              : mins + 'm'}
           </span>
         </div>
 
@@ -2553,6 +2564,7 @@ function WorkspaceShellInner() {
               activeCourseId={doc.state.activeCourseId}
               lectures={doc.state.lectures}
               activeLectureId={doc.state.activeLectureId}
+              activeAudioDuration={isAndroidFileImportAvailable ? lectureAudioDuration : undefined}
               blocks={doc.state.blocks}
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
@@ -2833,6 +2845,9 @@ function WorkspaceShellInner() {
                         attachEditor={doc.attachEditor}
                         observePlaybackTelemetry={playback.observeTelemetry}
                         getLatestPlaybackTelemetry={playback.getLatestTelemetry}
+                        playbackMediaByBlock={isAndroidFileImportAvailable ? attachedAudio.mediaByBlock : undefined}
+                        playbackMediaReady={!isAndroidFileImportAvailable ||
+                          activeLecture.status !== 'COMPLETED' || attachedAudio.ready}
                         mode={canEditActiveLectureNotes ? editorMode : 'live'}
                         showJumpToLive={isCapturing}
                         theme={vault.state.theme}
@@ -2847,9 +2862,17 @@ function WorkspaceShellInner() {
                               key={activeLecture.id}
                               lecture={activeLecture}
                               runtime={runtime}
-                              playerOpen={playback.state.lectureId === activeLecture.id}
+                              playerOpen={playback.state.lectureId === activeLecture.id && !playback.state.mediaId}
                               hasSummary={doc.state.blocks.some((block) => block.type === 'h2' && block.contentMd === 'Audio summary')}
                               onPlay={() => void playback.togglePlayPause(activeLecture.id)}
+                            />
+                          ) : null}
+                          {isAndroidFileImportAvailable && !isCapturing ? (
+                            <AndroidLectureAudio
+                              tracks={attachedAudio.tracks}
+                              activeMediaId={playingAttachment?.id}
+                              isPlaying={playback.state.isPlaying}
+                              onPlay={(mediaId) => void playback.togglePlayPause(activeLecture.id, mediaId)}
                             />
                           ) : null}
                         </>}
@@ -2857,6 +2880,7 @@ function WorkspaceShellInner() {
                         onFinishEditing={isCompact ? () => setEditorMode('live') : undefined}
                         onAnchorRestored={handleAnchorRestored}
                         onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
+                        onSeekAttachedAudio={(lectureId, ms, mediaId) => void playback.seek(lectureId, ms, mediaId)}
                         onEditBlock={(input) => void doc.editBlock(input)}
                         onCreateBlock={async (input, replaceBlockId) => {
                           const reply = replaceBlockId
@@ -2894,13 +2918,15 @@ function WorkspaceShellInner() {
 
               {showPlayer ? (
                 <AudioPlayerBar
+                  key={playback.state.mediaId ?? 'main'}
                   playback={playback.state}
                   theme={vault.state.theme}
                   isCompact={isCompact}
-                  reviewSegments={reviewSegments}
+                  label={playingAttachment?.title}
+                  reviewSegments={playback.state.mediaId ? undefined : reviewSegments}
                   reviewInterruptKey={reviewInterruptKey}
-                  onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId)}
-                  onSeek={(lectureId, ms) => void playback.seek(lectureId, ms)}
+                  onTogglePlayPause={(lectureId) => void playback.togglePlayPause(lectureId, playback.state.mediaId ?? undefined)}
+                  onSeek={(lectureId, ms) => void playback.seek(lectureId, ms, playback.state.mediaId ?? undefined)}
                   onChangeSpeed={(speed) => void playback.setSpeed(speed)}
                   onClose={() => void playback.togglePlayPause(null)}
                 />

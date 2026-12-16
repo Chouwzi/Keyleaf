@@ -5,6 +5,7 @@ import { act, useLayoutEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ApplyPatchOpsPayload, NoteBlock } from '../bridge-client/types';
+import type { PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { parseMarkdownTable } from '../shared/noteFormatting';
 import {
@@ -60,6 +61,47 @@ function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
     ...overrides,
   };
 }
+
+it('highlights and seeks within the requested audio attachment in a mixed lecture', async () => {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const editorRoot = createRoot(host);
+  const blocks = [
+    makeBlock({ id: 'word', sortKey: 'a0', contentMd: 'Word', audioStartMs: 0, audioEndMs: 0 }),
+    makeBlock({ id: 'intro', sortKey: 'a1', contentMd: 'Introduction', audioStartMs: 0, audioEndMs: 120_000 }),
+    makeBlock({ id: 'end', sortKey: 'a2', contentMd: 'Conclusion', audioStartMs: 120_000, audioEndMs: 242_300 }),
+    makeBlock({ id: 'other', sortKey: 'a3', contentMd: 'Other audio', audioStartMs: 0, audioEndMs: 242_300 }),
+    makeBlock({ id: 'main', sortKey: 'a4', contentMd: 'Main recording', audioStartMs: 0, audioEndMs: 242_300 }),
+  ];
+  const seek = vi.fn();
+  let publish!: (payload: PlaybackTelemetryPayload) => void;
+  const onSeekAudio = vi.fn();
+  try {
+    await act(async () => editorRoot.render(<LivingEditor
+      lectureId="lec_1" revision={1} mode="live" theme="light" blocks={blocks}
+      activePlaybackMs={null} highlightedBlockId={null} onSeekAudio={onSeekAudio} onSeekAttachedAudio={seek}
+      playbackMediaByBlock={new Map([['intro', 'dbp'], ['end', 'dbp'], ['other', 'another']])}
+      observePlaybackTelemetry={(listener) => { publish = listener; return () => {}; }}
+    />));
+    const active = () => [...host.querySelectorAll('[data-active-playback="true"]')]
+      .map((el) => el.getAttribute('data-block-id'));
+    const base = { lectureId: 'lec_1', durationMs: 242_300, isPlaying: true, speed: 1 };
+    act(() => publish({ ...base, mediaId: 'dbp', positionMs: 0 }));
+    expect(active()).toEqual(['intro']);
+    act(() => publish({ ...base, mediaId: 'dbp', positionMs: 120_000 }));
+    expect(active()).toEqual(['end']);
+    act(() => publish({ ...base, mediaId: 'another', positionMs: 120_000 }));
+    expect(active()).toEqual(['other']);
+    act(() => publish({ ...base, positionMs: 120_000 }));
+    expect(active()).toEqual(['main']);
+    act(() => host.querySelector<HTMLButtonElement>('[data-block-id="end"] .vn-ts-chip')!.click());
+    expect(seek).toHaveBeenCalledWith('lec_1', 120_000, 'dbp');
+    expect(onSeekAudio).not.toHaveBeenCalled();
+  } finally {
+    act(() => editorRoot.unmount());
+    host.remove();
+  }
+});
 
 function renderCaptureEditor(
   mode: EditorMode,

@@ -33,10 +33,14 @@ internal class PlaybackHostHandler(
     private val ioDispatcher: CoroutineDispatcher,
 ) {
     private val json = HostLinkCodec.strictJson
-    private var playingMedia: Pair<String, String>? = null
+    private data class Attachment(val lectureId: String, val mediaId: String, val durationMs: Long)
+    private var playingMedia: Attachment? = null
 
     private fun mediaIdFor(lectureId: String?): String? =
-        playingMedia?.takeIf { it.first == lectureId }?.second
+        playingMedia?.takeIf { it.lectureId == lectureId }?.mediaId
+
+    private fun durationFor(lectureId: String?, playerDurationMs: Long): Long =
+        playingMedia?.takeIf { it.lectureId == lectureId }?.durationMs ?: playerDurationMs
 
     suspend fun buildProjection(): PlaybackProjection {
         val progress = player.progressFlow.value
@@ -46,7 +50,8 @@ internal class PlaybackHostHandler(
         } else if (activeLectureId != null) {
             withContext(ioDispatcher) {
                 runCatching {
-                    repository.getLectureSnapshot(activeLectureId).lecture.audioPath.isNotBlank()
+                    repository.getLectureSnapshot(activeLectureId).lecture.audioPath.isNotBlank() ||
+                        platformActions.listLectureMedia(activeLectureId).any { (it.durationMs ?: 0L) > 0L }
                 }.getOrDefault(false)
             }
         } else {
@@ -54,7 +59,7 @@ internal class PlaybackHostHandler(
         }
         return PlaybackProjection(
             lectureId = progress.lectureId,
-            durationMs = progress.durationMs,
+            durationMs = durationFor(progress.lectureId, progress.durationMs),
             isPlaying = progress.isPlaying,
             speed = progress.speed,
             available = activeAudioAvailable,
@@ -79,7 +84,7 @@ internal class PlaybackHostHandler(
         val telemetry = PlaybackTelemetryPayload(
             lectureId = progress.lectureId,
             positionMs = progress.positionMs,
-            durationMs = progress.durationMs,
+            durationMs = durationFor(progress.lectureId, progress.durationMs),
             isPlaying = progress.isPlaying,
             speed = progress.speed,
             mediaId = mediaIdFor(progress.lectureId),
@@ -194,6 +199,7 @@ internal class PlaybackHostHandler(
                 null
             }
             if (mediaId == null) {
+                if (lecture.audioPath.isBlank()) return@withContext null
                 lecture to courseTitle
             } else {
                 val (media, path) = platformActions.findLectureMedia(lectureId, mediaId)
@@ -204,7 +210,7 @@ internal class PlaybackHostHandler(
         }
 
     private fun playLectureAt(lecture: Lecture, courseTitle: String?, startMs: Long, mediaId: String?) {
-        playingMedia = mediaId?.let { lecture.id to it }
+        playingMedia = mediaId?.let { Attachment(lecture.id, it, lecture.durationMs) }
         if (player is MetadataAwareLecturePlayer) {
             player.playAt(
                 lectureId = lecture.id,

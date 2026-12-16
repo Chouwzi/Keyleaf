@@ -334,9 +334,35 @@ internal class NotebookHostHandler(
             }
         }
         if (lectureId != null) withContext(ioDispatcher) { validateSummaryLecture(courseId, lectureId) }
+        if (lectureId != null && !document) {
+            return summarizeAttachedAudio(courseId, lectureId, fileId, onProgress)
+        }
         val summary = platformActions.summarizeSelectedFile(fileId, onProgress)
             ?: throw MediaImportException("No readable content was found to summarize.")
         return commitFileSummary(courseId, lectureId, file.name, summary)
+    }
+
+    private suspend fun summarizeAttachedAudio(
+        courseId: String, lectureId: String, fileId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): String {
+        var attachment = withContext(ioDispatcher) { platformActions.findLectureMedia(lectureId, fileId) }
+        if (attachment == null) {
+            val added = platformActions.attachSelectedAudio(lectureId, fileId, onProgress)
+                ?: throw MediaImportException("Could not read the audio in this file.")
+            emitter.emitNotebookReset()
+            attachment = withContext(ioDispatcher) { platformActions.findLectureMedia(lectureId, added.id) }
+        }
+        val (media, audioPath) = attachment ?: throw MediaImportException("The saved audio is unavailable.")
+        val duration = media.durationMs ?: throw MediaImportException("This file has no readable audio.")
+        if (withContext(ioDispatcher) { platformActions.mediaNoteIds(lectureId, media.id).isNotEmpty() }) {
+            return lectureId
+        }
+        val notes = try {
+            platformActions.summarizeSavedImport(audioPath, duration, onProgress)
+        } catch (error: AiAdapterException) {
+            throw MediaImportException("Audio saved. ${error.userMessage}")
+        }
+        return commitFileSummary(courseId, lectureId, media.title, notes, mediaId = media.id)
     }
 
     private suspend fun summarizeSavedImport(
@@ -352,15 +378,21 @@ internal class NotebookHostHandler(
         val lecture = snapshot.lecture
         if (snapshot.blocks.any { it.type == BlockType.H2 && it.contentMd == "Audio summary" }) return lectureId
         if (lecture.audioPath.isBlank()) throw MediaImportException("The saved audio is unavailable.")
-        val summary = platformActions.summarizeSavedImport(lecture.audioPath, onProgress)
-            ?: throw MediaImportException("No readable content was found to summarize.")
-        return commitFileSummary(courseId, lectureId, lecture.title, summary, savedAudio = true)
+        val notes = platformActions.summarizeSavedImport(lecture.audioPath, lecture.durationMs, onProgress)
+        return commitFileSummary(courseId, lectureId, lecture.title, notes, savedAudio = true)
     }
 
     private suspend fun commitFileSummary(
-        courseId: String, lectureId: String?, sourceName: String, summary: String, savedAudio: Boolean = false,
+        courseId: String, lectureId: String?, sourceName: String, summary: String,
+    ): String = commitFileSummary(courseId, lectureId, sourceName, listOf(ImportedAudioNote(summary, 0, 0)))
+
+    private suspend fun commitFileSummary(
+        courseId: String, lectureId: String?, sourceName: String, notes: List<ImportedAudioNote>,
+        savedAudio: Boolean = false, mediaId: String? = null,
     ): String {
-        if (summary.isBlank()) throw MediaImportException("No readable content was found to summarize.")
+        if (notes.isEmpty() || notes.all { it.text.isBlank() }) {
+            throw MediaImportException("No readable content was found to summarize.")
+        }
         currentCoroutineContext().ensureActive()
         if (captureController.activeLectureId() != null) {
             throw MediaImportException("Finish recording before importing files.")
@@ -376,13 +408,24 @@ internal class NotebookHostHandler(
                 if (savedAudio && repository.getLectureSnapshot(target).blocks.any {
                     it.type == BlockType.H2 && it.contentMd == "Audio summary"
                 }) return@withContext target
-                repository.commitLivePatchBatch(target, listOf(
+                val mutations = listOf(
                     SanitizedBlockMutation.AppendBlock(type = BlockType.H2,
                         contentMd = if (savedAudio) "Audio summary" else "Summary: $filename",
                         audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),
-                    SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = summary,
-                        audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),
-                ), "")
+                ) + notes.map { note ->
+                    SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = note.text,
+                        audioStartMs = note.startMs, audioEndMs = note.endMs, targetStatus = BlockStatus.STABLE)
+                }
+                val committed = repository.commitLivePatchBatch(target, mutations, "")
+                if (mediaId != null) {
+                    val newIds = committed.deltas.filterIsInstance<BlockDelta.Insert>().map { it.block.id }
+                    try {
+                        platformActions.saveMediaNoteIds(target, mediaId, newIds)
+                    } catch (error: Exception) {
+                        newIds.forEach { repository.deleteUserBlock(target, it) }
+                        throw error
+                    }
+                }
                 target
             } catch (error: Exception) {
                 if (lectureId == null) repository.deleteLecture(target)
@@ -408,6 +451,9 @@ internal class NotebookHostHandler(
                     put("durationMs", it.durationMs)
                     put("canGenerateNotes", it.durationMs != null || it.canSummarizeWord)
                     put("summary", platformActions.lectureMediaSummary(payload.lectureId, it.id))
+                    put("noteIds", JsonArray(platformActions.mediaNoteIds(payload.lectureId, it.id).map {
+                        kotlinx.serialization.json.JsonPrimitive(it)
+                    }))
                 }
             }
         }

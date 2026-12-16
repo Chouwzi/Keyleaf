@@ -65,13 +65,14 @@ class AppGraph(context: Context) {
 
     val settingsRepository: SettingsRepository by lazy {
         val defaults = if (
+            BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.webpreview") ||
             BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.preview.") ||
             BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.a13")
         ) {
             AppSettings.default(isDebugBuild = false).copy(
                 baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-                liveModel = "gemini-flash-lite-latest",
-                consolidatorModel = "gemini-flash-lite-latest",
+                liveModel = "gemini-3.1-flash-lite",
+                consolidatorModel = "gemini-3.1-flash-lite",
             )
         } else {
             AppSettings.default(BuildConfig.DEBUG)

@@ -14,6 +14,7 @@ export type CourseSidebarProps = Readonly<{
   activeCourseId: string | null;
   lectures: readonly Lecture[];
   activeLectureId: string | null;
+  activeAudioDuration?: number;
   blocks?: readonly NoteBlock[];
   theme: AppTheme;
   searchQuery: string;
@@ -45,6 +46,7 @@ export function CourseSidebar({
   activeCourseId,
   lectures,
   activeLectureId,
+  activeAudioDuration,
   blocks = [],
   theme,
   searchQuery,
@@ -525,7 +527,7 @@ export function CourseSidebar({
                                         className="mt-0.5 text-[12px] tabular-nums"
                                         style={{ color: 'var(--text-secondary)' }}
                                       >
-                                        {formatLectureShortMeta(lecture)}
+                                        {formatLectureShortMeta(lecture, lecture.id === activeLectureId ? activeAudioDuration : undefined)}
                                       </span>
                                     )}
                                   </button>

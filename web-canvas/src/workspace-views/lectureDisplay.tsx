@@ -2,12 +2,13 @@ import type { ReactNode } from 'react';
 import type { Lecture } from '../bridge-client/types';
 import { stripMarkdownForPreview } from '../shared/markdownText';
 
-export function formatLectureShortMeta(lecture: Lecture): string {
+export function formatLectureShortMeta(lecture: Lecture, audioDurationMs?: number): string {
   const dateLabel = new Intl.DateTimeFormat('en-US', {
     month: 'short',
     day: 'numeric',
   }).format(new Date(lecture.startedAt));
-  const mins = Math.max(1, Math.round(lecture.durationMs / 60_000));
+  if (audioDurationMs === 0) return `${dateLabel} · Notes only`;
+  const mins = Math.max(1, Math.round((audioDurationMs ?? lecture.durationMs) / 60_000));
   return `${dateLabel} · ${mins}m`;
 }
 

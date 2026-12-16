@@ -33,6 +33,7 @@ export interface CreateLivingEditorOptions {
 
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
+  onSeekBlockAudio?: (audioStartMs: number, blockId?: string) => boolean;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
   onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
@@ -47,7 +48,9 @@ export function buildLivingEditorExtensions(options: {
     TextColorMark,
     InlineDrawingNode,
     BlockSchemaExtension.configure({
-      onSeekAudio: onSeekTimestamp,
+      onSeekAudio: (ms, blockId) => {
+        if (!options.onSeekBlockAudio?.(ms, blockId)) onSeekTimestamp(ms);
+      },
     }),
     TelexGuardExtension,
     InlineMathNode,

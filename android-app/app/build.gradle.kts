@@ -63,7 +63,7 @@ android {
                 "proguard-rules.pro",
             )
             if (androidPreview) {
-                applicationIdSuffix = ".webpreviewsummary"
+                applicationIdSuffix = ".webpreviewplayback"
                 signingConfig = signingConfigs.getByName("debug")
             } else if (releaseKeystorePath.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")

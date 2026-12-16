@@ -387,8 +387,8 @@ export interface CaptureFacet {
 export interface PlaybackFacet {
   readonly state: PlaybackProjection;
   readonly generation: number;
-  seek(lectureId: string, positionMs: number): Promise<IntentReply>;
-  togglePlayPause(lectureId?: string | null): Promise<IntentReply>;
+  seek(lectureId: string, positionMs: number, mediaId?: string): Promise<IntentReply>;
+  togglePlayPause(lectureId?: string | null, mediaId?: string): Promise<IntentReply>;
   setSpeed(speed: number, lectureId?: string | null): Promise<IntentReply>;
   observeTelemetry(listener: (payload: PlaybackTelemetryPayload) => void): () => void;
   getLatestTelemetry(): PlaybackTelemetryPayload | null;
@@ -655,10 +655,12 @@ export function usePlaybackFacet(): PlaybackFacet {
 
   const methods = useMemo(
     () => ({
-      seek: (lectureId: string, positionMs: number) =>
-        runtime.submit('playback.seek', { lectureId, positionMs }),
-      togglePlayPause: (lectureId?: string | null) =>
-        runtime.submit('playback.togglePlayPause', lectureId === undefined ? {} : { lectureId }),
+      seek: (lectureId: string, positionMs: number, mediaId?: string) =>
+        runtime.submit('playback.seek', { lectureId, positionMs, ...(mediaId ? { mediaId } : {}) }),
+      togglePlayPause: (lectureId?: string | null, mediaId?: string) =>
+        runtime.submit('playback.togglePlayPause', {
+          ...(lectureId === undefined ? {} : { lectureId }), ...(mediaId ? { mediaId } : {}),
+        }),
       setSpeed: (speed: number, lectureId?: string | null) =>
         runtime.submit('playback.setSpeed', lectureId === undefined ? { speed } : { lectureId, speed }),
       observeTelemetry: (listener: (payload: PlaybackTelemetryPayload) => void) =>

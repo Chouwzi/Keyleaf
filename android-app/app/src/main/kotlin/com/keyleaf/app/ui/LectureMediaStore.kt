@@ -4,6 +4,8 @@ import com.keyleaf.core.model.HostLinkCodec
 import com.keyleaf.core.model.LectureMedia
 import com.keyleaf.core.port.NotebookRepository
 import java.io.File
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -17,6 +19,7 @@ internal class LectureMediaStore(
 ) {
     private val mutex = Mutex()
     private val codec = HostLinkCodec.strictJson
+    private val noteIdSerializer = ListSerializer(String.serializer())
 
     suspend fun save(lectureId: String, staged: File, media: LectureMedia) = mutex.withLock {
         repository.getLectureSnapshot(lectureId)
@@ -43,6 +46,25 @@ internal class LectureMediaStore(
             File(File(lectureDirectory(lectureId), mediaId), "summary.md")
                 .takeIf(File::isFile)?.readText()
         }.getOrNull()
+    }
+
+    fun noteIds(lectureId: String, mediaId: String): List<String> {
+        if (!SAFE_ID.matches(mediaId)) return emptyList()
+        val file = File(File(lectureDirectory(lectureId), mediaId), "notes.json")
+        return runCatching { codec.decodeFromString(noteIdSerializer, file.readText()) }.getOrDefault(emptyList())
+    }
+
+    suspend fun saveNoteIds(lectureId: String, mediaId: String, blockIds: List<String>) = mutex.withLock {
+        require(SAFE_ID.matches(mediaId))
+        val directory = File(lectureDirectory(lectureId), mediaId)
+        check(directory.isDirectory)
+        val temporary = File.createTempFile("notes-", ".tmp", directory)
+        try {
+            temporary.writeText(codec.encodeToString(noteIdSerializer, blockIds))
+            check(temporary.renameTo(File(directory, "notes.json")))
+        } finally {
+            temporary.delete()
+        }
     }
 
     suspend fun saveSummary(lectureId: String, mediaId: String, summary: String) = mutex.withLock {

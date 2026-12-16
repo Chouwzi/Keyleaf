@@ -51,7 +51,7 @@ function createContentElement(node: ProseMirrorNode): HTMLElement {
 }
 
 export function createBlockChromeNodeView(
-  onSeekAudio: (audioStartMs: number) => void,
+  onSeekAudio: (audioStartMs: number, blockId?: string) => void,
 ) {
   return (
     initialNode: ProseMirrorNode,
@@ -132,7 +132,7 @@ export function createBlockChromeNodeView(
       event.preventDefault();
       event.stopPropagation();
       const startMs = Number(currentNode.attrs.audioStartMs ?? 0);
-      onSeekAudio(startMs);
+      onSeekAudio(startMs, String(currentNode.attrs.blockId ?? ''));
     });
 
     dom.appendChild(tsButton);

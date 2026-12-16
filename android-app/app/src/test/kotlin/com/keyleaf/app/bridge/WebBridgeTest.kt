@@ -1106,12 +1106,12 @@ class WebBridgeTest {
             }
 
             override suspend fun summarizeSavedImport(
-                audioPath: String, onProgress: (AndroidImportProgress) -> Unit,
-            ): String {
+                audioPath: String, durationMs: Long, onProgress: (AndroidImportProgress) -> Unit,
+            ): List<ImportedAudioNote> {
                 assertEquals("/audio/class.m4a", audioPath)
                 onProgress(AndroidImportProgress("uploading", 42))
                 releaseSummary.await()
-                return "The lecture covers history."
+                return listOf(ImportedAudioNote("The lecture covers history.", 0L, durationMs))
             }
         }
         val bridge = WebBridge(
@@ -1163,7 +1163,15 @@ class WebBridgeTest {
         val course = repo.createCourse("History", "#2563EB", "")
         val lecture = repo.createLecture(course.id, "Lecture 1", "/audio/original.ogg")
         val other = repo.createLecture(course.id, "Lecture 2", "/audio/other.ogg")
+        repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 66_000)
+        repo.commitLivePatchBatch(lecture.id, listOf(SanitizedBlockMutation.AppendBlock(
+            type = BlockType.PARAGRAPH, contentMd = "Imported Word notes",
+            audioStartMs = 0L, audioEndMs = 0L,
+        )), "")
         val media = LectureMedia("attachment", "Video", 4_200_000L, "video/mp4")
+        val picked = LectureMedia("four-minute-audio", "DBP.m4a", 242_300L, "audio/mp4")
+        var savedPicked: LectureMedia? = null
+        var pickedNoteIds = emptyList<String>()
         val stored = mutableMapOf<String, LectureMedia>()
         val player = RecordingMetadataLecturePlayer()
         val session = SessionStateStore(InMemoryStorage()).apply {
@@ -1178,7 +1186,43 @@ class WebBridgeTest {
             }
 
             override fun findLectureMedia(lectureId: String, mediaId: String): Pair<LectureMedia, String>? =
-                stored[lectureId]?.takeIf { it.id == mediaId }?.let { it to "/audio/attached.m4a" }
+                if (lectureId == lecture.id && mediaId == picked.id) {
+                    savedPicked?.let { it to "/audio/dbp.m4a" }
+                } else stored[lectureId]?.takeIf { it.id == mediaId }?.let { it to "/audio/attached.m4a" }
+
+            override fun selectedImportFile(selectionId: String) =
+                AndroidSelectedFile(picked.id, picked.title, picked.mimeType, 6_000_000L)
+                    .takeIf { it.selectionId == selectionId }
+
+            override suspend fun attachSelectedAudio(
+                lectureId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+            ): LectureMedia {
+                assertEquals(lecture.id, lectureId)
+                assertEquals(picked.id, selectionId)
+                savedPicked = picked
+                return picked
+            }
+
+            override suspend fun summarizeSavedImport(
+                audioPath: String, durationMs: Long, onProgress: (AndroidImportProgress) -> Unit,
+            ): List<ImportedAudioNote> {
+                assertEquals("/audio/dbp.m4a", audioPath)
+                assertEquals(242_300L, durationMs)
+                return listOf(ImportedAudioNote("Opening topic", 0, 120_000),
+                    ImportedAudioNote("Closing topic", 120_000, durationMs))
+            }
+
+            override fun listLectureMedia(lectureId: String) =
+                listOfNotNull(stored[lectureId], savedPicked?.takeIf { lectureId == lecture.id })
+
+            override fun mediaNoteIds(lectureId: String, mediaId: String) =
+                if (lectureId == lecture.id && mediaId == picked.id) pickedNoteIds else emptyList()
+
+            override suspend fun saveMediaNoteIds(lectureId: String, mediaId: String, blockIds: List<String>) {
+                assertEquals(lecture.id, lectureId)
+                assertEquals(picked.id, mediaId)
+                pickedNoteIds = blockIds
+            }
         }
         val bridge = WebBridge(
             repository = repo,
@@ -1218,6 +1262,30 @@ class WebBridgeTest {
         ))
         advanceUntilIdle()
         assertEquals(lecture.audioPath, player.calls.last().audioPath)
+        bridge.onRawMessage(encodeIntent(
+            "import-and-summarize", HostDomain.NOTEBOOK, HostIntentOp.NOTEBOOK_IMPORT_AUDIO,
+            buildJsonObject {
+                put("courseId", course.id); put("lectureId", lecture.id)
+                put("selection", "import"); put("selectionId", picked.id)
+            },
+        ))
+        advanceUntilIdle()
+        assertTrue(outbound.filterIsInstance<IntentReplyFrame>().single { it.intentId == "import-and-summarize" }.ok)
+        val savedBlocks = repo.getLectureSnapshot(lecture.id).blocks
+        assertEquals(listOf("Imported Word notes", "Summary: DBP.m4a", "Opening topic", "Closing topic"),
+            savedBlocks.map { it.contentMd })
+        assertEquals(savedBlocks.drop(1).map { it.id }, pickedNoteIds)
+        assertEquals(listOf(0L, 0L, 120_000L, 242_300L), savedBlocks.map { it.audioEndMs })
+        bridge.onRawMessage(encodeIntent(
+            "seek-attachment", HostDomain.PLAYBACK, HostIntentOp.PLAYBACK_SEEK,
+            buildJsonObject { put("lectureId", lecture.id); put("mediaId", picked.id); put("positionMs", 150_000L) },
+        ))
+        advanceUntilIdle()
+        assertEquals("/audio/dbp.m4a", player.calls.last().audioPath)
+        val attachmentPlayback = outbound.filterIsInstance<StatePatchFrame>().last { it.domain == HostDomain.PLAYBACK }
+        assertEquals("242300", attachmentPlayback.patch["durationMs"]?.jsonPrimitive?.content)
+        assertEquals(picked.id, attachmentPlayback.patch["mediaId"]?.jsonPrimitive?.content)
+        assertEquals(66_000L, repo.getLectureSnapshot(lecture.id).lecture.durationMs)
         bridge.stopObserving()
     }
 

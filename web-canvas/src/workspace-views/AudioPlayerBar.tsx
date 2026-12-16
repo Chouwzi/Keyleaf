@@ -179,7 +179,9 @@ export function AudioPlayerBar({
   }, []);
 
   const lectureId = playback.lectureId;
-  const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
+  const mediaId = 'mediaId' in playback ? playback.mediaId : null;
+  const matchedTel = telemetry && telemetry.lectureId === lectureId &&
+    (telemetry.mediaId ?? null) === (mediaId ?? null) ? telemetry : null;
   const duration = Math.max(1000, matchedTel?.durationMs ?? playback.durationMs);
   const livePosition = Math.min(
     duration,

@@ -311,6 +311,8 @@ export function LivingEditor({
   showJumpToLive,
   theme,
   activePlaybackMs,
+  playbackMediaByBlock,
+  playbackMediaReady = true,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
@@ -318,6 +320,7 @@ export function LivingEditor({
   onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
+  onSeekAttachedAudio,
   onEditBlock,
   onCreateBlock,
   onLockBlock,
@@ -367,6 +370,12 @@ export function LivingEditor({
 
   const onSeekRef = useRef(onSeekAudio);
   onSeekRef.current = onSeekAudio;
+  const mediaByBlockRef = useRef(playbackMediaByBlock);
+  mediaByBlockRef.current = playbackMediaByBlock;
+  const playbackMediaReadyRef = useRef(playbackMediaReady);
+  playbackMediaReadyRef.current = playbackMediaReady;
+  const seekAttachedRef = useRef(onSeekAttachedAudio);
+  seekAttachedRef.current = onSeekAttachedAudio;
 
   const onEditRef = useRef(onEditBlock);
   onEditRef.current = onEditBlock;
@@ -537,6 +546,17 @@ export function LivingEditor({
         if (lectureIdRef.current) {
           onSeekRef.current(lectureIdRef.current, ms);
         }
+      },
+      onSeekBlockAudio: (ms, blockId) => {
+        if (!lectureIdRef.current || !blockId || !mediaByBlockRef.current) return false;
+        if (!playbackMediaReadyRef.current) return true;
+        const mediaId = mediaByBlockRef.current.get(blockId);
+        if (mediaId && seekAttachedRef.current) {
+          seekAttachedRef.current(lectureIdRef.current, ms, mediaId);
+          return true;
+        }
+        const block = blocksRef.current.find((candidate) => candidate.id === blockId);
+        return Boolean(block && block.audioEndMs === 0 && block.audioStartMs === 0);
       },
       getTheme: () => themeRef.current,
       onEditBlock: (input) => {
@@ -1475,20 +1495,33 @@ export function LivingEditor({
   const playbackMsRef = useRef<number | null>(activePlaybackMs);
   playbackMsRef.current = activePlaybackMs;
 
-  const syncDomHighlights = (playbackMs: number | null) => {
+  const syncDomHighlights = (playbackMs: number | null, playingMediaId?: string | null) => {
     const host = proseHostRef.current;
     if (!host) return;
     const currentBlocks = blocksRef.current;
+    const mediaByBlock = mediaByBlockRef.current;
     const targetHighlight = highlightedBlockIdRef.current;
     const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
     for (const el of blockEls) {
       const id = el.getAttribute('data-block-id');
       const block = currentBlocks.find((b) => b.id === id);
+      const blockMedia = id ? mediaByBlock?.get(id) : undefined;
+      const hasTiming = block !== undefined && (block.audioEndMs > 0 || block.audioStartMs > 0);
+      const isRoutedAudio = (blockMedia ?? null) === (playingMediaId ?? null);
+      if (mediaByBlock) {
+        const timestamp = el.querySelector<HTMLButtonElement>(':scope > .vn-ts-chip');
+        if (timestamp) timestamp.style.display = !hasTiming && !blockMedia ? 'none' : '';
+      }
       const isPlaybackMatch =
         playbackMs !== null &&
         block !== undefined &&
+        playbackMediaReadyRef.current &&
+        isRoutedAudio &&
+        (!mediaByBlock || hasTiming) &&
         playbackMs >= block.audioStartMs &&
-        playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
+        (mediaByBlock && block.audioEndMs > block.audioStartMs
+          ? playbackMs < block.audioEndMs
+          : playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500));
       if (isPlaybackMatch) {
         el.setAttribute('data-active-playback', 'true');
       } else {
@@ -1505,25 +1538,26 @@ export function LivingEditor({
 
   useEffect(() => {
     if (!editor || editor.isDestroyed) return;
-    const resolveInitialMs = () => {
+    const syncLatestPlayback = () => {
       const latestTel = getLatestPlaybackTelemetry?.();
-      return activePlaybackMs !== null
+      const matching = latestTel && latestTel.lectureId !== null && latestTel.lectureId === lectureId;
+      const position = activePlaybackMs !== null
         ? activePlaybackMs
-        : latestTel && latestTel.lectureId !== null && latestTel.lectureId === lectureId
-          ? latestTel.positionMs
-          : null;
+        : matching ? latestTel.positionMs : null;
+      syncDomHighlights(position, matching ? latestTel.mediaId : null);
     };
     // Sync immediately: `observePlaybackTelemetry` pushes positions without a React re-render, so a
     // position that arrives before the next frame would otherwise be overwritten by a stale
     // `initialMs` captured at effect time, dropping the highlight for a frame or more.
-    syncDomHighlights(resolveInitialMs());
+    syncLatestPlayback();
     const frame = requestAnimationFrame(() => {
       if (editor.isDestroyed) return;
       // Re-read telemetry inside the frame so the newest position wins over the effect-time snapshot.
-      syncDomHighlights(resolveInitialMs());
+      syncLatestPlayback();
     });
     return () => cancelAnimationFrame(frame);
-  }, [editor, blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry]);
+  }, [editor, blocks, activePlaybackMs, highlightedBlockId, lectureId, getLatestPlaybackTelemetry,
+    playbackMediaByBlock, playbackMediaReady]);
 
   useEffect(() => {
     if (!observePlaybackTelemetry) return;
@@ -1532,7 +1566,7 @@ export function LivingEditor({
         payload.lectureId !== null && payload.lectureId === lectureIdRef.current
           ? payload.positionMs
           : null;
-      syncDomHighlights(ms);
+      syncDomHighlights(ms, payload.mediaId);
     });
   }, [observePlaybackTelemetry]);
 

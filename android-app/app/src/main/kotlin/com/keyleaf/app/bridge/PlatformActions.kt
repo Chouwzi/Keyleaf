@@ -20,6 +20,8 @@ enum class PermissionKind(val wireName: String) {
     }
 }
 
+data class ImportedAudioNote(val text: String, val startMs: Long, val endMs: Long)
+
 interface PlatformActions {
     fun currentPermissions(): PermissionStatus
     fun isBluetoothConnectGranted(): Boolean = true
@@ -34,7 +36,14 @@ interface PlatformActions {
     suspend fun summarizeSelectedFile(
         selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
     ): String? = null
-    suspend fun summarizeSavedImport(audioPath: String, onProgress: (AndroidImportProgress) -> Unit): String? = null
+    suspend fun attachSelectedAudio(
+        lectureId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+    ): LectureMedia? = null
+    suspend fun summarizeSavedImport(
+        audioPath: String, durationMs: Long, onProgress: (AndroidImportProgress) -> Unit,
+    ): List<ImportedAudioNote> = emptyList()
+    fun mediaNoteIds(lectureId: String, mediaId: String): List<String> = emptyList()
+    suspend fun saveMediaNoteIds(lectureId: String, mediaId: String, blockIds: List<String>) = Unit
     suspend fun deleteLectureMedia(lectureId: String) = Unit
     fun listLectureMedia(lectureId: String): List<LectureMedia> = emptyList()
     fun findLectureMedia(lectureId: String, mediaId: String): Pair<LectureMedia, String>? = null

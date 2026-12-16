@@ -20,6 +20,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
 import com.keyleaf.app.bridge.PermissionKind
+import com.keyleaf.app.bridge.ImportedAudioNote
 import com.keyleaf.app.bridge.PlatformActions
 import com.keyleaf.app.bridge.WebBridge
 import com.keyleaf.app.bridge.WebMessageBridgeTransport
@@ -141,15 +142,21 @@ class MainActivity : AppCompatActivity() {
                 courseId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
             ) = audioImportPicker.importSelectedAudio(courseId, selectionId, onProgress)
 
+            override suspend fun attachSelectedAudio(
+                lectureId: String, selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
+            ) = audioImportPicker.attachSelectedAudio(lectureId, selectionId, onProgress)
+
+            override fun mediaNoteIds(lectureId: String, mediaId: String) = mediaStore.noteIds(lectureId, mediaId)
+
+            override suspend fun saveMediaNoteIds(lectureId: String, mediaId: String, blockIds: List<String>) =
+                mediaStore.saveNoteIds(lectureId, mediaId, blockIds)
+
             override suspend fun summarizeSelectedFile(
                 selectionId: String, onProgress: (AndroidImportProgress) -> Unit,
             ): String {
                 val settings = importGeminiSettings()
                 return audioImportPicker.summarizeSelectedFile(selectionId, onProgress) { file, media ->
                     when {
-                        media.durationMs != null -> GeminiImportSummary.summarize(
-                            file, GeminiImportSummary.audioMime(file, media.mimeType), settings.apiKey, onProgress,
-                        )
                         media.canSummarizeWord -> {
                             onProgress(AndroidImportProgress("summarizing"))
                             appGraph.pipeline.summarizeWordDocument(file, inVietnamese = true, settingsOverride = settings)
@@ -162,12 +169,12 @@ class MainActivity : AppCompatActivity() {
             }
 
             override suspend fun summarizeSavedImport(
-                audioPath: String, onProgress: (AndroidImportProgress) -> Unit,
-            ): String = withContext(Dispatchers.IO) {
+                audioPath: String, durationMs: Long, onProgress: (AndroidImportProgress) -> Unit,
+            ): List<ImportedAudioNote> = withContext(Dispatchers.IO) {
                 val audio = File(audioPath)
                 if (!audio.isFile) throw AiAdapterException("The saved audio is unavailable. Import the file again.")
                 val settings = importGeminiSettings()
-                GeminiImportSummary.summarize(audio, GeminiImportSummary.audioMime(audio), settings.apiKey, onProgress)
+                GeminiImportSummary.summarizeAudio(audio, durationMs, settings.apiKey, onProgress)
             }
 
             private suspend fun importGeminiSettings(): AppSettings = withContext(Dispatchers.IO) {

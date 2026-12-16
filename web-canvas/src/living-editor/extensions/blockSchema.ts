@@ -107,7 +107,7 @@ export const BLOCK_SCHEMA_TYPES = [
 ] as const;
 
 export interface BlockSchemaOptions {
-  onSeekAudio: (audioStartMs: number) => void;
+  onSeekAudio: (audioStartMs: number, blockId?: string) => void;
 }
 
 const blockChromePluginKey = new PluginKey('blockChromeNodeViews');
