@@ -6,9 +6,15 @@ import {
   computeCanonicalSourceSignature,
   reconcileUserEditsAcrossStyleSwitch,
 } from './canonicalSnapshotStore';
-import { LiveSessionController } from './liveSessionController';
+import {
+  LiveSessionController,
+  type HostedSessionAdapter,
+} from './liveSessionController';
 import { encodePcm16Wav, type BrowserAudioSessionFactory } from './pcAudioEngine';
-import { SessionTranscriptStore } from './sessionTranscriptStore';
+import {
+  filterPublicTranscriptSegments,
+  SessionTranscriptStore,
+} from './sessionTranscriptStore';
 import { PcNotebookStore } from './pcStorage';
 import type { FinalReviewDepth, NoteBlock, NoteSummaryStyle } from '../types';
 
@@ -135,6 +141,7 @@ function createControllerHarness(options: {
   snapshotStore?: CanonicalSnapshotStore;
   completeAudioChunk?: ReturnType<typeof vi.fn>;
   consolidateDrafts?: ReturnType<typeof vi.fn>;
+  hosted?: HostedSessionAdapter;
   clock?: () => number;
   summaryStyle?: NoteSummaryStyle;
   finalReviewDepth?: FinalReviewDepth;
@@ -163,6 +170,7 @@ function createControllerHarness(options: {
     audioRecoveryStore,
     transcriptStore,
     snapshotStore,
+    hosted: options.hosted,
     aiClient: {
       testConnection: vi.fn(),
       completeAudioChunk: completeAudioChunk as never,
@@ -894,6 +902,282 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
       } else {
         (globalThis as { window?: unknown }).window = prevWin;
       }
+      controller.dispose();
+    }
+  });
+
+  it('Security #1 regression: filters Private Note transcripts across BYOK, Ask Q&A, and Hosted AI, and short-circuits Hosted polish when all blocks are Private', async () => {
+    const sentPayloads: string[] = [];
+    const consolidateDrafts = vi.fn(async (_s: unknown, _sys: unknown, payloadJson: string) => {
+      sentPayloads.push(payloadJson);
+      return { rawContent: JSON.stringify({ ops: [] }), latencyMs: 10 };
+    });
+    const hostedPolishSpy = vi.fn(async () => ({
+      deltas: [],
+      fallbackModelUsed: null,
+    }));
+    let hostedActive = false;
+
+    const { store, controller, transcriptStore } = createControllerHarness({
+      consolidateDrafts,
+      hosted: {
+        isActive: () => hostedActive,
+        getServiceFingerprintContext: () => ({ serviceMode: 'hosted', cloudBaseUrl: 'https://cloud.test' }),
+        bridge: { polishLecture: hostedPolishSpy } as never,
+        onFallbackModel: vi.fn(),
+        classifyError: vi.fn() as never,
+      },
+    });
+    const course = store.saveCourse({ title: 'Security', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Private Transcript Test');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+    store.setBlocks(lecture.id, [
+      makeBlock({
+        id: 'pub_blk',
+        lectureId: lecture.id,
+        sortKey: '0001',
+        audioStartMs: 2_000,
+        audioEndMs: 12_000,
+        contentMd: '- Thuật toán Merge Sort có độ phức tạp O(n log n).',
+      }),
+      makeBlock({
+        id: 'priv_blk',
+        lectureId: lecture.id,
+        sortKey: '0002',
+        audioStartMs: 25_000,
+        audioEndMs: 35_000,
+        contentMd: '- Bí mật cá nhân: mã PIN ngân hàng 998877.',
+      }),
+    ]);
+
+    await transcriptStore.appendSegment(lecture.id, {
+      startMs: 2_000,
+      endMs: 12_000,
+      verbatimHeard: 'Merge Sort chia đôi mảng và trộn trong O(n log n).',
+    });
+    await transcriptStore.appendSegment(lecture.id, {
+      startMs: 25_000,
+      endMs: 35_000,
+      verbatimHeard: 'Bí mật cá nhân mã PIN 998877 không được lộ ra ngoài.',
+    });
+
+    const privacyMap = new Map<string, string>([
+      [lecture.id, JSON.stringify({ marked: ['priv_blk'], publicIds: [] })],
+    ]);
+    const prevWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: makeMemStorage(),
+      __KEYLEAF_NOTE_PRIVACY__: { snapshots: privacyMap, save: vi.fn().mockResolvedValue(true) },
+    };
+
+    try {
+      // 1. Ask Q&A / Hosted transcript reader excludes overlapping Private Note speech
+      const recentForQa = controller.getRecentTranscripts(lecture.id);
+      expect(recentForQa.join(' ')).toContain('Merge Sort');
+      expect(recentForQa.join(' ')).not.toContain('998877');
+
+      // 2. BYOK Master Review / style switch never leaks private speech into transcript_window or salient_session_entities
+      const switched = await controller.switchLectureStyle(lecture.id, 'concise');
+      expect(switched.ok).toBe(true);
+      expect(sentPayloads.length).toBeGreaterThan(0);
+      expect(sentPayloads.join('\n')).not.toContain('998877');
+
+      // 3. Fail-closed: untimed protected block (0..0) suppresses all transcript segments
+      const untimedFiltered = filterPublicTranscriptSegments(
+        await transcriptStore.getSegments(lecture.id),
+        [makeBlock({ id: 'untimed_priv', audioStartMs: 0, audioEndMs: 0, sortKey: '0001' })],
+        new Set(['untimed_priv']),
+      );
+      expect(untimedFiltered).toEqual([]);
+
+      // 4. All blocks Private -> Hosted polishLecture short-circuits with ZERO external AI calls!
+      privacyMap.set(lecture.id, JSON.stringify({ marked: ['pub_blk', 'priv_blk'], publicIds: [] }));
+      hostedActive = true;
+      await controller.polishLecture(lecture.id);
+      expect(hostedPolishSpy).toHaveBeenCalledTimes(0);
+    } finally {
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+      controller.dispose();
+    }
+  });
+
+  it('Security #2 regression: purgeScope awaits detached in-flight writes to prevent Sign-Out residue and aborts safely on rapid same-user re-login', async () => {
+    const fakeIdb = createFakeScopedIdbRegistry();
+    let gateSlowWrite: (() => void) | null = null;
+    let holdNextOpenForDb: string | null = null;
+
+    const gatedOpen = async (dbName: string): Promise<IDBDatabase | null> => {
+      if (holdNextOpenForDb === dbName) {
+        holdNextOpenForDb = null;
+        await new Promise<void>((resolve) => {
+          gateSlowWrite = resolve;
+        });
+      }
+      return fakeIdb.openDatabase(dbName);
+    };
+
+    const transcriptStore = new SessionTranscriptStore({ openDatabase: gatedOpen });
+    transcriptStore.setUserScope('user_race');
+    const userDbName = transcriptStore.getActiveDbName();
+
+    // Case A: Slow in-flight write during Sign-Out -> purgeScope waits for detached write then clears -> 0 residue!
+    holdNextOpenForDb = userDbName;
+    const slowWrite = transcriptStore.appendSegment('lec_slow', {
+      startMs: 1_000,
+      endMs: 5_000,
+      verbatimHeard: 'Sensitive transcript written just before Sign-Out.',
+    });
+    await vi.waitFor(() => expect(gateSlowWrite).not.toBeNull());
+
+    transcriptStore.setUserScope(null);
+    const purgePromise = transcriptStore.purgeScope('user_race');
+    gateSlowWrite!();
+    gateSlowWrite = null;
+    await Promise.all([slowWrite, purgePromise]);
+    expect(fakeIdb.dbs.get(userDbName)?.size ?? 0).toBe(0);
+
+    // Case B: Rapid Sign-Out -> Sign-In Same User -> stale purge aborts & new write survives!
+    transcriptStore.setUserScope('user_race');
+    await transcriptStore.appendSegment('lec_old', {
+      startMs: 1_000,
+      endMs: 3_000,
+      verbatimHeard: 'Old pre-logout segment.',
+    });
+    transcriptStore.setUserScope(null);
+    holdNextOpenForDb = userDbName;
+    const stalePurge = transcriptStore.purgeScope('user_race');
+    await vi.waitFor(() => expect(gateSlowWrite).not.toBeNull());
+
+    // User immediately re-authenticates as user_race and writes a fresh segment
+    transcriptStore.setUserScope('user_race');
+    const freshWrite = transcriptStore.appendSegment('lec_relogin', {
+      startMs: 4_000,
+      endMs: 8_000,
+      verbatimHeard: 'Fresh post-relogin segment must survive.',
+    });
+    gateSlowWrite!();
+    await Promise.all([stalePurge, freshWrite]);
+
+    expect(fakeIdb.dbs.get(userDbName)?.has('lec_relogin')).toBe(true);
+    const reloaded = await transcriptStore.getSegments('lec_relogin');
+    expect(reloaded[0]?.verbatimHeard).toContain('Fresh post-relogin');
+  });
+
+  it('Security #3 regression: block deletion removes deleted content from CanonicalSnapshotStore + transcripts, and post-snapshot privacy invalidates stale cached views', async () => {
+    const sentPayloads: string[] = [];
+    const consolidateDrafts = vi.fn(async (_s: unknown, _sys: unknown, payloadJson: string) => {
+      sentPayloads.push(payloadJson);
+      return {
+        rawContent: JSON.stringify({
+          ops: [
+            {
+              op: 'update_block',
+              target_id: 'b_keep',
+              type: 'callout',
+              callout_kind: 'note',
+              content_md: 'Tóm tắt ngắn gọn: chỉ giữ kiến thức công khai về Graph BFS.',
+              target_status: 'stable',
+            },
+          ],
+        }),
+        latencyMs: 10,
+      };
+    });
+
+    const { store, controller, snapshotStore, transcriptStore } = createControllerHarness({
+      consolidateDrafts,
+    });
+    const course = store.saveCourse({ title: 'Algo', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Deletion & Post-Privacy');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+
+    const bKeep = makeBlock({
+      id: 'b_keep',
+      lectureId: lecture.id,
+      sortKey: '0001',
+      audioStartMs: 1_000,
+      audioEndMs: 10_000,
+      contentMd: '- Graph BFS duyệt theo từng lớp dùng Queue.',
+    });
+    const bLaterPrivate = makeBlock({
+      id: 'b_later_priv',
+      lectureId: lecture.id,
+      sortKey: '0002',
+      audioStartMs: 15_000,
+      audioEndMs: 25_000,
+      contentMd: '- Ghi chú nhạy cảm đánh dấu riêng tư về sau: SECRET_AFTER_CACHE.',
+    });
+    const bDelete = makeBlock({
+      id: 'b_del',
+      lectureId: lecture.id,
+      sortKey: '0003',
+      audioStartMs: 40_000,
+      audioEndMs: 50_000,
+      contentMd: '- Nội dung bị người dùng xóa: DELETED_NEVER_RESURRECT.',
+    });
+    store.setBlocks(lecture.id, [bKeep, bLaterPrivate, bDelete]);
+    await transcriptStore.appendSegment(lecture.id, {
+      startMs: 1_000,
+      endMs: 10_000,
+      verbatimHeard: 'Graph BFS duyệt đồ thị theo chiều rộng.',
+    });
+    await transcriptStore.appendSegment(lecture.id, {
+      startMs: 40_000,
+      endMs: 50_000,
+      verbatimHeard: 'DELETED_NEVER_RESURRECT lời thoại bị xóa.',
+    });
+
+    const privacyMap = new Map<string, string>();
+    const prevWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: makeMemStorage(),
+      __KEYLEAF_NOTE_PRIVACY__: { snapshots: privacyMap, save: vi.fn().mockResolvedValue(true) },
+    };
+
+    try {
+      // 1. Cache Key Brief BEFORE marking b_later_priv Private
+      const firstBrief = await controller.switchLectureStyle(lecture.id, 'concise');
+      expect(firstBrief.ok).toBe(true);
+      expect(consolidateDrafts).toHaveBeenCalledTimes(1);
+
+      // Switch back to study (0ms cache hit)
+      const backStudy = await controller.switchLectureStyle(lecture.id, 'study');
+      expect(backStudy.fromCache).toBe(true);
+
+      // 2. Now mark b_later_priv Private AFTER Key Brief was already cached!
+      privacyMap.set(lecture.id, JSON.stringify({ marked: ['b_later_priv'], publicIds: [] }));
+      sentPayloads.length = 0;
+
+      const postPrivacyBrief = await controller.switchLectureStyle(lecture.id, 'concise');
+      expect(postPrivacyBrief.ok).toBe(true);
+      // MUST miss stale pre-privacy cache and re-synthesize WITHOUT b_later_priv!
+      expect(postPrivacyBrief.fromCache).toBe(false);
+      expect(consolidateDrafts).toHaveBeenCalledTimes(2);
+      expect(sentPayloads.join('\n')).not.toContain('SECRET_AFTER_CACHE');
+      // Private block still preserved locally on canvas
+      expect(store.getBlocks(lecture.id).some((b) => b.id === 'b_later_priv')).toBe(true);
+
+      // 3. Delete b_del -> remove from store + snapshot + exclusive transcript window -> switch styles -> NEVER resurrects!
+      store.applyUserDeleteBlock(lecture.id, bDelete.id);
+      controller.recordUserBlockDelete(lecture.id, bDelete.id, bDelete);
+      await vi.waitFor(async () => {
+        const snap = await snapshotStore.getRecord(lecture.id);
+        expect(snap?.canonicalBlocks.some((b) => b.id === bDelete.id)).toBe(false);
+      });
+      await vi.waitFor(async () => {
+        const segs = await transcriptStore.getSegments(lecture.id);
+        expect(segs.some((s) => s.verbatimHeard.includes('DELETED_NEVER_RESURRECT'))).toBe(false);
+      });
+
+      sentPayloads.length = 0;
+      const studyAfterDelete = await controller.switchLectureStyle(lecture.id, 'study');
+      expect(studyAfterDelete.ok).toBe(true);
+      expect(store.getBlocks(lecture.id).some((b) => b.id === bDelete.id)).toBe(false);
+      expect(sentPayloads.join('\n')).not.toContain('DELETED_NEVER_RESURRECT');
+    } finally {
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
       controller.dispose();
     }
   });

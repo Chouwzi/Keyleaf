@@ -500,6 +500,54 @@ export class CanonicalSnapshotStore {
     });
   }
 
+  /**
+   * Removes a user-deleted block from `canonicalBlocks` and `userEditOriginMap`, invalidates
+   * all cached `styleViews` (preventing deleted-block resurrection or re-exfiltration on style
+   * switches), and recomputes `sourceSignature`.
+   */
+  async removeBlock(
+    lectureId: string,
+    blockId: string,
+    options: {
+      transcriptSegmentCount?: number;
+      noteLanguage?: string;
+      customPrompt?: string;
+    } = {},
+  ): Promise<void> {
+    if (!lectureId || !blockId) return;
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
+      if (!existing) return;
+      const remaining = existing.canonicalBlocks.filter((b) => b.id !== blockId);
+      const hadBlock = remaining.length !== existing.canonicalBlocks.length;
+      const hadOrigin = Object.prototype.hasOwnProperty.call(existing.userEditOriginMap, blockId);
+      const hadViews = Object.keys(existing.styleViews).length > 0;
+      if (!hadBlock && !hadOrigin && !hadViews) return;
+
+      const nextOriginMap = { ...existing.userEditOriginMap };
+      delete nextOriginMap[blockId];
+      const nextSig = computeCanonicalSourceSignature(remaining, {
+        transcriptSegmentCount: options.transcriptSegmentCount,
+        noteLanguage: options.noteLanguage,
+        customPrompt: options.customPrompt,
+      });
+      await this.idb.persistUnlocked(
+        {
+          ...existing,
+          canonicalBlocks: remaining,
+          sourceSignature: nextSig,
+          userEditOriginMap: nextOriginMap,
+          styleViews: {},
+          updatedAt: this.clock(),
+        },
+        epoch,
+        gen,
+      );
+    });
+  }
+
   deleteLecture(lectureId: string): Promise<void> {
     return this.idb.deleteRecord(lectureId);
   }

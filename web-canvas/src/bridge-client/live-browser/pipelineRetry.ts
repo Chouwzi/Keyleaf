@@ -663,12 +663,16 @@ export function createDeferredVoid(): { promise: Promise<void>; resolve: () => v
   return { promise, resolve };
 }
 
-export function hasMutableLectureBlocks(blocks: readonly NoteBlock[]): boolean {
+export function hasMutableLectureBlocks(
+  blocks: readonly NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
+): boolean {
   return blocks.some(
     (b) =>
       b.status !== 'retracted' &&
       b.status !== 'user_locked' &&
-      b.type !== 'audio_bookmark',
+      b.type !== 'audio_bookmark' &&
+      !(protectedBlockIds?.has(b.id) ?? false),
   );
 }
 

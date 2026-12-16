@@ -3452,6 +3452,57 @@ export function findPotentiallyMissedFacts(
   return missed;
 }
 
+const PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS = 1_000;
+
+/**
+ * Fail-closed transcript privacy filter:
+ * - Returns `[]` if ALL non-retracted blocks are protected (or privacy storage failed closed),
+ *   OR if any protected block lacks valid timestamps (`audioStartMs <= 0 && audioEndMs <= 0`),
+ *   OR if a protected block ID cannot be resolved to timed bounds.
+ * - Otherwise excludes every transcript segment that lacks valid timestamps or overlaps any
+ *   protected block's `[audioStartMs - 1000ms, audioEndMs + 1000ms]` window.
+ */
+export function filterPublicTranscriptSegments<T extends { startMs: number; endMs: number }>(
+  segments: readonly T[],
+  blocks: readonly NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
+): T[] {
+  if (segments.length === 0) return [];
+  if (!protectedBlockIds || protectedBlockIds.size === 0) {
+    return [...segments];
+  }
+  const activeBlocks = blocks.filter((b) => b.status !== 'retracted');
+  if (activeBlocks.length > 0 && activeBlocks.every((b) => protectedBlockIds.has(b.id))) {
+    return [];
+  }
+
+  const allById = new Map<string, NoteBlock>();
+  for (const b of blocks) {
+    allById.set(b.id, b);
+  }
+
+  const protectedIntervals: Array<{ startMs: number; endMs: number }> = [];
+  for (const pid of protectedBlockIds) {
+    const block = allById.get(pid);
+    if (!block) return [];
+    const s = Number.isFinite(block.audioStartMs) ? block.audioStartMs : 0;
+    const e = Number.isFinite(block.audioEndMs) ? block.audioEndMs : 0;
+    if (s <= 0 && e <= 0) return [];
+    protectedIntervals.push({
+      startMs: Math.max(0, Math.min(s, e) - PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS),
+      endMs: Math.max(s, e) + PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS,
+    });
+  }
+
+  if (protectedIntervals.length === 0) return [...segments];
+  return segments.filter((seg) => {
+    const segLo = Math.max(0, Math.min(seg.startMs, seg.endMs));
+    const segHi = Math.max(seg.startMs, seg.endMs);
+    if (segLo <= 0 && segHi <= 0) return false;
+    return !protectedIntervals.some((iv) => segLo <= iv.endMs && segHi >= iv.startMs);
+  });
+}
+
 export class FactCoverageLedger {
   private readonly byLecture = new Map<string, TranscriptLedgerEntry[]>();
   private readonly maxEntriesPerLecture: number;
@@ -3491,12 +3542,35 @@ export class FactCoverageLedger {
     return this.byLecture.get(lectureId) ?? [];
   }
 
+  removeOverlappingSegments(lectureId: string, startMs: number, endMs: number): void {
+    const list = this.byLecture.get(lectureId);
+    if (!list || list.length === 0) return;
+    const lo = Math.max(0, Math.min(startMs, endMs));
+    const hi = Math.max(startMs, endMs);
+    if (lo <= 0 && hi <= 0) return;
+    const kept = list.filter((seg) => seg.endMs < lo || seg.startMs > hi);
+    if (kept.length !== list.length) {
+      this.byLecture.set(lectureId, kept);
+    }
+  }
+
   buildWindowCoverage(
     lectureId: string,
     windowBlocks: readonly NoteBlock[],
     allActiveBlocks?: readonly NoteBlock[],
+    privacyContext?: {
+      allBlocks: readonly NoteBlock[];
+      protectedBlockIds?: ReadonlySet<string>;
+    },
   ): WindowCoveragePayload {
-    const segments = this.byLecture.get(lectureId) ?? [];
+    const rawSegments = this.byLecture.get(lectureId) ?? [];
+    const segments = privacyContext?.protectedBlockIds?.size
+      ? filterPublicTranscriptSegments(
+          rawSegments,
+          privacyContext.allBlocks,
+          privacyContext.protectedBlockIds,
+        )
+      : rawSegments;
     if (segments.length === 0) {
       return { transcriptWindow: [], potentiallyMissedFacts: [] };
     }
@@ -4306,7 +4380,7 @@ interface MeetingCaptionHintEntry {
 export class LiveNoteSynthesisEngine {
   private readonly aiClient: PcAiClientLike;
   private readonly coverageLedger: FactCoverageLedger;
-  private readonly recentTranscripts = new Map<string, string[]>();
+  private readonly recentTranscripts = new Map<string, TranscriptLedgerEntry[]>();
   private readonly lastChunkFinalTranscript = new Map<string, string>();
   private readonly meetingCaptionHints = new Map<string, MeetingCaptionHintEntry[]>();
 
@@ -4315,7 +4389,18 @@ export class LiveNoteSynthesisEngine {
     this.coverageLedger = options.coverageLedger ?? new FactCoverageLedger();
   }
 
-  getRecentTranscripts(lectureId: string): readonly string[] {
+  getRecentTranscripts(
+    lectureId: string,
+    privacyFilter?: { blocks: readonly NoteBlock[]; protectedBlockIds?: ReadonlySet<string> },
+  ): readonly string[] {
+    const entries = this.recentTranscripts.get(lectureId) ?? [];
+    const visible = privacyFilter?.protectedBlockIds?.size
+      ? filterPublicTranscriptSegments(entries, privacyFilter.blocks, privacyFilter.protectedBlockIds)
+      : entries;
+    return visible.map((e) => e.verbatimHeard);
+  }
+
+  getRecentTranscriptSegments(lectureId: string): readonly TranscriptLedgerEntry[] {
     return this.recentTranscripts.get(lectureId) ?? [];
   }
 
@@ -4332,12 +4417,15 @@ export class LiveNoteSynthesisEngine {
   hydrateTranscriptSegments(
     lectureId: string,
     segments: ReadonlyArray<{ startMs: number; endMs: number; verbatimHeard: string }>,
+    options: { replace?: boolean } = {},
   ): void {
-    if (segments.length === 0) return;
-    const existing = this.coverageLedger.getSegments(lectureId);
-    if (existing.length >= segments.length) return;
+    if (!options.replace) {
+      if (segments.length === 0) return;
+      const existing = this.coverageLedger.getSegments(lectureId);
+      if (existing.length >= segments.length) return;
+    }
     this.coverageLedger.clearLecture(lectureId);
-    const recent: string[] = [];
+    const recent: TranscriptLedgerEntry[] = [];
     for (const seg of segments) {
       this.coverageLedger.recordSegment(lectureId, {
         startMs: seg.startMs,
@@ -4345,11 +4433,29 @@ export class LiveNoteSynthesisEngine {
         verbatimHeard: seg.verbatimHeard,
       });
       if (isMeaningfulTranscript(seg.verbatimHeard)) {
-        recent.push(seg.verbatimHeard.trim());
+        recent.push({
+          startMs: Math.max(0, seg.startMs),
+          endMs: Math.max(Math.max(0, seg.startMs), seg.endMs),
+          verbatimHeard: seg.verbatimHeard.trim(),
+        });
       }
     }
-    if (recent.length > 0 && (this.recentTranscripts.get(lectureId)?.length ?? 0) === 0) {
+    if (options.replace || (recent.length > 0 && (this.recentTranscripts.get(lectureId)?.length ?? 0) === 0)) {
       this.recentTranscripts.set(lectureId, recent.slice(-6));
+    }
+  }
+
+  removeTranscriptRange(lectureId: string, startMs: number, endMs: number): void {
+    const lo = Math.max(0, Math.min(startMs, endMs));
+    const hi = Math.max(startMs, endMs);
+    if (lo <= 0 && hi <= 0) return;
+    this.coverageLedger.removeOverlappingSegments(lectureId, lo, hi);
+    const recent = this.recentTranscripts.get(lectureId);
+    if (recent && recent.length > 0) {
+      this.recentTranscripts.set(
+        lectureId,
+        recent.filter((seg) => seg.endMs < lo || seg.startMs > hi),
+      );
     }
   }
 
@@ -4399,12 +4505,18 @@ export class LiveNoteSynthesisEngine {
       ...DEFAULT_NOTE_PREFERENCES,
       ...input.preferences,
     };
-    const transcripts = this.recentTranscripts.get(input.lectureId) ?? [];
+    const currentLiveBlocks = input.getCurrentBlocks();
+    const rawRecent = this.recentTranscripts.get(input.lectureId) ?? [];
+    const publicRecent = filterPublicTranscriptSegments(
+      rawRecent,
+      currentLiveBlocks,
+      input.protectedBlockIds,
+    ).map((entry) => entry.verbatimHeard);
     const captionHints = this.getMeetingCaptionHints(input.lectureId);
     const systemPrompt = buildLiveSystemPrompt(input.glossaryHint, prefs);
     const ctx = buildLiveUserContext(
-      input.getCurrentBlocks(),
-      transcripts,
+      currentLiveBlocks,
+      publicRecent,
       input.startMs,
       input.endMs,
       captionHints,
@@ -4451,7 +4563,17 @@ export class LiveNoteSynthesisEngine {
         (prevFinal ? stitchOverlappingTranscript(prevFinal, heard) : heard) || heard;
       this.lastChunkFinalTranscript.set(input.lectureId, heard);
       if (!parsed.noLectureContent && isMeaningfulTranscript(displayHeard)) {
-        this.recentTranscripts.set(input.lectureId, [...transcripts, displayHeard].slice(-6));
+        this.recentTranscripts.set(
+          input.lectureId,
+          [
+            ...rawRecent,
+            {
+              startMs: Math.max(0, input.startMs),
+              endMs: Math.max(Math.max(0, input.startMs), input.endMs),
+              verbatimHeard: displayHeard,
+            },
+          ].slice(-6),
+        );
       }
       if (!parsed.noLectureContent) {
         this.coverageLedger.recordSegment(input.lectureId, {
@@ -4770,8 +4892,13 @@ export class LiveNoteSynthesisEngine {
       return appliedWindows;
     }
 
-    const transcriptCorpus = this.coverageLedger
-      .getSegments(input.lectureId)
+    const latestBlocksForPrivacy = input.getCurrentBlocks();
+    const publicSegments = filterPublicTranscriptSegments(
+      this.coverageLedger.getSegments(input.lectureId),
+      latestBlocksForPrivacy,
+      input.protectedBlockIds,
+    );
+    const transcriptCorpus = publicSegments
       .map((s) => s.verbatimHeard)
       .join(' ');
     const fullSourceCorpus = `${transcriptCorpus}\n${allNonRetracted.map((b) => b.contentMd).join('\n')}`;
@@ -5212,10 +5339,15 @@ export class LiveNoteSynthesisEngine {
       params.slice[params.slice.length - 1]!.id,
       params.protectedBlockIds,
     );
+    const allBlocksForPrivacy = params.getCurrentBlocks();
     const coverage = this.coverageLedger.buildWindowCoverage(
       params.lectureId,
       params.slice,
       latestActive,
+      {
+        allBlocks: allBlocksForPrivacy,
+        protectedBlockIds: params.protectedBlockIds,
+      },
     );
 
     const { payloadJson, stubbedIds } = buildCompactRefinerPayload({

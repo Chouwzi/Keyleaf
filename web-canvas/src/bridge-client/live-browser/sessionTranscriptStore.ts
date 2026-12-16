@@ -1,8 +1,13 @@
-import { stitchOverlappingTranscript } from './pcAiPipeline';
+import {
+  filterPublicTranscriptSegments,
+  stitchOverlappingTranscript,
+} from './pcAiPipeline';
 import {
   buildScopedLectureDbName,
   ScopedLectureIdbStore,
 } from './scopedLectureIdb';
+
+export { filterPublicTranscriptSegments };
 
 export const SESSION_TRANSCRIPTS_DB_NAME = 'keyleaf_session_transcripts_v1';
 const SESSION_TRANSCRIPTS_DB_VERSION = 1;
@@ -222,6 +227,31 @@ export class SessionTranscriptStore {
         gen,
       );
       return deduped;
+    });
+  }
+
+  async removeOverlappingSegments(
+    lectureId: string,
+    startMs: number,
+    endMs: number,
+  ): Promise<void> {
+    const lo = Math.max(0, Math.min(startMs, endMs));
+    const hi = Math.max(startMs, endMs);
+    if (lo <= 0 && hi <= 0) return;
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) return;
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
+      if (!existing || existing.segments.length === 0) return;
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) return;
+      const kept = existing.segments.filter((seg) => seg.endMs < lo || seg.startMs > hi);
+      if (kept.length === existing.segments.length) return;
+      await this.idb.persistUnlocked(
+        { lectureId, segments: kept, updatedAt: this.clock() },
+        epoch,
+        gen,
+      );
     });
   }
 

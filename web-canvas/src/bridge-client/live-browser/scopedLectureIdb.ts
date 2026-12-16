@@ -179,8 +179,9 @@ export interface ScopedLectureIdbOptions<T extends { lectureId: string }> {
 /**
  * Shared account-scoped IndexedDB persistence engine for per-lecture stores
  * (`SessionTranscriptStore`, `CanonicalSnapshotStore`). Enforces strict `scopeEpoch`
- * isolation, detached per-lecture `opChains`, private-browsing memory fallback,
- * full-scope reload hydration, and Sign-Out disk purging.
+ * isolation, tracked detached `opChains` per DB name, serialized Sign-Out disk purging
+ * (`pendingPurgesByDbName`), rapid re-login wipe protection, private-browsing memory
+ * fallback, and full-scope reload hydration.
  */
 export class ScopedLectureIdbStore<T extends { lectureId: string }> {
   private readonly baseDbName: string;
@@ -196,12 +197,16 @@ export class ScopedLectureIdbStore<T extends { lectureId: string }> {
   private readonly memoryByLecture = new Map<string, T>();
   private readonly fallbackLectures = new Set<string>();
   private opChains = new Map<string, Promise<unknown>>();
+  private readonly detachedOpChainsByDbName = new Map<string, Promise<unknown>>();
+  private readonly pendingPurgesByDbName = new Map<string, Promise<void>>();
+  private readonly dbActivationEpoch = new Map<string, number>();
   private readonly lectureGenerations = new Map<string, number>();
 
   constructor(options: ScopedLectureIdbOptions<T>) {
     this.baseDbName = options.baseDbName;
     this.storeName = options.storeName;
     this.activeDbName = this.baseDbName;
+    this.dbActivationEpoch.set(this.baseDbName, 1);
     this.useMemoryOnly = options.useMemoryOnly === true;
     this.openDatabaseImpl =
       options.openDatabase ??
@@ -233,12 +238,29 @@ export class ScopedLectureIdbStore<T extends { lectureId: string }> {
     this.openDbs.clear();
   }
 
+  private detachCurrentOpChains(dbName: string): void {
+    const inFlight = [...this.opChains.values()];
+    this.opChains = new Map();
+    if (inFlight.length === 0) return;
+    const prevDetached = this.detachedOpChainsByDbName.get(dbName);
+    const combined = Promise.allSettled(prevDetached ? [prevDetached, ...inFlight] : inFlight);
+    const tracked = combined.then(() => {
+      if (this.detachedOpChainsByDbName.get(dbName) === tracked) {
+        this.detachedOpChainsByDbName.delete(dbName);
+      }
+    });
+    this.detachedOpChainsByDbName.set(dbName, tracked);
+  }
+
   setUserScope(userId: string | null | undefined): void {
     const normalized = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
+    const prevDbName = this.activeDbName;
+    const nextDbName = buildScopedLectureDbName(normalized, this.baseDbName);
     this.scopeEpoch += 1;
+    this.detachCurrentOpChains(prevDbName);
     this.activeUserScope = normalized;
-    this.activeDbName = buildScopedLectureDbName(normalized, this.baseDbName);
-    this.opChains = new Map();
+    this.activeDbName = nextDbName;
+    this.dbActivationEpoch.set(nextDbName, (this.dbActivationEpoch.get(nextDbName) ?? 0) + 1);
     this.close();
     this.memoryByLecture.clear();
     this.fallbackLectures.clear();
@@ -247,30 +269,76 @@ export class ScopedLectureIdbStore<T extends { lectureId: string }> {
 
   /**
    * Purges all persisted IndexedDB records for a signed-out user scope.
-   * Never touches another active scope's in-memory cache; falls back to clearing the
-   * object store if `indexedDB.deleteDatabase` is unavailable or blocked.
+   * Awaits any detached in-flight write chains for `targetDbName` FIRST so late IDB
+   * transactions cannot commit after `store.clear()`, registers in `pendingPurgesByDbName`
+   * so `openScopedDatabase` serializes behind it, and aborts safely if the same user scope
+   * is reactivated mid-purge (rapid Sign-Out -> Sign-In).
    */
-  async purgeScope(userId: string | null | undefined): Promise<void> {
+  purgeScope(userId: string | null | undefined): Promise<void> {
     const normalized = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
     const targetDbName = buildScopedLectureDbName(normalized, this.baseDbName);
-    if (targetDbName === this.activeDbName) {
+    const wasActive = targetDbName === this.activeDbName;
+    const startActivationEpoch = this.dbActivationEpoch.get(targetDbName) ?? 0;
+
+    if (wasActive) {
       this.scopeEpoch += 1;
-      this.opChains = new Map();
+      this.detachCurrentOpChains(targetDbName);
       this.close();
       this.memoryByLecture.clear();
       this.fallbackLectures.clear();
       this.lectureGenerations.clear();
     }
-    if (this.useMemoryOnly) return;
 
-    // Clear the store directly first when a custom openDatabase hook is used (or deleteDatabase fails)
-    const db = await this.openDatabaseImpl(targetDbName);
-    if (db) {
-      await runRecordMutation(db, this.storeName, (store) => {
-        store.clear();
+    if (this.useMemoryOnly) return Promise.resolve();
+
+    const isReactivated = (): boolean => {
+      if (this.activeDbName !== targetDbName) return false;
+      if (!wasActive) return true;
+      return (this.dbActivationEpoch.get(targetDbName) ?? 0) > startActivationEpoch;
+    };
+
+    const prevPurge = this.pendingPurgesByDbName.get(targetDbName) ?? Promise.resolve();
+    const runPurge = prevPurge
+      .catch(() => undefined)
+      .then(async () => {
+        // Wait for all detached in-flight writes to settle BEFORE clearing/deleting on disk.
+        let detached = this.detachedOpChainsByDbName.get(targetDbName);
+        while (detached) {
+          await detached.catch(() => undefined);
+          const nextDetached = this.detachedOpChainsByDbName.get(targetDbName);
+          if (nextDetached === detached) break;
+          detached = nextDetached;
+        }
+        if (isReactivated()) return;
+
+        const db = await this.openDatabaseImpl(targetDbName);
+        if (isReactivated()) {
+          if (db) {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors
+            }
+          }
+          return;
+        }
+        if (db) {
+          await runRecordMutation(db, this.storeName, (store) => {
+            store.clear();
+          });
+        }
+        if (isReactivated()) return;
+
+        await deleteDatabaseBestEffort(targetDbName);
+      })
+      .finally(() => {
+        if (this.pendingPurgesByDbName.get(targetDbName) === runPurge) {
+          this.pendingPurgesByDbName.delete(targetDbName);
+        }
       });
-    }
-    await deleteDatabaseBestEffort(targetDbName);
+
+    this.pendingPurgesByDbName.set(targetDbName, runPurge);
+    return runPurge;
   }
 
   /**
@@ -334,10 +402,32 @@ export class ScopedLectureIdbStore<T extends { lectureId: string }> {
     targetDbName: string,
     expectedEpoch: number,
   ): Promise<IDBDatabase | null> {
-    if (this.useMemoryOnly || this.scopeEpoch !== expectedEpoch) return null;
+    if (this.useMemoryOnly || this.scopeEpoch !== expectedEpoch || this.activeDbName !== targetDbName) {
+      return null;
+    }
+    // Serialize behind any in-flight purge or detached write chain for the same DB name
+    while (
+      this.pendingPurgesByDbName.has(targetDbName) ||
+      this.detachedOpChainsByDbName.has(targetDbName)
+    ) {
+      const pendingPurge = this.pendingPurgesByDbName.get(targetDbName);
+      const detached = this.detachedOpChainsByDbName.get(targetDbName);
+      if (pendingPurge) await pendingPurge.catch(() => undefined);
+      if (detached) await detached.catch(() => undefined);
+      if (this.scopeEpoch !== expectedEpoch || this.activeDbName !== targetDbName) {
+        return null;
+      }
+      if (
+        this.pendingPurgesByDbName.get(targetDbName) === pendingPurge &&
+        this.detachedOpChainsByDbName.get(targetDbName) === detached
+      ) {
+        break;
+      }
+    }
+
     const db = await this.openDatabaseImpl(targetDbName);
     if (!db) return null;
-    if (this.scopeEpoch !== expectedEpoch) {
+    if (this.scopeEpoch !== expectedEpoch || this.activeDbName !== targetDbName) {
       try {
         db.close();
       } catch {

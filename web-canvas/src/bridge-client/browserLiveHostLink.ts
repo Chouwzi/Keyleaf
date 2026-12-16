@@ -1162,6 +1162,10 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.deleteBlock': {
+        const deletedBlock =
+          this.store
+            .getBlocks(frame.payload.lectureId)
+            .find((b) => b.id === frame.payload.blockId) ?? null;
         this.sessionController.cleanupDeletedBookmark(
           frame.payload.lectureId,
           frame.payload.blockId,
@@ -1171,6 +1175,11 @@ export class BrowserLiveHostLink implements HostLink {
           frame.payload.blockId,
         );
         if (mutations.length > 0) {
+          this.sessionController.recordUserBlockDelete(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            deletedBlock,
+          );
           this.enqueueUserBlockDelete(frame.payload.lectureId, frame.payload.blockId);
         }
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
