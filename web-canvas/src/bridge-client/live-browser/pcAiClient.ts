@@ -1179,6 +1179,11 @@ export interface PcAiClientLike {
     onStreamEvent?: (ev: AskStreamEvent) => void,
     signal?: AbortSignal,
   ): Promise<{ answerMd: string; latencyMs: number; aborted?: boolean }>;
+  completeStructuredJson?(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+    options?: Readonly<{ temperature?: number }>,
+  ): Promise<{ rawContent: string; latencyMs: number }>;
 }
 
 export class PcAiClient implements PcAiClientLike {
@@ -2061,5 +2066,42 @@ export class PcAiClient implements PcAiClientLike {
       }
       throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
+  }
+
+  async completeStructuredJson(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+    options?: Readonly<{ temperature?: number }>,
+  ): Promise<{ rawContent: string; latencyMs: number }> {
+    const url = normalizeCompletionsUrl(settings.baseUrl);
+    if (!url) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
+    const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
+    if (!model) {
+      throw new PcAiError('config', 'Enter a deep summary mode name.', { retryable: false });
+    }
+    const temperature =
+      typeof options?.temperature === 'number' && Number.isFinite(options.temperature)
+        ? Math.max(0, Math.min(1, options.temperature))
+        : 0.2;
+
+    return this.executeStreamingWithFallback(
+      url,
+      settings,
+      (withFormat, withStream, withReasoning) => ({
+        model,
+        temperature,
+        ...(withStream ? { stream: true } : {}),
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        ...defaultAutoReasoningPayload(model, withReasoning),
+        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+      }),
+      {
+        model,
+        useResponseFormat: true,
+        timeouts: this.timeouts.consolidate,
+      },
+    );
   }
 }

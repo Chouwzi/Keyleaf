@@ -84,6 +84,7 @@ import {
 } from './courseQaTypes';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { PcAiChatStore } from './live-browser/pcAiChatStore';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import {
   buildCoursePromptContext,
   buildEmptyCourseQaResult,
@@ -92,6 +93,15 @@ import {
   runLiveCourseQaTurn,
   subscribeCourseQaStream,
 } from './live-browser/pcCourseQa';
+import { runLiveStudioActionExtraction } from './live-browser/pcStudioArtifacts';
+import {
+  getSharedStudioArtifactsStore,
+  type StudioArtifactsStore,
+} from './live-browser/studioArtifactsStore';
+import {
+  buildStudioSourceContext,
+  extractPrivacyInfo,
+} from './live-browser/studioSourceContext';
 import { cleanTutorAnswer, runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
 import {
   classifyPipelineError,
@@ -239,6 +249,7 @@ export interface BrowserLiveHostLinkOptions {
   aiChatStore?: PcAiChatStore;
   rememberKeysStorage?: Storage | null;
   secretSessionStorage?: Storage | null;
+  studioArtifactsStore?: StudioArtifactsStore;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -299,6 +310,8 @@ export class BrowserLiveHostLink implements HostLink {
   readonly courseQa: CourseQaBridge;
   private readonly aiChatEngine: PcAiChatEngine;
   readonly aiChat: AiChatBridge;
+  readonly studioArtifacts: StudioArtifactsBridge;
+  private readonly studioStore: StudioArtifactsStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -359,6 +372,76 @@ export class BrowserLiveHostLink implements HostLink {
       subscribeCourseQaStream,
       askCourseQuestion: (courseId: string, question: string) =>
         this.askCourseQuestion(courseId, question),
+    };
+
+    this.studioStore = options.studioArtifactsStore ?? getSharedStudioArtifactsStore();
+    this.studioArtifacts = {
+      getScopeSummary: async (scope) => {
+        const counts = await this.studioStore.getScopeCounts(scope, this.clock());
+        const privacy = extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        );
+        return {
+          ...counts,
+          excludedPrivateCount: privacy.excludedPrivateCount,
+          publicBlockCount: privacy.publicBlockCount,
+          privacyUnavailable: privacy.privacyUnavailable,
+        };
+      },
+      getScopePrivacyInfo: (scope) =>
+        extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        ),
+      getScopeNoteBlocks: (scope) => {
+        const ctx = buildStudioSourceContext({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+        });
+        if (!ctx) return [];
+        return ctx.lectures.map((entry) => ({
+          lectureId: entry.lecture.id,
+          lectureTitle: entry.lecture.title,
+          durationMs: entry.lecture.durationMs,
+          audioPath: entry.lecture.audioPath,
+          publicBlocks: entry.publicBlocks,
+        }));
+      },
+      listActionItems: (scope) => this.studioStore.listActionItems(scope),
+      saveActionItem: (item) => this.studioStore.saveActionItem(item),
+      saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
+      deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
+      extractActionItems: async (scope, extractOptions) => {
+        const stored = extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+        const res = await runLiveStudioActionExtraction({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+          aiClient: this.aiClient,
+          hostedBridge: this.hostedBridge,
+          isHostedActive: this.isHostedModeActive(),
+          ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+          onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+          existingItems: stored,
+          userName: extractOptions?.userName ?? null,
+          language: extractOptions?.language ?? readStoredNoteLanguage(),
+          useAi: extractOptions?.useAi ?? true,
+          maskSensitive: extractOptions?.maskSensitive ?? false,
+          clock: this.clock,
+        });
+        await this.studioStore.saveActionItems(scope, res.items);
+        return res;
+      },
+      deleteScopeArtifacts: (scopeKind, scopeId) =>
+        this.studioStore.deleteScope(scopeKind, scopeId),
     };
 
     this.aiClient = options.aiClient ?? new PcAiClient();
@@ -849,6 +932,10 @@ export class BrowserLiveHostLink implements HostLink {
         this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const deletedLectureIds = this.store.deleteCourse(courseId);
         void this.aiChatEngine.handleCourseDeleted(courseId, deletedLectureIds);
+        void this.studioStore.deleteScopes([
+          { scopeKind: 'course', scopeId: courseId },
+          ...deletedLectureIds.map((id) => ({ scopeKind: 'lecture' as const, scopeId: id })),
+        ]);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
         this.enqueueCourseDelete(courseId, deletedLectureIds);
@@ -870,6 +957,7 @@ export class BrowserLiveHostLink implements HostLink {
       case 'notebook.deleteLecture':
         this.store.deleteLecture(frame.payload.lectureId);
         void this.aiChatEngine.handleLectureDeleted(frame.payload.lectureId);
+        void this.studioStore.deleteScope('lecture', frame.payload.lectureId);
         this.removeLectureAttachments([frame.payload.lectureId]);
         this.sessionController.cleanupDeletedLecture(frame.payload.lectureId);
         this.enqueueLectureDelete(frame.payload.lectureId);

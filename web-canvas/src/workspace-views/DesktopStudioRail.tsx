@@ -85,6 +85,7 @@ export type DesktopStudioRailProps = Readonly<{
     expanded: boolean;
     onExpandedChange: (open: boolean) => void;
   }) => ReactNode;
+  renderStudioLauncher?: ReactNode;
   externalToolPanel?: 'slides' | 'privacy' | null;
   onExternalToolPanelConsumed?: () => void;
   highlightedBlockId: string | null;
@@ -1601,6 +1602,7 @@ export function DesktopStudioRail({
   taskOverviewSlot,
   renderSlidesTool,
   renderPrivacyTool,
+  renderStudioLauncher,
   externalToolPanel = null,
   onExternalToolPanelConsumed,
   highlightedBlockId,
@@ -1941,6 +1943,12 @@ export function DesktopStudioRail({
                 onExpandedChange: (open) => setActiveToolPanel(open ? 'privacy' : null),
               })
             : null}
+        </div>
+      ) : null}
+
+      {renderStudioLauncher ? (
+        <div data-testid="studio-launcher-bar" className="shrink-0">
+          {renderStudioLauncher}
         </div>
       ) : null}
 

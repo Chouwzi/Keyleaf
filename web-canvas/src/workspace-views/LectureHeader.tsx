@@ -15,7 +15,7 @@ import {
 } from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { useI18n } from '../i18n';
-import { CustomButton, Icon, KeyleafLogo, Tooltip } from '../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo, SegmentedControl, Tooltip } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
@@ -54,6 +54,9 @@ export type LectureHeaderProps = Readonly<{
   canPlayAudio?: boolean;
   isPlayingAudio?: boolean;
   isFindOpen?: boolean;
+  studioMode?: 'notes' | 'studio';
+  showStudioSwitch?: boolean;
+  onChangeStudioMode?: (mode: 'notes' | 'studio') => void;
   onOpenFindInNote?: () => void;
   onOpenPrivacyTool?: () => void;
   onPlaySessionAudio?: (lectureId: string) => void;
@@ -489,6 +492,9 @@ export function LectureHeader({
   canPlayAudio = false,
   isPlayingAudio = false,
   isFindOpen = false,
+  studioMode = 'notes',
+  showStudioSwitch = false,
+  onChangeStudioMode,
   onOpenFindInNote,
   onOpenPrivacyTool,
   onPlaySessionAudio,
@@ -511,6 +517,7 @@ export function LectureHeader({
   }, [exportResult, onClearExportResult]);
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isStudioMode = studioMode === 'studio' && !isCapturing;
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isAwaitingCaptureStart = !isCapturing && pendingCaptureSourceKind !== null;
   const isEditing = editorMode === 'edit';
@@ -678,6 +685,26 @@ export function LectureHeader({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+          {showStudioSwitch && !isCapturing && onChangeStudioMode ? (
+            <SegmentedControl<'notes' | 'studio'>
+              ariaLabel={t('studio.modeAria')}
+              size="sm"
+              value={isStudioMode ? 'studio' : 'notes'}
+              onChange={onChangeStudioMode}
+              options={[
+                {
+                  value: 'notes',
+                  label: t('studio.modeNotes'),
+                  testId: 'lecture-mode-notes',
+                },
+                {
+                  value: 'studio',
+                  label: t('studio.modeStudio'),
+                  testId: 'lecture-mode-studio',
+                },
+              ]}
+            />
+          ) : null}
           {activeLecture !== null && canPlayAudio && !isPlayingAudio && onPlaySessionAudio ? (
             <button
               type="button"
@@ -723,7 +750,7 @@ export function LectureHeader({
               </span>
             </button>
           ) : null}
-          {!isCapturing && activeLecture !== null && onOpenFindInNote ? (
+          {!isStudioMode && !isCapturing && activeLecture !== null && onOpenFindInNote ? (
             <Tooltip content={t('sessionFind.triggerTooltip')} placement="bottom">
               <button
                 type="button"
@@ -731,7 +758,7 @@ export function LectureHeader({
                 aria-label={t('sessionFind.label')}
                 aria-pressed={isFindOpen}
                 onClick={onOpenFindInNote}
-                className="group -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                className="kl-hit-target-btn group -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
               >
                 <span
                   className="inline-flex size-[30px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
@@ -749,7 +776,7 @@ export function LectureHeader({
           {renderDesktopHeaderRight({
             isCapturing,
             isEditing,
-            canEditNotes: Boolean(activeLecture && showEditNotes),
+            canEditNotes: Boolean(!isStudioMode && activeLecture && showEditNotes),
             hideEditDoneAction,
             activeCourse,
             activeLecture,
