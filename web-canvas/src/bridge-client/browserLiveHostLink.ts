@@ -538,7 +538,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.emitVaultReset();
     this.notifySyncStatusListeners();
     if (this.cloudSyncActive && this.syncCoordinator) {
-      this.syncCoordinator.onAuthChanged(true);
+      void this.syncCoordinator.onAuthChanged(true).catch(() => undefined);
     }
   }
 
