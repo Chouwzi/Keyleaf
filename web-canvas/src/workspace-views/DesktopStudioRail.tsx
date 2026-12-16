@@ -27,6 +27,10 @@ import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { useI18n, type TranslationKey } from '../i18n';
+import type {
+  AudioRecoveryBatchProgress,
+  AudioRecoveryView,
+} from '../shared/audioRecoveryTypes';
 import type { NoteLanguage } from '../shared/noteLanguage';
 import { collectTaskLines } from '../shared/taskMarkdown';
 import {
@@ -39,6 +43,7 @@ import {
   SegmentedControl,
   Tooltip,
 } from '../ui-primitives';
+import { StudioRailAudioRecoveryRow } from './AudioRecoveryStrip';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
@@ -144,6 +149,11 @@ export type DesktopStudioRailProps = Readonly<{
   onChangeNoteLanguage?: (language: NoteLanguage) => void;
   quickMarkSlot?: ReactNode;
   scrollContainerRef?: RefObject<HTMLElement | null>;
+  audioRecoveryByBlockId?: Readonly<Record<string, AudioRecoveryView>>;
+  audioRecoveryBatch?: AudioRecoveryBatchProgress | null;
+  onRetryLectureAudioClips?: (lectureId: string) => void;
+  onPauseAudioRecoveryBatch?: () => void;
+  onOpenSettings?: () => void;
 }>;
 
 type StudioVoiceMonitorProps = Readonly<{
@@ -1666,6 +1676,11 @@ export function DesktopStudioRail({
   onChangeNoteLanguage,
   quickMarkSlot,
   scrollContainerRef,
+  audioRecoveryByBlockId,
+  audioRecoveryBatch = null,
+  onRetryLectureAudioClips,
+  onPauseAudioRecoveryBatch,
+  onOpenSettings,
 }: DesktopStudioRailProps) {
   const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
@@ -1876,6 +1891,17 @@ export function DesktopStudioRail({
           showUnsupportedHint: resolvedIsMeetingSource && !isCapturing,
           unsupportedHint: meetingTabAudioFallback?.hint ?? null,
         })}
+
+        {activeLecture && audioRecoveryByBlockId && onRetryLectureAudioClips && onOpenSettings ? (
+          <StudioRailAudioRecoveryRow
+            lectureId={activeLecture.id}
+            recoveryByBlockId={audioRecoveryByBlockId}
+            batch={audioRecoveryBatch}
+            onRetryAll={onRetryLectureAudioClips}
+            onPauseBatch={onPauseAudioRecoveryBatch}
+            onOpenSettings={onOpenSettings}
+          />
+        ) : null}
 
         <div className="flex flex-col gap-2">
           {renderDesktopAudioSourceControl({

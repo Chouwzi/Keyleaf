@@ -6,6 +6,11 @@ export interface ScrollAnchorOptions {
   onSaveAnchor?: (blockId: string | null) => void;
 }
 
+export interface ViewportAnchorSnapshot {
+  readonly anchorBlockId: string;
+  readonly prevTop: number;
+}
+
 const SCROLLEND_FALLBACK_IDLE_MS = 180;
 
 export class ScrollAnchorController {
@@ -170,6 +175,65 @@ export class ScrollAnchorController {
     if (isLiveMode && this.pinned && this.restoreRaf1 === null && this.restoreRaf2 === null) {
       this.scrollToBottom(this.smoothScrollingToBottom ? 'smooth' : 'auto');
     }
+  }
+
+  /**
+   * Captures the top-most visible block element below any mutating slot so unpinned
+   * readers stay pixel-locked when blocks above the viewport expand (replaces missing
+   * CSS `overflow-anchor` in Safari/WebKit).
+   */
+  captureViewportAnchor(excludeBlockIds?: ReadonlySet<string>): ViewportAnchorSnapshot | null {
+    if (this.pinned) return null;
+    const containerRect = this.scrollEl.getBoundingClientRect();
+    const blocks = this.scrollEl.querySelectorAll<HTMLElement>('[data-block-id]');
+    for (const el of blocks) {
+      const id = el.getAttribute('data-block-id');
+      if (!id || excludeBlockIds?.has(id)) continue;
+      if (el.getAttribute('data-outage-folded') === 'true') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0 && rect.width <= 0) continue;
+      if (rect.bottom > containerRect.top + 4 && rect.top < containerRect.bottom) {
+        return { anchorBlockId: id, prevTop: rect.top };
+      }
+    }
+    return null;
+  }
+
+  restoreViewportAnchor(snapshot: ViewportAnchorSnapshot | null): boolean {
+    if (!snapshot || this.pinned) return false;
+    const anchorEl = this.scrollEl.querySelector<HTMLElement>(
+      `[data-block-id="${CSS.escape(snapshot.anchorBlockId)}"]`,
+    );
+    if (!anchorEl) return false;
+    const nextTop = anchorEl.getBoundingClientRect().top;
+    const deltaY = nextTop - snapshot.prevTop;
+    if (Math.abs(deltaY) < 0.5) return false;
+    const nextScrollTop = Math.max(0, this.scrollEl.scrollTop + deltaY);
+    this.setProgrammaticScrollTarget(nextScrollTop);
+    this.scrollEl.scrollTop = nextScrollTop;
+    return true;
+  }
+
+  runPreservingViewportAnchor<T>(
+    mutate: () => T,
+    excludeBlockIds?: ReadonlySet<string>,
+  ): T {
+    const snapshot = this.captureViewportAnchor(excludeBlockIds);
+    const result = mutate();
+    if (snapshot) {
+      this.restoreViewportAnchor(snapshot);
+    }
+    return result;
+  }
+
+  isBlockAboveViewport(blockId: string): boolean {
+    const el = this.scrollEl.querySelector<HTMLElement>(
+      `[data-block-id="${CSS.escape(blockId)}"]`,
+    );
+    if (!el) return false;
+    const containerRect = this.scrollEl.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return rect.bottom <= containerRect.top + 8;
   }
 
   refreshObservedBlocks(): void {

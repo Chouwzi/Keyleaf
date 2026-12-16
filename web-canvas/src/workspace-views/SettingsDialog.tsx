@@ -61,7 +61,7 @@ export type SettingsDialogProps = Readonly<{
   onSetTheme: (theme: AppTheme) => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onOpenAccount?: () => void;
-  onSignOut?: () => void;
+  onSignOut?: () => boolean | void;
   cloudBaseUrl?: string | null;
   hasCloudAuth?: boolean;
   serviceModeStorage?: Storage | null;
@@ -501,7 +501,7 @@ export function SettingsDialog({
   };
 
   const handleSignOutAction = () => {
-    onSignOut?.();
+    if (onSignOut?.() === false) return;
     pushToast({
       kind: 'info',
       title: t('settings.signedOutTitle'),

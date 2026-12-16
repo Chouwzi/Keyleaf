@@ -8,6 +8,7 @@ import {
   type ProbePersonalModelsResult,
 } from './aiServiceConfig';
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
+import type { AudioRecoveryBridge } from '../shared/audioRecoveryTypes';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import { readStoredNoteLanguage } from '../shared/noteLanguage';
@@ -50,6 +51,7 @@ import {
   type VaultIntentRequest,
   type WriteOnlySecrets,
 } from './hostLink';
+import type { AudioRecoveryStore } from './live-browser/audioRecoveryStore';
 import {
   type CaptureActionResult,
   LiveSessionController,
@@ -253,6 +255,7 @@ export interface BrowserLiveHostLinkOptions {
   rememberKeysStorage?: Storage | null;
   secretSessionStorage?: Storage | null;
   studioArtifactsStore?: StudioArtifactsStore;
+  audioRecoveryStore?: AudioRecoveryStore;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -314,6 +317,7 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly aiChatEngine: PcAiChatEngine;
   readonly aiChat: AiChatBridge;
   readonly studioArtifacts: StudioArtifactsBridge;
+  readonly audioRecovery: AudioRecoveryBridge;
   private readonly studioStore: StudioArtifactsStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
@@ -525,6 +529,8 @@ export class BrowserLiveHostLink implements HostLink {
       },
       {
         resolveLiveAudio: (lectureId) => this.sessionController.getLiveAudioSegments(lectureId),
+        resolveClipAudio: (lectureId, positionMs) =>
+          this.sessionController.loadClipAudioForPlayback(lectureId, positionMs),
       },
     );
 
@@ -533,6 +539,7 @@ export class BrowserLiveHostLink implements HostLink {
       store: this.store,
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
+      audioRecoveryStore: options.audioRecoveryStore,
       hosted: {
         isActive: () => self.isHostedModeActive(),
         getServiceFingerprintContext: () => {
@@ -598,8 +605,20 @@ export class BrowserLiveHostLink implements HostLink {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
+        onDeleteBookmarkBlock: (lectureId, blockId) => {
+          const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+          if (mutations.length === 0) return false;
+          this.enqueueUserBlockDelete(lectureId, blockId);
+          this.emitNotebookDelta({
+            lectureId,
+            revision: this.store.getRevision(),
+            mutations,
+          });
+          return true;
+        },
       },
     });
+    this.audioRecovery = this.sessionController.audioRecoveryBridge;
   }
 
   private get isSilenced(): boolean {
@@ -614,6 +633,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.disposed = false;
     this.sessionController.markStarted();
     void this.ensureSecretsHydrated();
+    void this.sessionController.hydrateAudioRecovery();
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
         this.unsubscribeMeetingWorkspace?.();
@@ -786,6 +806,15 @@ export class BrowserLiveHostLink implements HostLink {
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
       this.aiChatEngine.abortAll();
+      const purgePromise = this.sessionController
+        .handleUserScopeChange({ nextUserId: null, isSignOut: true })
+        .then(() => {
+          if (!this.disposed && hadCloudUser) {
+            return this.sessionController.hydrateAudioRecovery();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
         setStarredLecturesUserScope(null);
@@ -800,7 +829,7 @@ export class BrowserLiveHostLink implements HostLink {
       }
       this.emitVaultReset();
       this.notifySyncStatusListeners();
-      return done;
+      return Promise.all([done, purgePromise]).then(() => undefined);
     }
 
     const nextUserId = userId?.trim() || 'default';
@@ -816,8 +845,19 @@ export class BrowserLiveHostLink implements HostLink {
       this.courseQaTurns.clear();
       this.aiChatEngine.setUserScope(nextUserId);
       this.studioStore.setUserScope(nextUserId);
+      void this.sessionController
+        .handleUserScopeChange({ nextUserId, isSignOut: false })
+        .then(() => {
+          if (!this.disposed) {
+            return this.sessionController.hydrateAudioRecovery();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
       this.emitNotebookReset();
       this.emitPlaybackReset();
+    } else {
+      this.sessionController.resetPipelineRecoveryState(true);
     }
 
     this.emitVaultReset();
@@ -1060,6 +1100,10 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.deleteBlock': {
+        this.sessionController.cleanupDeletedBookmark(
+          frame.payload.lectureId,
+          frame.payload.blockId,
+        );
         const mutations = this.store.applyUserDeleteBlock(
           frame.payload.lectureId,
           frame.payload.blockId,
@@ -1605,8 +1649,11 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private readonly handleWindowOnline = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
-    void this.syncCoordinator.syncNow();
+    if (this.disposed) return;
+    this.sessionController.handleNetworkOnline();
+    if (this.cloudSyncActive && this.syncCoordinator) {
+      void this.syncCoordinator.syncNow();
+    }
   };
 
   private readonly handleVisibilityChange = (): void => {
@@ -2337,7 +2384,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'quota_exhausted',
             retryable: false,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: true,
             hostErrorCode: err.hostErrorCode,
@@ -2346,7 +2393,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'rate_limited',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,
@@ -2355,7 +2402,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'server_overloaded',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,

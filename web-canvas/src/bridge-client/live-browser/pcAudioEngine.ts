@@ -795,6 +795,10 @@ function closeAudioContextQuietly(ctx: AudioContext | null): void {
 
 export interface PcAudioPlayerOptions {
   resolveLiveAudio?: (lectureId: string) => Promise<LectureAudioSegment[] | null>;
+  resolveClipAudio?: (
+    lectureId: string,
+    positionMs: number,
+  ) => Promise<{ blob: Blob; startMs: number; durationMs: number } | null>;
 }
 
 const HTML_AUDIO_METADATA_TIMEOUT_MS = 1500;
@@ -815,6 +819,7 @@ export class PcAudioPlayerController {
   private bufferGen = 0;
   private opSeq = 0;
   private staleMedia = false;
+  private clipOffsetMs = 0;
   private playbackTimer: ReturnType<typeof setInterval> | null = null;
   private state: PlaybackProgress = {
     lectureId: null,
@@ -878,16 +883,17 @@ export class PcAudioPlayerController {
       this.staleMedia = true;
     }
     this.primePlaybackContextSync(lectureId, seq);
-    const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs, seq);
+    const ready = await this.ensureMediaLoaded(lectureId, fallbackDurationMs, seq, positionMs);
     if (seq !== this.opSeq) return true;
     if (!ready) return false;
 
+    const effectiveSeekMs = Math.max(0, positionMs - this.clipOffsetMs);
     if (this.decodedBuffer && this.playbackCtx) {
-      await this.startBufferPlaybackAt(lectureId, positionMs, seq);
+      await this.startBufferPlaybackAt(lectureId, effectiveSeekMs, seq);
       return true;
     }
 
-    await this.seekHtmlAudioElement(lectureId, positionMs, seq);
+    await this.seekHtmlAudioElement(lectureId, effectiveSeekMs, seq);
     return true;
   }
 
@@ -1065,10 +1071,10 @@ export class PcAudioPlayerController {
     this.state = {
       ...this.state,
       lectureId,
-      positionMs: Math.round(safeSec * 1000),
+      positionMs: this.clipOffsetMs + Math.round(safeSec * 1000),
       durationMs:
         Number.isFinite(el.duration) && el.duration > 0
-          ? Math.round(el.duration * 1000)
+          ? this.clipOffsetMs + Math.round(el.duration * 1000)
           : this.state.durationMs,
       isPlaying: !el.paused,
     };
@@ -1212,7 +1218,12 @@ export class PcAudioPlayerController {
       this.bufferSource = null;
       this.bufferOffsetMs = totalMs;
       setActiveAcousticAnalyser(null);
-      this.state = { ...this.state, positionMs: totalMs, durationMs: totalMs, isPlaying: false };
+      this.state = {
+        ...this.state,
+        positionMs: this.clipOffsetMs + totalMs,
+        durationMs: this.clipOffsetMs + totalMs,
+        isPlaying: false,
+      };
       this.onProgress(this.state);
     };
     this.bufferOffsetMs = clampedMs;
@@ -1225,8 +1236,8 @@ export class PcAudioPlayerController {
     this.state = {
       ...this.state,
       lectureId,
-      positionMs: clampedMs,
-      durationMs: totalMs,
+      positionMs: this.clipOffsetMs + clampedMs,
+      durationMs: this.clipOffsetMs + totalMs,
       isPlaying: true,
     };
     this.startProgressLoop();
@@ -1420,12 +1431,19 @@ export class PcAudioPlayerController {
     lectureId: string,
     fallbackDurationMs: number,
     expectedSeq: number,
+    requestedPositionMs?: number,
   ): Promise<boolean> {
-    if (!this.staleMedia && this.state.lectureId === lectureId && (this.decodedBuffer || this.audioEl)) {
+    if (
+      !this.staleMedia &&
+      this.clipOffsetMs === 0 &&
+      this.state.lectureId === lectureId &&
+      (this.decodedBuffer || this.audioEl)
+    ) {
       return expectedSeq === this.opSeq;
     }
     this.releaseMediaResources(true);
     this.staleMedia = false;
+    this.clipOffsetMs = 0;
     const liveResolved = this.options?.resolveLiveAudio
       ? await Promise.resolve(this.options.resolveLiveAudio(lectureId)).catch(() => null)
       : null;
@@ -1433,10 +1451,30 @@ export class PcAudioPlayerController {
       this.releaseUnusedPrimedContext(expectedSeq);
       return false;
     }
-    const segments =
+    let segments =
       liveResolved && liveResolved.length > 0
         ? liveResolved
         : await loadLectureAudioSegments(lectureId);
+
+    if (expectedSeq !== this.opSeq) {
+      this.releaseUnusedPrimedContext(expectedSeq);
+      return false;
+    }
+
+    if (segments.length === 0 && requestedPositionMs !== undefined && this.options?.resolveClipAudio) {
+      const clipAudio = await this.options
+        .resolveClipAudio(lectureId, requestedPositionMs)
+        .catch(() => null);
+      if (expectedSeq !== this.opSeq) {
+        this.releaseUnusedPrimedContext(expectedSeq);
+        return false;
+      }
+      if (clipAudio && clipAudio.blob.size > 0) {
+        this.clipOffsetMs = Math.max(0, Math.round(clipAudio.startMs));
+        segments = [{ blob: clipAudio.blob, durationMs: clipAudio.durationMs }];
+      }
+    }
+
     if (expectedSeq !== this.opSeq || segments.length === 0) {
       this.releaseUnusedPrimedContext(expectedSeq);
       return false;
@@ -1460,7 +1498,12 @@ export class PcAudioPlayerController {
         if (!this.state.isPlaying || !this.bufferSource) return;
         const pos = this.computeBufferPositionMs();
         const dur = Math.max(1000, Math.round(this.decodedBuffer.duration * 1000));
-        this.state = { ...this.state, positionMs: pos, durationMs: dur, isPlaying: true };
+        this.state = {
+          ...this.state,
+          positionMs: this.clipOffsetMs + pos,
+          durationMs: this.clipOffsetMs + dur,
+          isPlaying: true,
+        };
         this.onProgress(this.state);
         return;
       }
@@ -1473,8 +1516,8 @@ export class PcAudioPlayerController {
           : this.state.durationMs;
       this.state = {
         ...this.state,
-        positionMs: Math.round(this.audioEl.currentTime * 1000),
-        durationMs: dur,
+        positionMs: this.clipOffsetMs + Math.round(this.audioEl.currentTime * 1000),
+        durationMs: this.clipOffsetMs + dur,
         isPlaying: true,
       };
       this.onProgress(this.state);

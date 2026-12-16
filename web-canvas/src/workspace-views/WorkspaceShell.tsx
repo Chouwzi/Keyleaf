@@ -14,6 +14,7 @@ import {
   LIBRARY_QA_SCOPE_ID,
   parseAiAnswerToNoteBlocks,
   planStudyRecapBlocks,
+  useAudioRecovery,
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
@@ -80,6 +81,10 @@ import {
 } from '../ui-primitives';
 import { AiChatView, type AiChatSaveTarget } from './AiChatView';
 import { AudioPlayerBar } from './AudioPlayerBar';
+import {
+  CanvasAudioRecoveryPill,
+  RecoveredNotesChip,
+} from './AudioRecoveryStrip';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
 import { CourseAskSheet } from './CourseAskSheet';
 import { CourseDetailView } from './CourseDetailView';
@@ -345,6 +350,7 @@ function WorkspaceShellInner() {
   const vault = useVaultFacet();
   const capabilities = useHostCapabilities();
   const { preferences, savePreferences } = useStudioPreferences();
+  const audioRecovery = useAudioRecovery();
   const cloudSession = useCloudSession(runtime);
   const { profile: userProfile, saveProfile, signOutToGuest } = cloudSession;
   const { starredIds, isStarred, toggleStarred } = useStarredLectures();
@@ -430,6 +436,83 @@ function WorkspaceShellInner() {
     intent: AiChatLaunchIntent;
   } | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
+  const [recoveredChip, setRecoveredChip] = useState<{
+    lectureId: string;
+    startMs: number;
+    endMs: number;
+    targetBlockId: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const bridge = runtime.audioRecovery;
+    if (!bridge) return;
+    return bridge.observeResolved((event) => {
+      if (event.outcome === 'retracted_silence' && event.manual) {
+        pushToast({
+          kind: 'info',
+          title: t('audioRecovery.manualSilenceToast', {
+            time: formatTimestampMs(event.startMs),
+          }),
+        });
+      }
+    });
+  }, [runtime, pushToast, t]);
+
+  useEffect(() => {
+    if (!recoveredChip) return;
+    const timer = window.setTimeout(() => {
+      setRecoveredChip(null);
+    }, 8_000);
+    return () => window.clearTimeout(timer);
+  }, [recoveredChip]);
+
+  useEffect(() => {
+    setRecoveredChip((prev) =>
+      prev && prev.lectureId === doc.state.activeLectureId ? prev : null,
+    );
+  }, [doc.state.activeLectureId]);
+
+  const handleAboveViewportRecovery = useCallback(
+    (info: { lectureId: string; blockId: string; startMs: number; endMs: number }) => {
+      setRecoveredChip((prev) => {
+        if (prev && prev.lectureId === info.lectureId) {
+          return {
+            lectureId: info.lectureId,
+            startMs: Math.min(prev.startMs, info.startMs),
+            endMs: Math.max(prev.endMs, info.endMs),
+            targetBlockId: prev.targetBlockId,
+          };
+        }
+        return {
+          lectureId: info.lectureId,
+          startMs: info.startMs,
+          endMs: info.endMs,
+          targetBlockId: info.blockId,
+        };
+      });
+    },
+    [],
+  );
+
+  const handleRequestSignOut = useCallback((): boolean => {
+    const pendingCount = audioRecovery.getPendingCount();
+    if (pendingCount > 0 && !preferences.saveLocalAudioBackup) {
+      setConfirmDialog({ type: 'sign-out-pending-audio', pendingCount });
+      return false;
+    }
+    signOutToGuest();
+    return true;
+  }, [audioRecovery, preferences.saveLocalAudioBackup, signOutToGuest]);
+
+  const guardedCloudSession = useMemo(
+    () => ({
+      ...cloudSession,
+      signOutToGuest: () => {
+        handleRequestSignOut();
+      },
+    }),
+    [cloudSession, handleRequestSignOut],
+  );
   const [batteryDismissed, setBatteryDismissed] = useState(false);
   const [dismissedInterruptedIds, setDismissedInterruptedIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -2849,6 +2932,11 @@ function WorkspaceShellInner() {
       onChangeNoteLanguage={setNoteLanguage}
       quickMarkSlot={desktopRailQuickMarkSlot}
       scrollContainerRef={lecturePaneRef}
+      audioRecoveryByBlockId={audioRecovery.snapshot.byBlockId}
+      audioRecoveryBatch={audioRecovery.snapshot.batch}
+      onRetryLectureAudioClips={(lectureId) => void audioRecovery.retryLectureClips(lectureId)}
+      onPauseAudioRecoveryBatch={audioRecovery.pauseBatch}
+      onOpenSettings={() => setSettingsOpen(true)}
       taskOverviewSlot={
         activeLecture ? (
           <TaskOverview
@@ -3248,7 +3336,7 @@ function WorkspaceShellInner() {
   };
 
   return (
-    <CloudSessionContext.Provider value={cloudSession}>
+    <CloudSessionContext.Provider value={guardedCloudSession}>
     <CloudAuthGate isCompact={isCompact} theme={vault.state.theme} onCompleteAuth={handleCompleteAuth} onToggleTheme={() => void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')}>
     <div
       ref={shellRootRef}
@@ -3889,9 +3977,40 @@ function WorkspaceShellInner() {
                     ) : null}
 
                     <div
-                      className={showListeningEmpty ? 'hidden' : 'flex min-h-0 flex-1 flex-col'}
+                      className={showListeningEmpty ? 'hidden' : 'relative flex min-h-0 flex-1 flex-col'}
                       aria-hidden={showListeningEmpty ? 'true' : undefined}
                     >
+                      {activeLecture && (!showDesktopInspector || !studioRailOpen) ? (
+                        <div className="px-4 pt-2" style={{ zIndex: 'var(--z-sticky)' }}>
+                          <CanvasAudioRecoveryPill
+                            lectureId={activeLecture.id}
+                            recoveryByBlockId={audioRecovery.snapshot.byBlockId}
+                            batch={audioRecovery.snapshot.batch}
+                            onRetryAll={(lectureId) => void audioRecovery.retryLectureClips(lectureId)}
+                            onJumpToBlock={(blockId) => handleSelectHeading(blockId)}
+                            onOpenSettings={() => setSettingsOpen(true)}
+                          />
+                        </div>
+                      ) : null}
+                      {activeLecture && recoveredChip && recoveredChip.lectureId === activeLecture.id ? (
+                        <div
+                          className="pointer-events-none absolute inset-x-0 top-3 flex justify-center px-3"
+                          style={{ zIndex: 'var(--z-sticky)' }}
+                        >
+                          <div className="pointer-events-auto">
+                            <RecoveredNotesChip
+                              startMs={recoveredChip.startMs}
+                              endMs={recoveredChip.endMs}
+                              targetBlockId={recoveredChip.targetBlockId}
+                              onView={(blockId) => {
+                                setRecoveredChip(null);
+                                handleSelectHeading(blockId);
+                              }}
+                              onDismiss={() => setRecoveredChip(null)}
+                            />
+                          </div>
+                        </div>
+                      ) : null}
                       <NotePrivacyControls
                         lectureId={doc.state.activeLectureId}
                         blocks={doc.state.blocks}
@@ -3948,6 +4067,18 @@ function WorkspaceShellInner() {
                           }
                           onSaveAnchor={handleSaveAnchor}
                           onVisualBlocksChange={handleVisualBlocksChange}
+                          audioRecoveryByBlockId={audioRecovery.snapshot.byBlockId}
+                          onRetryAudioClip={(lectureId, blockId) =>
+                            void audioRecovery.retryClip(lectureId, blockId)
+                          }
+                          onRetryLectureAudioClips={(lectureId) =>
+                            void audioRecovery.retryLectureClips(lectureId)
+                          }
+                          onDismissAudioClip={(lectureId, blockId) =>
+                            void audioRecovery.dismissClip(lectureId, blockId)
+                          }
+                          onOpenSettings={() => setSettingsOpen(true)}
+                          onAboveViewportRecovery={handleAboveViewportRecovery}
                         />
                       </NotePrivacyControls>
                     </div>
@@ -4332,12 +4463,21 @@ function WorkspaceShellInner() {
           setSettingsOpen(false);
           openWelcomeView();
         }}
-        onSignOut={signOutToGuest}
+        onSignOut={handleRequestSignOut}
       />
 
       <ConfirmDialogs
         dialog={confirmDialog}
         onCancel={handleCloseConfirm}
+        onConfirmSignOut={() => {
+          setConfirmDialog(null);
+          signOutToGuest();
+          pushToast({
+            kind: 'info',
+            title: t('settings.signedOutTitle'),
+            description: t('settings.signedOutDesc'),
+          });
+        }}
         onConfirmEndLecture={(lectureId) => {
           setConfirmDialog(null);
           handleStopLectureWithFeedback(lectureId);

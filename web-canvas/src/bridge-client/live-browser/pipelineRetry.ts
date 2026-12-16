@@ -733,7 +733,11 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
   sleeper: CancelableSleeper;
   onPendingChanged: () => void;
   onEmptyDropped: () => void;
-  onBookmarkAndDrop: (chunk: TChunk, consumedCount: number) => void;
+  onBookmarkAndDrop: (
+    chunk: TChunk,
+    consumedCount: number,
+    classified?: ClassifiedPipelineError,
+  ) => void;
   onEmitNotice: (classified: ClassifiedPipelineError, configFingerprint: string) => void;
 }): Promise<'break' | 'continue'> {
   if (options.isDisposed()) return 'break';
@@ -757,7 +761,7 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
     return 'continue';
   }
   if (!classified.retryable) {
-    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount, classified);
     if (isPermanentBreakerKind(classified.kind)) {
       options.recovery.open(classified, options.configFingerprint, Number.POSITIVE_INFINITY);
     }
@@ -768,7 +772,7 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
   const nextAttempt = head.retries + 1;
   const backoff = computeRetryBackoffMs(classified, nextAttempt);
   if (backoff.deferToCooldownMs !== undefined) {
-    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount, classified);
     options.recovery.open(
       classified,
       options.configFingerprint,
@@ -780,7 +784,7 @@ export async function handleQueuedChunkFailure<TChunk extends RetryableQueuedChu
 
   head.retries = nextAttempt;
   if (head.retries >= 3) {
-    options.onBookmarkAndDrop(options.chunk, options.consumedCount);
+    options.onBookmarkAndDrop(options.chunk, options.consumedCount, classified);
     options.onEmitNotice(classified, options.configFingerprint);
   } else {
     if (options.consumedCount > 1) {
