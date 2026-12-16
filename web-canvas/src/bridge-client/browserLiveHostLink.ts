@@ -547,6 +547,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             serviceMode: active ? 'hosted' : 'personal',
             cloudBaseUrl: active ? self.cloudBaseUrl ?? '' : '',
+            userScope: self.activeCloudUserId ?? '__local__',
           };
         },
         get bridge(): HostedSynthesisBridge {
@@ -803,12 +804,20 @@ export class BrowserLiveHostLink implements HostLink {
     if (this.disposed) return Promise.resolve();
     if (!authenticated) {
       const hadCloudUser = this.activeCloudUserId !== null;
+      const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
       this.aiChatEngine.abortAll();
+      if (hadCloudUser) {
+        this.player.reset();
+      }
       const purgePromise = hadCloudUser
         ? this.sessionController
-            .handleUserScopeChange({ nextUserId: null, isSignOut: true })
+            .handleUserScopeChange({
+              nextUserId: null,
+              isSignOut: true,
+              prevSaveLocalAudioBackup: prevKeepLocalAudio,
+            })
             .then(() => {
               if (!this.disposed && this.activeCloudUserId === null) {
                 return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
@@ -834,12 +843,15 @@ export class BrowserLiveHostLink implements HostLink {
       return Promise.all([done, purgePromise]).then(() => undefined);
     }
 
+    const prevCloudUserId = this.activeCloudUserId;
     const nextUserId = userId?.trim() || 'default';
-    const userChanged = this.activeCloudUserId !== nextUserId;
+    const userChanged = prevCloudUserId !== nextUserId;
+    const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     this.cloudSyncActive = true;
     this.activeCloudUserId = nextUserId;
 
     if (userChanged) {
+      this.player.reset();
       setStarredLecturesUserScope(nextUserId);
       setPrivateNotesUserScope(nextUserId);
       this.store.setPersistenceUserScope(nextUserId);
@@ -848,7 +860,11 @@ export class BrowserLiveHostLink implements HostLink {
       this.aiChatEngine.setUserScope(nextUserId);
       this.studioStore.setUserScope(nextUserId);
       void this.sessionController
-        .handleUserScopeChange({ nextUserId, isSignOut: false })
+        .handleUserScopeChange({
+          nextUserId,
+          isSignOut: prevCloudUserId !== null,
+          prevSaveLocalAudioBackup: prevKeepLocalAudio,
+        })
         .then(() => {
           if (!this.disposed && this.activeCloudUserId === nextUserId) {
             return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
@@ -1279,7 +1295,11 @@ export class BrowserLiveHostLink implements HostLink {
         return;
 
       case 'vault.updatePreferences': {
+        const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
         const nextPrefs = this.store.updatePreferences(frame.payload);
+        if (prevKeepLocalAudio && !nextPrefs.saveLocalAudioBackup) {
+          void this.sessionController.purgeExpiredAudioRecovery();
+        }
         this.enqueuePreferencesUpdate(nextPrefs);
         this.emit({
           frame: 'state_patch',
@@ -1659,8 +1679,12 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private readonly handleVisibilityChange = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
+    if (this.disposed) return;
     const state = this.win?.document?.visibilityState;
+    if (state === 'visible') {
+      void this.sessionController.purgeExpiredAudioRecovery();
+    }
+    if (!this.cloudSyncActive || !this.syncCoordinator) return;
     if (state === 'visible') {
       void this.syncCoordinator.syncNow();
     } else if (state === 'hidden') {

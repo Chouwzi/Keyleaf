@@ -1133,6 +1133,7 @@ export class PcAudioPlayerController {
     this.stopBufferSource();
     this.decodedBuffer = null;
     this.bufferOffsetMs = 0;
+    this.clipOffsetMs = 0;
     if (this.playbackTimer) {
       clearInterval(this.playbackTimer);
       this.playbackTimer = null;

@@ -473,6 +473,7 @@ function sha256HexSync(input: string): string {
 export interface AiServiceFingerprintContext {
   serviceMode?: 'hosted' | 'personal';
   cloudBaseUrl?: string | null;
+  userScope?: string | null;
 }
 
 export function buildAiConfigFingerprint(
@@ -492,6 +493,7 @@ export function buildAiConfigFingerprint(
     (settings.cfAccessClientSecret ?? '').trim(),
     serviceContext?.serviceMode ?? 'personal',
     (serviceContext?.cloudBaseUrl ?? '').trim(),
+    (serviceContext?.userScope ?? '').trim(),
   ]);
   return sha256HexSync(`${FINGERPRINT_SESSION_SALT}:${canonicalPayload}`);
 }

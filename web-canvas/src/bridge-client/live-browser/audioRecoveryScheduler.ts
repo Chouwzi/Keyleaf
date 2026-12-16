@@ -23,6 +23,8 @@ import type {
   NoteBlock,
 } from '../types';
 import {
+  AUDIO_RECOVERY_BACKUP_TTL_MS,
+  AUDIO_RECOVERY_EPHEMERAL_TTL_MS,
   buildRecoveryRecordKey,
   toAudioRecoveryView,
   type AudioRecoveryRecord,
@@ -1089,6 +1091,7 @@ export class AudioRecoveryScheduler {
   private recoveryCooldownUntilMs = 0;
   private recentRateLimited = false;
   private manualPriorityIds = new Set<string>();
+  private readonly lockDeferredUntilByBlockId = new Map<string, number>();
   private activeBatch: {
     lectureId: string;
     totalCount: number;
@@ -1161,6 +1164,7 @@ export class AudioRecoveryScheduler {
     configFingerprint: string;
     originServiceMode: 'hosted' | 'personal';
   }): Promise<AudioRecoveryRecord> {
+    const expectedEpoch = this.runEpoch;
     const now = this.clock();
     const category = classifyRecoveryFailureCategory(params.classified);
     const isPermanent = !params.classified.retryable || isConfigFailureCategory(category);
@@ -1198,8 +1202,11 @@ export class AudioRecoveryScheduler {
       params.wavBytes,
     );
 
+    if (this.disposed || this.runEpoch !== expectedEpoch) {
+      return saved;
+    }
     this.notifySnapshotChanged();
-    if (state === 'queued' && !this.disposed) {
+    if (state === 'queued') {
       this.scheduleNextTick();
     }
     return saved;
@@ -1368,7 +1375,7 @@ export class AudioRecoveryScheduler {
 
     const eligible = this.store
       .listCachedMeta(lectureId)
-      .filter((r) => r.state === 'queued');
+      .filter((r) => r.state === 'queued' && !this.isBookmarkProtected(lectureId, r.bookmarkBlockId));
     if (eligible.length === 0) {
       return { processed: 0, remaining: this.getPendingRecoveryCount(lectureId) };
     }
@@ -1388,6 +1395,7 @@ export class AudioRecoveryScheduler {
 
         const fresh = this.store.getCachedMeta(rec.bookmarkBlockId);
         if (!fresh || fresh.state !== 'queued') continue;
+        if (this.isBookmarkProtected(lectureId, fresh.bookmarkBlockId)) continue;
 
         const outcome = await this.executeSingleClipWithBudget(fresh, false, deadlineMs);
         if (outcome === 'resolved') {
@@ -1422,12 +1430,14 @@ export class AudioRecoveryScheduler {
    */
   async hydrateForCurrentScope(validBookmarkIds?: ReadonlySet<string>): Promise<void> {
     if (this.disposed) return;
+    const expectedEpoch = this.runEpoch;
     await this.store.hydrateScope({
       saveLocalAudioBackup: this.host.shouldKeepLocalAudio(),
       validBookmarkIds,
     });
+    if (this.disposed || this.runEpoch !== expectedEpoch) return;
     this.notifySnapshotChanged();
-    if (this.isOnlineFn() && !this.disposed) {
+    if (this.isOnlineFn()) {
       this.scheduleNextTick();
     }
   }
@@ -1442,6 +1452,8 @@ export class AudioRecoveryScheduler {
    */
   async retryClip(lectureId: string, blockId: string): Promise<boolean> {
     if (this.disposed) return false;
+    if (this.isBookmarkProtected(lectureId, blockId)) return false;
+    const expectedEpoch = this.runEpoch;
     const rec = this.store.getCachedMeta(blockId);
     if (!rec || rec.lectureId !== lectureId) return false;
     if (rec.state === 'audio_unavailable' && !this.host.hasFallbackMasterAudio?.(lectureId)) {
@@ -1449,11 +1461,13 @@ export class AudioRecoveryScheduler {
     }
 
     this.recoveryCooldownUntilMs = 0;
+    this.lockDeferredUntilByBlockId.delete(blockId);
     this.manualPriorityIds.add(blockId);
     await this.store.updateMeta(blockId, {
       state: 'queued',
       nextAutoRetryAtMs: this.clock(),
     });
+    if (this.disposed || this.runEpoch !== expectedEpoch) return false;
     this.notifySnapshotChanged();
     void this.kickPump();
     return true;
@@ -1464,24 +1478,35 @@ export class AudioRecoveryScheduler {
    */
   async retryLectureClips(lectureId: string): Promise<void> {
     if (this.disposed) return;
+    const expectedEpoch = this.runEpoch;
     const targets = this.store
       .listCachedMeta(lectureId)
-      .filter((r) => isActionableRecoveryState(r.state));
+      .filter(
+        (r) =>
+          isActionableRecoveryState(r.state) &&
+          !this.isBookmarkProtected(lectureId, r.bookmarkBlockId),
+      );
     if (targets.length === 0) return;
 
     this.recoveryCooldownUntilMs = 0;
     const now = this.clock();
     const targetIds = new Set<string>();
     for (const rec of targets) {
-      targetIds.add(rec.bookmarkBlockId);
-      this.manualPriorityIds.add(rec.bookmarkBlockId);
+      if (this.disposed || this.runEpoch !== expectedEpoch) return;
+      if (this.isBookmarkProtected(lectureId, rec.bookmarkBlockId)) continue;
+      this.lockDeferredUntilByBlockId.delete(rec.bookmarkBlockId);
       if (rec.state !== 'retrying') {
         await this.store.updateMeta(rec.bookmarkBlockId, {
           state: 'queued',
           nextAutoRetryAtMs: now,
         });
+        if (this.disposed || this.runEpoch !== expectedEpoch) return;
       }
+      targetIds.add(rec.bookmarkBlockId);
+      this.manualPriorityIds.add(rec.bookmarkBlockId);
     }
+
+    if (this.disposed || this.runEpoch !== expectedEpoch || targetIds.size === 0) return;
 
     this.activeBatch = {
       lectureId,
@@ -1510,12 +1535,15 @@ export class AudioRecoveryScheduler {
    */
   async dismissClip(lectureId: string, blockId: string): Promise<boolean> {
     if (this.disposed) return false;
+    const expectedEpoch = this.runEpoch;
     await this.cancelAndPurgeBookmark(lectureId, blockId);
+    if (this.disposed || this.runEpoch !== expectedEpoch) return false;
     return this.host.deleteBookmarkBlock(lectureId, blockId);
   }
 
   async cancelAndPurgeBookmark(lectureId: string, blockId: string): Promise<void> {
     this.manualPriorityIds.delete(blockId);
+    this.lockDeferredUntilByBlockId.delete(blockId);
     if (this.activeBlockId === blockId) {
       this.activeAbort?.abort();
     }
@@ -1548,16 +1576,44 @@ export class AudioRecoveryScheduler {
   }
 
   /**
+   * Enforces ephemeral 24h TTL (or 7d when backup enabled) on active-scope clips in long-lived
+   * tabs (called on visibilitychange, preference flip to backup=false, and before WAV access).
+   */
+  async enforceTtlSweep(): Promise<number> {
+    if (this.disposed) return 0;
+    const expectedEpoch = this.runEpoch;
+    const expired = await this.store.purgeExpired(this.host.shouldKeepLocalAudio());
+    if (this.disposed || this.runEpoch !== expectedEpoch) return 0;
+    if (expired.length > 0) {
+      for (const rec of expired) {
+        this.manualPriorityIds.delete(rec.bookmarkBlockId);
+        this.lockDeferredUntilByBlockId.delete(rec.bookmarkBlockId);
+        this.advanceBatchCompletion(rec.lectureId, rec.bookmarkBlockId);
+      }
+      this.notifySnapshotChanged();
+    }
+    return expired.length;
+  }
+
+  /**
    * Playback helper: allows clicking Play on a failed clip (`13:08`) to play directly
    * from buffered IDB `clip_audio` even when `saveLocalAudioBackup === false`.
+   * Enforces active TTL so expired ephemeral WAVs are purged and never played in open tabs.
    */
   async loadClipAudioForPlayback(
     lectureId: string,
     positionMs: number,
   ): Promise<{ blob: Blob; startMs: number; durationMs: number } | null> {
+    if (this.disposed) return null;
+    const expectedEpoch = this.runEpoch;
     const meta = this.store.findClipMetaAtPosition(lectureId, positionMs);
     if (!meta) return null;
+    if (this.isRecordExpired(meta)) {
+      await this.enforceTtlSweep();
+      return null;
+    }
     const wavBytes = await this.store.loadClipWav(meta.bookmarkBlockId);
+    if (this.disposed || this.runEpoch !== expectedEpoch) return null;
     if (!wavBytes || wavBytes.byteLength === 0) return null;
     const copy = new Uint8Array(wavBytes.byteLength);
     copy.set(wavBytes);
@@ -1570,14 +1626,16 @@ export class AudioRecoveryScheduler {
 
   /**
    * Aborts all in-flight recovery calls, resets timers/tokens, optionally purges ephemeral
-   * WAV audio on explicit Sign-Out, and switches the store to `nextUserId`.
+   * WAV audio on explicit Sign-Out / account swap, and switches the store to `nextUserId`.
    */
   async handleUserScopeChange(options: {
     nextUserId: string | null;
     isSignOut: boolean;
+    prevSaveLocalAudioBackup?: boolean;
   }): Promise<number> {
     const prevScope = this.store.getUserScope();
-    const shouldKeepLocalAudio = this.host.shouldKeepLocalAudio();
+    const shouldKeepLocalAudio =
+      options.prevSaveLocalAudioBackup ?? this.host.shouldKeepLocalAudio();
 
     this.runEpoch += 1;
     this.clearScheduledTimer();
@@ -1592,6 +1650,7 @@ export class AudioRecoveryScheduler {
     this.recoveryCooldownUntilMs = 0;
     this.recentRateLimited = false;
     this.manualPriorityIds.clear();
+    this.lockDeferredUntilByBlockId.clear();
     this.activeBatch = null;
 
     // Synchronously bump scopeEpoch, detach opChain, and switch to nextUserId FIRST
@@ -1618,11 +1677,27 @@ export class AudioRecoveryScheduler {
     this.activeBlockId = null;
     this.running = false;
     this.manualPriorityIds.clear();
+    this.lockDeferredUntilByBlockId.clear();
     this.activeBatch = null;
     this.snapshotListeners.clear();
     this.resolvedListeners.clear();
     this.resolvedInterceptor = null;
     this.store.close();
+  }
+
+  private isBookmarkProtected(lectureId: string, blockId: string): boolean {
+    try {
+      return this.host.getProtectedBlockIds(lectureId).has(blockId);
+    } catch {
+      return true;
+    }
+  }
+
+  private isRecordExpired(record: AudioRecoveryRecord): boolean {
+    const ttlMs = this.host.shouldKeepLocalAudio()
+      ? AUDIO_RECOVERY_BACKUP_TTL_MS
+      : AUDIO_RECOVERY_EPHEMERAL_TTL_MS;
+    return this.clock() - record.createdAtMs > ttlMs;
   }
 
   private computeCurrentConfigFingerprint(): string {
@@ -1722,9 +1797,27 @@ export class AudioRecoveryScheduler {
 
   private selectNextEligibleClip(): { record: AudioRecoveryRecord; manual: boolean } | null {
     const activeLectureId = this.host.getActiveLectureId();
+    const protectedCache = new Map<string, ReadonlySet<string>>();
+    const isProtected = (lectureId: string, blockId: string): boolean => {
+      let set = protectedCache.get(lectureId);
+      if (!set) {
+        try {
+          set = this.host.getProtectedBlockIds(lectureId);
+        } catch {
+          return true;
+        }
+        protectedCache.set(lectureId, set);
+      }
+      return set.has(blockId);
+    };
     const queued = this.store
       .listCachedMeta()
-      .filter((rec) => rec.state === 'queued' && this.host.hasLecture(rec.lectureId));
+      .filter(
+        (rec) =>
+          rec.state === 'queued' &&
+          this.host.hasLecture(rec.lectureId) &&
+          !isProtected(rec.lectureId, rec.bookmarkBlockId),
+      );
 
     if (queued.length === 0) return null;
 
@@ -1759,6 +1852,7 @@ export class AudioRecoveryScheduler {
       return now + 600;
     }
 
+    const lockDeferredUntil = this.lockDeferredUntilByBlockId.get(record.bookmarkBlockId) ?? 0;
     if (!manual) {
       if (!this.isOnlineFn()) return null;
       const captureState = this.host.getCaptureState();
@@ -1776,14 +1870,23 @@ export class AudioRecoveryScheduler {
             : 0;
         const liveFloorAt = Math.max(settleAt, post429At);
         if (liveFloorAt > now) {
-          return Math.max(liveFloorAt, record.nextAutoRetryAtMs ?? 0, this.recoveryCooldownUntilMs);
+          return Math.max(
+            liveFloorAt,
+            record.nextAutoRetryAtMs ?? 0,
+            this.recoveryCooldownUntilMs,
+            lockDeferredUntil,
+          );
         }
       }
-      const nextDue = Math.max(record.nextAutoRetryAtMs ?? 0, this.recoveryCooldownUntilMs);
+      const nextDue = Math.max(
+        record.nextAutoRetryAtMs ?? 0,
+        this.recoveryCooldownUntilMs,
+        lockDeferredUntil,
+      );
       return nextDue;
     }
 
-    return now;
+    return Math.max(now, lockDeferredUntil);
   }
 
   private kickPump(): Promise<void> {
@@ -1883,12 +1986,20 @@ export class AudioRecoveryScheduler {
 
     const locked = await this.acquireLock(lockName, async () => {
       if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
+      this.lockDeferredUntilByBlockId.delete(blockId);
 
-      // Verify bookmark still exists before making any network call
+      // Verify bookmark still exists and is NOT Private (fail-closed) before reading WAV / calling AI
       const currentBlocks = this.host.getBlocks(lectureId);
       const bookmark = currentBlocks.find((b) => b.id === blockId);
       if (!bookmark || bookmark.status === 'retracted') {
         await this.store.deleteClip(blockId);
+        if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
+        this.manualPriorityIds.delete(blockId);
+        this.advanceBatchCompletion(lectureId, blockId);
+        this.notifySnapshotChanged();
+        return 'skipped' as const;
+      }
+      if (this.isBookmarkProtected(lectureId, blockId)) {
         this.manualPriorityIds.delete(blockId);
         this.advanceBatchCompletion(lectureId, blockId);
         this.notifySnapshotChanged();
@@ -1911,6 +2022,7 @@ export class AudioRecoveryScheduler {
         state: 'retrying',
         updatedAtMs: this.clock(),
       });
+      if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
       this.notifySnapshotChanged();
 
       try {
@@ -1927,6 +2039,7 @@ export class AudioRecoveryScheduler {
             wavByteLength: 0,
             nextAutoRetryAtMs: null,
           });
+          if (this.disposed || this.runEpoch !== expectedEpoch) return 'skipped' as const;
           this.manualPriorityIds.delete(blockId);
           this.advanceBatchCompletion(lectureId, blockId);
           this.notifySnapshotChanged();
@@ -1934,7 +2047,14 @@ export class AudioRecoveryScheduler {
         }
 
         if (!hasAudibleSpeechInWav(wavBytes)) {
-          await this.handleSilenceResult(lectureId, blockId, record.startMs, record.endMs, manual);
+          await this.handleSilenceResult(
+            lectureId,
+            blockId,
+            record.startMs,
+            record.endMs,
+            manual,
+            expectedEpoch,
+          );
           return 'resolved' as const;
         }
 
@@ -1948,11 +2068,18 @@ export class AudioRecoveryScheduler {
         }
 
         if (synthResult.noLectureContent || synthResult.candidates.length === 0) {
-          await this.handleSilenceResult(lectureId, blockId, record.startMs, record.endMs, manual);
+          await this.handleSilenceResult(
+            lectureId,
+            blockId,
+            record.startMs,
+            record.endMs,
+            manual,
+            expectedEpoch,
+          );
           return 'resolved' as const;
         }
 
-        await this.commitRecoveredCandidates({
+        const committed = await this.commitRecoveredCandidates({
           lectureId,
           bookmarkBlockId: blockId,
           startMs: record.startMs,
@@ -1960,8 +2087,12 @@ export class AudioRecoveryScheduler {
           candidates: synthResult.candidates,
           verbatimTranscript: synthResult.verbatimTranscript,
           manual,
+          expectedEpoch,
         });
 
+        if (this.disposed || this.runEpoch !== expectedEpoch || !committed) {
+          return 'skipped' as const;
+        }
         this.recoveryCooldownUntilMs = 0;
         this.recentRateLimited = false;
         return 'resolved' as const;
@@ -1970,7 +2101,7 @@ export class AudioRecoveryScheduler {
           await this.revertAbortedRetrying(blockId, expectedEpoch);
           return 'skipped' as const;
         }
-        await this.handleClipAttemptFailure(record, err, manual);
+        await this.handleClipAttemptFailure(record, err, manual, expectedEpoch);
         return 'failed_pause' as const;
       } finally {
         if (deadlineTimer !== null) {
@@ -1986,11 +2117,13 @@ export class AudioRecoveryScheduler {
     });
 
     if (!locked.acquired) {
-      // Another tab holds the Web Lock for this clip: defer calmly without spinning this tab's pump.
+      if (this.disposed || this.runEpoch !== expectedEpoch) {
+        return 'skipped';
+      }
+      // Another tab holds the Web Lock for this clip: defer strictly via local tab timer
+      // (NEVER overwrite shared IndexedDB clip_meta from a non-lock-holding tab).
       this.manualPriorityIds.delete(blockId);
-      await this.store.updateMeta(blockId, {
-        nextAutoRetryAtMs: this.clock() + 5_000,
-      });
+      this.lockDeferredUntilByBlockId.set(blockId, this.clock() + 5_000);
       return 'failed_pause';
     }
     return locked.value;
@@ -2001,12 +2134,17 @@ export class AudioRecoveryScheduler {
     const latest = this.store.getCachedMeta(blockId);
     if (latest && latest.state === 'retrying') {
       await this.store.updateMeta(blockId, { state: 'queued', updatedAtMs: this.clock() });
+      if (this.disposed || this.runEpoch !== expectedEpoch) return;
       this.notifySnapshotChanged();
     }
   }
 
   private async resolveAudioWav(record: AudioRecoveryRecord): Promise<Uint8Array | null> {
     if (record.hasDirectWav) {
+      if (this.isRecordExpired(record)) {
+        await this.enforceTtlSweep();
+        return null;
+      }
       const direct = await this.store.loadClipWav(record.bookmarkBlockId);
       if (direct && direct.byteLength > 0) {
         return direct;
@@ -2190,7 +2328,14 @@ export class AudioRecoveryScheduler {
     startMs: number,
     endMs: number,
     manual: boolean,
+    expectedEpoch: number,
   ): Promise<void> {
+    if (this.disposed || this.runEpoch !== expectedEpoch) return;
+    if (this.isBookmarkProtected(lectureId, bookmarkBlockId)) {
+      await this.revertAbortedRetrying(bookmarkBlockId, expectedEpoch);
+      return;
+    }
+
     const freshBlocks = this.host.getBlocks(lectureId);
     const bookmark = freshBlocks.find((b) => b.id === bookmarkBlockId);
     if (bookmark && bookmark.status !== 'user_locked') {
@@ -2200,6 +2345,7 @@ export class AudioRecoveryScheduler {
     }
 
     await this.store.deleteClip(bookmarkBlockId);
+    if (this.disposed || this.runEpoch !== expectedEpoch) return;
     this.manualPriorityIds.delete(bookmarkBlockId);
     this.advanceBatchCompletion(lectureId, bookmarkBlockId);
     this.notifySnapshotChanged();
@@ -2228,7 +2374,8 @@ export class AudioRecoveryScheduler {
     candidates: readonly BackfillCandidateBlock[];
     verbatimTranscript: string;
     manual: boolean;
-  }): Promise<void> {
+    expectedEpoch: number;
+  }): Promise<boolean> {
     const {
       lectureId,
       bookmarkBlockId,
@@ -2237,7 +2384,14 @@ export class AudioRecoveryScheduler {
       candidates,
       verbatimTranscript,
       manual,
+      expectedEpoch,
     } = params;
+
+    if (this.disposed || this.runEpoch !== expectedEpoch) return false;
+    if (this.isBookmarkProtected(lectureId, bookmarkBlockId)) {
+      await this.revertAbortedRetrying(bookmarkBlockId, expectedEpoch);
+      return false;
+    }
 
     const freshBlocks = this.host.getBlocks(lectureId);
     const splice = buildPositionalSpliceDeltas({
@@ -2251,10 +2405,11 @@ export class AudioRecoveryScheduler {
 
     if (splice.aborted) {
       await this.store.deleteClip(bookmarkBlockId);
+      if (this.disposed || this.runEpoch !== expectedEpoch) return false;
       this.manualPriorityIds.delete(bookmarkBlockId);
       this.advanceBatchCompletion(lectureId, bookmarkBlockId);
       this.notifySnapshotChanged();
-      return;
+      return false;
     }
 
     const event: AudioRecoveryResolvedEvent = {
@@ -2283,17 +2438,27 @@ export class AudioRecoveryScheduler {
     }
 
     await this.store.deleteClip(bookmarkBlockId);
+    if (this.disposed || this.runEpoch !== expectedEpoch) return false;
     this.manualPriorityIds.delete(bookmarkBlockId);
     this.advanceBatchCompletion(lectureId, bookmarkBlockId);
     this.notifySnapshotChanged();
     this.emitResolved(event);
+    return true;
   }
 
   private async handleClipAttemptFailure(
     record: AudioRecoveryRecord,
     err: unknown,
     manual: boolean,
+    expectedEpoch: number,
   ): Promise<void> {
+    if (
+      this.disposed ||
+      this.runEpoch !== expectedEpoch ||
+      record.userScope !== this.store.getUserScope()
+    ) {
+      return;
+    }
     const classified = this.host.classifyError(err) ?? classifyPipelineError(err);
     const category = classifyRecoveryFailureCategory(classified);
     const now = this.clock();
@@ -2316,10 +2481,25 @@ export class AudioRecoveryScheduler {
         configFingerprintAtFailure: fp,
         updatedAtMs: now,
       });
+      if (
+        this.disposed ||
+        this.runEpoch !== expectedEpoch ||
+        record.userScope !== this.store.getUserScope()
+      ) {
+        return;
+      }
 
-      // Trip permanent config breaker: pause all matching-fingerprint queued clips together
+      // Trip permanent config breaker: pause all matching-scope queued clips together
       if (isConfigFailureCategory(category)) {
         for (const sibling of this.store.listCachedMeta()) {
+          if (
+            this.disposed ||
+            this.runEpoch !== expectedEpoch ||
+            record.userScope !== this.store.getUserScope()
+          ) {
+            return;
+          }
+          if (sibling.userScope !== record.userScope) continue;
           if (sibling.bookmarkBlockId === record.bookmarkBlockId) continue;
           if (sibling.state !== 'queued') continue;
           await this.store.updateMeta(sibling.bookmarkBlockId, {
@@ -2331,6 +2511,7 @@ export class AudioRecoveryScheduler {
             configFingerprintAtFailure: fp,
             updatedAtMs: now,
           });
+          if (this.disposed || this.runEpoch !== expectedEpoch) return;
           this.manualPriorityIds.delete(sibling.bookmarkBlockId);
         }
         this.activeBatch = null;
@@ -2362,9 +2543,24 @@ export class AudioRecoveryScheduler {
       configFingerprintAtFailure: fp,
       updatedAtMs: now,
     });
+    if (
+      this.disposed ||
+      this.runEpoch !== expectedEpoch ||
+      record.userScope !== this.store.getUserScope()
+    ) {
+      return;
+    }
 
     // Half-open canary failed: push remaining queued siblings past cooldown so we never hammer 429/503
     for (const sibling of this.store.listCachedMeta()) {
+      if (
+        this.disposed ||
+        this.runEpoch !== expectedEpoch ||
+        record.userScope !== this.store.getUserScope()
+      ) {
+        return;
+      }
+      if (sibling.userScope !== record.userScope) continue;
       if (sibling.bookmarkBlockId === record.bookmarkBlockId || sibling.state !== 'queued') {
         continue;
       }
@@ -2373,6 +2569,7 @@ export class AudioRecoveryScheduler {
           nextAutoRetryAtMs: nextRetryAtMs,
           updatedAtMs: now,
         });
+        if (this.disposed || this.runEpoch !== expectedEpoch) return;
       }
       this.manualPriorityIds.delete(sibling.bookmarkBlockId);
     }

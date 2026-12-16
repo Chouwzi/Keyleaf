@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FractionalIndex } from '../../shared/fractionalIndex';
 import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import { createHostRuntime } from '../hostRuntime';
 import { NotebookStore, InMemoryNotebookPersistence } from '../notebookStore';
 import {
   CloudSyncClient,
@@ -17,11 +18,14 @@ import {
   buildPositionalSpliceDeltas,
   selectBackfillNeighbors,
 } from './audioRecoveryScheduler';
-import { AudioRecoveryStore } from './audioRecoveryStore';
+import {
+  AUDIO_RECOVERY_EPHEMERAL_TTL_MS,
+  AudioRecoveryStore,
+} from './audioRecoveryStore';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
 import { encodePcm16Wav } from './pcAudioDsp';
 import { PcAudioPlayerController } from './pcAudioEngine';
-import { classifyPipelineError } from './pipelineRetry';
+import { buildAiConfigFingerprint, classifyPipelineError } from './pipelineRetry';
 
 const BASE_SETTINGS: AppSettings = Object.freeze({
   theme: 'light',
@@ -1059,9 +1063,472 @@ describe('AudioRecoveryScheduler two-tier pacing, Hosted context, Stop cap & sil
       expect(player.getState().positionMs).toBe(809_000);
       expect(player.getState().isPlaying).toBe(true);
 
-      player.cleanup();
+      // Security #2 regression: reset() on Sign-Out drops decoded clip from RAM and zeroes clipOffsetMs
+      player.reset();
+      expect(player.getState().lectureId).toBeNull();
+      expect(player.getState().positionMs).toBe(0);
+      expect(player.getState().isPlaying).toBe(false);
     } finally {
       (globalThis as { AudioContext?: unknown }).AudioContext = origAudioCtx;
     }
+  });
+
+  it('Security #1: blocks Private audio_bookmark clips from AI transmission (fail-closed) and aborts commit if marked Private mid-flight', async () => {
+    const timers = createFakeTimerHarness(700_000);
+    const notebook = new NotebookStore();
+    const lecture = notebook.createLecture('Private Bookmark Isolation');
+    const bmPrivate = notebook.insertAudioBookmark(lecture.id, 10_000, 30_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+    const bmToctou = notebook.insertAudioBookmark(lecture.id, 40_000, 60_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+
+    const protectedIds = new Set<string>([bmPrivate.block.id]);
+    let throwOnPrivacyRead = false;
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
+    const resolvedEvents: string[] = [];
+    const midFlightGate: { resolve?: () => void } = {};
+
+    const completeAudioChunk = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        midFlightGate.resolve = resolve;
+      });
+      return {
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Sensitive private dictation that must never leak to public blocks.',
+          ops: [
+            { op: 'insert', after_block_id: null, type: 'paragraph', content_md: 'Private part 1', start_ms: 40_000, end_ms: 50_000 },
+            { op: 'insert', after_block_id: null, type: 'paragraph', content_md: 'Private part 2', start_ms: 50_000, end_ms: 60_000 },
+          ],
+        }),
+        latencyMs: 15,
+      };
+    });
+
+    const scheduler = new AudioRecoveryScheduler({
+      store: recoveryStore,
+      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts: vi.fn() } as unknown as PcAiClientLike,
+      clock: timers.clock,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      sleep: timers.sleep,
+      host: {
+        getActiveLectureId: () => lecture.id,
+        getCaptureState: () => 'IDLE',
+        isLivePipelineBusy: () => false,
+        hasLecture: () => true,
+        getLectureGlossary: () => '',
+        getBlocks: (id) => notebook.getBlocks(id),
+        getProtectedBlockIds: () => {
+          if (throwOnPrivacyRead) throw new Error('corrupt privacy storage');
+          return protectedIds;
+        },
+        getInternalSettings: () => BASE_SETTINGS,
+        getCapturePreferences: () => ({ summaryStyle: 'auto', customSummaryPrompt: '', finalReviewDepth: 'standard', capturePace: 'balanced', micSensitivity: 75, autoRecordMeetings: false, saveLocalAudioBackup: false }),
+        getNextRevision: () => notebook.getRevision() + 1,
+        isHostedModeActive: () => false,
+        getServiceFingerprintContext: () => ({ serviceMode: 'personal', cloudBaseUrl: '' }),
+        getHostedBridge: () => null,
+        classifyError: classifyPipelineError,
+        shouldKeepLocalAudio: () => false,
+        commitBlockDeltas: (id, deltas) => notebook.applyBlockDeltas(id, deltas),
+        deleteBookmarkBlock: (id, blockId) => notebook.applyUserDeleteBlock(id, blockId).length > 0,
+      },
+    });
+    scheduler.observeResolved((ev) => resolvedEvents.push(ev.bookmarkBlockId));
+
+    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bmPrivate.block.id,
+      lectureId: lecture.id,
+      startMs: 10_000,
+      endMs: 30_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+
+    // 1. Private bookmark MUST be skipped by manual retryClip, retryLectureClips, auto online trigger, and Stop drain
+    expect(await scheduler.retryClip(lecture.id, bmPrivate.block.id)).toBe(false);
+    await scheduler.retryLectureClips(lecture.id);
+    scheduler.onNetworkOnline();
+    await timers.advance(20_000);
+    const drainRes = await scheduler.drainBeforeFinalReview(lecture.id, 12_000);
+    expect(drainRes.processed).toBe(0);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    // 2. Fail-closed when privacy reader throws
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bmToctou.block.id,
+      lectureId: lecture.id,
+      startMs: 40_000,
+      endMs: 60_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+    throwOnPrivacyRead = true;
+    expect(await scheduler.retryClip(lecture.id, bmToctou.block.id)).toBe(false);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(0);
+    throwOnPrivacyRead = false;
+
+    // 3. TOCTOU: mark bookmark Private WHILE synthesis is in flight -> MUST NOT commit any public blocks!
+    expect(await scheduler.retryClip(lecture.id, bmToctou.block.id)).toBe(true);
+    await timers.advance(10);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(1);
+
+    protectedIds.add(bmToctou.block.id);
+    midFlightGate.resolve?.();
+    await timers.advance(100);
+
+    const blocksAfter = notebook.getBlocks(lecture.id);
+    expect(blocksAfter.some((b) => b.id === bmToctou.block.id)).toBe(true);
+    expect(blocksAfter.some((b) => b.contentMd.includes('Private part'))).toBe(false);
+    expect(resolvedEvents).toHaveLength(0);
+    scheduler.dispose();
+  });
+
+  it('Security #2 + Low: separates Hosted configFingerprint per userScope and purges User A ephemeral WAVs on direct userA -> userB account swap', async () => {
+    const fpA = buildAiConfigFingerprint(BASE_SETTINGS, {
+      serviceMode: 'hosted',
+      cloudBaseUrl: 'https://api.keyleaf.example',
+      userScope: 'user_A',
+    });
+    const fpB = buildAiConfigFingerprint(BASE_SETTINGS, {
+      serviceMode: 'hosted',
+      cloudBaseUrl: 'https://api.keyleaf.example',
+      userScope: 'user_B',
+    });
+    expect(fpA).not.toBe(fpB);
+
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true });
+    const link = new BrowserLiveHostLink({
+      store,
+      audioRecoveryStore: recoveryStore,
+    });
+    link.start();
+
+    await link.notifyCloudAuthChanged(true, 'user_A');
+    const wavA = makeValidWav(600);
+    await recoveryStore.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_swap_a',
+        lectureId: 'lec_a',
+        startMs: 5_000,
+        endMs: 15_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: Date.now() + 60_000,
+        configFingerprintAtFailure: fpA,
+        originServiceMode: 'hosted',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      },
+      wavA,
+    );
+    expect((await recoveryStore.loadClipWav('bm_swap_a'))?.byteLength).toBe(wavA.byteLength);
+
+    // Direct user_A -> user_B account swap purges user_A ephemeral WAV immediately
+    await link.notifyCloudAuthChanged(true, 'user_B');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    recoveryStore.setUserScope('user_A');
+    expect(await recoveryStore.loadClipWav('bm_swap_a')).toBeNull();
+    link.dispose();
+  });
+
+  it('Security #2b: drops in-flight live chunk errors across Sign-Out without writing User A WAV or bookmark into User B / Guest scope', async () => {
+    const store = new NotebookStore({
+      persistence: new InMemoryNotebookPersistence(),
+      seedDemo: false,
+      defaultEndpoint: {
+        baseUrl: BASE_SETTINGS.baseUrl,
+        liveModel: BASE_SETTINGS.liveModel,
+        consolidatorModel: BASE_SETTINGS.consolidatorModel,
+        cfAccessClientId: BASE_SETTINGS.cfAccessClientId,
+      },
+      defaultSecrets: {
+        apiKey: BASE_SETTINGS.apiKey,
+        cfAccessClientSecret: BASE_SETTINGS.cfAccessClientSecret,
+      },
+    });
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true });
+    const chunkEmitter: { emit?: (wav: Uint8Array, startMs: number, endMs: number) => void } = {};
+    const stopSpy = vi.fn().mockResolvedValue(null);
+    const inFlightGate: { reject?: (err: Error) => void } = {};
+
+    const aiClient: PcAiClientLike = {
+      testConnection: vi.fn(async () => ({
+        ok: true,
+        latencyMs: 5,
+        model: BASE_SETTINGS.liveModel,
+      })),
+      completeAudioChunk: vi.fn(
+        () =>
+          new Promise<{ rawContent: string; latencyMs: number }>((_, reject) => {
+            inFlightGate.reject = reject;
+          }),
+      ),
+      consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 5 })),
+    };
+
+    const link = new BrowserLiveHostLink({
+      store,
+      aiClient,
+      audioRecoveryStore: recoveryStore,
+      audioSessionFactory: (callbacks) => {
+        chunkEmitter.emit = (wavBytes, startMs, endMs) =>
+          callbacks.onSpeechChunk({ wavBytes, startMs, endMs });
+        return {
+          start: vi.fn().mockResolvedValue(undefined),
+          pause: vi.fn(),
+          resume: vi.fn().mockResolvedValue(undefined),
+          stop: stopSpy,
+        };
+      },
+    });
+    const runtime = createHostRuntime(link);
+    runtime.start();
+
+    await link.notifyCloudAuthChanged(true, 'user_A');
+    await runtime.submit('notebook.saveCourse', {
+      title: 'User A Course',
+      colorHex: '#2563EB',
+      glossaryHint: '',
+    });
+    const courseId = runtime.read().document.courses[0]!.id;
+    await runtime.submit('capture.start', { courseId, title: 'User A Live Lecture' });
+
+    // Emit a live speech chunk for User A that stays in-flight on completeAudioChunk
+    chunkEmitter.emit?.(makeValidWav(1000), 0, 10_000);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(aiClient.completeAudioChunk).toHaveBeenCalledTimes(1);
+
+    // User A signs out while live chunk is still in-flight!
+    await link.notifyCloudAuthChanged(false, null);
+    expect(stopSpy).toHaveBeenCalled();
+
+    // Now the in-flight chunk rejects with 401 -> MUST NOT write User A WAV or bookmark into Guest scope!
+    inFlightGate.reject?.(new PcAiError('auth', 'Session revoked', { status: 401, retryable: false }));
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(recoveryStore.listCachedMeta()).toHaveLength(0);
+    expect(link.audioRecovery?.getPendingRecoveryCount()).toBe(0);
+    expect(store.getLectures()).toHaveLength(0);
+    runtime.dispose();
+  });
+
+  it('Security #3: aborts cross-account failure writes across await boundaries and avoids IDB clobber on Web Lock contention', async () => {
+    const timers = createFakeTimerHarness(800_000);
+    const notebook = new NotebookStore();
+    const lectureA = notebook.createLecture('User A Lecture');
+    const bmA = notebook.insertAudioBookmark(lectureA.id, 10_000, 30_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
+    const origUpdateMeta = recoveryStore.updateMeta.bind(recoveryStore);
+    const updateMetaSpy = vi.spyOn(recoveryStore, 'updateMeta');
+    let holdUpdateForBlock: string | null = null;
+    const releaseHold: { fn?: () => void } = {};
+    updateMetaSpy.mockImplementation(async (blockId, patch) => {
+      if (holdUpdateForBlock === blockId && patch.state === 'needs_attention') {
+        holdUpdateForBlock = null;
+        await new Promise<void>((resolve) => {
+          releaseHold.fn = resolve;
+        });
+      }
+      return origUpdateMeta(blockId, patch);
+    });
+
+    let lockAvailable = false;
+    const completeAudioChunk = vi.fn(async () => {
+      throw new PcAiError('auth', 'Invalid API key', { status: 401, retryable: false });
+    });
+
+    const scheduler = new AudioRecoveryScheduler({
+      store: recoveryStore,
+      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts: vi.fn() } as unknown as PcAiClientLike,
+      clock: timers.clock,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      sleep: timers.sleep,
+      acquireLock: async (_name, fn) => {
+        if (!lockAvailable) return { acquired: false };
+        return { acquired: true, value: await fn() };
+      },
+      host: {
+        getActiveLectureId: () => lectureA.id,
+        getCaptureState: () => 'IDLE',
+        isLivePipelineBusy: () => false,
+        hasLecture: () => true,
+        getLectureGlossary: () => '',
+        getBlocks: (id) => notebook.getBlocks(id),
+        getProtectedBlockIds: () => new Set(),
+        getInternalSettings: () => BASE_SETTINGS,
+        getCapturePreferences: () => ({ summaryStyle: 'auto', customSummaryPrompt: '', finalReviewDepth: 'standard', capturePace: 'balanced', micSensitivity: 75, autoRecordMeetings: false, saveLocalAudioBackup: false }),
+        getNextRevision: () => notebook.getRevision() + 1,
+        isHostedModeActive: () => false,
+        getServiceFingerprintContext: () => ({ serviceMode: 'personal', cloudBaseUrl: '' }),
+        getHostedBridge: () => null,
+        classifyError: classifyPipelineError,
+        shouldKeepLocalAudio: () => false,
+        commitBlockDeltas: (id, deltas) => notebook.applyBlockDeltas(id, deltas),
+        deleteBookmarkBlock: (id, blockId) => notebook.applyUserDeleteBlock(id, blockId).length > 0,
+      },
+    });
+
+    recoveryStore.setUserScope('user_alpha');
+    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bmA.block.id,
+      lectureId: lectureA.id,
+      startMs: 10_000,
+      endMs: 30_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp_a',
+      originServiceMode: 'personal',
+    });
+
+    // 1. Web Lock contention: Tab 2 MUST NOT write updateMeta to IDB when !locked.acquired!
+    updateMetaSpy.mockClear();
+    await timers.advance(10_000);
+    expect(updateMetaSpy).not.toHaveBeenCalled();
+    expect(completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    // 2. Mid-await scope switch inside handleClipAttemptFailure MUST NOT contaminate User B's clips!
+    lockAvailable = true;
+    holdUpdateForBlock = bmA.block.id;
+    await scheduler.retryClip(lectureA.id, bmA.block.id);
+    await timers.advance(50);
+
+    // Switch to User B while User A's auth_config failure updateMeta is paused mid-await
+    await scheduler.handleUserScopeChange({ nextUserId: 'user_beta', isSignOut: false });
+    const lectureB = notebook.createLecture('User B Lecture');
+    const bmB = notebook.insertAudioBookmark(lectureB.id, 10_000, 30_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bmB.block.id,
+      lectureId: lectureB.id,
+      startMs: 10_000,
+      endMs: 30_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp_b',
+      originServiceMode: 'personal',
+    });
+
+    // Release User A's paused updateMeta -> User B's clip MUST stay 'queued', never mutated by User A's 401!
+    releaseHold.fn?.();
+    await timers.advance(50);
+    expect(recoveryStore.getCachedMeta(bmB.block.id)?.state).toBe('queued');
+    expect(recoveryStore.getCachedMeta(bmB.block.id)?.failureCategory).toBe('network');
+    scheduler.dispose();
+  });
+
+  it('Security #4: enforces 24h ephemeral WAV TTL in open tabs on playback, recovery, and when saveLocalAudioBackup flips false', async () => {
+    const timers = createFakeTimerHarness(900_000);
+    const notebook = new NotebookStore();
+    const lecture = notebook.createLecture('Open-Tab TTL Enforcement');
+    const bm = notebook.insertAudioBookmark(lecture.id, 10_000, 30_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
+    let keepLocalAudio = true;
+    let online = false;
+    const completeAudioChunk = vi.fn();
+
+    const scheduler = new AudioRecoveryScheduler({
+      store: recoveryStore,
+      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts: vi.fn() } as unknown as PcAiClientLike,
+      clock: timers.clock,
+      isOnline: () => online,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      sleep: timers.sleep,
+      host: {
+        getActiveLectureId: () => lecture.id,
+        getCaptureState: () => 'IDLE',
+        isLivePipelineBusy: () => false,
+        hasLecture: () => true,
+        getLectureGlossary: () => '',
+        getBlocks: (id) => notebook.getBlocks(id),
+        getProtectedBlockIds: () => new Set(),
+        getInternalSettings: () => BASE_SETTINGS,
+        getCapturePreferences: () => ({ summaryStyle: 'auto', customSummaryPrompt: '', finalReviewDepth: 'standard', capturePace: 'balanced', micSensitivity: 75, autoRecordMeetings: false, saveLocalAudioBackup: keepLocalAudio }),
+        getNextRevision: () => notebook.getRevision() + 1,
+        isHostedModeActive: () => false,
+        getServiceFingerprintContext: () => ({ serviceMode: 'personal', cloudBaseUrl: '' }),
+        getHostedBridge: () => null,
+        classifyError: classifyPipelineError,
+        shouldKeepLocalAudio: () => keepLocalAudio,
+        commitBlockDeltas: (id, deltas) => notebook.applyBlockDeltas(id, deltas),
+        deleteBookmarkBlock: (id, blockId) => notebook.applyUserDeleteBlock(id, blockId).length > 0,
+      },
+    });
+
+    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bm.block.id,
+      lectureId: lecture.id,
+      startMs: 10_000,
+      endMs: 30_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+
+    // Advance open tab clock by 25h (still within 7d backup TTL while keepLocalAudio=true)
+    await timers.advance(AUDIO_RECOVERY_EPHEMERAL_TTL_MS + 60_000);
+    expect(await scheduler.loadClipAudioForPlayback(lecture.id, 15_000)).not.toBeNull();
+
+    // Flip saveLocalAudioBackup -> false: open-tab playback & sweep immediately purge >24h ephemeral WAV!
+    keepLocalAudio = false;
+    expect(await scheduler.loadClipAudioForPlayback(lecture.id, 15_000)).toBeNull();
+    expect(await recoveryStore.loadClipWav(bm.block.id)).toBeNull();
+    expect(recoveryStore.getCachedMeta(bm.block.id)?.state).toBe('audio_unavailable');
+    expect(completeAudioChunk).toHaveBeenCalledTimes(0);
+
+    // Also verify retryClip() / resolveAudioWav() on an open-tab >24h expired clip purges WAV with 0 AI calls!
+    const bm2 = notebook.insertAudioBookmark(lecture.id, 40_000, 60_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bm2.block.id,
+      lectureId: lecture.id,
+      startMs: 40_000,
+      endMs: 60_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+    await timers.advance(AUDIO_RECOVERY_EPHEMERAL_TTL_MS + 60_000);
+    online = true;
+    await scheduler.retryClip(lecture.id, bm2.block.id);
+    await timers.advance(50);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(0);
+    expect(await recoveryStore.loadClipWav(bm2.block.id)).toBeNull();
+    expect(recoveryStore.getCachedMeta(bm2.block.id)?.state).toBe('audio_unavailable');
+    scheduler.dispose();
   });
 });
