@@ -3026,4 +3026,67 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     act(() => localRoot.unmount());
     host.remove();
   });
+
+  it('preserves compact (<960px) QuickMarkBar during recording and Export & share access', async () => {
+    const prevMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    try {
+      const { el, runtime: rt } = mountShell(true);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open the Studio controls sheet on mobile and verify Export & share opens ExportShareModal
+      const controlsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Studio controls"]');
+      expect(controlsBtn).not.toBeNull();
+      act(() => controlsBtn!.click());
+      const exportFromSheet = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Export & share'));
+      expect(exportFromSheet).toBeDefined();
+      act(() => exportFromSheet!.click());
+      expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')?.textContent).toContain('Export');
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+
+      // Start a live recording on compact viewport and verify QuickMarkBar is rendered above RecorderPill
+      const courseId = rt.read().document.courses[0]!.id;
+      await act(async () => {
+        await rt.submit('capture.start', { courseId });
+      });
+
+      const quickMarkSlot = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
+      expect(quickMarkSlot).not.toBeNull();
+      const quickMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>('button[aria-label="Add quick mark"]');
+      expect(quickMarkBtn).not.toBeNull();
+
+      const blocksBefore = rt.read().document.blocks.length;
+      act(() => quickMarkBtn!.click());
+      const keyPointBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Key Point'));
+      expect(keyPointBtn).toBeDefined();
+      await act(async () => {
+        keyPointBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBefore);
+    } finally {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
+    }
+  });
 });

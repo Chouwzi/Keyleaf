@@ -9,6 +9,7 @@ import type {
   NoteBlock,
   PlaybackProgress,
 } from '../bridge-client/types';
+import { CustomDialog } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { CourseSidebar } from './CourseSidebar';
 import { DesktopStudioRail } from './DesktopStudioRail';
@@ -17,6 +18,7 @@ import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { LectureHeader } from './LectureHeader';
 import { MobileFloatingDock } from './MobileFloatingDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
+import { MobileStudioRailSheet } from './MobileStudioRailSheet';
 import { quickMarkForShortcut } from './QuickMarkBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import type { UserProfile } from './useWorkspaceStorage';
@@ -820,5 +822,41 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect((menu.querySelector('button') as HTMLButtonElement).style.justifyContent).toBe('space-between');
     expect(document.activeElement?.textContent).toContain('Key Point');
     expect(el.querySelectorAll('[data-studio-header="desktop"] > *')).toHaveLength(2);
+  });
+
+  it('keeps Tab and Escape inside a stacked child CustomDialog above MobileStudioRailSheet', () => {
+    const onCloseSheet = vi.fn();
+    const onCloseChild = vi.fn();
+    mount(
+      <>
+        <MobileStudioRailSheet open={true} onClose={onCloseSheet}>
+          <button type="button">Sheet action</button>
+        </MobileStudioRailSheet>
+        <CustomDialog open={true} onClose={onCloseChild} title="Confirm delete">
+          <button type="button">Cancel action</button>
+          <button type="button">Confirm action</button>
+        </CustomDialog>
+      </>,
+    );
+
+    const modals = document.body.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+    expect(modals).toHaveLength(2);
+    const childDialog = modals[1]!;
+    const childButtons = Array.from(childDialog.querySelectorAll<HTMLButtonElement>('button'));
+    const lastChildBtn = childButtons[childButtons.length - 1]!;
+    const firstChildBtn = childButtons[0]!;
+
+    act(() => {
+      lastChildBtn.focus();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(childDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(firstChildBtn);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onCloseChild).toHaveBeenCalledTimes(1);
+    expect(onCloseSheet).not.toHaveBeenCalled();
   });
 });

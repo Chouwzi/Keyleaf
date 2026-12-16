@@ -516,6 +516,7 @@ public final class KeyleafSQLiteStore: @unchecked Sendable {
         }
     }
 
+    @discardableResult
     public func deleteLecture(_ lectureId: String) throws -> Bool {
         try withDB { db in
             try inTransaction(db) {

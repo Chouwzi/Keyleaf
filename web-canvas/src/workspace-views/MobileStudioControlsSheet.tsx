@@ -40,6 +40,7 @@ export type MobileStudioControlsSheetProps = Readonly<{
   onChangeEditorMode: (mode: EditorMode) => void;
   onSelectSource?: (sourceId: string) => void;
   onSetTheme: (theme: AppTheme) => void;
+  onOpenExportModal?: () => void;
   onOpenSettings: () => void;
 }>;
 
@@ -62,10 +63,16 @@ export function MobileStudioControlsSheet({
   onChangeEditorMode,
   onSelectSource,
   onSetTheme,
+  onOpenExportModal,
   onOpenSettings,
 }: MobileStudioControlsSheetProps) {
   const showSourcePicker =
     !isCapturing && activeCourse !== null && captureSources.length > 1 && Boolean(onSelectSource);
+  const canExportLecture =
+    !isCapturing &&
+    activeLecture !== null &&
+    (activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED') &&
+    Boolean(onOpenExportModal);
   const showEditNotes =
     canEditNotes ??
     Boolean(
@@ -198,9 +205,22 @@ export function MobileStudioControlsSheet({
         </div>
 
         <div
-          className="pt-2"
+          className="flex flex-col gap-2 pt-2"
           style={{ borderTop: '1px solid var(--border-hairline)' }}
         >
+          {canExportLecture ? (
+            <CustomButton
+              variant="secondary"
+              className="w-full justify-center"
+              onClick={() => {
+                onClose();
+                onOpenExportModal?.();
+              }}
+            >
+              <Icon name="export" size={16} />
+              <span>Export &amp; share</span>
+            </CustomButton>
+          ) : null}
           <CustomButton
             variant="secondary"
             className="w-full justify-center"

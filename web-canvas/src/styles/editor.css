@@ -999,34 +999,6 @@
 }
 
 /* Formatting toolbar extras */
-.vn-edit-toolbar-group { flex-wrap: wrap; justify-content: center; }
-.vn-tip { position: relative; display: inline-flex; }
-.vn-tip-bubble {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  flex-direction: column;
-  width: max-content;
-  max-width: 180px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
-  color: var(--text-primary);
-  box-shadow: var(--shadow-popover);
-  font-size: 12px;
-  line-height: 1.4;
-  text-align: center;
-  pointer-events: none;
-  visibility: hidden;
-  z-index: var(--z-popover);
-}
-@media (hover: hover) {
-  .vn-tip:hover .vn-tip-bubble { visibility: visible; transition: visibility 0s 0.25s; }
-}
-.vn-tip:has(:focus-visible) .vn-tip-bubble { visibility: visible; }
 .vn-color-dot { display: block; width: 20px; height: 20px; border-radius: 50%; }
 button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent-text); }
 .vn-drawing, .vn-drawing-pad {
@@ -1291,8 +1263,7 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
     scrollbar-width: none;
   }
   .vn-edit-toolbar .vn-edit-toolbar-group::-webkit-scrollbar { display: none; }
-  .vn-edit-toolbar .vn-edit-toolbar-group > *,
-  .vn-edit-toolbar .vn-tip { flex: none; }
+  .vn-edit-toolbar .vn-edit-toolbar-group > * { flex: none; }
   .vn-edit-toolbar .vn-edit-toolbar-sep { margin: 0 2px; height: 18px; }
   .vn-edit-toolbar .vn-edit-toolbar-btn,
   .vn-edit-toolbar .vn-edit-toolbar-group button {
@@ -1301,5 +1272,4 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
     min-height: 44px;
     padding-inline: 6px;
   }
-  .vn-edit-toolbar .vn-tip-bubble { display: none; }
 }

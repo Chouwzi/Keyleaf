@@ -34,21 +34,42 @@ export function MobileStudioRailSheet({ open, onClose, children }: MobileStudioR
   useEffect(() => {
     if (!open) return;
 
-    const onKeyDown = (event: KeyboardEvent) => {
+    const isTopmostModal = () => {
+      if (!panelRef.current) return false;
+      const modals = document.querySelectorAll('[role="alertdialog"], [role="dialog"][aria-modal="true"]');
+      return modals.length === 0 || modals[modals.length - 1] === panelRef.current;
+    };
+
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
       if (event.key === 'Escape') {
         if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) return;
         event.preventDefault();
+        event.stopPropagation();
         onCloseRef.current();
-      } else if (event.key === 'Tab' && panelRef.current) {
+      }
+    };
+
+    const handleBubbleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
+      if (event.key === 'Tab' && panelRef.current) {
         const floatingDialogs = document.querySelectorAll<HTMLElement>(
           '[data-vn-floating="true"][role="dialog"]',
         );
-        const activeFloating = floatingDialogs.length > 0 ? floatingDialogs[floatingDialogs.length - 1] : null;
+        const activeFloating =
+          floatingDialogs.length > 0 ? floatingDialogs[floatingDialogs.length - 1] : null;
         trapTabKey(event, activeFloating ?? panelRef.current);
+        event.stopPropagation();
+        event.stopImmediatePropagation();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    window.addEventListener('keydown', handleBubbleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      window.removeEventListener('keydown', handleBubbleKeyDown);
+    };
   }, [open]);
 
   if (!open || typeof document === 'undefined') return null;

@@ -899,7 +899,12 @@ export function serializeProseMirrorInline(node: ProseMirrorNode): string {
       );
       if (fontSizeValue) text = `<fs-${fontSizeValue}>${text}</fs-${fontSizeValue}>`;
       const safeHref = toSafeHttpHref(linkMark?.attrs?.href);
-      if (safeHref) text = `[${text}](${safeHref})`;
+      if (safeHref) {
+        const escapedHref = safeHref.replace(/[()\s]/g, (ch) =>
+          ch === '(' ? '%28' : ch === ')' ? '%29' : encodeURIComponent(ch),
+        );
+        text = `[${text}](${escapedHref})`;
+      }
       out += text;
     } else if (child.type.name === 'inlineMath') {
       out += `$${String(child.attrs.latex ?? '')}$`;

@@ -7,6 +7,8 @@ import {
   FONT_COLORS,
   FONT_COLOR_CSS,
   FONT_SIZES,
+  MAX_DRAWING_DATA_LENGTH,
+  MAX_DRAWING_STROKES,
   fontColorToCss,
   normalizePointSize,
   parseStrokes,
@@ -67,11 +69,20 @@ function Glyph({ d }: { d: string }) {
   );
 }
 
+function serializedStrokesLength(items: readonly string[]): number {
+  if (items.length === 0) return 0;
+  let total = items.length - 1;
+  for (const item of items) total += item.length;
+  return total;
+}
+
 function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
   const { t } = useI18n();
   const [strokes, setStrokes] = useState<string[]>([]);
   const [color, setColor] = useState<string>('blue');
   const drawing = useRef(false);
+  const strokesRef = useRef<string[]>([]);
+  strokesRef.current = strokes;
 
   const point = (event: PointerEvent<SVGSVGElement>): string | null => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -94,24 +105,44 @@ function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
         onPointerDown={(event) => {
           const p = point(event);
           if (!p) return;
+          const nextStroke = `${color}:M${p} L${p}`;
+          const current = strokesRef.current;
+          const nextLen =
+            serializedStrokesLength(current) + (current.length > 0 ? 1 : 0) + nextStroke.length;
+          if (current.length >= MAX_DRAWING_STROKES || nextLen > MAX_DRAWING_DATA_LENGTH) {
+            return;
+          }
           try {
             event.currentTarget.setPointerCapture(event.pointerId);
           } catch {
             // Pointer capture can throw for synthetic or already-released pointers.
           }
           drawing.current = true;
-          setStrokes((prev) => [...prev, `${color}:M${p} L${p}`]);
+          setStrokes((prev) => {
+            if (prev.length >= MAX_DRAWING_STROKES) return prev;
+            const totalLen =
+              serializedStrokesLength(prev) + (prev.length > 0 ? 1 : 0) + nextStroke.length;
+            if (totalLen > MAX_DRAWING_DATA_LENGTH) return prev;
+            return [...prev, nextStroke];
+          });
         }}
         onPointerMove={(event) => {
           if (!drawing.current) return;
           const p = point(event);
           if (!p) return;
-          setStrokes((prev) =>
-            prev.length === 0 ? prev : [...prev.slice(0, -1), `${prev[prev.length - 1]} L${p}`],
-          );
+          const segment = ` L${p}`;
+          setStrokes((prev) => {
+            if (prev.length === 0) return prev;
+            if (serializedStrokesLength(prev) + segment.length > MAX_DRAWING_DATA_LENGTH) {
+              drawing.current = false;
+              return prev;
+            }
+            return [...prev.slice(0, -1), `${prev[prev.length - 1]}${segment}`];
+          });
         }}
         onPointerUp={stop}
         onPointerCancel={stop}
+        onLostPointerCapture={stop}
       >
         {parseStrokes(strokes.join(';')).map((stroke, index) => (
           <path key={index} d={stroke.d} stroke={fontColorToCss(stroke.color) ?? 'currentColor'} />

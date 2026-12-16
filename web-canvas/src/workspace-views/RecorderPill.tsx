@@ -17,6 +17,7 @@ export type RecorderPillProps = Readonly<{
   onToggleEdit: () => void;
   shellRef?: Ref<HTMLDivElement>;
   transcriptSlot?: ReactNode;
+  quickMarkSlot?: ReactNode;
   defaultOpen?: boolean;
   /** Controlled open state (optional). */
   open?: boolean;
@@ -134,6 +135,7 @@ export function RecorderPill({
   onToggleEdit,
   shellRef,
   transcriptSlot,
+  quickMarkSlot,
   defaultOpen = true,
   open: openProp,
   onOpenChange,
@@ -239,7 +241,23 @@ export function RecorderPill({
   if (vertical) return pill;
   return (
     <div ref={shellRef} className="kl-pill-shell pointer-events-none">
-      {transcriptSlot ? <div className="pointer-events-auto max-w-full">{transcriptSlot}</div> : null}
+      {(transcriptSlot || quickMarkSlot) ? (
+        <div className="mx-auto flex w-full max-w-[420px] items-center gap-2">
+          {transcriptSlot ? (
+            <div className="pointer-events-auto flex min-w-0 flex-1 items-center">
+              {transcriptSlot}
+            </div>
+          ) : null}
+          {quickMarkSlot ? (
+            <div
+              data-testid="mobile-quick-mark-controls"
+              className="pointer-events-auto ml-auto flex shrink-0 items-center"
+            >
+              {quickMarkSlot}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       {pill}
     </div>
   );

@@ -755,6 +755,7 @@ data class NotebookRenameLecturePayload(
 ) {
     init {
         require(lectureId.isNotEmpty()) { "lectureId must not be empty" }
+        require(title.isNotEmpty()) { "title must not be empty" }
     }
 }
 

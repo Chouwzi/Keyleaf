@@ -79,7 +79,7 @@ import { RecorderPill } from './RecorderPill';
 import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
-import { quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
+import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
@@ -918,6 +918,7 @@ function WorkspaceShellInner() {
   // Tracked per lecture: switching to another session mid-build must not leave
   // the new one showing a spinner or holding its button disabled.
   const [studyRecapBuildingLectureId, setStudyRecapBuildingLectureId] = useState<string | null>(null);
+  const studyRecapBuildingRef = useRef<string | null>(null);
 
   /**
    * Writes the recap with the ordinary block intents. Used when the assistant
@@ -960,7 +961,8 @@ function WorkspaceShellInner() {
 
   const handleBuildStudyRecap = useCallback(
     async (lectureId: string): Promise<QaTurn[]> => {
-      if (studyRecapBuildingLectureId !== null) return runtime.read().document.qaTurns;
+      if (studyRecapBuildingRef.current !== null) return runtime.read().document.qaTurns;
+      studyRecapBuildingRef.current = lectureId;
       setStudyRecapBuildingLectureId(lectureId);
       try {
         // A bridged host (Desktop, Android) cannot apply note ops inside an
@@ -999,10 +1001,11 @@ function WorkspaceShellInner() {
         });
         throw err;
       } finally {
+        studyRecapBuildingRef.current = null;
         setStudyRecapBuildingLectureId(null);
       }
     },
-    [applyStudyRecapThroughBlocks, handleAskQuestion, pushToast, runtime, studyRecapBuildingLectureId],
+    [applyStudyRecapThroughBlocks, handleAskQuestion, pushToast, runtime],
   );
 
   const handleUndoQaEdit = useCallback(
@@ -1347,7 +1350,6 @@ function WorkspaceShellInner() {
 
   const handleDeleteLecture = useCallback(
     async (lectureId: string): Promise<boolean> => {
-      clearAnchorForLecture(lectureId);
       try {
         const reply = await doc.deleteLecture(lectureId);
         if (!reply.ok) {
@@ -1358,6 +1360,7 @@ function WorkspaceShellInner() {
           });
           return false;
         }
+        clearAnchorForLecture(lectureId);
         clearPrivateNotes(lectureId);
         return true;
       } catch {
@@ -2178,7 +2181,8 @@ function WorkspaceShellInner() {
             </span>
           ) : null}
 
-          {!isCapturing && activeLecture.status === 'COMPLETED' ? (
+          {!isCapturing &&
+          (activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED') ? (
             <button
               type="button"
               aria-label={exportResult?.ok ? exportResult.message : 'Export'}
@@ -2703,6 +2707,9 @@ function WorkspaceShellInner() {
                       />
                     ) : null
                   }
+                  quickMarkSlot={
+                    isCapturing ? <QuickMarkBar onMark={handleQuickMark} align="end" /> : null
+                  }
                   theme={vault.state.theme}
                   audioStatus={dockAudioStatus}
                   courseId={activeCourse?.id ?? null}
@@ -2793,6 +2800,7 @@ function WorkspaceShellInner() {
         onChangeEditorMode={setEditorMode}
         onSelectSource={handleSelectCaptureSource}
         onSetTheme={(theme) => void vault.setTheme(theme)}
+        onOpenExportModal={() => setExportModalOpen(true)}
         onOpenSettings={() => setSettingsOpen(true)}
       />
 

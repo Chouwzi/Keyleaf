@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { getSchema } from '@tiptap/core';
 import Document from '@tiptap/extension-document';
+import Link from '@tiptap/extension-link';
 import Paragraph from '@tiptap/extension-paragraph';
 import Text from '@tiptap/extension-text';
 import {
@@ -122,5 +123,25 @@ describe('richTextExtras & blockMapper — linear parsing, allowlists, and sanit
       ),
     ]);
     expect(digest.discussionRows).toEqual([['Phương án A', 'Nhanh']]);
+  });
+
+  it('percent-encodes parentheses and spaces in serialized Markdown links so reload cannot break out', () => {
+    const schema = getSchema([Document, Paragraph, Text, Link.configure({ openOnClick: false })]);
+    const trickyHref = 'https://example.com/a)[fake](https://evil.example/path with space';
+    const doc = schema.node('doc', null, [
+      schema.node('paragraph', null, [
+        schema.text('Reference', [schema.marks.link!.create({ href: trickyHref })]),
+      ]),
+    ]);
+    const serialized = serializeProseMirrorInline(doc.firstChild!);
+    expect(serialized).toBe(
+      '[Reference](https://example.com/a%29[fake]%28https://evil.example/path%20with%20space)',
+    );
+    const reparsed = parseInlineMarkdown(serialized);
+    expect(reparsed).toHaveLength(1);
+    expect(reparsed[0]?.marks?.[0]?.type).toBe('link');
+    expect(reparsed[0]?.marks?.[0]?.attrs?.href).toBe(
+      'https://example.com/a%29[fake]%28https://evil.example/path%20with%20space',
+    );
   });
 });
