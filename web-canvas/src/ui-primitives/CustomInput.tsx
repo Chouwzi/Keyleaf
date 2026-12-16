@@ -49,7 +49,7 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
           className="kl-focus-ring flex min-h-[44px] w-full items-center rounded-[9px] transition-colors duration-150"
           style={{
             backgroundColor: 'var(--bg-canvas)',
-            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
+            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-control)'}`,
           }}
         >
           <input

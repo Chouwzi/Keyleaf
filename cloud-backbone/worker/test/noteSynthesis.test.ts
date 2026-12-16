@@ -8,14 +8,15 @@ import {
   sanitizeAiMutations,
   type SynthesisContextBlock,
 } from '../src/noteSynthesis';
-import { InMemorySyncStorageBackend, OpLogSyncEngine } from '../src/opLogSync';
-import { InMemoryR2Bucket } from '../src/r2Audio';
+import { OpLogSyncEngine } from '../src/opLogSync';
 import {
   CloudApiError,
   USER_ERROR_MESSAGES,
   validateUpstreamUrl,
   type WorkerEnv,
 } from '../src/types';
+import { InMemoryR2Bucket } from './inMemoryR2';
+import { InMemoryAdminStore, InMemorySyncStorageBackend } from './inMemoryStores';
 
 function buildValidOggOpusFixture(extraPayloadBytes: number = 128): Uint8Array<ArrayBuffer> {
   const opusHead = new Uint8Array([
@@ -1160,6 +1161,7 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
 
     const worker = createCloudBackboneWorker({
       syncEngine,
+      adminStore: new InMemoryAdminStore({ syncBackend: backend, clock: () => FIXED_NOW_MS }),
       jwksResolver: async () => ({ keys: [auth.publicJwk] }),
       clock: () => FIXED_NOW_MS,
       fetchFn: (async () =>
@@ -1404,6 +1406,8 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       ],
     });
     const worker = createCloudBackboneWorker({
+      syncEngine: new OpLogSyncEngine(new InMemorySyncStorageBackend(() => FIXED_NOW_MS)),
+      adminStore: new InMemoryAdminStore({ clock: () => FIXED_NOW_MS }),
       jwksResolver: async () => ({ keys: [auth.publicJwk] }),
       clock: () => FIXED_NOW_MS,
       fetchFn: (async (input: RequestInfo | URL) => {
@@ -1483,7 +1487,6 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
   });
 
   test('HIGH-02: synthesize, testModel, and checkProviderHealth quarantine HTTP 400 API_KEY_INVALID keys and fail over to healthy pool keys', async () => {
-    const { InMemoryAdminStore } = await import('../src/adminStore');
     const { GeminiKeyPool, GeminiKeyPoolRuntime } = await import('../src/geminiKeyPool');
 
     let now = FIXED_NOW_MS;

@@ -112,13 +112,13 @@ export const VALID_MODEL_PROVIDERS: ReadonlySet<string> = new Set<ModelProvider>
 // ---------------------------------------------------------------------------
 // Minimal Web-Standard Cloudflare Workers Structural Bindings (Zero npm deps)
 // ---------------------------------------------------------------------------
-export interface R2Range {
+interface R2Range {
   offset?: number;
   length?: number;
   suffix?: number;
 }
 
-export interface R2HTTPMetadata {
+interface R2HTTPMetadata {
   contentType?: string;
   cacheControl?: string;
 }
@@ -170,7 +170,7 @@ export interface R2BucketLike {
   list?(options?: R2ListOptions): Promise<R2ObjectsLike>;
 }
 
-export interface D1MetaLike {
+interface D1MetaLike {
   readonly changes?: number;
   readonly last_row_id?: number;
   readonly duration?: number;
@@ -207,7 +207,7 @@ export interface ExecutionContextLike {
   passThroughOnException?(): void;
 }
 
-export interface RateLimitOutcomeLike {
+interface RateLimitOutcomeLike {
   readonly success: boolean;
 }
 
@@ -215,7 +215,7 @@ export interface RateLimitLike {
   limit(options: { key: string }): Promise<RateLimitOutcomeLike>;
 }
 
-export interface AssetsFetcherLike {
+interface AssetsFetcherLike {
   fetch(request: Request): Promise<Response>;
 }
 
@@ -253,6 +253,13 @@ export interface WorkerEnv {
   GEMINI_API_KEY?: string;
   GEMINI_API_KEYS?: string;
   OPENAI_API_KEY?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  FACEBOOK_APP_ID?: string;
+  FACEBOOK_APP_SECRET?: string;
+  GITHUB_CLIENT_ID?: string;
+  GITHUB_CLIENT_SECRET?: string;
+  OAUTH_STATE_SECRET?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,8 +316,8 @@ export interface PublicModelCatalogResponse {
   defaultFastModelId: string;
   defaultDeepModelId: string;
   serverModeAvailable: boolean;
+  serverModeReason?: 'disabled' | 'no_provider_keys';
   byokAllowed: boolean;
-  byokSupported: boolean;
   authenticated: boolean;
   serverVersion: string;
   models: PublicModelDescriptor[];
@@ -346,6 +353,7 @@ export interface AdminUserRecord {
   usage: {
     monthlyRequestsUsed: number;
     monthlyTokensUsed: number;
+    monthlyCachedTokensUsed: number;
     r2StorageUsedBytes: number;
     courseCount: number;
     lectureCount: number;
@@ -371,6 +379,7 @@ export interface StoredUserRecord {
   r2StorageLimitBytes: number;
   monthlyRequestsUsed: number;
   monthlyTokensUsed: number;
+  monthlyCachedTokensUsed: number;
   quotaResetAt: number;
   lastActiveAt: number | null;
   createdAt: number;
@@ -469,13 +478,15 @@ export interface SystemFeaturesConfig {
   registrationEnabled: boolean;
   maintenanceMode: boolean;
   maintenanceNotice: string;
+  responseCacheEnabled: boolean;
+  responseCacheTtlSec: number;
 }
 
 export type KeyPoolStrategy = 'smart' | 'round_robin' | 'least_loaded';
 export type ProviderKeySource = 'db' | 'env';
 export type ProviderKeyStatus = 'healthy' | 'cooldown' | 'invalid' | 'disabled';
 
-export const VALID_KEY_POOL_STRATEGIES: ReadonlySet<KeyPoolStrategy> = new Set([
+const VALID_KEY_POOL_STRATEGIES: ReadonlySet<KeyPoolStrategy> = new Set([
   'smart',
   'round_robin',
   'least_loaded',
@@ -572,8 +583,34 @@ export interface ProviderStatusSummary {
   strategy?: KeyPoolStrategy;
 }
 
+export type OAuthProviderId = 'google' | 'facebook' | 'github';
+
+export interface OAuthIdentityRecord {
+  provider: OAuthProviderId;
+  providerUserId: string;
+  userId: string;
+  providerEmail: string | null;
+  emailVerified: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface OAuthProvidersPublicResponse {
+  emailPassword: true;
+  registrationEnabled: boolean;
+  providers: Record<OAuthProviderId, { enabled: boolean; displayName: string }>;
+}
+
+export interface AdminOAuthProviderStatus {
+  configured: boolean;
+  envKeys: readonly [string, string];
+}
+
+export type AdminOAuthProvidersMap = Record<OAuthProviderId, AdminOAuthProviderStatus>;
+
 export interface AdminSystemConfigResponse extends SystemConfigRecord {
   providers: ProviderStatusSummary[];
+  oauth?: AdminOAuthProvidersMap;
 }
 
 export type AuditOutcome = 'success' | 'denied' | 'error';
@@ -610,6 +647,45 @@ export interface ServerErrorLogRow {
   createdAt: number;
 }
 
+export type SynthesisCacheStatus = 'miss' | 'prompt_hit' | 'server_hit';
+export type CacheableSynthesisAction = 'ask' | 'polish' | 'rebuild';
+export type AdminUsageActionKey = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+
+export interface SynthesisCacheEntry {
+  userId: string;
+  cacheKey: string;
+  lectureId: string;
+  action: CacheableSynthesisAction;
+  provider: string;
+  modelId: string;
+  responseJson: string;
+  sizeBytes: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  estimatedCostUsd: number;
+  hitCount: number;
+  lastHitAt: number | null;
+  expiresAt: number;
+  createdAt: number;
+}
+
+export interface RuntimeCacheStatsSnapshot {
+  systemConfigCache: {
+    hits: number;
+    misses: number;
+    ttlSec: number;
+    ttlMs: number;
+  };
+  jwksCache: {
+    hits: number;
+    misses: number;
+    entries: number;
+    ttlSec: number;
+    ttlMs: number;
+  };
+}
+
 export interface UsageEventInput {
   userId: string;
   lectureId?: string | null;
@@ -621,7 +697,14 @@ export interface UsageEventInput {
   latencyMs: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  thoughtTokens?: number;
+  tokensSaved?: number;
   estimatedCostUsd: number;
+  grossCostUsd?: number;
+  costSavedUsd?: number;
+  cacheStatus?: SynthesisCacheStatus;
+  cacheKey?: string | null;
   audioBytes?: number;
   errorCode?: string | null;
   createdAt?: number;
@@ -631,9 +714,228 @@ export interface UsageEventRecord extends UsageEventInput {
   id: number;
   lectureId: string | null;
   clientMode: 'hosted' | 'byok';
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  tokensSaved: number;
+  grossCostUsd: number;
+  costSavedUsd: number;
+  cacheStatus: SynthesisCacheStatus;
+  cacheKey: string | null;
   audioBytes: number;
   errorCode: string | null;
   createdAt: number;
+}
+
+export interface AdminUsageTimelinePoint {
+  bucket: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  requests: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageModelBreakdown {
+  modelId: string;
+  displayName: string;
+  provider: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageActionBreakdown {
+  action: AdminUsageActionKey;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUsageSummaryResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  totals: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    thoughtTokens: number;
+    totalTokens: number;
+    tokensSaved: number;
+    totalTokensDeltaPct: number;
+    aiRequests: number;
+    aiRequestsDeltaPct: number;
+    cacheHits: {
+      promptHits: number;
+      serverHits: number;
+      misses: number;
+      hitRatePct: number;
+    };
+    grossCostUsd: number;
+    netCostUsd: number;
+    costSavedUsd: number;
+    savingsPct: number;
+    syncOps: number;
+    audioUploadBytes: number;
+    r2StorageBytes: number;
+    errorCount: number;
+    rateLimitedCount: number;
+    p95ResponseMs: number;
+  };
+  series: {
+    timeline: AdminUsageTimelinePoint[];
+    byModel: AdminUsageModelBreakdown[];
+    byAction: AdminUsageActionBreakdown[];
+  };
+  cache: {
+    enabled: boolean;
+    ttlSec: number;
+    activeEntries: number;
+    expiredEntries: number;
+    totalBytes: number;
+    totalHits: number;
+    totalCostSavedUsd: number;
+    totalTokensSaved: number;
+    runtime: RuntimeCacheStatsSnapshot;
+  };
+}
+
+export type AdminUsageUsersSort =
+  | 'totalTokens'
+  | 'cachedTokens'
+  | 'cacheHitRate'
+  | 'cost'
+  | 'requests'
+  | 'storage'
+  | 'quotaPct';
+
+export type AdminQuotaStatusFilter = 'all' | 'near_quota' | 'over_limit';
+
+export interface AdminUsageUserCacheFootprint {
+  activeEntries: number;
+  totalBytes: number;
+  totalHits: number;
+  tokensSaved: number;
+  costSavedUsd: number;
+}
+
+export interface AdminUserUsagePeriodStats {
+  aiRequests: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+  syncOps: number;
+  audioUploadBytes: number;
+  errorCount: number;
+  rateLimitedCount: number;
+}
+
+export interface AdminUserUsageRow {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: UserStatus;
+  accessMode: AccessMode;
+  quotas: UserQuotas;
+  monthlyUsage: {
+    monthlyRequestsUsed: number;
+    monthlyTokensUsed: number;
+    monthlyCachedTokensUsed: number;
+    r2StorageUsedBytes: number;
+    quotaPct: number;
+    quotaResetAt: number;
+  };
+  period: AdminUserUsagePeriodStats;
+  cacheFootprint: AdminUsageUserCacheFootprint;
+  lastActiveAt: number | null;
+}
+
+export interface AdminUsageUsersResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  items: AdminUserUsageRow[];
+  pagination: PaginationMeta;
+  totals: {
+    usersCount: number;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    thoughtTokens: number;
+    totalTokens: number;
+    tokensSaved: number;
+    cacheHitRatePct: number;
+    grossCostUsd: number;
+    netCostUsd: number;
+    costSavedUsd: number;
+    r2StorageBytes: number;
+    cacheEntries: number;
+    cacheBytes: number;
+  };
+}
+
+export interface AdminUsageUserDetailResponse {
+  range: AdminOverviewRange;
+  generatedAt: number;
+  user: AdminUserRecord;
+  period: AdminUserUsagePeriodStats;
+  timeline: AdminUsageTimelinePoint[];
+  byModel: AdminUsageModelBreakdown[];
+  byAction: AdminUsageActionBreakdown[];
+  cacheFootprint: AdminUsageUserCacheFootprint;
+  recentLectures: AdminLectureRow[];
+}
+
+export type CachePurgeScope = 'expired' | 'all' | 'user';
+
+export interface AdminCachePurgeResult {
+  purged: true;
+  scope: CachePurgeScope;
+  userId: string | null;
+  deletedEntries: number;
+  freedBytes: number;
 }
 
 export interface PaginationMeta {
@@ -773,6 +1075,7 @@ export const USER_ERROR_MESSAGES = {
   USER_NOT_FOUND: 'The requested account was not found.',
   USER_DUPLICATE: 'An account with this email already exists.',
   INVALID_CREDENTIALS: 'The email or password is not valid.',
+  PROVIDER_NOT_CONFIGURED: 'This sign-in option is not enabled on this server yet.',
   CONFIG_INVALID: 'One or more settings values are not valid.',
   KEY_VAULT_UNAVAILABLE: 'Key storage encryption is not configured on this server.',
   KEY_NOT_FOUND: 'The requested access key was not found.',
@@ -787,7 +1090,7 @@ export const USER_ERROR_MESSAGES = {
   INTERNAL_ERROR: 'Something went wrong. Please try again shortly.',
 } as const;
 
-export type UserErrorCode = keyof typeof USER_ERROR_MESSAGES;
+type UserErrorCode = keyof typeof USER_ERROR_MESSAGES;
 
 export class CloudApiError extends Error {
   readonly status: number;
@@ -811,14 +1114,14 @@ export class CloudApiError extends Error {
   }
 }
 
-export const UUID_REGEX =
+const UUID_REGEX =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
 export const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 export const MODEL_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 
-export const EMAIL_REGEX = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+$/;
 
 export function stripTrailingSlashes(value: string): string {
   let end = value.length;

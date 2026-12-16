@@ -50,8 +50,8 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
           <div
             className="kl-focus-ring flex min-h-[44px] w-full items-center rounded-[8px] transition-colors duration-150"
             style={{
-              backgroundColor: 'var(--bg-canvas)',
-              border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
+              backgroundColor: 'var(--bg-card)',
+              border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-control)'}`,
             }}
           >
             {leadingIcon ? (

@@ -24,7 +24,7 @@ import {
 
 const MAX_POSTGREST_RESPONSE_BYTES = 4 * 1024 * 1024; // 4 MiB
 
-export interface SupabasePostgrestConfig {
+interface SupabasePostgrestConfig {
   supabaseUrl: string;
   anonKey: string;
   serviceRoleKey?: string;
@@ -270,7 +270,7 @@ export class SupabasePostgrestStorageBackend implements SyncStorageBackend {
           : Number(r['created_at'] ?? 0),
     }));
     const latestSeq = ops.length > 0 ? ops[ops.length - 1]!.serverSeq : afterSeq;
-    return { ops, latestSeq, hasMore };
+    return { ops, latestSeq, nextAfterSeq: latestSeq, hasMore };
   }
 
   async rebalanceLecture(_userId: string, lectureId: string): Promise<RebalanceResult> {

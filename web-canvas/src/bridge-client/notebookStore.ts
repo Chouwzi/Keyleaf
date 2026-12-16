@@ -7,7 +7,17 @@ import {
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
 import { hasTaskLine } from '../shared/taskMarkdown';
-import { filterPrivateNotesForExport, persistPrivateNoteDeltas, persistPrivateNoteLineage } from '../shared/notePrivacy';
+import {
+  applyRemotePrivateNoteSettings,
+  filterPrivateNotesForExport,
+  persistPrivateNoteDeltas,
+  persistPrivateNoteLineage,
+  readPrivateNoteArrays,
+} from '../shared/notePrivacy';
+import {
+  applyRemoteStarredLecture,
+  readStarredLectureIds,
+} from '../shared/starredLectures';
 import {
   DEFAULT_STUDIO_PREFERENCES,
   type AppTheme,
@@ -35,6 +45,7 @@ import {
   DEFAULT_LIVE_MODEL,
   type AppSettings,
 } from './types';
+import type { CloudSyncOpInput, CloudSyncOpRecord } from './pwa/cloudSyncClient';
 
 export const NOTEBOOK_SCHEMA_VERSION = 2;
 
@@ -100,6 +111,8 @@ export interface NotebookPersistenceAdapter {
   load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult;
   saveSnapshot(snapshot: NotebookPersistedSnapshot): void;
   saveSecrets(secrets: NotebookStoredSecrets): void;
+  setUserScope?(userId: string | null): void;
+  clearActiveSecrets?(): void;
 }
 
 export interface NotebookStoreOptions {
@@ -430,12 +443,22 @@ export function createDemoNotebookDataset(now: number = Date.now()): {
 }
 
 export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
-  private snapshot: NotebookPersistedSnapshot | null = null;
-  private secrets: NotebookStoredSecrets | null = null;
+  private readonly snapshotsByScope = new Map<string, NotebookPersistedSnapshot>();
+  private readonly secretsByScope = new Map<string, NotebookStoredSecrets>();
+  private scopeKey = '__default__';
+
+  setUserScope(userId: string | null): void {
+    this.scopeKey =
+      typeof userId === 'string' && userId.trim().length > 0
+        ? `user:${userId.trim()}`
+        : '__default__';
+  }
 
   load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult {
-    if (!this.snapshot) {
-      this.snapshot = {
+    const isUserScoped = this.scopeKey !== '__default__';
+    let snapshot = this.snapshotsByScope.get(this.scopeKey) ?? null;
+    if (!snapshot) {
+      snapshot = {
         schemaVersion: NOTEBOOK_SCHEMA_VERSION,
         courses: [],
         lectures: [],
@@ -449,22 +472,31 @@ export class InMemoryNotebookPersistence implements NotebookPersistenceAdapter {
         vaultStatus: 'ok',
         revision: 1,
       };
+      this.snapshotsByScope.set(this.scopeKey, snapshot);
     }
-    if (!this.secrets) {
-      this.secrets = { ...defaults.secrets };
+    let secrets = this.secretsByScope.get(this.scopeKey) ?? null;
+    if (!secrets) {
+      secrets = isUserScoped
+        ? { apiKey: '', cfAccessClientSecret: '' }
+        : { ...defaults.secrets };
+      this.secretsByScope.set(this.scopeKey, secrets);
     }
     return {
-      snapshot: this.snapshot,
-      secrets: this.secrets,
+      snapshot,
+      secrets: { ...secrets },
     };
   }
 
   saveSnapshot(snapshot: NotebookPersistedSnapshot): void {
-    this.snapshot = snapshot;
+    this.snapshotsByScope.set(this.scopeKey, snapshot);
   }
 
   saveSecrets(secrets: NotebookStoredSecrets): void {
-    this.secrets = { ...secrets };
+    this.secretsByScope.set(this.scopeKey, { ...secrets });
+  }
+
+  clearActiveSecrets(): void {
+    this.secretsByScope.delete(this.scopeKey);
   }
 }
 
@@ -487,6 +519,7 @@ function defaultEndpointConfig(overrides?: Partial<EndpointConfig>): EndpointCon
 
 export class NotebookStore {
   private readonly persistence: NotebookPersistenceAdapter;
+  private readonly persistenceDefaults: NotebookPersistenceDefaults;
   private readonly clock: () => number;
   private state: NotebookPersistedSnapshot;
   private secrets: NotebookStoredSecrets;
@@ -512,6 +545,7 @@ export class NotebookStore {
         cfAccessClientSecret: options.defaultSecrets?.cfAccessClientSecret ?? '',
       },
     };
+    this.persistenceDefaults = defaults;
 
     const loaded = this.persistence.load(defaults);
     this.state = {
@@ -1309,6 +1343,55 @@ export class NotebookStore {
     this.persistSnapshot();
   }
 
+  /**
+   * Clears in-memory document state and BYOK secrets during sign-out or account switch
+   * WITHOUT overwriting the signed-out user's scoped local notebook persistence.
+   */
+  clearDocumentDataInMemory(): void {
+    this.state.courses = [];
+    this.state.lectures = [];
+    this.state.blocksByLecture = {};
+    this.state.qaByLecture = {};
+    this.state.activeCourseId = null;
+    this.state.activeLectureId = null;
+    this.state.endpoint = { ...this.persistenceDefaults.endpoint };
+    this.state.revision = 0;
+    this.secrets = { apiKey: '', cfAccessClientSecret: '' };
+    this.persistence.clearActiveSecrets?.();
+    this.persistence.setUserScope?.(null);
+    this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
+    this.searchQuery = '';
+    this.searchHits = [];
+  }
+
+  /**
+   * Switches persistence to a strict per-user namespace and reloads only that user's
+   * isolated local cache and secrets (completely empty for a brand-new or fresh-browser account).
+   */
+  setPersistenceUserScope(userId: string | null): void {
+    this.persistence.setUserScope?.(userId);
+    const loaded = this.persistence.load(this.persistenceDefaults);
+    this.state = {
+      ...loaded.snapshot,
+      endpoint: { ...loaded.snapshot.endpoint },
+      preferences: normalizeStudioPreferences(
+        loaded.snapshot.preferences,
+        this.persistenceDefaults.preferences,
+      ),
+      vaultStatus: loaded.snapshot.vaultStatus === 'corrupted' ? 'corrupted' : 'ok',
+    };
+    this.secrets = {
+      apiKey: loaded.secrets.apiKey,
+      cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
+    };
+    this.refinement = { lectureId: null, phase: 'idle', label: '', progress: 0 };
+    this.searchQuery = '';
+    this.searchHits = [];
+    for (const [lectureId, blocks] of Object.entries(this.state.blocksByLecture)) {
+      persistPrivateNoteLineage(lectureId, blocks);
+    }
+  }
+
   replaceDocumentState(input: {
     courses: Course[];
     activeCourseId: string | null;
@@ -1334,5 +1417,515 @@ export class NotebookStore {
     }
     this.state.revision = input.revision;
     this.persistSnapshot();
+  }
+
+  // ─── Cloud Op-Log Synchronization Helpers ──────────────────────────────────
+
+  applyRebalanceKeyMap(lectureId: string, keyMap: Readonly<Record<string, string>>): boolean {
+    const blocks = this.state.blocksByLecture[lectureId];
+    if (!blocks || blocks.length === 0) return false;
+    let changed = false;
+    const nextBlocks = blocks.map((block) => {
+      const nextKey = keyMap[block.id];
+      if (typeof nextKey === 'string' && nextKey.length > 0 && nextKey !== block.sortKey) {
+        changed = true;
+        return { ...block, sortKey: nextKey };
+      }
+      return block;
+    });
+    if (!changed) return false;
+    nextBlocks.sort((a, b) =>
+      a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+    );
+    this.state.blocksByLecture[lectureId] = nextBlocks;
+    this.state.revision += 1;
+    this.persistSnapshot();
+    return true;
+  }
+
+  applyRemoteSyncOps(ops: readonly CloudSyncOpRecord[]): {
+    changed: boolean;
+    preferencesChanged: boolean;
+  } {
+    if (ops.length === 0) {
+      return { changed: false, preferencesChanged: false };
+    }
+    let changed = false;
+    let preferencesChanged = false;
+    const touchedLectures = new Set<string>();
+
+    const getMutableBlocks = (lectureId: string): NoteBlock[] => {
+      let existing = this.state.blocksByLecture[lectureId];
+      if (!existing) {
+        existing = [];
+        this.state.blocksByLecture[lectureId] = existing;
+      }
+      return existing;
+    };
+
+    const isBlockStatus = (value: unknown): value is NoteBlock['status'] =>
+      value === 'draft' || value === 'stable' || value === 'retracted' || value === 'user_locked';
+
+    const isLectureStatus = (value: unknown): value is Lecture['status'] =>
+      value === 'RECORDING' || value === 'PAUSED' || value === 'COMPLETED';
+
+    for (const op of ops) {
+      const p = op.payload ?? {};
+      switch (op.opKind) {
+        case 'upsert_course': {
+          const idx = this.state.courses.findIndex((c) => c.id === op.entityId);
+          const prev = idx >= 0 ? this.state.courses[idx]! : null;
+          const nextCourse: Course = {
+            id: op.entityId,
+            title:
+              typeof p.title === 'string' && p.title.trim().length > 0
+                ? p.title.trim()
+                : prev?.title ?? 'Untitled Course',
+            colorHex:
+              typeof p.colorHex === 'string' && p.colorHex.trim().length > 0
+                ? p.colorHex.trim()
+                : prev?.colorHex ?? '#2563EB',
+            glossaryHint:
+              typeof p.glossaryHint === 'string' ? p.glossaryHint : prev?.glossaryHint ?? '',
+            createdAt: prev?.createdAt ?? op.createdAt,
+            updatedAt: Math.max(prev?.updatedAt ?? 0, op.createdAt),
+          };
+          if (idx >= 0) {
+            this.state.courses = this.state.courses.map((c, i) => (i === idx ? nextCourse : c));
+          } else {
+            this.state.courses = [nextCourse, ...this.state.courses];
+            if (!this.state.activeCourseId) {
+              this.state.activeCourseId = nextCourse.id;
+            }
+          }
+          changed = true;
+          break;
+        }
+        case 'delete_course': {
+          if (!this.state.courses.some((c) => c.id === op.entityId)) break;
+          const removedLectureIds = this.state.lectures
+            .filter((l) => l.courseId === op.entityId)
+            .map((l) => l.id);
+          for (const lecId of removedLectureIds) {
+            delete this.state.blocksByLecture[lecId];
+            delete this.state.qaByLecture[lecId];
+            touchedLectures.delete(lecId);
+          }
+          this.state.lectures = this.state.lectures.filter((l) => l.courseId !== op.entityId);
+          this.state.courses = this.state.courses.filter((c) => c.id !== op.entityId);
+          if (this.state.activeCourseId === op.entityId) {
+            this.state.activeCourseId = this.state.courses[0]?.id ?? null;
+            const nextLec = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
+            this.state.activeLectureId = nextLec?.id ?? null;
+          }
+          changed = true;
+          break;
+        }
+        case 'upsert_lecture': {
+          const lecId = op.entityId || op.lectureId;
+          if (!lecId) break;
+          const idx = this.state.lectures.findIndex((l) => l.id === lecId);
+          const prev = idx >= 0 ? this.state.lectures[idx]! : null;
+          const courseId =
+            typeof p.courseId === 'string' && p.courseId.trim().length > 0
+              ? p.courseId.trim()
+              : prev?.courseId ?? this.state.activeCourseId ?? this.state.courses[0]?.id ?? 'course-default';
+          if (!this.state.courses.some((c) => c.id === courseId)) {
+            this.state.courses = [
+              ...this.state.courses,
+              {
+                id: courseId,
+                title: courseId === 'course-default' ? 'General Course' : courseId,
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: op.createdAt,
+                updatedAt: op.createdAt,
+              },
+            ];
+          }
+          const nextLecture: Lecture = {
+            id: lecId,
+            courseId,
+            title:
+              typeof p.title === 'string' && p.title.trim().length > 0
+                ? p.title.trim()
+                : prev?.title ?? 'Untitled Session',
+            startedAt:
+              typeof p.startedAt === 'number' && Number.isFinite(p.startedAt)
+                ? p.startedAt
+                : prev?.startedAt ?? op.createdAt,
+            endedAt:
+              p.endedAt === null
+                ? null
+                : typeof p.endedAt === 'number' && Number.isFinite(p.endedAt)
+                  ? p.endedAt
+                  : prev?.endedAt ?? null,
+            durationMs:
+              typeof p.durationMs === 'number' && Number.isFinite(p.durationMs) && p.durationMs >= 0
+                ? p.durationMs
+                : prev?.durationMs ?? 0,
+            audioPath:
+              typeof p.audioPath === 'string' && p.audioPath.length > 0
+                ? p.audioPath
+                : prev?.audioPath ?? '',
+            status: isLectureStatus(p.status) ? p.status : prev?.status ?? 'COMPLETED',
+          };
+          if (idx >= 0) {
+            this.state.lectures = this.state.lectures.map((l, i) => (i === idx ? nextLecture : l));
+          } else {
+            this.state.lectures = [nextLecture, ...this.state.lectures];
+            if (!this.state.blocksByLecture[lecId]) {
+              this.state.blocksByLecture[lecId] = [];
+            }
+            if (!this.state.activeCourseId) {
+              this.state.activeCourseId = nextLecture.courseId;
+            }
+            if (!this.state.activeLectureId && this.state.activeCourseId === nextLecture.courseId) {
+              this.state.activeLectureId = nextLecture.id;
+            }
+          }
+          if (typeof p.starred === 'boolean') {
+            applyRemoteStarredLecture(lecId, p.starred);
+          }
+          if (Array.isArray(p.privateNoteBlockIds)) {
+            applyRemotePrivateNoteSettings(
+              lecId,
+              p.privateNoteBlockIds,
+              Array.isArray(p.publicNoteBlockIds) ? p.publicNoteBlockIds : [],
+            );
+          }
+          changed = true;
+          break;
+        }
+        case 'delete_lecture': {
+          const lecId = op.entityId || op.lectureId;
+          if (!lecId || !this.state.lectures.some((l) => l.id === lecId)) break;
+          this.state.lectures = this.state.lectures.filter((l) => l.id !== lecId);
+          delete this.state.blocksByLecture[lecId];
+          delete this.state.qaByLecture[lecId];
+          touchedLectures.delete(lecId);
+          if (this.state.activeLectureId === lecId) {
+            const fallback = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
+            this.state.activeLectureId = fallback?.id ?? null;
+          }
+          changed = true;
+          break;
+        }
+        case 'update_preferences': {
+          this.state.preferences = normalizeStudioPreferences(
+            p as Partial<StudioPreferences>,
+            this.state.preferences,
+          );
+          preferencesChanged = true;
+          break;
+        }
+        case 'insert_block': {
+          if (!op.lectureId) break;
+          const blocks = getMutableBlocks(op.lectureId);
+          const existingIdx = blocks.findIndex((b) => b.id === op.entityId);
+          if (existingIdx >= 0) {
+            const prev = blocks[existingIdx]!;
+            if (prev.status === 'user_locked' && op.actor === 'ai_synthesis') {
+              break;
+            }
+          }
+          const sortKey =
+            typeof p.sortKey === 'string' && p.sortKey.length > 0
+              ? p.sortKey
+              : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null);
+          const nextBlock: NoteBlock = {
+            id: op.entityId,
+            lectureId: op.lectureId,
+            sortKey,
+            type: p.type ?? 'paragraph',
+            contentMd: typeof p.contentMd === 'string' ? p.contentMd : '',
+            codeLang: p.codeLang ?? null,
+            calloutKind: p.calloutKind ?? null,
+            audioStartMs:
+              typeof p.audioStartMs === 'number' && Number.isFinite(p.audioStartMs)
+                ? p.audioStartMs
+                : 0,
+            audioEndMs:
+              typeof p.audioEndMs === 'number' && Number.isFinite(p.audioEndMs)
+                ? p.audioEndMs
+                : 0,
+            status: isBlockStatus(p.status)
+              ? p.status
+              : op.actor === 'user'
+                ? 'user_locked'
+                : 'draft',
+            supersededBy: p.supersededBy ?? null,
+            revision: op.resultingRevision ?? 1,
+            updatedAt:
+              typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt)
+                ? p.updatedAt
+                : op.createdAt,
+          };
+          if (existingIdx >= 0) {
+            blocks[existingIdx] = nextBlock;
+          } else {
+            blocks.push(nextBlock);
+          }
+          touchedLectures.add(op.lectureId);
+          changed = true;
+          break;
+        }
+        case 'update_block':
+        case 'user_edit_block': {
+          if (!op.lectureId) break;
+          const blocks = getMutableBlocks(op.lectureId);
+          const idx = blocks.findIndex((b) => b.id === op.entityId);
+          if (idx >= 0) {
+            const prev = blocks[idx]!;
+            if (prev.status === 'user_locked' && op.actor === 'ai_synthesis') {
+              break;
+            }
+            blocks[idx] = {
+              ...prev,
+              sortKey:
+                typeof p.sortKey === 'string' && p.sortKey.length > 0 ? p.sortKey : prev.sortKey,
+              type: p.type ?? prev.type,
+              contentMd: typeof p.contentMd === 'string' ? p.contentMd : prev.contentMd,
+              codeLang: p.codeLang !== undefined ? p.codeLang : prev.codeLang,
+              calloutKind: p.calloutKind !== undefined ? p.calloutKind : prev.calloutKind,
+              audioStartMs:
+                typeof p.audioStartMs === 'number' && Number.isFinite(p.audioStartMs)
+                  ? p.audioStartMs
+                  : prev.audioStartMs,
+              audioEndMs:
+                typeof p.audioEndMs === 'number' && Number.isFinite(p.audioEndMs)
+                  ? p.audioEndMs
+                  : prev.audioEndMs,
+              status:
+                op.opKind === 'user_edit_block'
+                  ? 'user_locked'
+                  : isBlockStatus(p.status)
+                    ? p.status
+                    : prev.status,
+              revision: op.resultingRevision ?? prev.revision + 1,
+              updatedAt:
+                typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt)
+                  ? p.updatedAt
+                  : op.createdAt,
+            };
+            touchedLectures.add(op.lectureId);
+            changed = true;
+          } else if (typeof p.contentMd === 'string') {
+            blocks.push({
+              id: op.entityId,
+              lectureId: op.lectureId,
+              sortKey:
+                typeof p.sortKey === 'string' && p.sortKey.length > 0
+                  ? p.sortKey
+                  : nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
+              type: p.type ?? 'paragraph',
+              contentMd: p.contentMd,
+              codeLang: p.codeLang ?? null,
+              calloutKind: p.calloutKind ?? null,
+              audioStartMs: typeof p.audioStartMs === 'number' ? p.audioStartMs : 0,
+              audioEndMs: typeof p.audioEndMs === 'number' ? p.audioEndMs : 0,
+              status:
+                op.opKind === 'user_edit_block'
+                  ? 'user_locked'
+                  : isBlockStatus(p.status)
+                    ? p.status
+                    : 'stable',
+              supersededBy: null,
+              revision: op.resultingRevision ?? 1,
+              updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : op.createdAt,
+            });
+            touchedLectures.add(op.lectureId);
+            changed = true;
+          }
+          break;
+        }
+        case 'unlock_block': {
+          if (!op.lectureId || op.actor !== 'user') break;
+          const blocks = getMutableBlocks(op.lectureId);
+          const idx = blocks.findIndex((b) => b.id === op.entityId);
+          if (idx >= 0 && blocks[idx]!.status === 'user_locked') {
+            blocks[idx] = {
+              ...blocks[idx]!,
+              status: 'stable',
+              revision: op.resultingRevision ?? blocks[idx]!.revision + 1,
+              updatedAt: op.createdAt,
+            };
+            changed = true;
+          }
+          break;
+        }
+        case 'retract_block':
+        case 'delete_block': {
+          if (!op.lectureId) break;
+          const blocks = getMutableBlocks(op.lectureId);
+          const idx = blocks.findIndex((b) => b.id === op.entityId);
+          if (idx < 0) break;
+          if (blocks[idx]!.status === 'user_locked' && op.actor === 'ai_synthesis') {
+            break;
+          }
+          blocks.splice(idx, 1);
+          changed = true;
+          break;
+        }
+        case 'replace_block': {
+          if (!op.lectureId || !p.replacement) break;
+          const blocks = getMutableBlocks(op.lectureId);
+          const oldIdx = blocks.findIndex((b) => b.id === op.entityId);
+          if (oldIdx >= 0 && blocks[oldIdx]!.status === 'user_locked' && op.actor === 'ai_synthesis') {
+            break;
+          }
+          const prev = oldIdx >= 0 ? blocks[oldIdx]! : null;
+          const rep = p.replacement;
+          const nextBlock: NoteBlock = {
+            id: rep.id,
+            lectureId: op.lectureId,
+            sortKey:
+              typeof rep.sortKey === 'string' && rep.sortKey.length > 0
+                ? rep.sortKey
+                : prev?.sortKey ?? nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
+            type: rep.type ?? prev?.type ?? 'paragraph',
+            contentMd: typeof rep.contentMd === 'string' ? rep.contentMd : prev?.contentMd ?? '',
+            codeLang: rep.codeLang !== undefined ? rep.codeLang : prev?.codeLang ?? null,
+            calloutKind: rep.calloutKind !== undefined ? rep.calloutKind : prev?.calloutKind ?? null,
+            audioStartMs:
+              typeof rep.audioStartMs === 'number' ? rep.audioStartMs : prev?.audioStartMs ?? 0,
+            audioEndMs:
+              typeof rep.audioEndMs === 'number' ? rep.audioEndMs : prev?.audioEndMs ?? 0,
+            status: isBlockStatus(rep.status) ? rep.status : 'stable',
+            supersededBy: null,
+            revision: op.resultingRevision ?? 1,
+            updatedAt: op.createdAt,
+          };
+          if (oldIdx >= 0) {
+            blocks.splice(oldIdx, 1, nextBlock);
+          } else {
+            blocks.push(nextBlock);
+          }
+          touchedLectures.add(op.lectureId);
+          changed = true;
+          break;
+        }
+        case 'rebalance_lecture_keys': {
+          if (!op.lectureId || !p.keyMap) break;
+          const blocks = this.state.blocksByLecture[op.lectureId];
+          if (!blocks || blocks.length === 0) break;
+          let rebalanced = false;
+          for (let i = 0; i < blocks.length; i += 1) {
+            const nextKey = p.keyMap[blocks[i]!.id];
+            if (typeof nextKey === 'string' && nextKey.length > 0 && nextKey !== blocks[i]!.sortKey) {
+              blocks[i] = { ...blocks[i]!, sortKey: nextKey };
+              rebalanced = true;
+            }
+          }
+          if (rebalanced) {
+            touchedLectures.add(op.lectureId);
+            changed = true;
+          }
+          break;
+        }
+      }
+    }
+
+    for (const lecId of touchedLectures) {
+      const blocks = this.state.blocksByLecture[lecId];
+      if (blocks) {
+        blocks.sort((a, b) =>
+          a.sortKey < b.sortKey
+            ? -1
+            : a.sortKey > b.sortKey
+              ? 1
+              : a.id < b.id
+                ? -1
+                : a.id > b.id
+                  ? 1
+                  : 0,
+        );
+      }
+    }
+
+    if (changed) {
+      this.state.revision += 1;
+    }
+    if (changed || preferencesChanged) {
+      this.persistSnapshot();
+    }
+    return { changed, preferencesChanged };
+  }
+
+  exportBootstrapSyncOps(): CloudSyncOpInput[] {
+    if (this.state.courses.length === 0 && this.state.lectures.length === 0) {
+      return [];
+    }
+    const ops: CloudSyncOpInput[] = [];
+    const starredSet = new Set(readStarredLectureIds());
+    for (const course of this.state.courses) {
+      ops.push({
+        clientOpId: `bootstrap:course:${course.id}`.slice(0, 128),
+        entityId: course.id,
+        opKind: 'upsert_course',
+        actor: 'user',
+        payload: {
+          title: course.title,
+          colorHex: course.colorHex,
+          glossaryHint: course.glossaryHint,
+        },
+      });
+    }
+    for (const lecture of this.state.lectures) {
+      const privacy = readPrivateNoteArrays(lecture.id);
+      ops.push({
+        clientOpId: `bootstrap:lecture:${lecture.id}`.slice(0, 128),
+        lectureId: lecture.id,
+        entityId: lecture.id,
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        payload: {
+          courseId: lecture.courseId,
+          title: lecture.title,
+          startedAt: lecture.startedAt,
+          endedAt: lecture.endedAt,
+          durationMs: lecture.durationMs,
+          audioPath: lecture.audioPath,
+          status: lecture.status,
+          ...(starredSet.has(lecture.id) ? { starred: true } : {}),
+          ...(privacy.marked.length > 0 || privacy.publicIds.length > 0
+            ? {
+                privateNoteBlockIds: privacy.marked,
+                publicNoteBlockIds: privacy.publicIds,
+              }
+            : {}),
+        },
+      });
+      const blocks = this.getActiveBlocks(lecture.id);
+      for (const block of blocks) {
+        ops.push({
+          clientOpId: `bootstrap:block:${block.id}`.slice(0, 128),
+          lectureId: lecture.id,
+          entityId: block.id,
+          opKind: 'insert_block',
+          actor: block.status === 'user_locked' ? 'user' : 'ai_synthesis',
+          baseRevision: 0,
+          payload: {
+            sortKey: block.sortKey,
+            type: block.type,
+            contentMd: block.contentMd,
+            codeLang: block.codeLang,
+            calloutKind: block.calloutKind,
+            audioStartMs: block.audioStartMs,
+            audioEndMs: block.audioEndMs,
+            status: block.status,
+            updatedAt: block.updatedAt,
+          },
+        });
+      }
+    }
+    ops.push({
+      clientOpId: 'bootstrap:preferences:v1',
+      entityId: 'studio_preferences',
+      opKind: 'update_preferences',
+      actor: 'user',
+      payload: { ...this.state.preferences },
+    });
+    return ops;
   }
 }

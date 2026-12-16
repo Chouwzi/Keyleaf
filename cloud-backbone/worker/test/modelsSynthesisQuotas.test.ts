@@ -2,9 +2,10 @@ import { describe, expect, test } from 'bun:test';
 import { generateEs256KeyPair, signEs256Jwt } from '../src/auth';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
-import { handleR2AudioUpload, InMemoryR2Bucket } from '../src/r2Audio';
+import { handleR2AudioUpload } from '../src/r2Audio';
 import { SupabasePostgrestStorageBackend } from '../src/supabaseStorage';
 import { CloudApiError, type WorkerEnv } from '../src/types';
+import { InMemoryR2Bucket } from './inMemoryR2';
 import {
   buildValidOggOpus,
   buildValidWavFixture,

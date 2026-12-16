@@ -21,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -358,6 +359,77 @@ class OkHttpAiAdapterTest {
         }
     }
 
+    @Test
+    fun hardensRedirectsMetadataUrlsCleartextCredentialsAndBoundedResponses() = runTest {
+        val adapter = OkHttpAiAdapter(maxResponseBytes = 256)
+
+        // 1. Rejects userinfo, control chars, query/fragment, and cloud metadata hosts
+        assertNull(adapter.normalizeChatCompletionsUrl("https://user:pass@api.openai.com/v1"))
+        assertNull(adapter.normalizeChatCompletionsUrl("https://169.254.169.254/latest/meta-data"))
+        assertNull(adapter.normalizeChatCompletionsUrl("http://metadata.google.internal/computeMetadata/v1"))
+        assertNull(adapter.normalizeChatCompletionsUrl("https://api.openai.com/v1?x=1"))
+        assertNull(adapter.normalizeChatCompletionsUrl("https://api.openai.com/v1\r\nX-Injected: 1"))
+
+        // 2. Rejects sending credentials over remote cleartext HTTP
+        val remoteCleartextErr = assertFailsWith<AiAdapterException> {
+            adapter.consolidateDrafts(
+                settings = AppSettings(
+                    baseUrl = "http://example.com/v1",
+                    apiKey = "sk-should-not-leak",
+                ),
+                systemPrompt = "sys",
+                draftsJson = "{}",
+            )
+        }
+        assertTrue(remoteCleartextErr.userMessage.contains("secure", ignoreCase = true))
+
+        // 3. Disables HTTP redirects so credentials/bodies never follow 307 to another host
+        val targetHits = AtomicInteger(0)
+        val redirectTarget = LocalHttpServer({
+            targetHits.incrementAndGet()
+            HttpResp(200, """{"choices":[{"message":{"content":"{\"ops\":[]}"}}]}""".toByteArray())
+        })
+        redirectTarget.start()
+        try {
+            val redirector = startServer { _ ->
+                HttpResp(
+                    307,
+                    ByteArray(0),
+                    extraHeaders = mapOf("Location" to "http://127.0.0.1:${redirectTarget.port}/v1/chat/completions"),
+                )
+            }
+            val redirectErr = assertFailsWith<AiAdapterException> {
+                adapter.consolidateDrafts(
+                    settings = AppSettings(
+                        baseUrl = "http://127.0.0.1:${redirector.port}/v1",
+                        apiKey = "secret-redirect-key",
+                        cfAccessClientId = "cf-id",
+                        cfAccessClientSecret = "cf-sec",
+                    ),
+                    systemPrompt = "sys",
+                    draftsJson = "{}",
+                )
+            }
+            assertEquals(307, redirectErr.statusCode)
+            assertEquals(0, targetHits.get(), "Redirect target must never be contacted")
+        } finally {
+            redirectTarget.stop()
+        }
+
+        // 4. Rejects oversized upstream response bodies past maxResponseBytes
+        val oversizedServer = startServer { _ ->
+            HttpResp(200, ("{\"choices\":[\"" + "x".repeat(1024) + "\"]}").toByteArray())
+        }
+        val oversizedErr = assertFailsWith<AiAdapterException> {
+            adapter.consolidateDrafts(
+                settings = AppSettings(baseUrl = "http://127.0.0.1:${oversizedServer.port}/v1"),
+                systemPrompt = "sys",
+                draftsJson = "{}",
+            )
+        }
+        assertTrue(oversizedErr.userMessage.contains("too large", ignoreCase = true))
+    }
+
     private fun startServer(handler: (HttpReq) -> HttpResp): LocalHttpServer {
         val srv = LocalHttpServer(handler)
         srv.start()
@@ -382,6 +454,7 @@ class OkHttpAiAdapterTest {
     private data class HttpResp(
         val statusCode: Int,
         val body: ByteArray,
+        val extraHeaders: Map<String, String> = emptyMap(),
     )
 
     private class LocalHttpServer(
@@ -431,9 +504,11 @@ class OkHttpAiAdapterTest {
 
                 val resp = handler(HttpReq(method, path, headers, body))
                 val out = sock.getOutputStream()
+                val extraHeaderLines = resp.extraHeaders.entries.joinToString("") { (k, v) -> "$k: $v\r\n" }
                 val statusHeader = "HTTP/1.1 ${resp.statusCode} OK\r\n" +
                     "Content-Type: application/json\r\n" +
                     "Content-Length: ${resp.body.size}\r\n" +
+                    extraHeaderLines +
                     "Connection: close\r\n\r\n"
                 out.write(statusHeader.toByteArray(Charsets.US_ASCII))
                 out.write(resp.body)

@@ -3,6 +3,25 @@ import type { BlockDelta, NoteBlock } from '../bridge-client/types';
 export const PRIVATE_NOTES_CHANGED = 'keyleaf-private-notes-changed';
 const keyPrefix = 'keyleaf:private-notes:v1:';
 const emptyIds: ReadonlySet<string> = new Set();
+let activePrivacyUserScope: string | null = null;
+
+export interface PrivateNotesChangeDetail {
+  source: 'local' | 'remote' | 'scope';
+  lectureId?: string;
+}
+
+function sanitizePrivacyScope(raw: string | null): string | null {
+  if (!raw || raw.trim().length === 0) return null;
+  return raw.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96) || null;
+}
+
+export function setPrivateNotesUserScope(userId: string | null): void {
+  const nextScope = sanitizePrivacyScope(userId);
+  if (nextScope === activePrivacyUserScope) return;
+  activePrivacyUserScope = nextScope;
+  pendingLineage.clear();
+  notifyPrivacyChanged({ source: 'scope' });
+}
 type BlockLineage = Pick<NoteBlock, 'id' | 'supersededBy'>;
 type PrivacySettings = { marked: Set<string>; publicIds: Set<string> };
 interface PendingLineage {
@@ -38,7 +57,9 @@ function enqueueNativeWrite(write: () => Promise<void>): Promise<void> {
 }
 
 export function privateNoteKey(lectureId: string): string {
-  return keyPrefix + lectureId;
+  return activePrivacyUserScope
+    ? `${keyPrefix}user:${activePrivacyUserScope}:${lectureId}`
+    : keyPrefix + lectureId;
 }
 
 function readStoredPrivateNoteSnapshot(lectureId: string | null | undefined): string | null {
@@ -148,18 +169,66 @@ function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: Readonl
   return JSON.stringify({ marked: [...marked], publicIds: [...publicIds] });
 }
 
-function writePrivateNoteIds(lectureId: string, marked: ReadonlySet<string>, publicIds = emptyIds): void {
+function writePrivateNoteIds(
+  lectureId: string,
+  marked: ReadonlySet<string>,
+  publicIds = emptyIds,
+  source: 'local' | 'remote' = 'local',
+): void {
   if (marked.size || publicIds.size) {
     window.localStorage.setItem(privateNoteKey(lectureId), serializePrivateNoteIds(marked, publicIds));
   } else {
     window.localStorage.removeItem(privateNoteKey(lectureId));
   }
   pendingLineage.delete(lectureId);
-  notifyPrivacyChanged();
+  notifyPrivacyChanged({ source, lectureId });
 }
 
-function notifyPrivacyChanged(): void {
-  window.dispatchEvent?.(new Event(PRIVATE_NOTES_CHANGED));
+function notifyPrivacyChanged(detail?: PrivateNotesChangeDetail): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  if (detail) {
+    try {
+      window.dispatchEvent(new CustomEvent<PrivateNotesChangeDetail>(PRIVATE_NOTES_CHANGED, { detail }));
+      return;
+    } catch {
+      // Fall back to basic Event
+    }
+  }
+  window.dispatchEvent(new Event(PRIVATE_NOTES_CHANGED));
+}
+
+export function readPrivateNoteArrays(lectureId: string): {
+  marked: string[];
+  publicIds: string[];
+} {
+  try {
+    const parsed = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+    return {
+      marked: [...parsed.marked],
+      publicIds: [...parsed.publicIds],
+    };
+  } catch {
+    return { marked: [], publicIds: [] };
+  }
+}
+
+export function applyRemotePrivateNoteSettings(
+  lectureId: string,
+  markedIds: readonly string[],
+  publicIds: readonly string[] = [],
+): void {
+  if (!lectureId || typeof window === 'undefined') return;
+  const native = getNativeNotePrivacy();
+  if (native) return;
+  try {
+    const markedSet = new Set(markedIds.filter((id) => typeof id === 'string' && id.trim().length > 0));
+    const publicSet = new Set(
+      publicIds.filter((id) => typeof id === 'string' && id.trim().length > 0 && !markedSet.has(id)),
+    );
+    writePrivateNoteIds(lectureId, markedSet, publicSet, 'remote');
+  } catch {
+    // Ignore storage quota or restricted storage errors
+  }
 }
 
 export function clearPrivateNotes(lectureId: string): void {

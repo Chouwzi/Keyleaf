@@ -13,8 +13,8 @@ import {
   type WorkerEnv,
 } from './types';
 
-export const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
-export const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
+const DEFAULT_FAST_MODEL_ID = 'gemini-flash-lite-latest';
+const DEFAULT_DEEP_MODEL_ID = 'gemini-flash-lite-latest';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -45,7 +45,7 @@ const DEFAULT_SEED_MODEL_TUPLES: readonly SeedModelTuple[] = [
   ['gpt-4o-audio-preview', 'GPT-4o Audio', 'openai_chat_input_audio', 'deep', ['fast', 'deep'], false, false, true, 50, 128_000, 2.5, 10.0, 'Multimodal audio-to-notes synthesis via OpenAI service.', false, false],
 ];
 
-export function createDefaultSeedModels(nowMs: number = 1765450000000): AdminModelRecord[] {
+function createDefaultSeedModels(nowMs: number = 1765450000000): AdminModelRecord[] {
   return DEFAULT_SEED_MODEL_TUPLES.map(
     ([
       id,
@@ -450,7 +450,7 @@ export function sortModelsByPriority(models: readonly AdminModelRecord[]): Admin
   return [...models].sort((a, b) => a.priority - b.priority || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
-export function toPublicModel(model: AdminModelRecord): PublicModelDescriptor {
+function toPublicModel(model: AdminModelRecord): PublicModelDescriptor {
   return {
     id: model.id,
     displayName: model.displayName,
@@ -490,6 +490,7 @@ export function buildPublicModelCatalogResponse(
   options: {
     authenticated: boolean;
     serverModeAvailable: boolean;
+    serverModeReason?: 'disabled' | 'no_provider_keys';
     byokAllowed: boolean;
     userQuota?: PublicModelCatalogResponse['userQuota'];
   },
@@ -497,6 +498,10 @@ export function buildPublicModelCatalogResponse(
   const sortedEnabled = sortModelsByPriority(models).filter((m) => m.enabled);
   const { defaultFastModelId, defaultDeepModelId } = resolveDefaultModelIds(models);
   const updatedAt = models.reduce((max, m) => Math.max(max, m.updatedAt), 0) || Date.now();
+  const effectiveServerModeAvailable = options.serverModeAvailable && sortedEnabled.length > 0;
+  const effectiveReason = effectiveServerModeAvailable
+    ? undefined
+    : (options.serverModeReason ?? (sortedEnabled.length === 0 ? 'disabled' : undefined));
 
   const response: PublicModelCatalogResponse = {
     catalogVersion: 1,
@@ -505,13 +510,16 @@ export function buildPublicModelCatalogResponse(
     defaultDeepModel: defaultDeepModelId,
     defaultFastModelId,
     defaultDeepModelId,
-    serverModeAvailable: options.serverModeAvailable && sortedEnabled.length > 0,
+    serverModeAvailable: effectiveServerModeAvailable,
     byokAllowed: options.byokAllowed,
-    byokSupported: options.byokAllowed,
     authenticated: options.authenticated,
     serverVersion: CLOUD_BACKBONE_VERSION,
     models: sortedEnabled.map(toPublicModel),
   };
+
+  if (effectiveReason) {
+    response.serverModeReason = effectiveReason;
+  }
 
   if (options.userQuota) {
     response.userQuota = options.userQuota;
@@ -569,13 +577,74 @@ export function resolveSynthesisModelFromCatalog(
   return selected;
 }
 
+export interface DetailedUsageCostResult {
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+const GEMINI_CACHED_INPUT_RATE_MULTIPLIER = 0.25;
+const OPENAI_CACHED_INPUT_RATE_MULTIPLIER = 0.5;
+
+function roundMicroUsd(raw: number): number {
+  return Math.round(Math.max(0, raw) * 1_000_000) / 1_000_000;
+}
+
+/**
+ * Computes gross, net, and prompt-cache-saved USD cost for a synthesis call.
+ * Expects normalized token counts where `cachedInputTokens <= inputTokens` and
+ * `totalOutputBillable = outputTokens + thoughtTokens` (OpenAI reasoning tokens are
+ * pre-split out of completion_tokens in NoteSynthesisModule so they are never double-billed).
+ */
+export function estimateDetailedUsageCostUsd(
+  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'> & {
+    provider?: ModelProvider;
+  },
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
+    provider?: ModelProvider;
+  },
+): DetailedUsageCostResult {
+  const inputTokens = Math.max(0, usage.inputTokens);
+  const outputTokens = Math.max(0, usage.outputTokens);
+  const thoughtTokens = Math.max(0, usage.thoughtTokens ?? 0);
+  const cachedInputTokens = Math.min(inputTokens, Math.max(0, usage.cachedInputTokens ?? 0));
+  const uncachedInputTokens = inputTokens - cachedInputTokens;
+  const provider = usage.provider ?? model.provider ?? 'gemini';
+  const cachedMultiplier =
+    provider === 'gemini'
+      ? GEMINI_CACHED_INPUT_RATE_MULTIPLIER
+      : OPENAI_CACHED_INPUT_RATE_MULTIPLIER;
+
+  const outputCost = ((outputTokens + thoughtTokens) / 1_000_000) * model.outputCostPer1mUsd;
+  const grossRaw = (inputTokens / 1_000_000) * model.inputCostPer1mUsd + outputCost;
+  const netRaw =
+    (uncachedInputTokens / 1_000_000) * model.inputCostPer1mUsd +
+    (cachedInputTokens / 1_000_000) * model.inputCostPer1mUsd * cachedMultiplier +
+    outputCost;
+
+  const grossCostUsd = roundMicroUsd(grossRaw);
+  const netCostUsd = roundMicroUsd(Math.min(grossRaw, netRaw));
+  const costSavedUsd = roundMicroUsd(Math.max(0, grossCostUsd - netCostUsd));
+  return { grossCostUsd, netCostUsd, costSavedUsd };
+}
+
 export function estimateUsageCostUsd(
-  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'>,
+  model: Pick<AdminModelRecord, 'inputCostPer1mUsd' | 'outputCostPer1mUsd'> & {
+    provider?: ModelProvider;
+  },
   inputTokens: number,
   outputTokens: number,
+  options?: { cachedInputTokens?: number; thoughtTokens?: number; provider?: ModelProvider },
 ): number {
-  const raw =
-    (Math.max(0, inputTokens) / 1_000_000) * model.inputCostPer1mUsd +
-    (Math.max(0, outputTokens) / 1_000_000) * model.outputCostPer1mUsd;
-  return Math.round(raw * 1_000_000) / 1_000_000;
+  return estimateDetailedUsageCostUsd(model, {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens: options?.cachedInputTokens,
+    thoughtTokens: options?.thoughtTokens,
+    provider: options?.provider,
+  }).netCostUsd;
 }

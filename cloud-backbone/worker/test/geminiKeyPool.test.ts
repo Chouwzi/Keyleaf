@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { InMemoryAdminStore } from '../src/adminStore';
 import { D1AdminStore } from '../src/d1Storage';
+import { InMemoryAdminStore } from './inMemoryStores';
 import {
   classifyGeminiHttpError,
   containsSecretKeyPattern,

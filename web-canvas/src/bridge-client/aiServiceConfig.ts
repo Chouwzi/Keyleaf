@@ -1,4 +1,5 @@
 import {
+  bindDefaultFetch,
   CloudSyncClient,
   CloudSyncError,
   CLOUD_SYNC_USER_MESSAGES,
@@ -11,6 +12,7 @@ import {
 import { DEFAULT_AI_MODEL, type AppSettings } from './types';
 
 export const SERVICE_MODE_STORAGE_KEY = 'keyleaf:service_mode:v1';
+export const CLOUD_BASE_URL_STORAGE_KEY = 'keyleaf:cloud_base_url:v1';
 
 export type AiServiceMode = 'hosted' | 'personal';
 
@@ -60,23 +62,162 @@ function getDefaultStorage(): Storage | null {
 }
 
 /**
- * Resolves and validates `VITE_KEYLEAF_CLOUD_URL` (HTTPS-only, with strict `http://127.0.0.1` /
- * `http://localhost` local dev exception). Returns `null` when unset or invalid so offline/local
- * builds default cleanly to Personal Service mode.
+ * Loads an explicit runtime Keyleaf Server URL override saved in Settings.
  */
-export function resolveHostedCloudBaseUrl(override?: string | null): string | null {
-  const raw =
-    override !== undefined
-      ? override
-      : (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_KEYLEAF_CLOUD_URL;
-  if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return null;
-  }
+export function loadStoredCloudBaseUrl(storage?: Storage | null): string | null {
+  const target = storage === undefined ? getDefaultStorage() : storage;
+  if (!target) return null;
   try {
+    const raw = target.getItem(CLOUD_BASE_URL_STORAGE_KEY);
+    if (!raw || raw.trim().length === 0) return null;
     return validateCloudBaseUrl(raw);
   } catch {
     return null;
   }
+}
+
+/**
+ * Persists or clears a runtime Keyleaf Server URL override in browser storage.
+ */
+export function saveStoredCloudBaseUrl(
+  rawUrl: string | null,
+  storage?: Storage | null,
+): string | null {
+  const target = storage === undefined ? getDefaultStorage() : storage;
+  if (rawUrl === null || rawUrl.trim().length === 0) {
+    try {
+      target?.removeItem(CLOUD_BASE_URL_STORAGE_KEY);
+    } catch {
+      // Ignore restricted storage errors
+    }
+    return null;
+  }
+  const validated = validateCloudBaseUrl(rawUrl);
+  try {
+    target?.setItem(CLOUD_BASE_URL_STORAGE_KEY, validated);
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+  return validated;
+}
+
+function hasNativeBridgeHost(win: Window): boolean {
+  const rec = win as unknown as Record<string, unknown>;
+  if (typeof rec['__keyleafAndroidBridge'] === 'object' && rec['__keyleafAndroidBridge'] !== null) {
+    return true;
+  }
+  if (typeof rec['AndroidBridge'] === 'object' && rec['AndroidBridge'] !== null) {
+    return true;
+  }
+  const webkit = rec['webkit'] as { messageHandlers?: Record<string, unknown> } | undefined;
+  if (webkit?.messageHandlers && typeof webkit.messageHandlers['keyleafHost'] === 'object') {
+    return true;
+  }
+  if (typeof rec['__TAURI_INTERNALS__'] === 'object' && rec['__TAURI_INTERNALS__'] !== null) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns the same-origin cloud candidate (`window.location.origin`) ONLY when running
+ * in a browser hosted over `https:`, on a local loopback unified `/app/` Worker mount
+ * (`http://127.0.0.1:<port>/app/`), or when `VITE_KEYLEAF_SAME_ORIGIN_CLOUD === 'true'`,
+ * never in unit tests (`MODE === 'test'`) and never inside native Android/iOS/Desktop WebViews.
+ */
+export function getSameOriginCloudCandidate(
+  targetWindow?: Window,
+  options?: { allowInTestMode?: boolean },
+): string | null {
+  const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+  if (env?.MODE === 'test' && !options?.allowInTestMode) return null;
+  const win = targetWindow ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!win || !win.location || hasNativeBridgeHost(win)) return null;
+
+  const isHttps = win.location.protocol === 'https:';
+  const sameOriginOptIn = env?.VITE_KEYLEAF_SAME_ORIGIN_CLOUD === 'true';
+  const pathname = win.location.pathname || '';
+  const isLoopbackUnifiedApp =
+    win.location.protocol === 'http:' &&
+    isLoopbackHost(win.location.hostname || '') &&
+    (pathname === '/app' || pathname.startsWith('/app/'));
+  if (!isHttps && !sameOriginOptIn && !isLoopbackUnifiedApp) return null;
+
+  const origin = win.location.origin;
+  if (!origin || origin === 'null') return null;
+  try {
+    return validateCloudBaseUrl(origin);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Quietly probes `GET <origin>/v1/health` to confirm a same-origin Cloudflare Worker
+ * is serving Keyleaf Cloud Backbone before enabling same-origin hosted mode.
+ */
+export async function probeSameOriginCloudBaseUrl(options?: {
+  targetWindow?: Window;
+  fetchFn?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const candidate = getSameOriginCloudCandidate(options?.targetWindow);
+  if (!candidate) return null;
+  try {
+    const client = new CloudSyncClient({
+      baseUrl: candidate,
+      fetchFn: options?.fetchFn,
+    });
+    const health = await client.checkHealth(options?.signal);
+    if (health.ok && health.service === 'keyleaf-cloud-backbone') {
+      return candidate;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves and validates the hosted Keyleaf Server URL in priority order:
+ * 1. Explicit programmatic `override` (tests / DI)
+ * 2. Runtime Settings override (`keyleaf:cloud_base_url:v1`)
+ * 3. Build-time `VITE_KEYLEAF_CLOUD_URL`
+ * 4. Same-origin `https:` candidate (only when `allowSameOrigin` is true; excluded in tests)
+ */
+export function resolveHostedCloudBaseUrl(
+  override?: string | null,
+  options?: { storage?: Storage | null; allowSameOrigin?: boolean; targetWindow?: Window },
+): string | null {
+  if (override !== undefined) {
+    if (typeof override !== 'string' || override.trim().length === 0) {
+      return null;
+    }
+    try {
+      return validateCloudBaseUrl(override);
+    } catch {
+      return null;
+    }
+  }
+
+  const stored = loadStoredCloudBaseUrl(options?.storage);
+  if (stored) return stored;
+
+  const envUrl = (import.meta as { env?: Record<string, string | undefined> }).env
+    ?.VITE_KEYLEAF_CLOUD_URL;
+  if (typeof envUrl === 'string' && envUrl.trim().length > 0) {
+    try {
+      return validateCloudBaseUrl(envUrl);
+    } catch {
+      return null;
+    }
+  }
+
+  if (options?.allowSameOrigin) {
+    return getSameOriginCloudCandidate(options.targetWindow);
+  }
+
+  return null;
 }
 
 export function loadStoredServiceMode(storage?: Storage | null): AiServiceMode | null {
@@ -337,7 +478,7 @@ export async function probePersonalServerModels(
     };
   }
 
-  const fetchImpl = options.fetchFn ?? fetch;
+  const fetchImpl = bindDefaultFetch(options.fetchFn);
   const parsedModelsUrl = new URL(modelsUrl);
   const canSendCredentials =
     parsedModelsUrl.protocol === 'https:' || isLoopbackHost(parsedModelsUrl.hostname);

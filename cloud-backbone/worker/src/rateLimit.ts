@@ -8,7 +8,7 @@ import {
 
 export type RateLimitGroup = 'synthesis' | 'sync' | 'audio' | 'auth' | 'admin' | 'public';
 
-export const MONTHLY_QUOTA_PERIOD_MS = 30 * 86_400_000; // 30-day rolling monthly allowance
+const MONTHLY_QUOTA_PERIOD_MS = 30 * 86_400_000; // 30-day rolling monthly allowance
 
 export function extractClientIp(
   request: Request,
@@ -109,25 +109,6 @@ export async function enforceRateLimit(params: {
       const retryAfterSeconds = Math.max(1, Math.ceil((spec.windowMs - elapsedMs) / 1000));
       throw new CloudApiError(429, 'RATE_LIMITED', undefined, retryAfterSeconds);
     }
-  }
-}
-
-/**
- * Enforces monthly AI request and token quotas before invoking upstream synthesis providers.
- * Non-negative limits (including 0) are strictly enforced; only negative limits indicate unlimited.
- */
-export function enforceMonthlySynthesisQuota(user: StoredUserRecord): void {
-  if (user.status === 'suspended') {
-    throw new CloudApiError(403, 'USER_SUSPENDED');
-  }
-  if (
-    user.monthlyRequestLimit >= 0 &&
-    user.monthlyRequestsUsed >= user.monthlyRequestLimit
-  ) {
-    throw new CloudApiError(429, 'QUOTA_EXCEEDED');
-  }
-  if (user.monthlyTokenLimit >= 0 && user.monthlyTokensUsed >= user.monthlyTokenLimit) {
-    throw new CloudApiError(429, 'QUOTA_EXCEEDED');
   }
 }
 

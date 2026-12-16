@@ -1,5 +1,12 @@
-import { useId, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { AppTheme } from '../bridge-client/types';
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import type { AppTheme, OAuthProviderId } from '../bridge-client';
 import {
   CustomButton,
   FluidDropletOrb,
@@ -7,6 +14,8 @@ import {
   KeyleafLogo,
   useToast,
 } from '../ui-primitives';
+import { sanitizePlainError } from './plainErrors';
+import { useOptionalCloudSession, type CloudSessionController } from './useCloudSession';
 import {
   deriveProfileInitials,
   type ProfileProvider,
@@ -18,6 +27,8 @@ export type WelcomeSignInViewProps = Readonly<{
   isCompact: boolean;
   theme: AppTheme;
   currentProfile: UserProfile;
+  cloudAuth?: CloudSessionController | null;
+  mandatoryAuth?: boolean;
   onCompleteAuth: (profile: UserProfile) => void;
   onContinueGuest: () => void;
   onToggleTheme: () => void;
@@ -99,11 +110,19 @@ export function WelcomeSignInView({
   isCompact,
   theme,
   currentProfile,
+  cloudAuth,
+  mandatoryAuth,
   onCompleteAuth,
   onContinueGuest,
   onToggleTheme,
 }: WelcomeSignInViewProps) {
   const { pushToast } = useToast();
+  const ctxCloud = useOptionalCloudSession();
+  const effectiveCloud = cloudAuth !== undefined ? cloudAuth : ctxCloud;
+  const isCloudMode = Boolean(effectiveCloud?.isCloudConfigured);
+  const isMandatoryAuth = mandatoryAuth ?? Boolean(isCloudMode && !effectiveCloud?.isAuthenticated);
+  const registrationAllowed = !isCloudMode || effectiveCloud?.providers?.registrationEnabled !== false;
+
   const [mode, setMode] = useState<AuthMode>('signin');
   const [fullName, setFullName] = useState(
     currentProfile.provider !== 'guest' ? currentProfile.name : '',
@@ -115,8 +134,18 @@ export function WelcomeSignInView({
   );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [errorField, setErrorField] = useState<'name' | 'email' | 'password' | null>(null);
+
+  useEffect(() => {
+    if (!registrationAllowed && mode === 'signup') {
+      setMode('signin');
+    }
+  }, [mode, registrationAllowed]);
+
+  const activeErrorMessage = errorMessage ?? (isCloudMode ? effectiveCloud?.oauthError ?? null : null);
+  const isBusy = submitting || Boolean(isCloudMode && effectiveCloud?.authLoading);
 
   const authBaseId = useId();
   const signinTabId = `${authBaseId}-tab-signin`;
@@ -129,16 +158,31 @@ export function WelcomeSignInView({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
 
-  const isSignUp = mode === 'signup';
+  const isSignUp = mode === 'signup' && registrationAllowed;
   const inputFontClass = isCompact ? 'text-[16px]' : 'text-[14px]';
 
+  const allOAuthProviders = [
+    { id: 'google' as const, label: 'Google', mark: <GoogleMark /> },
+    { id: 'facebook' as const, label: 'Facebook', mark: <FacebookMark /> },
+    { id: 'github' as const, label: 'GitHub', mark: <GitHubMark /> },
+  ];
+
+  const enabledCloudProviders = isCloudMode
+    ? allOAuthProviders.filter(
+        (item) => effectiveCloud?.providers?.providers[item.id]?.enabled === true,
+      )
+    : allOAuthProviders;
+
   const handleModeChange = (nextMode: AuthMode) => {
+    if (nextMode === 'signup' && !registrationAllowed) return;
     setMode(nextMode);
     setErrorMessage(null);
     setErrorField(null);
+    effectiveCloud?.clearOAuthError();
   };
 
   const handleAuthTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (!registrationAllowed) return;
     let nextMode: AuthMode | null = null;
     if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
       nextMode = isSignUp ? 'signin' : 'signup';
@@ -155,6 +199,13 @@ export function WelcomeSignInView({
   };
 
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
+    if (isCloudMode && effectiveCloud) {
+      setErrorMessage(null);
+      effectiveCloud.clearOAuthError();
+      effectiveCloud.startOAuthSignIn(provider as OAuthProviderId);
+      return;
+    }
+
     const providerTitle =
       provider === 'google' ? 'Google' : provider === 'facebook' ? 'Facebook' : 'GitHub';
     const existingValidEmail = isValidEmailAddress(email)
@@ -188,6 +239,14 @@ export function WelcomeSignInView({
   };
 
   const handleForgotPassword = () => {
+    if (isCloudMode) {
+      pushToast({
+        kind: 'info',
+        title: 'Password reset',
+        description: 'Contact your workspace administrator to reset your password.',
+      });
+      return;
+    }
     const trimmedEmail = email.trim();
     pushToast({
       kind: 'info',
@@ -208,8 +267,9 @@ export function WelcomeSignInView({
     onContinueGuest();
   };
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isBusy) return;
     const trimmedEmail = email.trim();
     const trimmedName = fullName.trim();
 
@@ -225,8 +285,9 @@ export function WelcomeSignInView({
       emailInputRef.current?.focus();
       return;
     }
-    if (password.length < 6) {
-      setErrorMessage('Password must be at least 6 characters.');
+    const minPasswordLength = isCloudMode && isSignUp ? 8 : 6;
+    if (password.length < minPasswordLength) {
+      setErrorMessage(`Password must be at least ${minPasswordLength} characters.`);
       setErrorField('password');
       passwordInputRef.current?.focus();
       return;
@@ -234,6 +295,41 @@ export function WelcomeSignInView({
 
     setErrorMessage(null);
     setErrorField(null);
+    effectiveCloud?.clearOAuthError();
+
+    if (isCloudMode && effectiveCloud) {
+      setSubmitting(true);
+      try {
+        const nextProfile = isSignUp
+          ? await effectiveCloud.registerWithPassword(
+              trimmedEmail,
+              password,
+              trimmedName || undefined,
+            )
+          : await effectiveCloud.signInWithPassword(trimmedEmail, password);
+        setPassword('');
+        pushToast({
+          kind: 'success',
+          title: isSignUp ? 'Account created' : 'Signed in to Keyleaf',
+          description: nextProfile.email,
+        });
+        onCompleteAuth(nextProfile);
+      } catch (err: unknown) {
+        const rawMsg = err instanceof Error ? err.message : '';
+        setErrorMessage(
+          sanitizePlainError(
+            rawMsg,
+            isSignUp
+              ? 'Could not create your account right now. Please try again.'
+              : 'Could not sign in right now. Check your email and password.',
+          ),
+        );
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     setPassword('');
     const resolvedName =
       isSignUp && trimmedName.length > 0
@@ -284,68 +380,70 @@ export function WelcomeSignInView({
       ) : null}
 
       {/* Segmented Switch */}
-      <div
-        role="tablist"
-        aria-label="Authentication mode"
-        className={`mb-5 grid grid-cols-2 gap-1 p-1 ${isCompact ? 'rounded-[12px]' : 'rounded-[10px]'}`}
-        style={{ backgroundColor: 'var(--bg-subtle)' }}
-      >
-        <button
-          ref={signinTabRef}
-          id={signinTabId}
-          type="button"
-          role="tab"
-          tabIndex={!isSignUp ? 0 : -1}
-          aria-selected={!isSignUp}
-          aria-controls={!isSignUp ? authPanelId : undefined}
-          onClick={() => handleModeChange('signin')}
-          onKeyDown={handleAuthTabKeyDown}
-          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
-            isCompact ? '-my-[3px]' : '-my-[5px]'
-          }`}
+      {registrationAllowed ? (
+        <div
+          role="tablist"
+          aria-label="Authentication mode"
+          className={`mb-5 grid grid-cols-2 gap-1 p-1 ${isCompact ? 'rounded-[12px]' : 'rounded-[10px]'}`}
+          style={{ backgroundColor: 'var(--bg-subtle)' }}
         >
-          <span
-            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
-              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+          <button
+            ref={signinTabRef}
+            id={signinTabId}
+            type="button"
+            role="tab"
+            tabIndex={!isSignUp ? 0 : -1}
+            aria-selected={!isSignUp}
+            aria-controls={!isSignUp ? authPanelId : undefined}
+            onClick={() => handleModeChange('signin')}
+            onKeyDown={handleAuthTabKeyDown}
+            className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
+              isCompact ? '-my-[3px]' : '-my-[5px]'
             }`}
-            style={{
-              backgroundColor: !isSignUp ? 'var(--bg-canvas)' : 'transparent',
-              color: !isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow: !isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-            }}
           >
-            Sign in
-          </span>
-        </button>
+            <span
+              className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
+                isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+              }`}
+              style={{
+                backgroundColor: !isSignUp ? 'var(--bg-canvas)' : 'transparent',
+                color: !isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
+                boxShadow: !isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+              }}
+            >
+              Sign in
+            </span>
+          </button>
 
-        <button
-          ref={signupTabRef}
-          id={signupTabId}
-          type="button"
-          role="tab"
-          tabIndex={isSignUp ? 0 : -1}
-          aria-selected={isSignUp}
-          aria-controls={isSignUp ? authPanelId : undefined}
-          onClick={() => handleModeChange('signup')}
-          onKeyDown={handleAuthTabKeyDown}
-          className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
-            isCompact ? '-my-[3px]' : '-my-[5px]'
-          }`}
-        >
-          <span
-            className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
-              isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+          <button
+            ref={signupTabRef}
+            id={signupTabId}
+            type="button"
+            role="tab"
+            tabIndex={isSignUp ? 0 : -1}
+            aria-selected={isSignUp}
+            aria-controls={isSignUp ? authPanelId : undefined}
+            onClick={() => handleModeChange('signup')}
+            onKeyDown={handleAuthTabKeyDown}
+            className={`inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
+              isCompact ? '-my-[3px]' : '-my-[5px]'
             }`}
-            style={{
-              backgroundColor: isSignUp ? 'var(--bg-canvas)' : 'transparent',
-              color: isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
-              boxShadow: isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
-            }}
           >
-            Create account
-          </span>
-        </button>
-      </div>
+            <span
+              className={`inline-flex w-full items-center justify-center px-3 font-medium transition-colors duration-150 ${
+                isCompact ? 'h-[38px] rounded-[9px] text-[13.5px]' : 'h-[34px] rounded-[7px] text-[13px]'
+              }`}
+              style={{
+                backgroundColor: isSignUp ? 'var(--bg-canvas)' : 'transparent',
+                color: isSignUp ? 'var(--text-primary)' : 'var(--text-secondary)',
+                boxShadow: isSignUp ? '0 1px 3px rgba(15, 23, 42, 0.08)' : 'none',
+              }}
+            >
+              Create account
+            </span>
+          </button>
+        </div>
+      ) : null}
 
       <div id={authPanelId} role="tabpanel" aria-labelledby={isSignUp ? signupTabId : signinTabId}>
 
@@ -361,67 +459,81 @@ export function WelcomeSignInView({
             className="m-0 mb-5 text-[13.5px] leading-[1.5]"
             style={{ color: 'var(--text-secondary)' }}
           >
-            {isSignUp
-              ? 'Start recording lectures and organizing your notes in seconds.'
-              : 'Sign in to access your lecture notes, transcripts, and courses.'}
+            {isCloudMode
+              ? 'Sign in or create a free Keyleaf account to save and sync your courses and lecture notes across devices.'
+              : isSignUp
+                ? 'Start recording lectures and organizing your notes in seconds.'
+                : 'Sign in to access your lecture notes, transcripts, and courses.'}
           </p>
         </>
       ) : null}
 
-      {/* Quick Sign-In Provider Row */}
-      <div className="mb-1.5">
-        <div className={`grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`}>
-          {(
-            [
-              { id: 'google', label: 'Google', mark: <GoogleMark /> },
-              { id: 'facebook', label: 'Facebook', mark: <FacebookMark /> },
-            { id: 'github', label: 'GitHub', mark: <GitHubMark /> },
-          ] as const
-        ).map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            onClick={() => handleProviderSignIn(item.id)}
-            className={`group inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 ${
-              isCompact ? '' : '-my-0.5'
-            }`}
-          >
-            <span
-              className={`inline-flex w-full items-center justify-center gap-2 px-2 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-rail)] ${
-                isCompact ? 'h-[44px] rounded-[11px]' : 'h-[40px] rounded-[9px]'
-              }`}
-              style={{
-                backgroundColor: 'var(--bg-canvas)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--border-hairline)',
-              }}
+      {/* OAuth Provider Buttons (Cloud: only enabled providers; Offline: local quick sign-in) */}
+      {enabledCloudProviders.length > 0 ? (
+        <>
+          <div className="mb-1.5" data-testid="welcome-oauth-providers">
+            <div
+              className={
+                isCloudMode && enabledCloudProviders.length <= 2
+                  ? 'flex flex-col gap-2'
+                  : `grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`
+              }
             >
-              {item.mark}
-              <span>{item.label}</span>
-            </span>
-          </button>
-        ))}
-        </div>
-        <p
-          className="m-0 mt-2 mb-3 text-center text-[11.5px]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          Quick sign-in saves a local profile on this device.
-        </p>
-      </div>
+              {enabledCloudProviders.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  disabled={isBusy}
+                  data-testid={`welcome-oauth-${item.id}`}
+                  onClick={() => handleProviderSignIn(item.id)}
+                  className={`group inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-60 ${
+                    isCompact ? '' : '-my-0.5'
+                  }`}
+                >
+                  <span
+                    className={`inline-flex w-full items-center justify-center gap-2 px-3 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-rail)] ${
+                      isCompact ? 'h-[44px] rounded-[11px]' : 'h-[40px] rounded-[9px]'
+                    }`}
+                    style={{
+                      backgroundColor: 'var(--bg-canvas)',
+                      color: 'var(--text-primary)',
+                      border: '1px solid var(--border-control)',
+                    }}
+                  >
+                    {item.mark}
+                    <span>
+                      {isCloudMode && enabledCloudProviders.length <= 2
+                        ? `Continue with ${item.label}`
+                        : item.label}
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+            {!isCloudMode ? (
+              <p
+                className="m-0 mt-2 mb-3 text-center text-[11.5px]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                Quick sign-in saves a local profile on this device.
+              </p>
+            ) : null}
+          </div>
 
-      {/* Divider */}
-      <div
-        className="mb-4 flex items-center gap-3 text-[12px]"
-        style={{ color: 'var(--text-secondary)' }}
-      >
-        <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
-        <span>or continue with email</span>
-        <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
-      </div>
+          {/* Divider */}
+          <div
+            className={`mb-4 flex items-center gap-3 text-[12px] ${isCloudMode ? 'mt-4' : ''}`}
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
+            <span>or continue with email</span>
+            <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
+          </div>
+        </>
+      ) : null}
 
       {/* Email & Password Form */}
-      <form noValidate onSubmit={handleSubmit} className="flex flex-col gap-3.5">
+      <form noValidate onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3.5">
         {isSignUp ? (
           <div className="flex flex-col gap-1.5">
             <label
@@ -437,7 +549,7 @@ export function WelcomeSignInView({
               }`}
               style={{
                 backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
-                border: '1px solid var(--border-hairline)',
+                border: '1px solid var(--border-control)',
               }}
             >
               <input
@@ -478,7 +590,7 @@ export function WelcomeSignInView({
             }`}
             style={{
               backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
-              border: '1px solid var(--border-hairline)',
+              border: '1px solid var(--border-control)',
             }}
           >
             <input
@@ -532,7 +644,7 @@ export function WelcomeSignInView({
             }`}
             style={{
               backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
-              border: '1px solid var(--border-hairline)',
+              border: '1px solid var(--border-control)',
             }}
           >
             <input
@@ -572,7 +684,7 @@ export function WelcomeSignInView({
           </div>
         </div>
 
-        {errorMessage ? (
+        {activeErrorMessage ? (
           <div
             id={errorMessageId}
             role="alert"
@@ -582,43 +694,61 @@ export function WelcomeSignInView({
               color: 'var(--danger-text)',
             }}
           >
-            {errorMessage}
+            {activeErrorMessage}
           </div>
         ) : null}
 
         <CustomButton
           type="submit"
           variant="primary"
+          loading={isBusy}
           visualSize={isCompact ? undefined : 'lg'}
           pillClassName="h-[42px] rounded-[9px] text-[13.5px]"
           className={isCompact ? 'mt-1 h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold' : 'mt-1 w-full'}
         >
           <span>
-            {isSignUp
-              ? isCompact
-                ? 'Create Academic Account'
-                : 'Create Keyleaf account'
-              : isCompact
-                ? 'Continue to Keyleaf'
-                : 'Sign in to Keyleaf'}
+            {isBusy
+              ? isSignUp
+                ? 'Creating account...'
+                : 'Signing in...'
+              : isSignUp
+                ? isCompact
+                  ? 'Create Academic Account'
+                  : 'Create Keyleaf account'
+                : isCompact
+                  ? 'Continue to Keyleaf'
+                  : 'Sign in to Keyleaf'}
           </span>
-          {isCompact ? <Icon name="arrow-right" size={16} /> : null}
+          {isCompact && !isBusy ? <Icon name="arrow-right" size={16} /> : null}
         </CustomButton>
       </form>
+
+      {isCloudMode && enabledCloudProviders.length === 0 ? (
+        <p
+          data-testid="welcome-oauth-unconfigured-note"
+          className="m-0 mt-3 text-center text-[12px] leading-[1.5]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          Email and password sign-in is active. Google, Facebook, and GitHub sign-in will appear
+          automatically once enabled on your server.
+        </p>
+      ) : null}
       </div>
 
-      {/* Subtle Zero-Friction Offline / Guest Entry */}
-      <div className="mt-2 flex flex-col items-center gap-1">
-        <CustomButton
-          variant="ghost"
-          visualSize="md"
-          pillClassName="text-[12.5px] font-medium"
-          className="w-full"
-          onClick={handleGuestContinue}
-        >
-          <span>Continue without an account</span>
-        </CustomButton>
-      </div>
+      {/* Offline / Guest Entry (hidden when mandatory cloud account gate is active) */}
+      {!isMandatoryAuth ? (
+        <div className="mt-2 flex flex-col items-center gap-1">
+          <CustomButton
+            variant="ghost"
+            visualSize="md"
+            pillClassName="text-[12.5px] font-medium"
+            className="w-full"
+            onClick={handleGuestContinue}
+          >
+            <span>Continue without an account</span>
+          </CustomButton>
+        </div>
+      ) : null}
 
       <p
         className={`m-0 mt-4 text-center leading-[1.5] ${isCompact ? 'text-[11px]' : 'text-[12px]'}`}
@@ -641,16 +771,18 @@ export function WelcomeSignInView({
         }}
       >
         <header className="flex h-[54px] items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <CustomButton
-              variant="ghost"
-              size="sm"
-              aria-label="Back to workspace"
-              onClick={onContinueGuest}
-            >
-              <Icon name="arrow-left" size={16} />
-              <span>Back</span>
-            </CustomButton>
+          <div className="flex min-w-[44px] items-center gap-1.5">
+            {!isMandatoryAuth ? (
+              <CustomButton
+                variant="ghost"
+                size="sm"
+                aria-label="Back to workspace"
+                onClick={onContinueGuest}
+              >
+                <Icon name="arrow-left" size={16} />
+                <span>Back</span>
+              </CustomButton>
+            ) : null}
           </div>
           <KeyleafLogo size={18} />
           <CustomButton
@@ -710,15 +842,17 @@ export function WelcomeSignInView({
       >
         <div className="flex items-center justify-between gap-3">
           <KeyleafLogo size={22} />
-          <CustomButton
-            variant="ghost"
-            visualSize="sm"
-            aria-label="Back to workspace"
-            onClick={onContinueGuest}
-          >
-            <Icon name="arrow-left" size={14} />
-            <span>Back</span>
-          </CustomButton>
+          {!isMandatoryAuth ? (
+            <CustomButton
+              variant="ghost"
+              visualSize="sm"
+              aria-label="Back to workspace"
+              onClick={onContinueGuest}
+            >
+              <Icon name="arrow-left" size={14} />
+              <span>Back</span>
+            </CustomButton>
+          ) : null}
         </div>
 
         <div className="my-auto max-w-[440px] py-8">

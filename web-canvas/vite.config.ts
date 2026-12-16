@@ -949,6 +949,7 @@ function fileSummaryPlugin(env: NodeJS.ProcessEnv): Plugin {
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, path.resolve(__dirname, '..'), ['GEMINI_', 'KEYLEAF_FF']);
+  const devProxyTarget = process.env.VITE_DEV_PROXY_TARGET?.trim();
   return {
     base: './',
     plugins: [
@@ -962,6 +963,16 @@ export default defineConfig(({ mode }) => {
       host: '127.0.0.1',
       port: 5173,
       strictPort: true,
+      ...(devProxyTarget
+        ? {
+            proxy: {
+              '/v1': {
+                target: devProxyTarget,
+                changeOrigin: true,
+              },
+            },
+          }
+        : {}),
     },
     preview: {
       host: '127.0.0.1',

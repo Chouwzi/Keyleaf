@@ -121,6 +121,18 @@ enum class CloudSyncActor {
 
 @Serializable
 enum class CloudSyncOpKind {
+    @SerialName("upsert_course")
+    UPSERT_COURSE,
+
+    @SerialName("delete_course")
+    DELETE_COURSE,
+
+    @SerialName("upsert_lecture")
+    UPSERT_LECTURE,
+
+    @SerialName("delete_lecture")
+    DELETE_LECTURE,
+
     @SerialName("insert_block")
     INSERT_BLOCK,
 
@@ -141,6 +153,9 @@ enum class CloudSyncOpKind {
 
     @SerialName("unlock_block")
     UNLOCK_BLOCK,
+
+    @SerialName("update_preferences")
+    UPDATE_PREFERENCES,
 
     @SerialName("rebalance_lecture_keys")
     REBALANCE_LECTURE_KEYS,
@@ -172,7 +187,8 @@ enum class CloudSyncConflictReason {
 @Serializable
 data class CloudSyncOpInput(
     val clientOpId: String,
-    val lectureId: String,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val lectureId: String? = null,
     val entityId: String,
     val opKind: CloudSyncOpKind,
     val actor: CloudSyncActor,
@@ -212,7 +228,7 @@ data class CloudSyncOpRecord(
     val serverSeq: Long,
     val userId: String = "",
     val clientOpId: String,
-    val lectureId: String,
+    val lectureId: String? = null,
     val entityType: String = "note_block",
     val entityId: String,
     val opKind: CloudSyncOpKind,
@@ -352,6 +368,7 @@ data class CloudModelCatalog(
     val models: List<CloudServerModel> = emptyList(),
     val authenticated: Boolean? = null,
     val serverModeAvailable: Boolean? = null,
+    val serverModeReason: String? = null,
     val byokAllowed: Boolean? = null,
 )
 
@@ -391,6 +408,7 @@ private data class CloudModelCatalogWire(
     val models: List<CloudServerModelWire> = emptyList(),
     val authenticated: Boolean? = null,
     val serverModeAvailable: Boolean? = null,
+    val serverModeReason: String? = null,
     val byokAllowed: Boolean? = null,
 )
 
@@ -629,6 +647,23 @@ class CloudBackboneClient(
         }
     }
 
+    suspend fun deleteLectureAudio(lectureId: String): Boolean {
+        val safeLectureId = validateEntityId(lectureId, CloudErrorCode.INVALID_LECTURE_ID, USER_MSG_INVALID_LECTURE_ID)
+        val url = buildEndpointUrl("v1", "audio", safeLectureId)
+        val result = executeAuthorized(
+            url = url,
+            method = "DELETE",
+            requestBody = null,
+        )
+        if (result.code == 404) {
+            return false
+        }
+        if (result.code !in setOf(200, 204)) {
+            throw mapHttpError(result.code, result.body)
+        }
+        return true
+    }
+
     suspend fun runHostedAssistant(
         action: HostedSynthesisAction,
         lectureId: String,
@@ -773,6 +808,7 @@ class CloudBackboneClient(
             "GET" -> requestBuilder.get()
             "POST" -> requestBuilder.post(requestBody ?: ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
             "PUT" -> requestBuilder.put(requestBody ?: ByteArray(0).toRequestBody(OGG_MEDIA_TYPE))
+            "DELETE" -> requestBuilder.delete()
             else -> error("Unsupported HTTP method: $method")
         }
 
@@ -813,6 +849,7 @@ class CloudBackboneClient(
             "GET" -> requestBuilder.get()
             "POST" -> requestBuilder.post(requestBody ?: ByteArray(0).toRequestBody(JSON_MEDIA_TYPE))
             "PUT" -> requestBuilder.put(requestBody ?: ByteArray(0).toRequestBody(OGG_MEDIA_TYPE))
+            "DELETE" -> requestBuilder.delete()
             else -> error("Unsupported HTTP method: $method")
         }
 
@@ -947,7 +984,22 @@ class CloudBackboneClient(
         ) {
             throw CloudBackboneException(CloudErrorCode.INVALID_REQUEST, USER_MSG_INVALID_REQUEST)
         }
-        validateEntityId(op.lectureId, CloudErrorCode.INVALID_LECTURE_ID, USER_MSG_INVALID_LECTURE_ID)
+        val isEntityOnly = op.opKind in ENTITY_ONLY_OP_KINDS
+        if (isEntityOnly) {
+            val lecId = op.lectureId
+            if (!lecId.isNullOrEmpty()) {
+                validateEntityId(lecId, CloudErrorCode.INVALID_LECTURE_ID, USER_MSG_INVALID_LECTURE_ID)
+            }
+            if (op.actor != CloudSyncActor.USER) {
+                throw CloudBackboneException(CloudErrorCode.INVALID_REQUEST, USER_MSG_INVALID_REQUEST)
+            }
+        } else {
+            val lecId = op.lectureId ?: throw CloudBackboneException(
+                CloudErrorCode.INVALID_LECTURE_ID,
+                USER_MSG_INVALID_LECTURE_ID,
+            )
+            validateEntityId(lecId, CloudErrorCode.INVALID_LECTURE_ID, USER_MSG_INVALID_LECTURE_ID)
+        }
         validateEntityId(op.entityId, CloudErrorCode.INVALID_REQUEST, USER_MSG_INVALID_REQUEST)
         if (op.opKind == CloudSyncOpKind.REBALANCE_LECTURE_KEYS) {
             throw CloudBackboneException(CloudErrorCode.INVALID_REQUEST, USER_MSG_INVALID_REQUEST)
@@ -1052,6 +1104,7 @@ class CloudBackboneClient(
             models = markedModels,
             authenticated = wire.authenticated,
             serverModeAvailable = wire.serverModeAvailable,
+            serverModeReason = wire.serverModeReason,
             byokAllowed = wire.byokAllowed,
         )
     }
@@ -1238,6 +1291,11 @@ class CloudBackboneClient(
         private val MODEL_ID_REGEX: Regex = Regex("""^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$""")
         private val OGG_MAGIC: ByteArray = byteArrayOf(0x4F, 0x67, 0x67, 0x53) // "OggS"
         private val STRICT_LOOPBACK_HOSTS: Set<String> = setOf("127.0.0.1", "localhost", "::1")
+        private val ENTITY_ONLY_OP_KINDS: Set<CloudSyncOpKind> = setOf(
+            CloudSyncOpKind.UPSERT_COURSE,
+            CloudSyncOpKind.DELETE_COURSE,
+            CloudSyncOpKind.UPDATE_PREFERENCES,
+        )
 
         // Plain-language, jargon-free, emoji-free user messages verified against contracts/lexicon/ux-rules.json
         const val USER_MSG_AUTH_REQUIRED = "Please sign in again to continue."

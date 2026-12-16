@@ -20,8 +20,10 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -29,9 +31,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
@@ -49,6 +53,7 @@ class OkHttpAiAdapter(
     val liveTimeoutMs: Long = DEFAULT_LIVE_TIMEOUT_MS,
     val consolidatorTimeoutMs: Long = DEFAULT_CONSOLIDATOR_TIMEOUT_MS,
     val healthTimeoutMs: Long = DEFAULT_HEALTH_TIMEOUT_MS,
+    val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
 ) : AiCompletionPort {
 
     private val json = Json {
@@ -258,6 +263,12 @@ class OkHttpAiAdapter(
     ): AiRawResponse {
         val startNs = clock.nanoTime()
         val client = baseClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .authenticator(Authenticator.NONE)
+            .proxyAuthenticator(Authenticator.NONE)
+            .cookieJar(CookieJar.NO_COOKIES)
+            .cache(null)
             .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .build()
@@ -286,6 +297,12 @@ class OkHttpAiAdapter(
         }
 
         val latencyMs = elapsedMs(startNs)
+        if (finalResult.code in 300..399) {
+            throw AiAdapterException(
+                userMessage = "A secure connection is required for the server address.",
+                statusCode = finalResult.code,
+            )
+        }
         if (finalResult.code !in 200..299) {
             throw AiAdapterException(
                 userMessage = mapHttpErrorToPlainMessage(finalResult.code, settings),
@@ -312,14 +329,22 @@ class OkHttpAiAdapter(
             .header("Accept", "application/json")
 
         val apiKey = settings.apiKey.trim()
+        val cfId = settings.cfAccessClientId.trim()
+        val cfSecret = settings.cfAccessClientSecret.trim()
+        val hasCredentials = apiKey.isNotEmpty() || cfId.isNotEmpty() || cfSecret.isNotEmpty()
+        if (
+            hasCredentials &&
+            url.scheme.equals("http", ignoreCase = true) &&
+            !isLocalCleartextHost(url.host)
+        ) {
+            throw AiAdapterException("Use a secure server address before sending access credentials.")
+        }
         if (apiKey.isNotEmpty()) {
             requestBuilder.header("Authorization", "Bearer $apiKey")
         }
-        val cfId = settings.cfAccessClientId.trim()
         if (cfId.isNotEmpty()) {
             requestBuilder.header("CF-Access-Client-Id", cfId)
         }
-        val cfSecret = settings.cfAccessClientSecret.trim()
         if (cfSecret.isNotEmpty()) {
             requestBuilder.header("CF-Access-Client-Secret", cfSecret)
         }
@@ -329,6 +354,8 @@ class OkHttpAiAdapter(
             awaitCall(call)
         } catch (ce: CancellationException) {
             throw ce
+        } catch (ae: AiAdapterException) {
+            throw ae
         } catch (t: Throwable) {
             throw AiAdapterException(
                 userMessage = mapThrowableToPlainMessage(t),
@@ -353,10 +380,10 @@ class OkHttpAiAdapter(
                     override fun onResponse(call: Call, response: Response) {
                         response.use { res ->
                             val text = try {
-                                res.body.string()
-                            } catch (e: IOException) {
+                                readBoundedBodyUtf8(res, maxResponseBytes.coerceAtLeast(1))
+                            } catch (t: Throwable) {
                                 if (cont.isActive) {
-                                    cont.resumeWithException(e)
+                                    cont.resumeWithException(t)
                                 }
                                 return
                             }
@@ -460,9 +487,45 @@ class OkHttpAiAdapter(
         )
     }
 
+    private fun readBoundedBodyUtf8(response: Response, maxBytes: Int): String {
+        val body = response.body
+        val declaredLen = body.contentLength()
+        if (declaredLen > maxBytes.toLong()) {
+            throw AiAdapterException(
+                userMessage = "The reply from the server was too large.",
+                statusCode = response.code,
+            )
+        }
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(STREAM_BUFFER_SIZE)
+        var total = 0
+        body.byteStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw AiAdapterException(
+                        userMessage = "The reply from the server was too large.",
+                        statusCode = response.code,
+                    )
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        return out.toByteArray().decodeToString()
+    }
+
     internal fun normalizeChatCompletionsUrl(rawBaseUrl: String): HttpUrl? {
         val trimmed = rawBaseUrl.trim().trimEnd('/')
-        if (trimmed.isBlank()) return null
+        if (
+            trimmed.isBlank() ||
+            trimmed.length > MAX_URL_LENGTH ||
+            trimmed.contains('\\') ||
+            trimmed.any { ch -> ch.code < 0x20 || ch.code == 0x7F }
+        ) {
+            return null
+        }
         val target = when {
             trimmed.endsWith("/chat/completions") -> trimmed
             trimmed.endsWith("/v1beta/openai") -> "$trimmed/chat/completions"
@@ -471,8 +534,29 @@ class OkHttpAiAdapter(
         }
         val parsed = target.toHttpUrlOrNull() ?: return null
         if (parsed.scheme !in setOf("http", "https")) return null
-        if (parsed.host.isBlank()) return null
+        if (
+            parsed.username.isNotEmpty() ||
+            parsed.password.isNotEmpty() ||
+            parsed.query != null ||
+            parsed.fragment != null
+        ) {
+            return null
+        }
+        val host = parsed.host.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        if (host.isBlank() || isBlockedMetadataHost(host)) return null
         return parsed
+    }
+
+    private fun isLocalCleartextHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase(Locale.ROOT).removePrefix("[").removeSuffix("]")
+        return host in LOCAL_CLEARTEXT_HOSTS
+    }
+
+    private fun isBlockedMetadataHost(host: String): Boolean {
+        if (host in BLOCKED_METADATA_HOSTS) return true
+        if (BLOCKED_METADATA_SUFFIXES.any { suffix -> host.endsWith(suffix) }) return true
+        if (host.startsWith("169.254.") || host.startsWith("fe80:")) return true
+        return false
     }
 
     private fun removeThinkingOptions(raw: String): String {
@@ -542,6 +626,28 @@ class OkHttpAiAdapter(
         const val DEFAULT_LIVE_TIMEOUT_MS = 60_000L
         const val DEFAULT_CONSOLIDATOR_TIMEOUT_MS = 120_000L
         const val DEFAULT_HEALTH_TIMEOUT_MS = 20_000L
+        const val DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+        private const val MAX_URL_LENGTH = 2048
+        private const val STREAM_BUFFER_SIZE = 16 * 1024
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val LOCAL_CLEARTEXT_HOSTS = setOf("127.0.0.1", "localhost", "::1", "10.0.2.2")
+        private val BLOCKED_METADATA_HOSTS = setOf(
+            "metadata",
+            "metadata.google.internal",
+            "metadata.goog",
+            "instance-data",
+            "instance-data.ec2.internal",
+            "169.254.169.254",
+            "169.254.170.2",
+            "100.100.100.200",
+            "192.0.0.192",
+            "fd00:ec2::254",
+        )
+        private val BLOCKED_METADATA_SUFFIXES = listOf(
+            ".metadata.google.internal",
+            ".metadata.goog",
+            ".ec2.internal",
+            ".metadata.internal",
+        )
     }
 }

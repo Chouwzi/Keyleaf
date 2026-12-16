@@ -1,4 +1,5 @@
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -478,6 +479,13 @@ export interface HostLink {
     serviceMode?: AiServiceMode,
   ): Promise<EndpointHealthResult>;
   hasCloudAuth?(): boolean;
+  getCloudBaseUrl?(): string | null;
+  setCloudBaseUrl?(nextUrl: string | null): void;
+  notifyCloudAuthChanged?(authenticated: boolean, userId?: string | null): void | Promise<void>;
+  triggerCloudSync?(): Promise<void>;
+  getCloudSyncStatus?(): CloudSyncStatusSnapshot;
+  observeCloudSyncStatus?(listener: () => void): () => void;
+  observeCloudAuthUnauthorized?(listener: () => void): () => void;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

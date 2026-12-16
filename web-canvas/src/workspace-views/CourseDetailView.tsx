@@ -12,7 +12,9 @@ import {
   useToast,
   type SelectOption,
 } from '../ui-primitives';
+import { AccountStatusButton } from './AccountStatusButton';
 import { LibraryCourseSidebar, MobileCoursesSheet } from './LibraryCourseSidebar';
+import type { UserProfile } from './useWorkspaceStorage';
 
 export type CourseDetailViewProps = Readonly<{
   isCompact: boolean;
@@ -36,6 +38,8 @@ export type CourseDetailViewProps = Readonly<{
   onOpenExportForCourse: (courseId: string) => void;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  userProfile?: UserProfile;
+  onOpenAccount?: () => void;
 }>;
 
 type CourseFilterKey = 'all' | 'recorded' | 'audio' | 'starred';
@@ -128,6 +132,8 @@ export function CourseDetailView({
   onOpenExportForCourse,
   onToggleTheme,
   onOpenSettings,
+  userProfile,
+  onOpenAccount,
 }: CourseDetailViewProps) {
   const { pushToast } = useToast();
   const [filterKey, setFilterKey] = useState<CourseFilterKey>('all');
@@ -404,6 +410,13 @@ export function CourseDetailView({
               {!isCompact ? <span>{theme === 'light' ? 'Dark' : 'Light'}</span> : null}
             </CustomButton>
           </Tooltip>
+
+          <AccountStatusButton
+            userProfile={userProfile}
+            isCompact={isCompact}
+            onOpenAccount={onOpenAccount}
+            onOpenSettings={onOpenSettings}
+          />
 
           <Tooltip content="Settings" placement="bottom">
             <CustomButton
@@ -927,13 +940,8 @@ export function CourseDetailView({
                             }
                             aria-pressed={isStarred}
                             onClick={() => onToggleStarred(lecture.id)}
-                            className={
-                              isStarred
-                                ? 'opacity-100'
-                                : 'opacity-55 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100'
-                            }
                             style={{
-                              color: isStarred ? 'var(--warning)' : 'var(--text-secondary)',
+                              color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
                             }}
                           >
                             <Icon name="star" size={14} filled={isStarred} />
@@ -942,7 +950,7 @@ export function CourseDetailView({
 
                         <span
                           aria-hidden="true"
-                          className="mx-0.5 h-3.5 w-px opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+                          className="mx-0.5 h-3.5 w-px opacity-100 transition-opacity duration-150 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
                           style={{ backgroundColor: 'var(--border-hairline)' }}
                         />
 
@@ -953,7 +961,7 @@ export function CourseDetailView({
                             aria-label={`Delete ${lecture.title}`}
                             disabled={lecture.status !== 'COMPLETED'}
                             onClick={() => setPendingDeleteLecture(lecture)}
-                            className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
+                            className="opacity-100 transition-opacity duration-150 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
                             style={{ color: 'var(--danger-text)' }}
                           >
                             <Icon name="trash" size={14} />

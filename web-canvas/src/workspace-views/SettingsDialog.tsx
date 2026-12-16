@@ -24,12 +24,14 @@ import {
   CustomSlider,
   CustomSwitch,
   CustomTextarea,
+  Icon,
   KeyleafLogo,
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
 import { useI18n, type Language } from '../i18n';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
+import { useOptionalCloudSession } from './useCloudSession';
 import {
   type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
@@ -93,6 +95,12 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
   const { t, language, setLanguage } = useI18n();
+  const cloudCtx = useOptionalCloudSession();
+  const effectiveCloudBaseUrl =
+    cloudBaseUrl !== undefined ? cloudBaseUrl : (cloudCtx?.cloudBaseUrl ?? null);
+  const effectiveHasCloudAuth =
+    hasCloudAuth !== undefined ? hasCloudAuth : cloudCtx?.isAuthenticated;
+  const syncStatus = cloudCtx?.syncStatus;
   const cloudSyncAvailable = capabilities?.cloudSync === true;
   const savedHasPersonalCredentials =
     settings.baseUrl.trim().length > 0 &&
@@ -102,7 +110,7 @@ export function SettingsDialog({
     resolveEffectiveServiceMode({
       cloudSyncAvailable,
       hasPersonalCredentials: savedHasPersonalCredentials,
-      hasCloudAuth,
+      hasCloudAuth: effectiveHasCloudAuth,
       storage: serviceModeStorage,
     }),
   );
@@ -147,7 +155,7 @@ export function SettingsDialog({
     const resolvedMode = resolveEffectiveServiceMode({
       cloudSyncAvailable,
       hasPersonalCredentials: savedHasPersonalCredentials,
-      hasCloudAuth,
+      hasCloudAuth: effectiveHasCloudAuth,
       storage: serviceModeStorage,
     });
     settingsFormRef.current = nextSettings;
@@ -175,7 +183,7 @@ export function SettingsDialog({
     theme,
     cloudSyncAvailable,
     savedHasPersonalCredentials,
-    hasCloudAuth,
+    effectiveHasCloudAuth,
     serviceModeStorage,
   ]);
 
@@ -390,6 +398,140 @@ export function SettingsDialog({
       }
     >
       <div className="flex flex-col gap-4">
+        {/* Account & Cloud Sync (Top of Settings for immediate visibility) */}
+        <section className="flex flex-col gap-2.5">
+          <h3
+            className="m-0 text-[13px] font-semibold"
+            style={{ color: 'var(--text-primary)' }}
+          >
+            {t('settings.account')}
+          </h3>
+
+          <div
+            data-testid="settings-account-card"
+            className="flex flex-col gap-2.5 rounded-[12px] px-3.5 py-3"
+            style={{
+              backgroundColor: 'var(--bg-rail)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                <span
+                  aria-hidden="true"
+                  className="inline-flex size-[34px] shrink-0 items-center justify-center rounded-full text-[12.5px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-text)',
+                  }}
+                >
+                  {userProfile.initials}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className="truncate text-[13.5px] font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {userProfile.name}
+                    </span>
+                    <span
+                      className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold"
+                      style={{
+                        backgroundColor: 'var(--accent-soft)',
+                        color: 'var(--accent-text)',
+                      }}
+                    >
+                      {isGuestProfile ? t('common.guest') : userProfile.plan}
+                    </span>
+                  </div>
+                  <div
+                    className="truncate text-[12px]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    {userProfile.email}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1">
+                {isGuestProfile ? (
+                  <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
+                    {t('common.signIn')}
+                  </CustomButton>
+                ) : (
+                  <>
+                    <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
+                      {t('settings.manage')}
+                    </CustomButton>
+                    {onSignOut ? (
+                      <CustomButton variant="ghost" visualSize="xs" onClick={handleSignOutAction}>
+                        {t('common.signOut')}
+                      </CustomButton>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </div>
+
+            {effectiveHasCloudAuth && syncStatus ? (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 border-t pt-2"
+                style={{ borderColor: 'var(--border-hairline)' }}
+              >
+                <span
+                  className="inline-flex items-center gap-1.5 text-[12px] font-medium"
+                  style={{
+                    color:
+                      syncStatus.status === 'error'
+                        ? 'var(--danger-text)'
+                        : syncStatus.status === 'synced'
+                          ? 'var(--success-text)'
+                          : 'var(--text-secondary)',
+                  }}
+                >
+                  <Icon
+                    name={
+                      syncStatus.status === 'syncing'
+                        ? 'refresh-cw'
+                        : syncStatus.status === 'error'
+                          ? 'alert-triangle'
+                          : syncStatus.status === 'offline'
+                            ? 'cloud-off'
+                            : 'cloud'
+                    }
+                    size={13}
+                    className={syncStatus.status === 'syncing' ? 'animate-spin' : undefined}
+                  />
+                  <span>
+                    {syncStatus.status === 'syncing'
+                      ? 'Syncing notes...'
+                      : syncStatus.status === 'synced'
+                        ? 'Cloud sync active'
+                        : syncStatus.status === 'offline'
+                          ? 'Offline - will sync when reconnected'
+                          : syncStatus.status === 'error'
+                            ? syncStatus.lastError ?? 'Sync needs attention'
+                            : 'Local workspace'}
+                  </span>
+                </span>
+                {cloudCtx?.syncNow ? (
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    loading={syncStatus.status === 'syncing'}
+                    onClick={() => void cloudCtx.syncNow()}
+                  >
+                    Sync now
+                  </CustomButton>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        </section>
+
+        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
         {/* Audio & Microphone Sensitivity */}
         <section className="flex flex-col gap-2.5">
           <h3
@@ -551,84 +693,6 @@ export function SettingsDialog({
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
-        {/* Account Management */}
-        <section className="flex flex-col gap-2.5">
-          <h3
-            className="m-0 text-[13px] font-semibold"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {t('settings.account')}
-          </h3>
-
-          <div
-            data-testid="settings-account-card"
-            className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
-            style={{
-              backgroundColor: 'var(--bg-rail)',
-              border: '1px solid var(--border-hairline)',
-            }}
-          >
-            <div className="flex min-w-0 flex-1 items-center gap-2.5">
-              <span
-                aria-hidden="true"
-                className="inline-flex size-[34px] shrink-0 items-center justify-center rounded-full text-[12.5px] font-semibold"
-                style={{
-                  backgroundColor: 'var(--accent-soft)',
-                  color: 'var(--accent-text)',
-                }}
-              >
-                {userProfile.initials}
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span
-                    className="truncate text-[13.5px] font-semibold"
-                    style={{ color: 'var(--text-primary)' }}
-                  >
-                    {userProfile.name}
-                  </span>
-                  <span
-                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold"
-                    style={{
-                      backgroundColor: 'var(--accent-soft)',
-                      color: 'var(--accent-text)',
-                    }}
-                  >
-                    {isGuestProfile ? t('common.guest') : userProfile.plan}
-                  </span>
-                </div>
-                <div
-                  className="truncate text-[12px]"
-                  style={{ color: 'var(--text-secondary)' }}
-                >
-                  {userProfile.email}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex shrink-0 items-center gap-1">
-              {isGuestProfile ? (
-                <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                  {t('common.signIn')}
-                </CustomButton>
-              ) : (
-                <>
-                  <CustomButton variant="outline" visualSize="xs" onClick={handleAccountAction}>
-                    {t('settings.manage')}
-                  </CustomButton>
-                  {onSignOut ? (
-                    <CustomButton variant="ghost" visualSize="xs" onClick={handleSignOutAction}>
-                      {t('common.signOut')}
-                    </CustomButton>
-                  ) : null}
-                </>
-              )}
-            </div>
-          </div>
-        </section>
-
-        <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
-
         {/* Note Server (Mounted in DOM for E2E & direct scroll access) */}
         <NoteServerSettingsSection
           open={open}
@@ -650,8 +714,9 @@ export function SettingsDialog({
           onResetSavedKeys={handleResetSavedKeys}
           onTestConnection={handleTest}
           onOpenAccount={onOpenAccount ? handleAccountAction : undefined}
-          cloudBaseUrl={cloudBaseUrl}
-          hasCloudAuth={hasCloudAuth}
+          cloudBaseUrl={effectiveCloudBaseUrl}
+          onChangeCloudBaseUrl={cloudCtx?.setCloudBaseUrl}
+          hasCloudAuth={effectiveHasCloudAuth}
           serviceMode={draftServiceMode}
           onChangeServiceMode={handleChangeServiceMode}
           onHostedSelfHeal={handleHostedSelfHeal}

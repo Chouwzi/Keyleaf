@@ -5,14 +5,14 @@ export function createRequestId(): string {
   return crypto.randomUUID();
 }
 
-export function sanitizeRouteForLog(rawPath: string): string {
+function sanitizeRouteForLog(rawPath: string): string {
   return rawPath
     .split('?')[0]!
     .replace(/[\u0000-\u001f\u007f]/g, '')
     .slice(0, 160);
 }
 
-export interface StructuredLogPayload {
+interface StructuredLogPayload {
   requestId: string;
   method: string;
   route: string;

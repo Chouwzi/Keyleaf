@@ -63,6 +63,18 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Something went wrong\. Please try again shortly\.$/,
   /^Could not load server modes\. Please try again\.$/,
   /^Could not load mode list\. Enter a mode name directly\.$/,
+  /^Email or password is not correct\. Please try again\.$/,
+  /^Check your email and password and try again\.$/,
+  /^An account with this email already exists\. Try signing in instead\.$/,
+  /^An account with this email already exists\. Sign in with email and password\.$/,
+  /^New account creation is currently paused on this server\.$/,
+  /^Your sign-in session ended\. Please sign in again\.$/,
+  /^This action is not allowed for your account\.$/,
+  /^This sign-in option is not enabled on this server yet\.$/,
+  /^Sign-in was cancelled\.$/,
+  /^Could not complete sign-in\. Please try again\.$/,
+  /^Administrator accounts must sign in with email and password\.$/,
+  /^Your account did not share an email address\. Try email and password instead\.$/,
 ];
 
 export function sanitizePlainError(
