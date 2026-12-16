@@ -7,10 +7,10 @@ import {
   reconcileUserEditsAcrossStyleSwitch,
 } from './canonicalSnapshotStore';
 import { LiveSessionController } from './liveSessionController';
-import { encodePcm16Wav } from './pcAudioEngine';
+import { encodePcm16Wav, type BrowserAudioSessionFactory } from './pcAudioEngine';
 import { SessionTranscriptStore } from './sessionTranscriptStore';
 import { PcNotebookStore } from './pcStorage';
-import type { NoteBlock } from '../types';
+import type { FinalReviewDepth, NoteBlock, NoteSummaryStyle } from '../types';
 
 function makeBlock(overrides: Partial<NoteBlock> & Pick<NoteBlock, 'id' | 'sortKey'>): NoteBlock {
   return {
@@ -47,6 +47,162 @@ function makeMemStorage(): Storage {
   };
 }
 
+function makeToneWav(durationSec = 1): Uint8Array {
+  const samples = new Float32Array(16_000 * durationSec);
+  for (let i = 0; i < samples.length; i += 1) {
+    samples[i] = Math.sin((2 * Math.PI * 440 * i) / 16_000) * 0.25;
+  }
+  return encodePcm16Wav(samples, 16_000);
+}
+
+/**
+ * In-memory fake IndexedDB backing map supporting `get`, `getAll`, `put`, `delete`, `clear`,
+ * allowing deterministic page-reload & Sign-Out disk-purge tests without touching real IDB.
+ */
+function createFakeScopedIdbRegistry() {
+  const dbs = new Map<string, Map<string, unknown>>();
+
+  const openDatabase = async (dbName: string): Promise<IDBDatabase | null> => {
+    let table = dbs.get(dbName);
+    if (!table) {
+      table = new Map<string, unknown>();
+      dbs.set(dbName, table);
+    }
+    const backing = table;
+    const fakeDb = {
+      close: vi.fn(),
+      transaction: (_storeName: string, _mode: IDBTransactionMode) => {
+        const tx: {
+          oncomplete: (() => void) | null;
+          onerror: (() => void) | null;
+          onabort: (() => void) | null;
+          objectStore: () => Record<string, unknown>;
+        } = {
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+          objectStore: () => ({
+            get: (key: string) => {
+              const req: { result?: unknown; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                req.result = backing.get(key);
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            getAll: () => {
+              const req: { result?: unknown[]; onsuccess: (() => void) | null; onerror: (() => void) | null } = {
+                onsuccess: null,
+                onerror: null,
+              };
+              queueMicrotask(() => {
+                req.result = [...backing.values()];
+                req.onsuccess?.();
+              });
+              return req;
+            },
+            put: (value: { lectureId: string }) => {
+              backing.set(value.lectureId, structuredClone(value));
+              queueMicrotask(() => tx.oncomplete?.());
+            },
+            delete: (key: string) => {
+              backing.delete(key);
+              queueMicrotask(() => tx.oncomplete?.());
+            },
+            clear: () => {
+              backing.clear();
+              queueMicrotask(() => tx.oncomplete?.());
+            },
+          }),
+        };
+        return tx;
+      },
+    };
+    return fakeDb as unknown as IDBDatabase;
+  };
+
+  return { dbs, openDatabase };
+}
+
+function createControllerHarness(options: {
+  store?: PcNotebookStore;
+  audioSessionFactory?: BrowserAudioSessionFactory;
+  audioRecoveryStore?: AudioRecoveryStore;
+  transcriptStore?: SessionTranscriptStore;
+  snapshotStore?: CanonicalSnapshotStore;
+  completeAudioChunk?: ReturnType<typeof vi.fn>;
+  consolidateDrafts?: ReturnType<typeof vi.fn>;
+  clock?: () => number;
+  summaryStyle?: NoteSummaryStyle;
+  finalReviewDepth?: FinalReviewDepth;
+} = {}) {
+  const store = options.store ?? new PcNotebookStore({ storage: makeMemStorage() });
+  store.saveSettings({
+    ...store.getSettings(),
+    baseUrl: 'https://api.example.com/v1',
+    apiKey: 'test-key',
+    liveModel: 'gemini-3.1-flash-lite',
+    consolidatorModel: 'gemini-3.1-flash-lite',
+  });
+  const clock = options.clock ?? (() => 1_700_000_120_000);
+  const audioRecoveryStore =
+    options.audioRecoveryStore ?? new AudioRecoveryStore({ useMemoryOnly: true, clock });
+  const transcriptStore =
+    options.transcriptStore ?? new SessionTranscriptStore({ useMemoryOnly: true, clock });
+  const snapshotStore =
+    options.snapshotStore ?? new CanonicalSnapshotStore({ useMemoryOnly: true, clock });
+  const completeAudioChunk = options.completeAudioChunk ?? vi.fn();
+  const consolidateDrafts = options.consolidateDrafts ?? vi.fn();
+
+  const controller = new LiveSessionController({
+    store,
+    audioSessionFactory: options.audioSessionFactory ?? (vi.fn() as never),
+    audioRecoveryStore,
+    transcriptStore,
+    snapshotStore,
+    aiClient: {
+      testConnection: vi.fn(),
+      completeAudioChunk: completeAudioChunk as never,
+      consolidateDrafts: consolidateDrafts as never,
+    },
+    enableWebSpeechPreview: false,
+    clock,
+    delegate: {
+      getCaptureMode: () => 'mic',
+      getCapturePreferences: () => ({
+        ...store.getPreferences(),
+        summaryStyle: options.summaryStyle ?? 'study',
+        finalReviewDepth: options.finalReviewDepth ?? 'standard',
+        noteLanguage: 'vi',
+      }),
+      getRefinementProgressScale: () => 1,
+      resetPlayer: vi.fn(),
+      onCaptureStateChanged: vi.fn(),
+      onCaptureTelemetry: vi.fn(),
+      onCapturePendingChange: vi.fn(),
+      onNotebookReset: vi.fn(),
+      onPlaybackReset: vi.fn(),
+      onBlockDeltas: vi.fn(),
+      onLectureListChanged: vi.fn(),
+      onLiveCaption: vi.fn(),
+      onRefinementStatus: vi.fn(),
+    },
+  });
+
+  return {
+    store,
+    controller,
+    audioRecoveryStore,
+    transcriptStore,
+    snapshotStore,
+    completeAudioChunk,
+    consolidateDrafts,
+  };
+}
+
 describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggling', () => {
   it('persists timestamped transcripts with overlap stitching and enforces strict cross-account scopeEpoch isolation', async () => {
     const store = new SessionTranscriptStore({ useMemoryOnly: true });
@@ -68,7 +224,6 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
     expect(segsAlpha).toHaveLength(2);
     expect(segsAlpha[1]!.verbatimHeard).toContain('O(n)');
 
-    // Sign out / switch account -> zero leak of user_alpha's transcripts
     const prevEpoch = store.getScopeEpoch();
     store.setUserScope('user_beta');
     expect(store.getScopeEpoch()).toBeGreaterThan(prevEpoch);
@@ -108,19 +263,17 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
         status: 'user_locked',
         contentMd: 'Ghi chú riêng của tôi: nhớ ôn bài thi thứ Sáu.',
       }),
+      makeBlock({
+        id: 'private_note_7',
+        sortKey: '0003',
+        type: 'paragraph',
+        status: 'stable',
+        contentMd: 'Ghi chú riêng tư tuyệt mật.',
+      }),
     ];
     const reconciled = reconcileUserEditsAcrossStyleSwitch(
       cachedBrief,
-      [
-        ...currentBlocksWithUserEdits,
-        makeBlock({
-          id: 'private_note_7',
-          sortKey: '0003',
-          type: 'paragraph',
-          status: 'stable',
-          contentMd: 'Ghi chú riêng tư tuyệt mật.',
-        }),
-      ],
+      currentBlocksWithUserEdits,
       { user_note_99: 'created_by_user' },
       new Set(['private_note_7']),
     );
@@ -167,54 +320,17 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
     expect(updated!.canonicalBlocks.some((b) => b.id === 'bm_gap')).toBe(false);
     expect(updated!.canonicalBlocks.some((b) => b.id === 'recovered_1')).toBe(true);
     expect(updated!.sourceSignature).not.toBe(snap.sourceSignature);
-    // Cached concise view invalidated + refresh chip triggered because activeStyle is compressed ('concise')
     expect(await snapStore.getCachedStyleView('lec_rec', 'concise')).toBeNull();
-    expect(updated!.lateRecoveryRefresh).toMatchObject({
-      count: 1,
-      rangeLabel: '02:00–02:30',
-    });
+    expect(updated!.lateRecoveryRefresh).toMatchObject({ count: 1, rangeLabel: '02:00–02:30' });
 
-    // Clearing refresh resets badge
     await snapStore.clearLateRecoveryRefresh('lec_rec');
     expect((await snapStore.getRecord('lec_rec'))?.lateRecoveryRefresh).toBeNull();
-
-    // Signature helper is deterministic
     expect(computeCanonicalSourceSignature(baseBlocks)).toBe(
       computeCanonicalSourceSignature([...baseBlocks].reverse()),
     );
   });
 
   it('toggles Study <-> Key Brief in 0ms from IDB view cache without extra AI calls while preserving user-created blocks', async () => {
-    const store = new PcNotebookStore({ storage: makeMemStorage() });
-    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB', glossaryHint: '' });
-    const lecture = store.createLecture(course.id, 'Sliding Window');
-    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_050_000 });
-
-    const studyBlocks: NoteBlock[] = [
-      makeBlock({
-        id: 's1',
-        lectureId: lecture.id,
-        sortKey: '0001',
-        type: 'h2',
-        contentMd: 'Kỹ thuật Sliding Window',
-      }),
-      makeBlock({
-        id: 's2',
-        lectureId: lecture.id,
-        sortKey: '0002',
-        type: 'bullet',
-        contentMd: '- Sliding Window tối ưu bài toán dãy con liên tiếp từ $O(n^2)$ về $O(n)$.',
-      }),
-      makeBlock({
-        id: 's3',
-        lectureId: lecture.id,
-        sortKey: '0003',
-        type: 'bullet',
-        contentMd: '- Dùng Hash Map đếm tần suất ký tự trong cửa sổ hiện tại.',
-      }),
-    ];
-    store.setBlocks(lecture.id, studyBlocks);
-
     const consolidateMock = vi.fn(async () => ({
       rawContent: JSON.stringify({
         ops: [
@@ -230,48 +346,34 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
       }),
       latencyMs: 10,
     }));
+    const { store, controller } = createControllerHarness({ consolidateDrafts: consolidateMock });
+    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Sliding Window');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_050_000 });
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 's1', lectureId: lecture.id, sortKey: '0001', type: 'h2', contentMd: 'Kỹ thuật Sliding Window' }),
+      makeBlock({
+        id: 's2',
+        lectureId: lecture.id,
+        sortKey: '0002',
+        type: 'bullet',
+        contentMd: '- Sliding Window tối ưu bài toán dãy con liên tiếp từ $O(n^2)$ về $O(n)$.',
+      }),
+      makeBlock({
+        id: 's3',
+        lectureId: lecture.id,
+        sortKey: '0003',
+        type: 'bullet',
+        contentMd: '- Dùng Hash Map đếm tần suất ký tự trong cửa sổ hiện tại.',
+      }),
+    ]);
 
-    const controller = new LiveSessionController({
-      store,
-      audioSessionFactory: vi.fn() as never,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(),
-        consolidateDrafts: consolidateMock,
-      },
-      transcriptStore: new SessionTranscriptStore({ useMemoryOnly: true }),
-      snapshotStore: new CanonicalSnapshotStore({ useMemoryOnly: true }),
-      enableWebSpeechPreview: false,
-      clock: () => 1_700_000_060_000,
-      delegate: {
-        getCaptureMode: () => 'mic',
-        getCapturePreferences: () => ({
-          ...store.getPreferences(),
-          summaryStyle: 'study',
-          noteLanguage: 'vi',
-        }),
-        getRefinementProgressScale: () => 1,
-        resetPlayer: vi.fn(),
-        onCaptureStateChanged: vi.fn(),
-        onCaptureTelemetry: vi.fn(),
-        onCapturePendingChange: vi.fn(),
-        onNotebookReset: vi.fn(),
-        onPlaybackReset: vi.fn(),
-        onBlockDeltas: vi.fn(),
-        onLectureListChanged: vi.fn(),
-        onLiveCaption: vi.fn(),
-        onRefinementStatus: vi.fn(),
-      },
-    });
-
-    // 1. First switch study -> concise calls AI once and caches both study & concise views
     const toBrief = await controller.switchLectureStyle(lecture.id, 'concise');
     expect(toBrief.ok).toBe(true);
     expect(toBrief.fromCache).toBe(false);
     expect(consolidateMock).toHaveBeenCalledTimes(1);
     expect(controller.getLectureStyleState(lecture.id).activeStyle).toBe('concise');
 
-    // User adds a personal locked block while viewing Key Brief
     const userNote = makeBlock({
       id: 'user_extra',
       lectureId: lecture.id,
@@ -283,17 +385,14 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
     store.setBlocks(lecture.id, [...store.getBlocks(lecture.id), userNote]);
     controller.recordUserBlockEdit(lecture.id, 'user_extra', 'created_by_user');
 
-    // 2. Toggle back concise -> study hits 0ms IDB view cache (0 extra AI calls!) AND preserves user_extra
     const backToStudy = await controller.switchLectureStyle(lecture.id, 'study');
     expect(backToStudy.ok).toBe(true);
     expect(backToStudy.fromCache).toBe(true);
     expect(backToStudy.preservedUserEditCount).toBe(1);
     expect(consolidateMock).toHaveBeenCalledTimes(1);
-    const restoredBlocks = store.getBlocks(lecture.id);
-    expect(restoredBlocks.some((b) => b.id === 's2')).toBe(true);
-    expect(restoredBlocks.some((b) => b.id === 'user_extra')).toBe(true);
+    expect(store.getBlocks(lecture.id).some((b) => b.id === 's2')).toBe(true);
+    expect(store.getBlocks(lecture.id).some((b) => b.id === 'user_extra')).toBe(true);
 
-    // 3. Toggle study -> concise again also hits 0ms cache (still 1 AI call total!)
     const backToBrief = await controller.switchLectureStyle(lecture.id, 'concise');
     expect(backToBrief.ok).toBe(true);
     expect(backToBrief.fromCache).toBe(true);
@@ -303,78 +402,6 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
   });
 
   it('intercepts PR 1 late audio recovery on compressed Key Brief views, updates canonical snapshot + transcripts silently, surfaces refresh chip, and supports 1-click refresh', async () => {
-    const store = new PcNotebookStore({ storage: makeMemStorage() });
-    store.saveSettings({
-      ...store.getSettings(),
-      baseUrl: 'https://api.example.com/v1',
-      apiKey: 'test-key',
-      liveModel: 'gemini-3.1-flash-lite',
-      consolidatorModel: 'gemini-3.1-flash-lite',
-    });
-    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB', glossaryHint: '' });
-    const lecture = store.createLecture(course.id, 'Backfill + Brief');
-    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
-
-    const bmBlock = makeBlock({
-      id: 'bm_late_1',
-      lectureId: lecture.id,
-      sortKey: '0002',
-      type: 'audio_bookmark',
-      contentMd: 'Saved audio clip 02:00–02:30',
-      audioStartMs: 120_000,
-      audioEndMs: 150_000,
-    });
-    const initialBlocks: NoteBlock[] = [
-      makeBlock({
-        id: 'b_h2',
-        lectureId: lecture.id,
-        sortKey: '0001',
-        type: 'h2',
-        contentMd: 'Sliding Window',
-      }),
-      bmBlock,
-      makeBlock({
-        id: 'b_tail',
-        lectureId: lecture.id,
-        sortKey: '0003',
-        type: 'bullet',
-        contentMd: '- Duy trì cửa sổ trượt $O(n)$ với Hash Map để đếm tần suất ký tự.',
-      }),
-    ];
-    store.setBlocks(lecture.id, initialBlocks);
-
-    const testClock = () => 1_700_000_120_000;
-    const audioRecoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: testClock });
-    const transcriptStore = new SessionTranscriptStore({ useMemoryOnly: true });
-    const snapshotStore = new CanonicalSnapshotStore({ useMemoryOnly: true });
-
-    const wavSamples = new Float32Array(16_000);
-    for (let i = 0; i < wavSamples.length; i += 1) {
-      wavSamples[i] = Math.sin((2 * Math.PI * 440 * i) / 16_000) * 0.25;
-    }
-    const wavBytes = encodePcm16Wav(wavSamples, 16_000);
-
-    await audioRecoveryStore.saveFailedClip(
-      {
-        bookmarkBlockId: bmBlock.id,
-        lectureId: lecture.id,
-        startMs: 120_000,
-        endMs: 150_000,
-        state: 'queued',
-        originServiceMode: 'personal',
-        failureCategory: 'network',
-        configFingerprintAtFailure: 'fp_test',
-        lastErrorMessage: 'Offline',
-        openSettingsSuggested: false,
-        autoAttemptCount: 0,
-        totalAttemptCount: 1,
-        nextAutoRetryAtMs: 1_700_000_200_000,
-        createdAtMs: 1_700_000_090_000,
-        updatedAtMs: 1_700_000_090_000,
-      },
-      wavBytes,
-    );
-
     const consolidateMock = vi
       .fn()
       .mockResolvedValueOnce({
@@ -382,7 +409,7 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
           ops: [
             {
               op: 'replace_blocks',
-              target_ids: ['b_h2', bmBlock.id, 'b_tail'],
+              target_ids: ['b_h2', 'bm_late_1', 'b_tail'],
               replacements: [
                 {
                   type: 'callout',
@@ -415,59 +442,73 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
         latencyMs: 10,
       });
 
-    const controller = new LiveSessionController({
-      store,
-      audioSessionFactory: vi.fn() as never,
-      audioRecoveryStore,
-      transcriptStore,
-      snapshotStore,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn().mockResolvedValue({
-          rawContent: JSON.stringify({
-            verbatim_heard: 'Binary Search trên không gian đáp án giúp giải bài toán đơn điệu trong O(n log M).',
-            no_lecture_content: false,
-            ops: [
-              {
-                op: 'append_block',
-                type: 'bullet',
-                content_md: '- Binary Search on Answer xử lý hàm đơn điệu trong $O(n \\log M)$.',
-              },
-            ],
-          }),
-          latencyMs: 12,
-        }),
-        consolidateDrafts: consolidateMock,
-      },
-      enableWebSpeechPreview: false,
-      clock: () => 1_700_000_120_000,
-      delegate: {
-        getCaptureMode: () => 'mic',
-        getCapturePreferences: () => ({
-          ...store.getPreferences(),
-          summaryStyle: 'study',
-          noteLanguage: 'vi',
-        }),
-        getRefinementProgressScale: () => 1,
-        resetPlayer: vi.fn(),
-        onCaptureStateChanged: vi.fn(),
-        onCaptureTelemetry: vi.fn(),
-        onCapturePendingChange: vi.fn(),
-        onNotebookReset: vi.fn(),
-        onPlaybackReset: vi.fn(),
-        onBlockDeltas: vi.fn(),
-        onLectureListChanged: vi.fn(),
-        onLiveCaption: vi.fn(),
-        onRefinementStatus: vi.fn(),
-      },
+    const completeAudioChunk = vi.fn().mockResolvedValue({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Binary Search trên không gian đáp án giúp giải bài toán đơn điệu trong O(n log M).',
+        no_lecture_content: false,
+        ops: [
+          {
+            op: 'append_block',
+            type: 'bullet',
+            content_md: '- Binary Search on Answer xử lý hàm đơn điệu trong $O(n \\log M)$.',
+          },
+        ],
+      }),
+      latencyMs: 12,
     });
 
-    // Switch to compressed Key Brief ('concise') first
+    const { store, controller, audioRecoveryStore, snapshotStore, transcriptStore } =
+      createControllerHarness({ completeAudioChunk, consolidateDrafts: consolidateMock });
+
+    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Backfill + Brief');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+
+    const bmBlock = makeBlock({
+      id: 'bm_late_1',
+      lectureId: lecture.id,
+      sortKey: '0002',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip 02:00–02:30',
+      audioStartMs: 120_000,
+      audioEndMs: 150_000,
+    });
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'b_h2', lectureId: lecture.id, sortKey: '0001', type: 'h2', contentMd: 'Sliding Window' }),
+      bmBlock,
+      makeBlock({
+        id: 'b_tail',
+        lectureId: lecture.id,
+        sortKey: '0003',
+        type: 'bullet',
+        contentMd: '- Duy trì cửa sổ trượt $O(n)$ với Hash Map để đếm tần suất ký tự.',
+      }),
+    ]);
+
+    await audioRecoveryStore.saveFailedClip(
+      {
+        bookmarkBlockId: bmBlock.id,
+        lectureId: lecture.id,
+        startMs: 120_000,
+        endMs: 150_000,
+        state: 'queued',
+        originServiceMode: 'personal',
+        failureCategory: 'network',
+        configFingerprintAtFailure: 'fp_test',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 1,
+        nextAutoRetryAtMs: 1_700_000_200_000,
+        createdAtMs: 1_700_000_090_000,
+        updatedAtMs: 1_700_000_090_000,
+      },
+      makeToneWav(),
+    );
+
     const switched = await controller.switchLectureStyle(lecture.id, 'concise');
     expect(switched.ok).toBe(true);
-    expect(controller.getLectureStyleState(lecture.id).activeStyle).toBe('concise');
 
-    // Hydrate PR 1 recovery store and retry the missed 02:00-02:30 clip
     await controller.hydrateAudioRecovery({ pruneOrphans: false });
     await controller.audioRecoveryBridge.retryClip(lecture.id, bmBlock.id);
 
@@ -478,11 +519,7 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
       });
     });
 
-    // Interceptor prevented dumping raw chronological bullet onto the compressed Brief canvas,
-    // retracted the orphaned bookmark, and updated both CanonicalSnapshotStore + SessionTranscriptStore!
-    const activeBriefBlocks = store
-      .getBlocks(lecture.id)
-      .filter((b) => b.status !== 'retracted');
+    const activeBriefBlocks = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
     expect(activeBriefBlocks.some((b) => b.id === bmBlock.id)).toBe(false);
     expect(activeBriefBlocks.some((b) => b.contentMd.includes('Binary Search on Answer'))).toBe(false);
 
@@ -491,7 +528,6 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
     const savedTranscripts = await transcriptStore.getSegments(lecture.id);
     expect(savedTranscripts.some((s) => s.verbatimHeard.includes('Binary Search'))).toBe(true);
 
-    // 1-click refresh re-synthesizes Key Brief from updated canonical snapshot and clears refresh chip
     const refreshed = await controller.refreshCompressedStyleFromSnapshot(lecture.id);
     expect(refreshed.ok).toBe(true);
     expect(refreshed.fromCache).toBe(false);
@@ -501,15 +537,6 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
   });
 
   it('aborts mid-flight switchLectureStyle cleanly on handleUserScopeChange without leaking User A blocks into User B', async () => {
-    const store = new PcNotebookStore({ storage: makeMemStorage() });
-    const course = store.saveCourse({ title: 'User A Course', colorHex: '#2563EB', glossaryHint: '' });
-    const lecture = store.createLecture(course.id, 'User A Lecture');
-    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_050_000 });
-    store.setBlocks(lecture.id, [
-      makeBlock({ id: 'ua_1', lectureId: lecture.id, sortKey: '0001', contentMd: '- Nội dung riêng của User A.' }),
-      makeBlock({ id: 'ua_2', lectureId: lecture.id, sortKey: '0002', contentMd: '- Công thức độc quyền của User A.' }),
-    ]);
-
     let releaseAi!: () => void;
     const aiStarted = new Promise<void>((resolve) => {
       releaseAi = resolve;
@@ -519,49 +546,23 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
       resolveAiResponse = resolve;
     });
 
-    const transcriptStore = new SessionTranscriptStore({ useMemoryOnly: true });
-    const snapshotStore = new CanonicalSnapshotStore({ useMemoryOnly: true });
-    const controller = new LiveSessionController({
-      store,
-      audioSessionFactory: vi.fn() as never,
-      audioRecoveryStore: new AudioRecoveryStore({ useMemoryOnly: true }),
-      transcriptStore,
-      snapshotStore,
-      aiClient: {
-        testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(),
-        consolidateDrafts: vi.fn(async () => {
-          releaseAi();
-          return aiGate;
-        }),
-      },
-      enableWebSpeechPreview: false,
-      clock: () => 1_700_000_060_000,
-      delegate: {
-        getCaptureMode: () => 'mic',
-        getCapturePreferences: () => ({
-          ...store.getPreferences(),
-          summaryStyle: 'study',
-          noteLanguage: 'vi',
-        }),
-        getRefinementProgressScale: () => 1,
-        resetPlayer: vi.fn(),
-        onCaptureStateChanged: vi.fn(),
-        onCaptureTelemetry: vi.fn(),
-        onCapturePendingChange: vi.fn(),
-        onNotebookReset: vi.fn(),
-        onPlaybackReset: vi.fn(),
-        onBlockDeltas: vi.fn(),
-        onLectureListChanged: vi.fn(),
-        onLiveCaption: vi.fn(),
-        onRefinementStatus: vi.fn(),
-      },
+    const { store, controller, snapshotStore, transcriptStore } = createControllerHarness({
+      consolidateDrafts: vi.fn(async () => {
+        releaseAi();
+        return aiGate;
+      }),
     });
+    const course = store.saveCourse({ title: 'User A Course', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'User A Lecture');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_050_000 });
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'ua_1', lectureId: lecture.id, sortKey: '0001', contentMd: '- Nội dung riêng của User A.' }),
+      makeBlock({ id: 'ua_2', lectureId: lecture.id, sortKey: '0002', contentMd: '- Công thức độc quyền của User A.' }),
+    ]);
 
     const switchPromise = controller.switchLectureStyle(lecture.id, 'concise');
     await aiStarted;
 
-    // Sign out User A -> switch to User B mid-flight
     await controller.handleUserScopeChange({ nextUserId: 'user_b', isSignOut: true });
     store.clearDocumentDataInMemory();
     resolveAiResponse({ rawContent: '{"ops":[]}', latencyMs: 15 });
@@ -574,5 +575,326 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
     expect(store.getBlocks(lecture.id)).toEqual([]);
 
     controller.dispose();
+  });
+
+  it('F1 regression: applyLiveStyleNow mid-recording never freezes canonical snapshot early; blocks recorded after apply survive Stop and style toggling', async () => {
+    let emitAudioChunk!: (chunk: { wavBytes: Uint8Array; startMs: number; endMs: number }) => void;
+    const audioSessionFactory: BrowserAudioSessionFactory = (callbacks) => {
+      emitAudioChunk = (chunk) => callbacks.onSpeechChunk(chunk);
+      return {
+        start: vi.fn().mockResolvedValue(undefined),
+        pause: vi.fn(),
+        resume: vi.fn().mockResolvedValue(undefined),
+        stop: vi.fn().mockResolvedValue(null),
+      };
+    };
+
+    const completeAudioChunk = vi
+      .fn()
+      .mockResolvedValueOnce({
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Phần một giới thiệu Two Pointers giải mảng đã sắp xếp trong O(n).',
+          no_lecture_content: false,
+          ops: [
+            {
+              op: 'append_block',
+              type: 'bullet',
+              content_md: '- Two Pointers duyệt hai đầu mảng đã sắp xếp với độ phức tạp $O(n)$.',
+            },
+          ],
+        }),
+        latencyMs: 10,
+      })
+      .mockResolvedValueOnce({
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Phần hai trình bày Prefix Sum tính tổng đoạn con trong O(1).',
+          no_lecture_content: false,
+          ops: [
+            {
+              op: 'append_block',
+              type: 'bullet',
+              content_md: '- Prefix Sum tiền xử lý $O(n)$ giúp truy vấn tổng đoạn con trong $O(1)$.',
+            },
+          ],
+        }),
+        latencyMs: 10,
+      });
+
+    const consolidateDrafts = vi.fn(async () => ({
+      rawContent: JSON.stringify({ ops: [] }),
+      latencyMs: 10,
+    }));
+
+    const { store, controller, snapshotStore } = createControllerHarness({
+      audioSessionFactory,
+      completeAudioChunk,
+      consolidateDrafts,
+      summaryStyle: 'study',
+    });
+
+    const course = store.saveCourse({ title: 'DSA', colorHex: '#2563EB', glossaryHint: '' });
+    const started = await controller.startCapture(course.id, 'Live Mid-Switch Session');
+    expect(started.ok).toBe(true);
+    const lectureId = started.ok ? started.lectureId : '';
+
+    // Chunk 1 before mid-live style switch
+    emitAudioChunk({ wavBytes: makeToneWav(), startMs: 0, endMs: 15_000 });
+    await vi.waitFor(() => {
+      expect(store.getBlocks(lectureId).some((b) => b.contentMd.includes('Two Pointers'))).toBe(true);
+    });
+
+    // Mid-live style switch + Apply now MUST NOT freeze canonical snapshot prematurely
+    const midSwitch = await controller.switchLectureStyle(lectureId, 'concise');
+    expect(midSwitch.ok).toBe(true);
+    expect(midSwitch.appliedLiveBiasOnly).toBe(true);
+    const appliedNow = await controller.applyLiveStyleNow(lectureId);
+    expect(appliedNow.ok).toBe(true);
+    expect((await snapshotStore.getRecord(lectureId))?.canonicalBlocks ?? []).toHaveLength(0);
+
+    // Chunk 2 AFTER applyLiveStyleNow
+    emitAudioChunk({ wavBytes: makeToneWav(), startMs: 15_000, endMs: 30_000 });
+    await vi.waitFor(() => {
+      expect(store.getBlocks(lectureId).some((b) => b.contentMd.includes('Prefix Sum'))).toBe(true);
+    });
+
+    // Stop recording -> post-stop review captures FULL canonical snapshot (both Two Pointers + Prefix Sum!)
+    await controller.stopRecordingSession(lectureId, true, false);
+    const snapAfterStop = await snapshotStore.getRecord(lectureId);
+    expect(snapAfterStop?.canonicalBlocks.some((b) => b.contentMd.includes('Two Pointers'))).toBe(true);
+    expect(snapAfterStop?.canonicalBlocks.some((b) => b.contentMd.includes('Prefix Sum'))).toBe(true);
+
+    // Switch concise -> study -> both chunks MUST survive!
+    const toStudy = await controller.switchLectureStyle(lectureId, 'study');
+    expect(toStudy.ok).toBe(true);
+    const studyBlocks = store.getBlocks(lectureId);
+    expect(studyBlocks.some((b) => b.contentMd.includes('Two Pointers'))).toBe(true);
+    expect(studyBlocks.some((b) => b.contentMd.includes('Prefix Sum'))).toBe(true);
+
+    // Resume capture on the stopped lecture -> capture Chunk 3 -> Stop -> switch styles -> all 3 survive!
+    completeAudioChunk.mockResolvedValueOnce({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Phần ba nói về Monotonic Stack giải Next Greater Element trong O(n).',
+        no_lecture_content: false,
+        ops: [
+          {
+            op: 'append_block',
+            type: 'bullet',
+            content_md: '- Monotonic Stack tìm phần tử lớn hơn tiếp theo trong $O(n)$.',
+          },
+        ],
+      }),
+      latencyMs: 10,
+    });
+    const resumed = await controller.resumeCapture(lectureId);
+    expect(resumed.ok).toBe(true);
+    emitAudioChunk({ wavBytes: makeToneWav(), startMs: 30_000, endMs: 45_000 });
+    await vi.waitFor(() => {
+      expect(store.getBlocks(lectureId).some((b) => b.contentMd.includes('Monotonic Stack'))).toBe(true);
+    });
+    await controller.stopRecordingSession(lectureId, true, false);
+    const snapAfterResume = await snapshotStore.getRecord(lectureId);
+    expect(snapAfterResume?.canonicalBlocks.some((b) => b.contentMd.includes('Two Pointers'))).toBe(true);
+    expect(snapAfterResume?.canonicalBlocks.some((b) => b.contentMd.includes('Prefix Sum'))).toBe(true);
+    expect(snapAfterResume?.canonicalBlocks.some((b) => b.contentMd.includes('Monotonic Stack'))).toBe(true);
+
+    controller.dispose();
+  });
+
+  it('F3 regression: reload hydrates CanonicalSnapshotStore before hydrateAudioRecovery(pruneOrphans=true) so off-canvas compressed bookmarks survive and stay intercepted', async () => {
+    const fakeIdb = createFakeScopedIdbRegistry();
+    const clock = () => 1_700_000_120_000;
+    const sharedStorage = makeMemStorage();
+    const store1 = new PcNotebookStore({ storage: sharedStorage });
+    const course = store1.saveCourse({ title: 'OS', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store1.createLecture(course.id, 'Paging + Brief Reload');
+    store1.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+
+    const bmBlock = makeBlock({
+      id: 'bm_reload_1',
+      lectureId: lecture.id,
+      sortKey: '0002',
+      type: 'audio_bookmark',
+      contentMd: 'Saved audio clip 01:00–01:30',
+      audioStartMs: 60_000,
+      audioEndMs: 90_000,
+    });
+    const briefBlock = makeBlock({
+      id: 'brief_only_1',
+      lectureId: lecture.id,
+      sortKey: '0001',
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd: 'Tóm tắt nhanh: Phân trang ảo tránh phân mảnh ngoài.',
+    });
+    // Canvas currently displays compressed Key Brief (bookmark is off-canvas!)
+    store1.setBlocks(lecture.id, [briefBlock]);
+
+    // Session 1 persisted canonical snapshot containing bm_reload_1 into fake IDB
+    const snapStore1 = new CanonicalSnapshotStore({ openDatabase: fakeIdb.openDatabase, clock });
+    await snapStore1.ensureCanonicalSnapshot(
+      lecture.id,
+      [
+        makeBlock({ id: 'c1', lectureId: lecture.id, sortKey: '0001', contentMd: '- Virtual memory dùng page table.' }),
+        bmBlock,
+        makeBlock({ id: 'c3', lectureId: lecture.id, sortKey: '0003', contentMd: '- TLB cache giảm truy cập RAM.' }),
+      ],
+      { activeStyle: 'concise', transcriptSegmentCount: 1 },
+    );
+
+    // Simulated Page Reload: brand-new CanonicalSnapshotStore (empty memoryByLecture!) over same fake IDB
+    const snapStoreAfterReload = new CanonicalSnapshotStore({ openDatabase: fakeIdb.openDatabase, clock });
+    expect(snapStoreAfterReload.getRecordSync(lecture.id)).toBeNull();
+
+    const recoveryStoreAfterReload = new AudioRecoveryStore({ useMemoryOnly: true, clock });
+    await recoveryStoreAfterReload.saveFailedClip(
+      {
+        bookmarkBlockId: bmBlock.id,
+        lectureId: lecture.id,
+        startMs: 60_000,
+        endMs: 90_000,
+        state: 'queued',
+        originServiceMode: 'personal',
+        failureCategory: 'network',
+        configFingerprintAtFailure: 'fp_reload',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 1,
+        nextAutoRetryAtMs: 1_700_000_200_000,
+        createdAtMs: 1_700_000_090_000,
+        updatedAtMs: 1_700_000_090_000,
+      },
+      makeToneWav(),
+    );
+
+    const completeAudioChunk = vi.fn().mockResolvedValue({
+      rawContent: JSON.stringify({
+        verbatim_heard: 'Page fault kích hoạt trình xử lý của hệ điều hành nạp khung trang từ đĩa.',
+        no_lecture_content: false,
+        ops: [
+          {
+            op: 'append_block',
+            type: 'bullet',
+            content_md: '- Page fault nạp frame từ ổ đĩa vào bộ nhớ vật lý.',
+          },
+        ],
+      }),
+      latencyMs: 10,
+    });
+
+    const { controller } = createControllerHarness({
+      store: store1,
+      audioRecoveryStore: recoveryStoreAfterReload,
+      snapshotStore: snapStoreAfterReload,
+      completeAudioChunk,
+      clock,
+    });
+
+    // hydrateAudioRecovery({ pruneOrphans: true }) MUST preload snapshots first -> bookmark NOT pruned!
+    await controller.hydrateAudioRecovery({ pruneOrphans: true });
+    expect(recoveryStoreAfterReload.getPendingRecoveryCount(lecture.id)).toBe(1);
+    expect(snapStoreAfterReload.getRecordSync(lecture.id)?.activeStyle).toBe('concise');
+
+    // Retry clip on unopened compressed lecture -> intercepted cleanly, never dumped onto Brief!
+    await controller.audioRecoveryBridge.retryClip(lecture.id, bmBlock.id);
+    await vi.waitFor(() => {
+      expect(controller.getLectureStyleState(lecture.id).lateRecoveryRefresh).toMatchObject({
+        count: 1,
+        rangeLabel: '01:00–01:30',
+      });
+    });
+    expect(store1.getBlocks(lecture.id).some((b) => b.contentMd.includes('Page fault'))).toBe(false);
+    expect(
+      (await snapStoreAfterReload.getRecord(lecture.id))?.canonicalBlocks.some((b) =>
+        b.contentMd.includes('Page fault'),
+      ),
+    ).toBe(true);
+
+    controller.dispose();
+  });
+
+  it('F4 regression: purges signed-out cloud user IDB stores while preserving Guest DB, and excludes Private Notes from CanonicalSnapshotStore', async () => {
+    const fakeIdb = createFakeScopedIdbRegistry();
+    const clock = () => 1_700_000_120_000;
+    const transcriptStore = new SessionTranscriptStore({ openDatabase: fakeIdb.openDatabase, clock });
+    const snapshotStore = new CanonicalSnapshotStore({ openDatabase: fakeIdb.openDatabase, clock });
+
+    // Seed Guest local DB first
+    await transcriptStore.appendSegment('guest_lec', {
+      startMs: 0,
+      endMs: 5_000,
+      verbatimHeard: 'Guest local lecture transcript stays intact.',
+    });
+    await snapshotStore.ensureCanonicalSnapshot(
+      'guest_lec',
+      [makeBlock({ id: 'g1', lectureId: 'guest_lec', sortKey: '0001', contentMd: '- Guest note.' })],
+      { activeStyle: 'auto' },
+    );
+
+    const { store, controller } = createControllerHarness({
+      transcriptStore,
+      snapshotStore,
+      consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      clock,
+    });
+
+    // Sign in as User A
+    await controller.handleUserScopeChange({ nextUserId: 'user_alice', isSignOut: false });
+    const course = store.saveCourse({ title: 'Private Course', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, 'Confidential Session');
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'pub_1', lectureId: lecture.id, sortKey: '0001', contentMd: '- Nội dung bài học công khai.' }),
+      makeBlock({ id: 'priv_1', lectureId: lecture.id, sortKey: '0002', contentMd: '- Mật khẩu nội bộ tuyệt mật.' }),
+    ]);
+
+    // Simulate Note Privacy marking `priv_1` private via NativeNotePrivacy hook
+    const prevWin = (globalThis as { window?: unknown }).window;
+    const memWinStorage = makeMemStorage();
+    (globalThis as { window?: unknown }).window = {
+      localStorage: memWinStorage,
+      __KEYLEAF_NOTE_PRIVACY__: {
+        snapshots: new Map([[lecture.id, JSON.stringify({ marked: ['priv_1'], publicIds: [] })]]),
+        save: vi.fn().mockResolvedValue(true),
+      },
+    };
+
+    try {
+      await transcriptStore.appendSegment(lecture.id, {
+        startMs: 0,
+        endMs: 10_000,
+        verbatimHeard: 'Alice cloud verbatim transcript.',
+      });
+
+      const switched = await controller.switchLectureStyle(lecture.id, 'concise');
+      expect(switched.ok).toBe(true);
+
+      // Private block MUST NOT be persisted in CanonicalSnapshotStore canonicalBlocks or styleViews,
+      // while remaining intact on the live canvas!
+      const aliceSnap = await snapshotStore.getRecord(lecture.id);
+      expect(aliceSnap?.canonicalBlocks.some((b) => b.id === 'priv_1')).toBe(false);
+      expect(aliceSnap?.styleViews.study?.blocks.some((b) => b.id === 'priv_1')).toBe(false);
+      expect(aliceSnap?.styleViews.concise?.blocks.some((b) => b.id === 'priv_1')).toBe(false);
+      expect(store.getBlocks(lecture.id).some((b) => b.id === 'priv_1')).toBe(true);
+
+      const aliceTranscriptDbName = transcriptStore.getActiveDbName();
+      const aliceSnapshotDbName = snapshotStore.getActiveDbName();
+      expect(fakeIdb.dbs.get(aliceTranscriptDbName)?.size).toBeGreaterThan(0);
+      expect(fakeIdb.dbs.get(aliceSnapshotDbName)?.size).toBeGreaterThan(0);
+
+      // Sign Out User A -> Alice's IDB stores purged on disk; Guest DB untouched!
+      await controller.handleUserScopeChange({ nextUserId: null, isSignOut: true });
+      expect(fakeIdb.dbs.get(aliceTranscriptDbName)?.size).toBe(0);
+      expect(fakeIdb.dbs.get(aliceSnapshotDbName)?.size).toBe(0);
+      expect((await transcriptStore.getSegments('guest_lec')).length).toBe(1);
+      expect((await snapshotStore.getRecord('guest_lec'))?.canonicalBlocks.length).toBe(1);
+    } finally {
+      if (prevWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWin;
+      }
+      controller.dispose();
+    }
   });
 });

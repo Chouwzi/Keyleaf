@@ -9,14 +9,12 @@ import type { EditorMode } from '../living-editor';
 import {
   CustomButton,
   CustomDialog,
-  CustomSelect,
   CustomSwitch,
-  CustomTextarea,
   Icon,
   SegmentedControl,
 } from '../ui-primitives';
+import { SessionStyleControls } from './SessionStyleControls';
 import {
-  buildLocalizedNoteStyleOptions,
   DEFAULT_STUDIO_PREFERENCES,
   type NoteSummaryStyle,
   type StudioPreferences,
@@ -202,69 +200,19 @@ export function MobileStudioControlsSheet({
         ) : null}
 
         {onSwitchSessionStyle || onSaveStudioPreferences ? (
-          <div className="flex flex-col gap-2.5">
-            <CustomSelect
-              id="mobile-note-style"
-              label={t('settings.noteStyle')}
-              value={activeSessionStyle ?? studioPreferences.summaryStyle}
-              options={buildLocalizedNoteStyleOptions(t)}
-              disabled={styleSwitching}
-              onChange={(val) => {
-                const nextStyle = val as NoteSummaryStyle;
-                if (activeLecture && onSwitchSessionStyle) {
-                  onSwitchSessionStyle(activeLecture.id, nextStyle);
-                } else {
-                  onSaveStudioPreferences?.({
-                    ...studioPreferences,
-                    summaryStyle: nextStyle,
-                  });
-                }
-              }}
-            />
-            {isCapturing && liveSwitchPending && activeLecture ? (
-              <div
-                data-testid="mobile-live-style-cue"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-[12px] leading-[1.4]"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                <span className="min-w-0 flex-1">{t('styleSwitch.liveCue')}</span>
-                {onApplyLiveStyleNow ? (
-                  <button
-                    type="button"
-                    data-testid="mobile-live-style-apply-now"
-                    disabled={styleSwitching}
-                    onClick={() => onApplyLiveStyleNow(activeLecture.id)}
-                    className="kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-md px-2.5 text-[12px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                    style={{ color: 'var(--accent-text)' }}
-                  >
-                    {styleSwitching ? t('styleSwitch.applying') : t('styleSwitch.applyNow')}
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-            {(activeSessionStyle ?? studioPreferences.summaryStyle) === 'custom' ? (
-              <CustomTextarea
-                id="mobile-custom-instructions"
-                label={t('settings.yourInstructions')}
-                rows={2}
-                placeholder={t('settings.instructionsPlaceholder')}
-                value={sessionCustomPrompt ?? studioPreferences.customSummaryPrompt}
-                onChange={(e) => {
-                  if (activeLecture && onSwitchSessionStyle) {
-                    onSwitchSessionStyle(activeLecture.id, 'custom', e.target.value);
-                  } else {
-                    onSaveStudioPreferences?.({
-                      ...studioPreferences,
-                      customSummaryPrompt: e.target.value,
-                    });
-                  }
-                }}
-              />
-            ) : null}
-          </div>
+          <SessionStyleControls
+            idPrefix="mobile"
+            lectureId={activeLecture?.id ?? null}
+            isCapturing={isCapturing}
+            studioPreferences={studioPreferences}
+            activeSessionStyle={activeSessionStyle}
+            sessionCustomPrompt={sessionCustomPrompt}
+            liveSwitchPending={liveSwitchPending}
+            styleSwitching={styleSwitching}
+            onSwitchSessionStyle={onSwitchSessionStyle}
+            onApplyLiveStyleNow={onApplyLiveStyleNow}
+            onSaveStudioPreferences={onSaveStudioPreferences}
+          />
         ) : null}
 
         {onToggleMobileShowTimestamps ? (

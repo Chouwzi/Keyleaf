@@ -35,8 +35,6 @@ import type { NoteLanguage } from '../shared/noteLanguage';
 import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
-  CustomSelect,
-  CustomTextarea,
   FluidDropletOrb,
   Icon,
   Popover,
@@ -48,11 +46,11 @@ import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
+import { SessionStyleControls } from './SessionStyleControls';
 import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { useRightPaneResize } from './useRightPaneResize';
 import {
-  buildLocalizedNoteStyleOptions,
   DEFAULT_STUDIO_PREFERENCES,
   type NoteSummaryStyle,
   type StudioPreferences,
@@ -895,77 +893,23 @@ function renderSessionPreferencesSection(params: Readonly<{
   } = params;
   const hasStyleControl = Boolean(onSwitchSessionStyle || onSaveStudioPreferences);
   if (!hasStyleControl && !(noteLanguage && onChangeNoteLanguage)) return null;
-  const effectiveStyle = activeSessionStyle ?? studioPreferences.summaryStyle;
-  const effectiveCustomPrompt = sessionCustomPrompt ?? studioPreferences.customSummaryPrompt;
-  const localizedStyleOptions = buildLocalizedNoteStyleOptions(t);
 
   return (
     <div className="flex flex-col gap-2 pb-1">
       {hasStyleControl ? (
-        <>
-          <CustomSelect
-            id="studio-note-style"
-            label={t('settings.noteStyle')}
-            value={effectiveStyle}
-            options={localizedStyleOptions}
-            disabled={styleSwitching}
-            onChange={(val) => {
-              const nextStyle = val as NoteSummaryStyle;
-              if (onSwitchSessionStyle) {
-                onSwitchSessionStyle(activeLectureId, nextStyle);
-              } else {
-                onSaveStudioPreferences?.({
-                  ...studioPreferences,
-                  summaryStyle: nextStyle,
-                });
-              }
-            }}
-          />
-          {isCapturing && liveSwitchPending ? (
-            <div
-              data-testid="studio-live-style-cue"
-              className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-[11.5px] leading-[1.4]"
-              style={{
-                backgroundColor: 'var(--bg-subtle)',
-                color: 'var(--text-secondary)',
-              }}
-            >
-              <span className="min-w-0 flex-1">{t('styleSwitch.liveCue')}</span>
-              {onApplyLiveStyleNow ? (
-                <button
-                  type="button"
-                  data-testid="studio-live-style-apply-now"
-                  disabled={styleSwitching}
-                  onClick={() => onApplyLiveStyleNow(activeLectureId)}
-                  className="kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-md px-2.5 text-[11.5px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
-                  style={{ color: 'var(--accent-text)' }}
-                >
-                  {styleSwitching ? t('styleSwitch.applying') : t('styleSwitch.applyNow')}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-          {effectiveStyle === 'custom' ? (
-            <CustomTextarea
-              id="studio-custom-instructions"
-              label={t('settings.yourInstructions')}
-              rows={2}
-              className="min-h-[68px] text-[16px] min-[960px]:text-[13px]"
-              placeholder={t('settings.instructionsPlaceholder')}
-              value={effectiveCustomPrompt}
-              onChange={(e) => {
-                if (onSwitchSessionStyle) {
-                  onSwitchSessionStyle(activeLectureId, 'custom', e.target.value);
-                } else {
-                  onSaveStudioPreferences?.({
-                    ...studioPreferences,
-                    customSummaryPrompt: e.target.value,
-                  });
-                }
-              }}
-            />
-          ) : null}
-        </>
+        <SessionStyleControls
+          idPrefix="studio"
+          lectureId={activeLectureId}
+          isCapturing={isCapturing}
+          studioPreferences={studioPreferences}
+          activeSessionStyle={activeSessionStyle}
+          sessionCustomPrompt={sessionCustomPrompt}
+          liveSwitchPending={liveSwitchPending}
+          styleSwitching={styleSwitching}
+          onSwitchSessionStyle={onSwitchSessionStyle}
+          onApplyLiveStyleNow={onApplyLiveStyleNow}
+          onSaveStudioPreferences={onSaveStudioPreferences}
+        />
       ) : null}
       {noteLanguage && onChangeNoteLanguage ? (
         <div className="flex flex-col gap-1">

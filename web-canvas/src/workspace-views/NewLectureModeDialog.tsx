@@ -8,7 +8,6 @@ import {
   CustomDialog,
   CustomSelect,
   Icon,
-  SegmentedControl,
   type SelectOption,
 } from '../ui-primitives';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
@@ -350,20 +349,59 @@ export function NewLectureModeDialog({
                 >
                   {t('newLecture.noteStyle')}
                 </span>
-                <SegmentedControl<Exclude<NoteSummaryStyle, 'custom'>>
-                  ariaLabel={t('newLecture.noteStyle')}
-                  fullWidth
-                  size="sm"
-                  value={summaryStyle === 'custom' ? 'auto' : summaryStyle}
-                  onChange={(style) => {
-                    onChangeSummaryStyle(style);
+                <div
+                  role="radiogroup"
+                  aria-label={t('newLecture.noteStyle')}
+                  className="grid grid-cols-2 gap-1.5 rounded-[12px] p-1"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-hairline)',
                   }}
-                  options={QUICK_STYLES.map((style) => ({
-                    value: style,
-                    label: styleLabel(style),
-                    testId: `new-lecture-style-${style}`,
-                  }))}
-                />
+                >
+                  {QUICK_STYLES.map((style, idx) => {
+                    const selected = (summaryStyle === 'custom' ? 'auto' : summaryStyle) === style;
+                    return (
+                      <button
+                        key={style}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={selected ? 0 : -1}
+                        data-testid={`new-lecture-style-${style}`}
+                        onClick={() => onChangeSummaryStyle(style)}
+                        onKeyDown={(e) => {
+                          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'ArrowDown' && e.key !== 'ArrowUp') {
+                            return;
+                          }
+                          e.preventDefault();
+                          const delta = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1;
+                          const nextStyle = QUICK_STYLES[(idx + delta + QUICK_STYLES.length) % QUICK_STYLES.length]!;
+                          onChangeSummaryStyle(nextStyle);
+                          const nextEl = e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(
+                            `[data-testid="new-lecture-style-${nextStyle}"]`,
+                          );
+                          nextEl?.focus();
+                        }}
+                        className="kl-focus-ring inline-flex min-h-[44px] w-full cursor-pointer items-center justify-center rounded-[9px] px-3 py-2 text-center text-[13px] font-medium whitespace-nowrap transition-[background-color,color,border-color] duration-150"
+                        style={
+                          selected
+                            ? {
+                                backgroundColor: 'var(--bg-surface)',
+                                color: 'var(--text-primary)',
+                                border: '1px solid var(--border-control)',
+                              }
+                            : {
+                                backgroundColor: 'transparent',
+                                color: 'var(--text-secondary)',
+                                border: '1px solid transparent',
+                              }
+                        }
+                      >
+                        {styleLabel(style)}
+                      </button>
+                    );
+                  })}
+                </div>
                 <span
                   data-testid="new-lecture-style-desc"
                   className="text-[11.5px] leading-[1.4]"

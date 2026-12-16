@@ -1,9 +1,12 @@
 import type { NoteBlock, NoteSummaryStyle } from '../types';
+import {
+  buildScopedLectureDbName,
+  ScopedLectureIdbStore,
+} from './scopedLectureIdb';
 
 export const CANONICAL_SNAPSHOTS_DB_NAME = 'keyleaf_canonical_snapshots_v1';
 const CANONICAL_SNAPSHOTS_DB_VERSION = 1;
 const SNAPSHOTS_STORE_NAME = 'snapshots';
-const SCOPE_KEY_UNSAFE_RE = /[^a-zA-Z0-9_-]/g;
 
 export type UserEditOrigin = 'created_by_user' | 'edited_from_ai';
 
@@ -47,10 +50,7 @@ export function buildScopedSnapshotDbName(
   userId: string | null | undefined,
   baseName: string = CANONICAL_SNAPSHOTS_DB_NAME,
 ): string {
-  const trimmed = typeof userId === 'string' ? userId.trim() : '';
-  if (!trimmed) return baseName;
-  const safe = trimmed.replace(SCOPE_KEY_UNSAFE_RE, '_').slice(0, 48);
-  return safe ? `${baseName}__u_${safe}` : baseName;
+  return buildScopedLectureDbName(userId, baseName);
 }
 
 /**
@@ -112,8 +112,8 @@ export function canSwitchStyleWithoutSnapshot(
 }
 
 /**
- * Preserves user-created notes (`created_by_user`) and user-locked edits across style switches
- * without losing brand-new manual additions or overwriting user-locked blocks.
+ * Preserves user-created notes (`created_by_user`), `user_locked` edits, and Private Note blocks
+ * (`protectedBlockIds`) across style switches without losing manual additions or private content.
  */
 export function reconcileUserEditsAcrossStyleSwitch(
   targetBlocks: readonly NoteBlock[],
@@ -147,8 +147,6 @@ export function reconcileUserEditsAcrossStyleSwitch(
       continue;
     }
 
-    // Carry brand-new user notes, private protected blocks, and standalone user_locked blocks
-    // across style switches so manual/private notes are never silently dropped.
     if (isProtected || isCreatedByUser || (isLocked && origin !== 'edited_from_ai')) {
       result.push({ ...cur });
       targetById.set(cur.id, result.length - 1);
@@ -164,7 +162,7 @@ function cloneBlocks(blocks: readonly NoteBlock[]): NoteBlock[] {
   return blocks.map((b) => ({ ...b }));
 }
 
-function cloneRecord(rec: LectureCanonicalSnapshotRecord): LectureCanonicalSnapshotRecord {
+function cloneSnapshotRecord(rec: LectureCanonicalSnapshotRecord): LectureCanonicalSnapshotRecord {
   const styleViews: Partial<Record<NoteSummaryStyle, CachedStyleView>> = {};
   for (const key of Object.keys(rec.styleViews) as NoteSummaryStyle[]) {
     const view = rec.styleViews[key];
@@ -187,95 +185,11 @@ function cloneRecord(rec: LectureCanonicalSnapshotRecord): LectureCanonicalSnaps
   };
 }
 
-function openSnapshotDatabase(dbName: string): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(dbName, CANONICAL_SNAPSHOTS_DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(SNAPSHOTS_STORE_NAME)) {
-          db.createObjectStore(SNAPSHOTS_STORE_NAME, { keyPath: 'lectureId' });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(SNAPSHOTS_STORE_NAME)) {
-          db.close();
-          resolve(null);
-          return;
-        }
-        resolve(db);
-      };
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-function readSnapshotFromDb(
-  db: IDBDatabase,
-  lectureId: string,
-  onClosed?: (closed: IDBDatabase) => void,
-): Promise<LectureCanonicalSnapshotRecord | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: LectureCanonicalSnapshotRecord | null) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-      onClosed?.(db);
-      resolve(val);
-    };
-    try {
-      const tx = db.transaction(SNAPSHOTS_STORE_NAME, 'readonly');
-      const req = tx.objectStore(SNAPSHOTS_STORE_NAME).get(lectureId);
-      req.onsuccess = () => {
-        const raw = req.result as LectureCanonicalSnapshotRecord | undefined;
-        finish(raw && Array.isArray(raw.canonicalBlocks) ? raw : null);
-      };
-      req.onerror = () => finish(null);
-      tx.onabort = () => finish(null);
-    } catch {
-      finish(null);
-    }
-  });
-}
-
-function runSnapshotMutation(
-  db: IDBDatabase,
-  mutate: (store: IDBObjectStore) => void,
-  onClosed?: (closed: IDBDatabase) => void,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-      onClosed?.(db);
-      resolve(ok);
-    };
-    try {
-      const tx = db.transaction(SNAPSHOTS_STORE_NAME, 'readwrite');
-      tx.oncomplete = () => finish(true);
-      tx.onerror = () => finish(false);
-      tx.onabort = () => finish(false);
-      mutate(tx.objectStore(SNAPSHOTS_STORE_NAME));
-    } catch {
-      finish(false);
-    }
-  });
+function validateSnapshotRecord(raw: unknown): LectureCanonicalSnapshotRecord | null {
+  const rec = raw as LectureCanonicalSnapshotRecord | undefined;
+  return rec && typeof rec.lectureId === 'string' && Array.isArray(rec.canonicalBlocks)
+    ? rec
+    : null;
 }
 
 /**
@@ -284,181 +198,63 @@ function runSnapshotMutation(
  * `userEditOriginMap`, and late-recovery compressed-view refresh state.
  */
 export class CanonicalSnapshotStore {
-  private readonly baseDbName: string;
-  private activeDbName: string;
-  private activeUserScope: string | null = null;
-  private scopeEpoch = 0;
-  private readonly useMemoryOnly: boolean;
-  private readonly openDatabaseImpl: (dbName: string) => Promise<IDBDatabase | null>;
+  private readonly idb: ScopedLectureIdbStore<LectureCanonicalSnapshotRecord>;
   private readonly clock: () => number;
-  private readonly openDbs = new Set<IDBDatabase>();
-  private readonly memoryByLecture = new Map<string, LectureCanonicalSnapshotRecord>();
-  private readonly fallbackLectures = new Set<string>();
-  private opChains = new Map<string, Promise<unknown>>();
-  private readonly lectureGenerations = new Map<string, number>();
 
   constructor(options: CanonicalSnapshotStoreOptions = {}) {
-    this.baseDbName = options.dbName ?? CANONICAL_SNAPSHOTS_DB_NAME;
-    this.activeDbName = this.baseDbName;
-    this.useMemoryOnly = options.useMemoryOnly === true;
-    this.openDatabaseImpl = options.openDatabase ?? openSnapshotDatabase;
+    this.idb = new ScopedLectureIdbStore<LectureCanonicalSnapshotRecord>({
+      baseDbName: options.dbName ?? CANONICAL_SNAPSHOTS_DB_NAME,
+      dbVersion: CANONICAL_SNAPSHOTS_DB_VERSION,
+      storeName: SNAPSHOTS_STORE_NAME,
+      useMemoryOnly: options.useMemoryOnly,
+      openDatabase: options.openDatabase,
+      validate: validateSnapshotRecord,
+      clone: cloneSnapshotRecord,
+    });
     this.clock = options.clock ?? (() => Date.now());
   }
 
   getScopeEpoch(): number {
-    return this.scopeEpoch;
+    return this.idb.getScopeEpoch();
   }
 
   getUserScope(): string | null {
-    return this.activeUserScope;
+    return this.idb.getUserScope();
   }
 
   getActiveDbName(): string {
-    return this.activeDbName;
+    return this.idb.getActiveDbName();
   }
 
   close(): void {
-    for (const db of this.openDbs) {
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-    }
-    this.openDbs.clear();
+    this.idb.close();
   }
 
   setUserScope(userId: string | null | undefined): void {
-    const normalized = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
-    this.scopeEpoch += 1;
-    this.activeUserScope = normalized;
-    this.activeDbName = buildScopedSnapshotDbName(normalized, this.baseDbName);
-    this.opChains = new Map();
-    this.close();
-    this.memoryByLecture.clear();
-    this.fallbackLectures.clear();
-    this.lectureGenerations.clear();
+    this.idb.setUserScope(userId);
+  }
+
+  purgeScope(userId: string | null | undefined): Promise<void> {
+    return this.idb.purgeScope(userId);
+  }
+
+  hydrateAllForCurrentScope(): Promise<LectureCanonicalSnapshotRecord[]> {
+    return this.idb.hydrateAllForCurrentScope();
   }
 
   getRecordSync(lectureId: string): LectureCanonicalSnapshotRecord | null {
-    const cached = this.memoryByLecture.get(lectureId);
-    return cached ? cloneRecord(cached) : null;
-  }
-
-  private getGeneration(lectureId: string): number {
-    return this.lectureGenerations.get(lectureId) ?? 0;
-  }
-
-  private enqueueOp<T>(lectureId: string, op: () => Promise<T>): Promise<T> {
-    const chainMap = this.opChains;
-    const prev = chainMap.get(lectureId) ?? Promise.resolve();
-    const run = prev.then(op);
-    const settled = run
-      .catch(() => undefined)
-      .finally(() => {
-        if (chainMap.get(lectureId) === settled) {
-          chainMap.delete(lectureId);
-        }
-      });
-    chainMap.set(lectureId, settled);
-    return run;
-  }
-
-  private async openScopedDatabase(
-    targetDbName: string,
-    expectedEpoch: number,
-  ): Promise<IDBDatabase | null> {
-    if (this.useMemoryOnly || this.scopeEpoch !== expectedEpoch) return null;
-    const db = await this.openDatabaseImpl(targetDbName);
-    if (!db) return null;
-    if (this.scopeEpoch !== expectedEpoch) {
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-      return null;
-    }
-    this.openDbs.add(db);
-    return db;
-  }
-
-  private async loadUnlocked(
-    lectureId: string,
-    expectedEpoch: number,
-  ): Promise<LectureCanonicalSnapshotRecord | null> {
-    if (this.scopeEpoch !== expectedEpoch) return null;
-    const cached = this.memoryByLecture.get(lectureId);
-    if (cached) return cloneRecord(cached);
-    const db = await this.openScopedDatabase(this.activeDbName, expectedEpoch);
-    if (!db) return null;
-    const record = await readSnapshotFromDb(db, lectureId, (closed) => this.openDbs.delete(closed));
-    if (this.scopeEpoch !== expectedEpoch) return null;
-    if (record) {
-      const cloned = cloneRecord(record);
-      this.memoryByLecture.set(lectureId, cloned);
-      return cloneRecord(cloned);
-    }
-    return null;
-  }
-
-  private async persistUnlocked(
-    record: LectureCanonicalSnapshotRecord,
-    expectedEpoch: number,
-    expectedGen: number,
-  ): Promise<boolean> {
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      return false;
-    }
-    const copy = cloneRecord(record);
-    this.memoryByLecture.set(record.lectureId, copy);
-
-    if (this.useMemoryOnly) return true;
-
-    const db = await this.openScopedDatabase(this.activeDbName, expectedEpoch);
-    if (!db) {
-      if (this.scopeEpoch === expectedEpoch && this.getGeneration(record.lectureId) === expectedGen) {
-        this.fallbackLectures.add(record.lectureId);
-      }
-      return false;
-    }
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-      this.openDbs.delete(db);
-      return false;
-    }
-
-    const ok = await runSnapshotMutation(
-      db,
-      (store) => {
-        store.put(copy);
-      },
-      (closed) => this.openDbs.delete(closed),
-    );
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      return false;
-    }
-    if (ok) {
-      this.fallbackLectures.delete(record.lectureId);
-      return true;
-    }
-    this.fallbackLectures.add(record.lectureId);
-    return false;
+    return this.idb.getSync(lectureId);
   }
 
   async getRecord(lectureId: string): Promise<LectureCanonicalSnapshotRecord | null> {
-    const epoch = this.scopeEpoch;
-    return this.enqueueOp(lectureId, () => this.loadUnlocked(lectureId, epoch));
+    const epoch = this.idb.getScopeEpoch();
+    return this.idb.enqueueOp(lectureId, () => this.idb.loadUnlocked(lectureId, epoch));
   }
 
   /**
    * Captures the lossless chronological snapshot before first compression/style-switch.
    * Never overwrites an existing canonical snapshot unless `forceReplace` is true
-   * (e.g., resuming live recording or rebuilding from audio).
+   * (e.g., after resuming live recording or rebuilding from audio).
    */
   async ensureCanonicalSnapshot(
     lectureId: string,
@@ -471,10 +267,10 @@ export class CanonicalSnapshotStore {
       forceReplace?: boolean;
     } = {},
   ): Promise<LectureCanonicalSnapshotRecord> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    return this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    return this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       const activeBlocks = blocks.filter((b) => b.status !== 'retracted');
       const nextSig = computeCanonicalSourceSignature(activeBlocks, {
         transcriptSegmentCount: options.transcriptSegmentCount,
@@ -486,7 +282,7 @@ export class CanonicalSnapshotStore {
         if (options.activeStyle && existing.activeStyle !== options.activeStyle) {
           existing.activeStyle = options.activeStyle;
           existing.updatedAt = this.clock();
-          await this.persistUnlocked(existing, epoch, gen);
+          await this.idb.persistUnlocked(existing, epoch, gen);
         }
         return existing;
       }
@@ -501,16 +297,16 @@ export class CanonicalSnapshotStore {
         lateRecoveryRefresh: options.forceReplace ? null : (existing?.lateRecoveryRefresh ?? null),
         updatedAt: this.clock(),
       };
-      await this.persistUnlocked(record, epoch, gen);
-      return cloneRecord(record);
+      await this.idb.persistUnlocked(record, epoch, gen);
+      return cloneSnapshotRecord(record);
     });
   }
 
   async setActiveStyle(lectureId: string, style: NoteSummaryStyle): Promise<void> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       const next: LectureCanonicalSnapshotRecord = existing
         ? { ...existing, activeStyle: style, updatedAt: this.clock() }
         : {
@@ -523,7 +319,7 @@ export class CanonicalSnapshotStore {
             lateRecoveryRefresh: null,
             updatedAt: this.clock(),
           };
-      await this.persistUnlocked(next, epoch, gen);
+      await this.idb.persistUnlocked(next, epoch, gen);
     });
   }
 
@@ -532,10 +328,10 @@ export class CanonicalSnapshotStore {
     blockId: string,
     origin: UserEditOrigin,
   ): Promise<void> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       const next: LectureCanonicalSnapshotRecord = existing
         ? {
             ...existing,
@@ -555,7 +351,7 @@ export class CanonicalSnapshotStore {
             lateRecoveryRefresh: null,
             updatedAt: this.clock(),
           };
-      await this.persistUnlocked(next, epoch, gen);
+      await this.idb.persistUnlocked(next, epoch, gen);
     });
   }
 
@@ -577,10 +373,10 @@ export class CanonicalSnapshotStore {
     lectureId: string,
     view: Omit<CachedStyleView, 'updatedAt'> & { updatedAt?: number },
   ): Promise<void> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       const now = view.updatedAt ?? this.clock();
       const nextView: CachedStyleView = {
         style: view.style,
@@ -614,12 +410,12 @@ export class CanonicalSnapshotStore {
             lateRecoveryRefresh: null,
             updatedAt: now,
           };
-      await this.persistUnlocked(next, epoch, gen);
+      await this.idb.persistUnlocked(next, epoch, gen);
     });
   }
 
   /**
-   * Late audio-recovery integration hook (ready for PR 1 `onRecoveryResolved`):
+   * Late audio-recovery integration hook (wired to PR #109 `observeResolved`):
    * Splices recovered chronological blocks into the Canonical Capture Snapshot,
    * invalidates stale cached style views, and records the calm refresh-chip badge
    * whenever the user is currently viewing a compressed/reordered style (`concise` / `meeting`).
@@ -636,10 +432,10 @@ export class CanonicalSnapshotStore {
       customPrompt?: string;
     } = {},
   ): Promise<LectureCanonicalSnapshotRecord | null> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    return this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    return this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       if (!existing) return null;
 
       const retractedSet = new Set(options.retractedBookmarkIds ?? []);
@@ -681,23 +477,22 @@ export class CanonicalSnapshotStore {
         ...existing,
         canonicalBlocks: merged,
         sourceSignature: nextSig,
-        // Invalidate cached views because canonical source changed
         styleViews: {},
         lateRecoveryRefresh: nextRefresh,
         updatedAt: this.clock(),
       };
-      await this.persistUnlocked(updated, epoch, gen);
-      return cloneRecord(updated);
+      await this.idb.persistUnlocked(updated, epoch, gen);
+      return cloneSnapshotRecord(updated);
     });
   }
 
   async clearLateRecoveryRefresh(lectureId: string): Promise<void> {
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      const existing = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    await this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
       if (!existing || !existing.lateRecoveryRefresh) return;
-      await this.persistUnlocked(
+      await this.idb.persistUnlocked(
         { ...existing, lateRecoveryRefresh: null, updatedAt: this.clock() },
         epoch,
         gen,
@@ -705,22 +500,7 @@ export class CanonicalSnapshotStore {
     });
   }
 
-  async deleteLecture(lectureId: string): Promise<void> {
-    const epoch = this.scopeEpoch;
-    this.lectureGenerations.set(lectureId, this.getGeneration(lectureId) + 1);
-    this.memoryByLecture.delete(lectureId);
-    this.fallbackLectures.delete(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      if (this.scopeEpoch !== epoch || this.useMemoryOnly) return;
-      const db = await this.openScopedDatabase(this.activeDbName, epoch);
-      if (!db) return;
-      await runSnapshotMutation(
-        db,
-        (store) => {
-          store.delete(lectureId);
-        },
-        (closed) => this.openDbs.delete(closed),
-      );
-    });
+  deleteLecture(lectureId: string): Promise<void> {
+    return this.idb.deleteRecord(lectureId);
   }
 }

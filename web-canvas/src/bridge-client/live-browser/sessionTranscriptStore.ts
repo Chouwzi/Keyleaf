@@ -1,10 +1,13 @@
 import { stitchOverlappingTranscript } from './pcAiPipeline';
+import {
+  buildScopedLectureDbName,
+  ScopedLectureIdbStore,
+} from './scopedLectureIdb';
 
 export const SESSION_TRANSCRIPTS_DB_NAME = 'keyleaf_session_transcripts_v1';
 const SESSION_TRANSCRIPTS_DB_VERSION = 1;
 const TRANSCRIPTS_STORE_NAME = 'transcripts';
 const MAX_SEGMENTS_PER_LECTURE = 800;
-const SCOPE_KEY_UNSAFE_RE = /[^a-zA-Z0-9_-]/g;
 
 export interface PersistedTranscriptSegment {
   startMs: number;
@@ -30,101 +33,7 @@ export function buildScopedTranscriptDbName(
   userId: string | null | undefined,
   baseName: string = SESSION_TRANSCRIPTS_DB_NAME,
 ): string {
-  const trimmed = typeof userId === 'string' ? userId.trim() : '';
-  if (!trimmed) return baseName;
-  const safe = trimmed.replace(SCOPE_KEY_UNSAFE_RE, '_').slice(0, 48);
-  return safe ? `${baseName}__u_${safe}` : baseName;
-}
-
-function openTranscriptDatabase(dbName: string): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.open(dbName, SESSION_TRANSCRIPTS_DB_VERSION);
-      req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(TRANSCRIPTS_STORE_NAME)) {
-          db.createObjectStore(TRANSCRIPTS_STORE_NAME, { keyPath: 'lectureId' });
-        }
-      };
-      req.onsuccess = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(TRANSCRIPTS_STORE_NAME)) {
-          db.close();
-          resolve(null);
-          return;
-        }
-        resolve(db);
-      };
-      req.onerror = () => resolve(null);
-      req.onblocked = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-function readTranscriptFromDb(
-  db: IDBDatabase,
-  lectureId: string,
-  onClosed?: (closed: IDBDatabase) => void,
-): Promise<StoredLectureTranscript | null> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val: StoredLectureTranscript | null) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // Ignore close errors
-      }
-      onClosed?.(db);
-      resolve(val);
-    };
-    try {
-      const tx = db.transaction(TRANSCRIPTS_STORE_NAME, 'readonly');
-      const req = tx.objectStore(TRANSCRIPTS_STORE_NAME).get(lectureId);
-      req.onsuccess = () => {
-        const raw = req.result as StoredLectureTranscript | undefined;
-        finish(raw && Array.isArray(raw.segments) ? raw : null);
-      };
-      req.onerror = () => finish(null);
-      tx.onabort = () => finish(null);
-    } catch {
-      finish(null);
-    }
-  });
-}
-
-function runTranscriptMutation(
-  db: IDBDatabase,
-  mutate: (store: IDBObjectStore) => void,
-  onClosed?: (closed: IDBDatabase) => void,
-): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      try {
-        db.close();
-      } catch {
-        // Ignore close errors
-      }
-      onClosed?.(db);
-      resolve(ok);
-    };
-    try {
-      const tx = db.transaction(TRANSCRIPTS_STORE_NAME, 'readwrite');
-      tx.oncomplete = () => finish(true);
-      tx.onerror = () => finish(false);
-      tx.onabort = () => finish(false);
-      mutate(tx.objectStore(TRANSCRIPTS_STORE_NAME));
-    } catch {
-      finish(false);
-    }
-  });
+  return buildScopedLectureDbName(userId, baseName);
 }
 
 function cloneSegments(segments: readonly PersistedTranscriptSegment[]): PersistedTranscriptSegment[] {
@@ -136,195 +45,78 @@ function cloneSegments(segments: readonly PersistedTranscriptSegment[]): Persist
   }));
 }
 
+function cloneTranscriptRecord(rec: StoredLectureTranscript): StoredLectureTranscript {
+  return {
+    lectureId: rec.lectureId,
+    segments: cloneSegments(rec.segments),
+    updatedAt: rec.updatedAt,
+  };
+}
+
+function validateTranscriptRecord(raw: unknown): StoredLectureTranscript | null {
+  const rec = raw as StoredLectureTranscript | undefined;
+  return rec && typeof rec.lectureId === 'string' && Array.isArray(rec.segments) ? rec : null;
+}
+
 /**
  * Account-scoped IndexedDB persistence for timestamped `verbatimHeard` transcript segments.
- * Mirrors `StudioArtifactsStore` isolation (`scopeEpoch`, detached op chains, `close()`,
- * and seamless private-browsing memory fallback).
+ * Delegates scoped DB lifecycle (`scopeEpoch`, detached op chains, `close()`, Sign-Out purge,
+ * and private-browsing memory fallback) to `ScopedLectureIdbStore`.
  */
 export class SessionTranscriptStore {
-  private readonly baseDbName: string;
-  private activeDbName: string;
-  private activeUserScope: string | null = null;
-  private scopeEpoch = 0;
-  private readonly useMemoryOnly: boolean;
-  private readonly openDatabaseImpl: (dbName: string) => Promise<IDBDatabase | null>;
+  private readonly idb: ScopedLectureIdbStore<StoredLectureTranscript>;
   private readonly clock: () => number;
-  private readonly openDbs = new Set<IDBDatabase>();
-  private readonly memoryByLecture = new Map<string, StoredLectureTranscript>();
-  private readonly fallbackLectures = new Set<string>();
-  private opChains = new Map<string, Promise<unknown>>();
-  private readonly lectureGenerations = new Map<string, number>();
 
   constructor(options: SessionTranscriptStoreOptions = {}) {
-    this.baseDbName = options.dbName ?? SESSION_TRANSCRIPTS_DB_NAME;
-    this.activeDbName = this.baseDbName;
-    this.useMemoryOnly = options.useMemoryOnly === true;
-    this.openDatabaseImpl = options.openDatabase ?? openTranscriptDatabase;
+    this.idb = new ScopedLectureIdbStore<StoredLectureTranscript>({
+      baseDbName: options.dbName ?? SESSION_TRANSCRIPTS_DB_NAME,
+      dbVersion: SESSION_TRANSCRIPTS_DB_VERSION,
+      storeName: TRANSCRIPTS_STORE_NAME,
+      useMemoryOnly: options.useMemoryOnly,
+      openDatabase: options.openDatabase,
+      validate: validateTranscriptRecord,
+      clone: cloneTranscriptRecord,
+    });
     this.clock = options.clock ?? (() => Date.now());
   }
 
   getScopeEpoch(): number {
-    return this.scopeEpoch;
+    return this.idb.getScopeEpoch();
   }
 
   getUserScope(): string | null {
-    return this.activeUserScope;
+    return this.idb.getUserScope();
   }
 
   getActiveDbName(): string {
-    return this.activeDbName;
+    return this.idb.getActiveDbName();
   }
 
   close(): void {
-    for (const db of this.openDbs) {
-      try {
-        db.close();
-      } catch {
-        // Ignore close errors
-      }
-    }
-    this.openDbs.clear();
+    this.idb.close();
   }
 
   setUserScope(userId: string | null | undefined): void {
-    const normalized = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
-    this.scopeEpoch += 1;
-    this.activeUserScope = normalized;
-    this.activeDbName = buildScopedTranscriptDbName(normalized, this.baseDbName);
-    this.opChains = new Map();
-    this.close();
-    this.memoryByLecture.clear();
-    this.fallbackLectures.clear();
-    this.lectureGenerations.clear();
+    this.idb.setUserScope(userId);
+  }
+
+  purgeScope(userId: string | null | undefined): Promise<void> {
+    return this.idb.purgeScope(userId);
+  }
+
+  hydrateAllForCurrentScope(): Promise<StoredLectureTranscript[]> {
+    return this.idb.hydrateAllForCurrentScope();
   }
 
   getSegmentsSync(lectureId: string): PersistedTranscriptSegment[] {
-    const cached = this.memoryByLecture.get(lectureId);
-    return cached ? cloneSegments(cached.segments) : [];
-  }
-
-  private getGeneration(lectureId: string): number {
-    return this.lectureGenerations.get(lectureId) ?? 0;
-  }
-
-  private enqueueOp<T>(lectureId: string, op: () => Promise<T>): Promise<T> {
-    const chainMap = this.opChains;
-    const prev = chainMap.get(lectureId) ?? Promise.resolve();
-    const run = prev.then(op);
-    const settled = run
-      .catch(() => undefined)
-      .finally(() => {
-        if (chainMap.get(lectureId) === settled) {
-          chainMap.delete(lectureId);
-        }
-      });
-    chainMap.set(lectureId, settled);
-    return run;
-  }
-
-  private async openScopedDatabase(
-    targetDbName: string,
-    expectedEpoch: number,
-  ): Promise<IDBDatabase | null> {
-    if (this.useMemoryOnly || this.scopeEpoch !== expectedEpoch) return null;
-    const db = await this.openDatabaseImpl(targetDbName);
-    if (!db) return null;
-    if (this.scopeEpoch !== expectedEpoch) {
-      try {
-        db.close();
-      } catch {
-        // Ignore close errors
-      }
-      return null;
-    }
-    this.openDbs.add(db);
-    return db;
-  }
-
-  private async loadUnlocked(
-    lectureId: string,
-    expectedEpoch: number,
-  ): Promise<StoredLectureTranscript | null> {
-    if (this.scopeEpoch !== expectedEpoch) return null;
-    const cached = this.memoryByLecture.get(lectureId);
-    if (cached && (this.useMemoryOnly || this.fallbackLectures.has(lectureId))) {
-      return { ...cached, segments: cloneSegments(cached.segments) };
-    }
-    if (cached) {
-      return { ...cached, segments: cloneSegments(cached.segments) };
-    }
-    const db = await this.openScopedDatabase(this.activeDbName, expectedEpoch);
-    if (!db) return null;
-    const record = await readTranscriptFromDb(db, lectureId, (closed) => this.openDbs.delete(closed));
-    if (this.scopeEpoch !== expectedEpoch) return null;
-    if (record) {
-      const copy: StoredLectureTranscript = {
-        lectureId,
-        segments: cloneSegments(record.segments),
-        updatedAt: record.updatedAt,
-      };
-      this.memoryByLecture.set(lectureId, copy);
-      return { ...copy, segments: cloneSegments(copy.segments) };
-    }
-    return null;
-  }
-
-  private async persistUnlocked(
-    record: StoredLectureTranscript,
-    expectedEpoch: number,
-    expectedGen: number,
-  ): Promise<boolean> {
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      return false;
-    }
-    const snapshot: StoredLectureTranscript = {
-      lectureId: record.lectureId,
-      segments: cloneSegments(record.segments),
-      updatedAt: record.updatedAt,
-    };
-    this.memoryByLecture.set(record.lectureId, snapshot);
-
-    if (this.useMemoryOnly) return true;
-
-    const db = await this.openScopedDatabase(this.activeDbName, expectedEpoch);
-    if (!db) {
-      if (this.scopeEpoch === expectedEpoch && this.getGeneration(record.lectureId) === expectedGen) {
-        this.fallbackLectures.add(record.lectureId);
-      }
-      return false;
-    }
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      try {
-        db.close();
-      } catch {
-        // Ignore
-      }
-      this.openDbs.delete(db);
-      return false;
-    }
-
-    const ok = await runTranscriptMutation(
-      db,
-      (store) => {
-        store.put(snapshot);
-      },
-      (closed) => this.openDbs.delete(closed),
-    );
-    if (this.scopeEpoch !== expectedEpoch || this.getGeneration(record.lectureId) !== expectedGen) {
-      return false;
-    }
-    if (ok) {
-      this.fallbackLectures.delete(record.lectureId);
-      return true;
-    }
-    this.fallbackLectures.add(record.lectureId);
-    return false;
+    const cached = this.idb.getSync(lectureId);
+    return cached ? cached.segments : [];
   }
 
   async getSegments(lectureId: string): Promise<PersistedTranscriptSegment[]> {
-    const epoch = this.scopeEpoch;
-    return this.enqueueOp(lectureId, async () => {
-      const loaded = await this.loadUnlocked(lectureId, epoch);
+    const epoch = this.idb.getScopeEpoch();
+    return this.idb.enqueueOp(lectureId, async () => {
+      const loaded = await this.idb.loadUnlocked(lectureId, epoch);
       return loaded ? loaded.segments : [];
     });
   }
@@ -337,12 +129,16 @@ export class SessionTranscriptStore {
     if (cleaned.length < 2) {
       return this.getSegmentsSync(lectureId);
     }
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    return this.enqueueOp(lectureId, async () => {
-      if (this.scopeEpoch !== epoch || this.getGeneration(lectureId) !== gen) return [];
-      const existing = (await this.loadUnlocked(lectureId, epoch))?.segments ?? [];
-      if (this.scopeEpoch !== epoch || this.getGeneration(lectureId) !== gen) return [];
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    return this.idb.enqueueOp(lectureId, async () => {
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) {
+        return [];
+      }
+      const existing = (await this.idb.loadUnlocked(lectureId, epoch))?.segments ?? [];
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) {
+        return [];
+      }
 
       let textToStore = cleaned;
       if (existing.length > 0) {
@@ -367,7 +163,7 @@ export class SessionTranscriptStore {
       if (next.length > MAX_SEGMENTS_PER_LECTURE) {
         next.splice(0, next.length - MAX_SEGMENTS_PER_LECTURE);
       }
-      await this.persistUnlocked(
+      await this.idb.persistUnlocked(
         { lectureId, segments: next, updatedAt: this.clock() },
         epoch,
         gen,
@@ -390,12 +186,16 @@ export class SessionTranscriptStore {
       .filter((s) => s.verbatimHeard.length >= 2);
     if (valid.length === 0) return this.getSegments(lectureId);
 
-    const epoch = this.scopeEpoch;
-    const gen = this.getGeneration(lectureId);
-    return this.enqueueOp(lectureId, async () => {
-      if (this.scopeEpoch !== epoch || this.getGeneration(lectureId) !== gen) return [];
-      const existing = (await this.loadUnlocked(lectureId, epoch))?.segments ?? [];
-      if (this.scopeEpoch !== epoch || this.getGeneration(lectureId) !== gen) return [];
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    return this.idb.enqueueOp(lectureId, async () => {
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) {
+        return [];
+      }
+      const existing = (await this.idb.loadUnlocked(lectureId, epoch))?.segments ?? [];
+      if (this.idb.getScopeEpoch() !== epoch || this.idb.getGeneration(lectureId) !== gen) {
+        return [];
+      }
 
       const merged = [...existing, ...valid].sort(
         (a, b) => a.startMs - b.startMs || a.endMs - b.endMs,
@@ -416,7 +216,7 @@ export class SessionTranscriptStore {
       if (deduped.length > MAX_SEGMENTS_PER_LECTURE) {
         deduped.splice(0, deduped.length - MAX_SEGMENTS_PER_LECTURE);
       }
-      await this.persistUnlocked(
+      await this.idb.persistUnlocked(
         { lectureId, segments: deduped, updatedAt: this.clock() },
         epoch,
         gen,
@@ -425,22 +225,7 @@ export class SessionTranscriptStore {
     });
   }
 
-  async deleteLecture(lectureId: string): Promise<void> {
-    const epoch = this.scopeEpoch;
-    this.lectureGenerations.set(lectureId, this.getGeneration(lectureId) + 1);
-    this.memoryByLecture.delete(lectureId);
-    this.fallbackLectures.delete(lectureId);
-    await this.enqueueOp(lectureId, async () => {
-      if (this.scopeEpoch !== epoch || this.useMemoryOnly) return;
-      const db = await this.openScopedDatabase(this.activeDbName, epoch);
-      if (!db) return;
-      await runTranscriptMutation(
-        db,
-        (store) => {
-          store.delete(lectureId);
-        },
-        (closed) => this.openDbs.delete(closed),
-      );
-    });
+  deleteLecture(lectureId: string): Promise<void> {
+    return this.idb.deleteRecord(lectureId);
   }
 }

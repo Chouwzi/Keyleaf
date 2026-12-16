@@ -503,94 +503,39 @@ const WORKER_LEAKED_META_LABELS: ReadonlySet<string> = new Set([
 
 const WORKER_MAX_MEAN_TABLE_CELL_CHARS = 95;
 const WORKER_GEMINI_MAX_OUTPUT_TOKENS = 8192;
+const WORKER_LIST_PREFIX_RE = /^[ \t]*(?:[-*•][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,3}[.)][ \t]+)?/;
+const WORKER_BOLD_META_RE = /^(\*\*|__)([^:：]{2,32})([:：])?\1(?:[ \t]*([:：]))?/;
+const WORKER_PLAIN_META_RE = /^([^:：]{2,32})[:：]/;
+const WORKER_NO_CAP_CHARS = new Set(['*', '`', '$', '=', '[', '_']);
 
-function workerParseOptionalListPrefix(line: string): { prefix: string; body: string } {
-  let i = 0;
-  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
-  const rest = line.slice(i);
-  if (rest.length >= 2) {
-    const ch = rest[0];
-    if ((ch === '-' || ch === '*' || ch === '•') && (rest[1] === ' ' || rest[1] === '\t')) {
-      let j = 2;
-      while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
-      if (
-        j + 3 < rest.length &&
-        rest[j] === '[' &&
-        (rest[j + 1] === ' ' || rest[j + 1] === 'x' || rest[j + 1] === 'X') &&
-        rest[j + 2] === ']' &&
-        (rest[j + 3] === ' ' || rest[j + 3] === '\t')
-      ) {
-        j += 4;
-        while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
-      }
-      return { prefix: line.slice(0, i + j), body: rest.slice(j) };
-    }
-    let digits = 0;
-    while (
-      digits < rest.length &&
-      digits < 3 &&
-      rest.charCodeAt(digits) >= 48 &&
-      rest.charCodeAt(digits) <= 57
-    ) {
-      digits += 1;
-    }
-    if (
-      digits > 0 &&
-      digits + 1 < rest.length &&
-      (rest[digits] === '.' || rest[digits] === ')') &&
-      (rest[digits + 1] === ' ' || rest[digits + 1] === '\t')
-    ) {
-      let j = digits + 2;
-      while (j < rest.length && (rest[j] === ' ' || rest[j] === '\t')) j += 1;
-      return { prefix: line.slice(0, i + j), body: rest.slice(j) };
-    }
-  }
-  return { prefix: line.slice(0, i), body: rest };
-}
+function workerStripLineMetaLabel(line: string): { line: string; stripped: boolean } {
+  const prefixMatch = WORKER_LIST_PREFIX_RE.exec(line);
+  const lead = prefixMatch ? prefixMatch[0] : '';
+  const body = line.slice(lead.length);
 
-function workerCapitalizeClauseStart(text: string): string {
-  if (!text) return text;
-  const first = text[0]!;
-  if (first === '*' || first === '`' || first === '$' || first === '=' || first === '[' || first === '_') {
-    return text;
-  }
-  const upper = first.toLocaleUpperCase();
-  return upper !== first ? `${upper}${text.slice(1)}` : text;
-}
-
-function workerMatchLeakedMetaLabelEnd(body: string): number {
-  const maxScan = Math.min(body.length, 40);
-  if (body.startsWith('**') || body.startsWith('__')) {
-    const marker = body.slice(0, 2);
-    const closeIdx = body.indexOf(marker, 2);
-    if (closeIdx <= 2 || closeIdx > maxScan) return -1;
-    const inside = body.slice(2, closeIdx).trim();
-    const afterClose = body.slice(closeIdx + 2);
-    if (inside.endsWith(':') || inside.endsWith('：')) {
-      const label = inside.slice(0, -1).trim().toLowerCase();
-      return WORKER_LEAKED_META_LABELS.has(label) ? closeIdx + 2 : -1;
-    }
-    const trimmedAfter = afterClose.trimStart();
-    if (trimmedAfter.startsWith(':') || trimmedAfter.startsWith('：')) {
-      const label = inside.toLowerCase();
-      if (WORKER_LEAKED_META_LABELS.has(label)) {
-        const leadingSpaces = afterClose.length - trimmedAfter.length;
-        return closeIdx + 2 + leadingSpaces + 1;
-      }
-    }
-    return -1;
-  }
-  let colonIdx = -1;
-  for (let i = 0; i < maxScan; i += 1) {
-    const ch = body[i];
-    if (ch === ':' || ch === '：') {
-      colonIdx = i;
-      break;
+  let consumed = 0;
+  let candidateLabel = '';
+  const boldMatch = WORKER_BOLD_META_RE.exec(body);
+  if (boldMatch && (boldMatch[3] || boldMatch[4])) {
+    candidateLabel = boldMatch[2]!.trim().toLowerCase();
+    consumed = boldMatch[0].length;
+  } else {
+    const plainMatch = WORKER_PLAIN_META_RE.exec(body);
+    if (plainMatch) {
+      candidateLabel = plainMatch[1]!.trim().toLowerCase();
+      consumed = plainMatch[0].length;
     }
   }
-  if (colonIdx <= 0) return -1;
-  const label = body.slice(0, colonIdx).trim().toLowerCase();
-  return WORKER_LEAKED_META_LABELS.has(label) ? colonIdx + 1 : -1;
+  if (!consumed || !WORKER_LEAKED_META_LABELS.has(candidateLabel)) {
+    return { line, stripped: false };
+  }
+  const rest = body.slice(consumed).trimStart();
+  if (!rest) return { line, stripped: false };
+  const first = rest[0]!;
+  const formatted = WORKER_NO_CAP_CHARS.has(first)
+    ? rest
+    : `${first.toLocaleUpperCase()}${rest.slice(1)}`;
+  return { line: `${lead}${formatted}`, stripped: true };
 }
 
 export function workerStripMetaPlaceholderPrefixes(text: string): {
@@ -600,163 +545,133 @@ export function workerStripMetaPlaceholderPrefixes(text: string): {
   if (!text.includes(':') && !text.includes('：')) {
     return { text, strippedCount: 0 };
   }
-  const lines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  const sourceLines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
   let strippedCount = 0;
-  let inFence: string | null = null;
-  let inMath = false;
+  let activeFence: string | null = null;
+  let insideMath = false;
 
-  const outLines = lines.map((line) => {
-    const trimmed = line.trim();
-    if (inFence) {
-      if (trimmed.startsWith(inFence)) inFence = null;
-      return line;
+  const rewritten = sourceLines.map((rawLine) => {
+    const trimmed = rawLine.trim();
+    if (activeFence) {
+      if (trimmed.startsWith(activeFence)) activeFence = null;
+      return rawLine;
     }
-    if (inMath) {
-      if (trimmed === '$$') inMath = false;
-      return line;
+    if (insideMath) {
+      if (trimmed === '$$') insideMath = false;
+      return rawLine;
     }
     if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = trimmed.slice(0, 3);
-      return line;
+      activeFence = trimmed.slice(0, 3);
+      return rawLine;
     }
     if (trimmed === '$$') {
-      inMath = true;
-      return line;
+      insideMath = true;
+      return rawLine;
     }
-    const { prefix, body } = workerParseOptionalListPrefix(line);
-    const labelEnd = workerMatchLeakedMetaLabelEnd(body);
-    if (labelEnd < 0) return line;
-    const remainder = body.slice(labelEnd).trimStart();
-    if (remainder.length === 0) return line;
+    const res = workerStripLineMetaLabel(rawLine);
+    if (!res.stripped) return rawLine;
     strippedCount += 1;
-    return `${prefix}${workerCapitalizeClauseStart(remainder)}`;
+    return res.line;
   });
-
-  return { text: strippedCount > 0 ? outLines.join('\n') : text, strippedCount };
+  return { text: strippedCount > 0 ? rewritten.join('\n') : text, strippedCount };
 }
 
-function workerSplitTableCells(line: string): string[] {
-  let trimmed = line.trim();
-  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
-  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1);
-  const cells: string[] = [];
-  let buf = '';
-  let inCode = false;
-  let inMath = false;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i]!;
-    if (ch === '\\' && i + 1 < trimmed.length) {
-      buf += ch + trimmed[i + 1]!;
-      i += 1;
+function workerParsePipeCells(rowLine: string): string[] {
+  const stripped = rowLine
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/(?<!\\)\|$/, '');
+  const out: string[] = [];
+  let token = '';
+  let quoteMode: 'none' | 'code' | 'math' = 'none';
+  for (let idx = 0; idx < stripped.length; idx += 1) {
+    const ch = stripped[idx]!;
+    if (ch === '\\' && idx + 1 < stripped.length) {
+      token += ch + stripped[idx + 1]!;
+      idx += 1;
       continue;
     }
-    if (ch === '`') {
-      inCode = !inCode;
-      buf += ch;
-      continue;
+    if (ch === '`' && quoteMode !== 'math') {
+      quoteMode = quoteMode === 'code' ? 'none' : 'code';
+      token += ch;
+    } else if (ch === '$' && quoteMode !== 'code') {
+      quoteMode = quoteMode === 'math' ? 'none' : 'math';
+      token += ch;
+    } else if (ch === '|' && quoteMode === 'none') {
+      out.push(token.trim());
+      token = '';
+    } else {
+      token += ch;
     }
-    if (!inCode && ch === '$') {
-      inMath = !inMath;
-      buf += ch;
-      continue;
-    }
-    if (!inCode && !inMath && ch === '|') {
-      cells.push(buf.trim());
-      buf = '';
-      continue;
-    }
-    buf += ch;
   }
-  cells.push(buf.trim());
-  return cells;
+  out.push(token.trim());
+  return out;
 }
 
-function workerWrapPlainAnchor(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (
-    trimmed.startsWith('**') ||
-    trimmed.startsWith('`') ||
-    trimmed.startsWith('$') ||
-    trimmed.startsWith('==')
-  ) {
-    return trimmed;
-  }
-  return `**${trimmed}**`;
+function workerFormatAnchorTerm(term: string): string {
+  const clean = term.trim();
+  if (!clean) return '';
+  return clean.startsWith('**') || clean.startsWith('`') || clean.startsWith('$') || clean.startsWith('==')
+    ? clean
+    : `**${clean}**`;
 }
 
 export function workerDemoteDegenerateTableToBullets(
   contentMd: string,
   style: StudioPreferences['summaryStyle'] = 'auto',
 ): { type: 'paragraph' | 'bullet'; contentMd: string; demoted: boolean } {
-  const lines = contentMd
+  const nonEmpty = contentMd
     .replaceAll('\r\n', '\n')
     .replaceAll('\r', '\n')
     .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-  if (lines.length < 3 || !workerHasUnescapedPipe(lines[0]!) || !workerIsTableDelimiterLine(lines[1]!)) {
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length < 3 || !workerHasUnescapedPipe(nonEmpty[0]!) || !workerIsTableDelimiterLine(nonEmpty[1]!)) {
     return { type: 'paragraph', contentMd, demoted: false };
   }
-  const headers = workerSplitTableCells(lines[0]!);
-  if (headers.length < 2) return { type: 'paragraph', contentMd, demoted: false };
+  const cols = workerParsePipeCells(nonEmpty[0]!);
+  if (cols.length < 2) return { type: 'paragraph', contentMd, demoted: false };
 
-  const rows: string[][] = [];
-  for (let i = 2; i < lines.length; i += 1) {
-    if (!workerHasUnescapedPipe(lines[i]!)) return { type: 'paragraph', contentMd, demoted: false };
-    if (workerIsTableDelimiterLine(lines[i]!)) continue;
-    rows.push(workerSplitTableCells(lines[i]!));
+  const bodyRows: string[][] = [];
+  for (const rowLine of nonEmpty.slice(2)) {
+    if (!workerHasUnescapedPipe(rowLine)) return { type: 'paragraph', contentMd, demoted: false };
+    if (!workerIsTableDelimiterLine(rowLine)) bodyRows.push(workerParsePipeCells(rowLine));
   }
-  if (rows.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+  if (bodyRows.length === 0) return { type: 'paragraph', contentMd, demoted: false };
 
-  let totalChars = 0;
-  let totalCells = 0;
-  for (const row of rows) {
-    for (let c = 0; c < headers.length; c += 1) {
-      totalChars += (row[c] ?? '').trim().length;
-      totalCells += 1;
-    }
-  }
-  const meanCellChars = totalCells > 0 ? totalChars / totalCells : 0;
-  const allowTwoRowMeeting = style === 'meeting' && rows.length === 2;
-  const tooFewRows = rows.length < 3 && !allowTwoRowMeeting;
-  const proseBloated = meanCellChars > WORKER_MAX_MEAN_TABLE_CELL_CHARS;
-  if (!tooFewRows && !proseBloated) {
+  const cellLengths = bodyRows.flatMap((row) => cols.map((_, c) => (row[c] ?? '').trim().length));
+  const avgCellLen = cellLengths.reduce((acc, n) => acc + n, 0) / Math.max(1, cellLengths.length);
+  const keepMeetingTwoOption = style === 'meeting' && bodyRows.length === 2;
+  if ((bodyRows.length >= 3 || keepMeetingTwoOption) && avgCellLen <= WORKER_MAX_MEAN_TABLE_CELL_CHARS) {
     return { type: 'paragraph', contentMd, demoted: false };
   }
 
-  const bulletLines: string[] = [];
-  for (const row of rows) {
-    const first = (row[0] ?? '').replace(/\s+/g, ' ').trim();
-    const trailing: Array<{ header: string; value: string }> = [];
-    for (let c = 1; c < headers.length; c += 1) {
-      const value = (row[c] ?? '').replace(/\s+/g, ' ').trim();
-      if (!value) continue;
-      const header = (headers[c] ?? '').replace(/\s+/g, ' ').trim();
-      trailing.push({ header, value });
-    }
-    if (!first && trailing.length === 0) continue;
-    if (trailing.length === 0) {
-      bulletLines.push(`- ${first}`);
-      continue;
-    }
-    const combinedLen = trailing.reduce((sum, item) => sum + item.value.length, 0);
-    if (first && trailing.length <= 2 && combinedLen <= 90) {
-      bulletLines.push(
-        `- ${workerWrapPlainAnchor(first)}: ${trailing.map((item) => item.value).join(' — ')}`,
-      );
-      continue;
-    }
-    bulletLines.push(`- ${workerWrapPlainAnchor(first || trailing[0]!.header || trailing[0]!.value)}`);
-    for (const item of trailing) {
-      const labelPrefix = item.header ? `${item.header}: ` : '';
-      bulletLines.push(`  - ${labelPrefix}${item.value}`);
+  const bullets: string[] = [];
+  for (const row of bodyRows) {
+    const primary = (row[0] ?? '').replace(/\s+/g, ' ').trim();
+    const pairs = cols
+      .slice(1)
+      .map((hdr, offset) => ({
+        hdr: hdr.replace(/\s+/g, ' ').trim(),
+        val: (row[offset + 1] ?? '').replace(/\s+/g, ' ').trim(),
+      }))
+      .filter((entry) => entry.val.length > 0);
+    if (!primary && pairs.length === 0) continue;
+    if (pairs.length === 0) {
+      bullets.push(`- ${primary}`);
+    } else if (primary && pairs.length <= 2 && pairs.reduce((s, p) => s + p.val.length, 0) <= 90) {
+      bullets.push(`- ${workerFormatAnchorTerm(primary)}: ${pairs.map((p) => p.val).join(' — ')}`);
+    } else {
+      bullets.push(`- ${workerFormatAnchorTerm(primary || pairs[0]!.hdr || pairs[0]!.val)}`);
+      for (const pair of pairs) {
+        bullets.push(`  - ${pair.hdr ? `${pair.hdr}: ` : ''}${pair.val}`);
+      }
     }
   }
-  if (bulletLines.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+  if (bullets.length === 0) return { type: 'paragraph', contentMd, demoted: false };
   return {
     type: 'bullet',
-    contentMd: workerStripMetaPlaceholderPrefixes(bulletLines.join('\n')).text,
+    contentMd: workerStripMetaPlaceholderPrefixes(bullets.join('\n')).text,
     demoted: true,
   };
 }

@@ -353,10 +353,12 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
     ).map((opt) => opt.textContent ?? '');
     const joined = optionTexts.join(' | ');
-    expect(joined).toContain('Ghi chú học tập');
+    expect(joined).toContain('Học tập');
     expect(joined).toContain('Tóm tắt nhanh');
-    expect(joined).toContain('Biên bản cuộc họp');
+    expect(joined).toContain('Cuộc họp');
     expect(joined).toContain('Tùy chỉnh');
+    expect(joined).not.toContain('Ghi chú học tập');
+    expect(joined).not.toContain('Biên bản cuộc họp');
     expect(joined).not.toContain('Tóm tắt điều hành');
     expect(joined).not.toContain('BLUF');
 
@@ -374,5 +376,72 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
     expect(cue).not.toBeNull();
     expect(cue!.textContent).toContain('Áp dụng cho phần mới · Sẽ tổng hợp toàn bài khi dừng ghi');
     expect(cue!.textContent).toContain('Áp dụng ngay');
+  });
+
+  it('F2 regression: buffers Custom instructions locally on completed lectures without calling switchLectureStyle per keystroke until explicit Apply', async () => {
+    mockViewportWidth(1440);
+    const { el, runtime } = mountShellWithRefinementHook();
+    const switchSpy = vi.fn().mockResolvedValue({ ok: true, fromCache: false });
+    Object.defineProperty(runtime, 'switchLectureStyle', {
+      configurable: true,
+      value: switchSpy,
+    });
+
+    const optionsBtn = el.querySelector(
+      'aside[aria-label="Lecture overview"] button[aria-label^="Lecture options"]',
+    ) as HTMLButtonElement;
+    act(() => {
+      optionsBtn.click();
+    });
+
+    const styleTrigger = document.body.querySelector('#studio-note-style') as HTMLButtonElement;
+    act(() => {
+      styleTrigger.click();
+    });
+    const customOption = Array.from(
+      document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'),
+    ).find((opt) => opt.textContent?.includes('Custom'));
+    expect(customOption).toBeDefined();
+    act(() => {
+      customOption!.click();
+    });
+
+    // Opening Custom with empty instructions must NOT fire an empty-prompt AI synthesis pass
+    expect(switchSpy).toHaveBeenCalledTimes(0);
+
+    const instructionsInput = document.body.querySelector(
+      '#studio-custom-instructions',
+    ) as HTMLTextAreaElement;
+    expect(instructionsInput).not.toBeNull();
+
+    const setter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype,
+      'value',
+    )?.set;
+    for (const partial of ['F', 'Fo', 'Foc', 'Focus on proofs and Big-O']) {
+      act(() => {
+        setter?.call(instructionsInput, partial);
+        instructionsInput.dispatchEvent(new Event('input', { bubbles: true }));
+        instructionsInput.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    }
+    // Zero per-keystroke AI calls!
+    expect(switchSpy).toHaveBeenCalledTimes(0);
+
+    const applyBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="studio-custom-prompt-apply"]',
+    );
+    expect(applyBtn).not.toBeNull();
+    expect(applyBtn!.disabled).toBe(false);
+    await act(async () => {
+      applyBtn!.click();
+    });
+
+    expect(switchSpy).toHaveBeenCalledTimes(1);
+    expect(switchSpy).toHaveBeenCalledWith(
+      runtime.read().document.activeLectureId,
+      'custom',
+      { customPrompt: 'Focus on proofs and Big-O' },
+    );
   });
 });
