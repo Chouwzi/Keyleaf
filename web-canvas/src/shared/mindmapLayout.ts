@@ -458,8 +458,8 @@ export function buildRoundedElbowPath(
     const midX = (s1.x + t1.x) / 2;
     points = [s, s1, { x: midX, y: s1.y }, { x: midX, y: t1.y }, t1, t];
   }
-  const labelX = vertical ? (s1.x + t1.x) / 2 : (s1.x + t1.x) / 2;
-  const labelY = vertical ? (s1.y + t1.y) / 2 : (s1.y + t1.y) / 2;
+  const labelX = (s1.x + t1.x) / 2;
+  const labelY = (s1.y + t1.y) / 2;
   return { path: buildRoundedPolylinePath(points, radius), labelX, labelY, endDirection: endDirectionOf(points) };
 }
 

@@ -345,11 +345,13 @@ function MindmapFlowCanvas({
 
   // Re-sweep measured dimensions once IBM Plex Sans / KaTeX webfonts finish loading.
   useEffect(() => {
-    if (!nodesInitialized || typeof document === 'undefined' || !document.fonts?.ready) {
+    if (!nodesInitialized || typeof document === 'undefined') {
       return undefined;
     }
+    const fontSet = document.fonts;
+    if (!fontSet) return undefined;
     let active = true;
-    void document.fonts.ready.then(() => {
+    void fontSet.ready.then(() => {
       if (active) sweepMeasuredNodes();
     });
     return () => {

@@ -211,7 +211,7 @@ export function MindmapSelectionBar({
               className="inline-flex size-[30px] items-center justify-center rounded-[8px] transition-colors group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-2 group-focus-visible:outline-[var(--accent-text)]"
               style={{
                 backgroundColor: openPopover === 'ai' ? 'var(--accent-soft)' : 'transparent',
-                color: openPopover === 'ai' ? 'var(--accent-text)' : 'var(--accent-text)',
+                color: 'var(--accent-text)',
               }}
             >
               <Icon name="sparkles" size={14.5} />

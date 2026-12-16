@@ -109,12 +109,23 @@ export function MindmapOutlineView({
           <div
             key={node.id}
             role="treeitem"
+            tabIndex={0}
             aria-selected={isSelected}
             aria-expanded={hasChildren && !isRoot ? hiddenCount === 0 : undefined}
             aria-level={depth + 1}
             data-testid={`mindmap-outline-row-${node.id}`}
             onClick={() => onSelect(node.id)}
             onDoubleClick={() => startInlineEdit(node)}
+            onKeyDown={(e) => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                onSelect(node.id);
+              } else if (e.key === 'F2') {
+                e.preventDefault();
+                startInlineEdit(node);
+              }
+            }}
             className="flex min-h-[44px] items-start justify-between gap-2 rounded-[10px] border px-2.5 py-2 transition-colors"
             style={{
               marginLeft: `${indentPx}px`,

@@ -62,9 +62,20 @@ const NODE_KIND_SET: ReadonlySet<string> = new Set([
 export type MindmapIdFactory = () => string;
 
 let globalIdCounter = 0;
+let factorySequence = 0;
+
+function randomIdSalt(): string {
+  factorySequence += 1;
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(bytes);
+    return bytes[0]!.toString(36).slice(0, 5);
+  }
+  return factorySequence.toString(36);
+}
 
 export function createMindmapIdFactory(prefix = 'mmn'): MindmapIdFactory {
-  const salt = Math.random().toString(36).slice(2, 7);
+  const salt = randomIdSalt();
   return () => {
     globalIdCounter += 1;
     return `${prefix}_${Date.now().toString(36)}_${salt}${globalIdCounter.toString(36)}`;
@@ -1168,7 +1179,9 @@ export function buildMindmapFromOutline(params: Readonly<{
     const blocks = entry.blocks.filter(
       (b) => b.status !== 'retracted' && b.type !== 'divider' && b.contentMd.trim().length > 0,
     );
-    const levels = [...new Set(blocks.map((b) => headingLevel(b.type)).filter((l) => l > 0))].sort();
+    const levels = [...new Set(blocks.map((b) => headingLevel(b.type)).filter((l) => l > 0))].sort(
+      (a, b) => a - b,
+    );
     // When a lecture has a single top-level wrapper heading (e.g. one H1 followed by
     // multiple H2 sections), promote it onto the anchor/root instead of creating a
     // 1-child bottleneck neck that forces Radial to one side and Timeline to one stack.
