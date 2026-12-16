@@ -45,7 +45,6 @@ const DEFAULT_CAPABILITIES: HostCapabilities = {
 export type NoteServerSettingsSectionProps = Readonly<{
   open: boolean;
   settingsForm: AppSettings;
-  showGeminiSetup?: boolean;
   capabilities?: HostCapabilities;
   userProfile?: UserProfile;
   isVaultCorrupted: boolean;
@@ -85,7 +84,6 @@ function formatHostedOptionLabel(model: CloudServerModel, isDefault: boolean): s
 export function NoteServerSettingsSection({
   open,
   settingsForm,
-  showGeminiSetup = false,
   capabilities = DEFAULT_CAPABILITIES,
   userProfile = GUEST_USER_PROFILE,
   isVaultCorrupted,
@@ -518,26 +516,6 @@ export function NoteServerSettingsSection({
                   Reset saved keys
                 </CustomButton>
               </div>
-            </div>
-          ) : null}
-
-          {showGeminiSetup ? (
-            <div className="flex flex-wrap items-center gap-2.5">
-              <CustomButton
-                variant="secondary"
-                visualSize="sm"
-                onClick={() => onChangeSettings((prev) => ({
-                  ...prev,
-                  baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-                  liveModel: 'gemini-flash-lite-latest',
-                  consolidatorModel: 'gemini-flash-lite-latest',
-                }))}
-              >
-                Use Gemini
-              </CustomButton>
-              <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                Enter your Gemini access key to create notes from audio.
-              </span>
             </div>
           ) : null}
 

@@ -43,7 +43,6 @@ export type SettingsDialogProps = Readonly<{
   open: boolean;
   settings: AppSettings;
   capabilities?: HostCapabilities;
-  showGeminiSetup?: boolean;
   theme: AppTheme;
   permissions: PermissionStatus;
   studioPreferences?: StudioPreferences;
@@ -72,7 +71,6 @@ export function SettingsDialog({
   open,
   settings,
   capabilities,
-  showGeminiSetup = false,
   theme,
   permissions,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
@@ -564,7 +562,7 @@ export function SettingsDialog({
 
           <div
             data-testid="settings-account-card"
-            className="kl-settings-account flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] px-3.5 py-3"
             style={{
               backgroundColor: 'var(--bg-rail)',
               border: '1px solid var(--border-hairline)',
@@ -635,7 +633,6 @@ export function SettingsDialog({
         <NoteServerSettingsSection
           open={open}
           settingsForm={settingsForm}
-          showGeminiSetup={showGeminiSetup}
           capabilities={capabilities}
           userProfile={userProfile}
           isVaultCorrupted={isVaultCorrupted}

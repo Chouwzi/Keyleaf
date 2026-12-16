@@ -10,7 +10,6 @@ import type { UserProfile } from './useWorkspaceStorage';
 export type CourseSidebarProps = Readonly<{
   open: boolean;
   isCompact: boolean;
-  compactAndroid?: boolean;
   courses: readonly Course[];
   activeCourseId: string | null;
   lectures: readonly Lecture[];
@@ -42,7 +41,6 @@ export type CourseSidebarProps = Readonly<{
 export function CourseSidebar({
   open,
   isCompact,
-  compactAndroid = false,
   courses,
   activeCourseId,
   lectures,
@@ -71,9 +69,6 @@ export function CourseSidebar({
   onSelectSearchHit,
 }: CourseSidebarProps) {
   const [localSearch, setLocalSearch] = useState(searchQuery);
-  const [expandedSectionsLecture, setExpandedSectionsLecture] = useState<string | null>(null);
-  const sectionsExpanded = !compactAndroid ||
-    (activeLectureId !== null && expandedSectionsLecture === activeLectureId);
   const { publicHits, activePrivateIds } = usePublicSearchHits(searchHits, blocks);
   const [menuTarget, setMenuTarget] = useState<
     { kind: 'course'; course: Course } | { kind: 'lecture'; lecture: Lecture } | null
@@ -353,26 +348,13 @@ export function CourseSidebar({
 
             {outlineItems.length > 0 && onSelectHeading ? (
               <div className="flex flex-col gap-1">
-                {compactAndroid ? (
-                  <button
-                    type="button"
-                    aria-expanded={sectionsExpanded}
-                    aria-controls="sidebar-lecture-sections"
-                    className="flex min-h-[44px] w-full items-center justify-between rounded-xl px-2.5 text-left text-[13px] font-semibold hover:bg-[var(--bg-hover)]"
-                    onClick={() => setExpandedSectionsLecture(sectionsExpanded ? null : activeLectureId)}
-                  >
-                    <span>Sections</span>
-                    <Icon name="chevron-down" size={16} className={sectionsExpanded ? 'rotate-180' : undefined} />
-                  </button>
-                ) : (
-                  <span
-                    className="px-2 text-[11px] font-semibold uppercase tracking-wider"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Sections
-                  </span>
-                )}
-                <div id="sidebar-lecture-sections" className={sectionsExpanded ? 'flex flex-col gap-0.5' : 'hidden'}>
+                <span
+                  className="px-2 text-[11px] font-semibold uppercase tracking-wider"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  Sections
+                </span>
+                <div className="flex flex-col gap-0.5">
                   {outlineItems.map((item) => (
                     <button
                       key={item.id}
@@ -391,9 +373,7 @@ export function CourseSidebar({
                       </span>
                       <span
                         data-lecture-content="true"
-                        className={compactAndroid
-                          ? 'min-w-0 flex-1 line-clamp-2 break-words text-[13.5px] font-medium'
-                          : 'min-w-0 flex-1 truncate text-[13.5px] font-medium'}
+                        className="min-w-0 flex-1 truncate text-[13.5px] font-medium"
                         style={{ color: 'var(--text-primary)' }}
                       >
                         {item.title}

@@ -3,7 +3,7 @@ name: Keyleaf Android Preview APKs
 on:
   push:
     branches:
-      - chore/android-preview-latest-imports
+      - chore/android-web-parity-preview
 
 permissions:
   contents: read

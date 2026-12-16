@@ -10,6 +10,7 @@ import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import com.keyleaf.core.model.AndroidSelectedFile
 import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.LectureMedia
 import com.keyleaf.core.model.LectureStatus
@@ -39,8 +40,62 @@ internal class AudioImportPicker(
     private val picker = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         pending?.complete(uri)
     }
+    private val selected = mutableMapOf<String, Pair<Uri, AndroidSelectedFile>>()
+    private var pendingFiles: CompletableDeferred<List<Uri>>? = null
+    private val filePicker = activity.registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        pendingFiles?.complete(uris)
+    }
+
+    suspend fun selectFiles(): List<AndroidSelectedFile> {
+        if (pendingFiles != null) throw MediaImportException("An import is already in progress.")
+        val selection = CompletableDeferred<List<Uri>>()
+        pendingFiles = selection
+        try {
+            filePicker.launch(arrayOf("audio/*", "video/*", "application/pdf", "application/msword",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+            val uris = selection.await()
+            if (uris.isEmpty()) return emptyList()
+            val files = withContext(Dispatchers.IO) {
+                uris.take(11).filter { it.scheme == "content" }.map { uri ->
+                    val (name, size) = readFileInfo(uri)
+                    val type = resolver.getType(uri).orEmpty()
+                    uri to AndroidSelectedFile(UUID.randomUUID().toString(), name, type, size.takeIf { it >= 0 } ?: 1)
+                }
+            }
+            selected.clear()
+            files.forEach { entry -> selected[entry.second.selectionId] = entry }
+            return files.map { it.second }
+        } finally {
+            pendingFiles = null
+        }
+    }
+
+    fun selectedFile(id: String): AndroidSelectedFile? = selected[id]?.second
+
+    suspend fun importSelectedAudio(courseId: String, selectionId: String): Lecture =
+        useSelectedFile(selectionId, keepFile = true) { directory, audio, media ->
+            saveAudioLecture(courseId, directory, audio, media)
+        }
+
+    suspend fun <T> summarizeSelectedFile(
+        selectionId: String,
+        summarize: suspend (File, LectureMedia) -> T,
+    ): T = useSelectedFile(selectionId, keepFile = false) { _, file, media -> summarize(file, media) }
+
+    private suspend fun <T> useSelectedFile(
+        selectionId: String,
+        keepFile: Boolean,
+        action: suspend (File, File, LectureMedia) -> T,
+    ): T {
+        val uri = selected[selectionId]?.first ?: throw MediaImportException("Choose this file again.")
+        return withContext(Dispatchers.IO) { saveMedia(uri, keepFile, action) }
+    }
 
     suspend fun importAudio(courseId: String): Lecture? = pickMedia { directory, audio, media ->
+        saveAudioLecture(courseId, directory, audio, media)
+    }
+
+    private suspend fun saveAudioLecture(courseId: String, directory: File, audio: File, media: LectureMedia): Lecture {
         require(repository.listCourses().any { it.id == courseId })
         val hasAudio = media.durationMs != null
         val lecture = repository.createLecture(
@@ -56,7 +111,7 @@ internal class AudioImportPicker(
             repository.deleteLecture(lecture.id)
             throw error
         }
-        lecture.copy(status = LectureStatus.COMPLETED, durationMs = durationMs)
+        return lecture.copy(status = LectureStatus.COMPLETED, durationMs = durationMs)
     }
 
     suspend fun attachMedia(lectureId: String): LectureMedia? = pickMedia { directory, _, media ->
@@ -75,18 +130,14 @@ internal class AudioImportPicker(
             } finally {
                 pending = null
             } ?: return null
-            return withContext(Dispatchers.IO) { saveMedia(uri, commit) }
+            return withContext(Dispatchers.IO) { saveMedia(uri, true, commit) }
         } finally {
             importLock.unlock()
         }
     }
 
-    private suspend fun <T> saveMedia(
-        uri: Uri,
-        commit: suspend (File, File, LectureMedia) -> T,
-    ): T {
-        require(uri.scheme == "content")
-        val (displayName, size) = resolver.query(
+    private fun readFileInfo(uri: Uri): Pair<String, Long> =
+        resolver.query(
             uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null,
         )?.use {
             if (it.moveToFirst()) {
@@ -95,6 +146,14 @@ internal class AudioImportPicker(
                 "" to -1L
             }
         } ?: ("" to -1L)
+
+    private suspend fun <T> saveMedia(
+        uri: Uri,
+        keepFile: Boolean,
+        commit: suspend (File, File, LectureMedia) -> T,
+    ): T {
+        require(uri.scheme == "content")
+        val (displayName, size) = readFileInfo(uri)
         val extension = displayName.substringAfterLast('.', "").lowercase()
             .takeIf { it.matches(Regex("[a-z0-9]{1,12}")) } ?: "bin"
         val mimeType = resolver.getType(uri)?.takeUnless { it == "application/octet-stream" }
@@ -122,7 +181,7 @@ internal class AudioImportPicker(
                     throw error
                 } catch (error: Exception) {
                     val message = (error as? MediaImportException)?.userMessage
-                    if (message == VIDEO_DURATION_ERROR || message?.contains("2 GB") == true) throw error
+                    if (message == VIDEO_AUDIO_LIMIT_ERROR || message?.contains("2 GB") == true) throw error
                     null
                 }
             } else {
@@ -133,13 +192,13 @@ internal class AudioImportPicker(
             }
             val duration = if (isVideo || isAudio) readDuration(file, requireAudio = imported != null || !isVideo)
                 else null
-            if (isVideo) {
-                if (duration == null) throw MediaImportException("Could not read this video's duration.")
-                checkVideoDuration(duration)
-            }
+            if (isVideo && duration == null) throw MediaImportException("Could not read this video's duration.")
             val playableDuration = if (isVideo && imported == null) null else duration
+            val media = LectureMedia(directory.name, title, playableDuration, mimeType)
+            coroutineContext.ensureActive()
+            if (!keepFile) return commit(directory, file, media)
             return withContext(NonCancellable) {
-                val result = commit(directory, file, LectureMedia(directory.name, title, playableDuration, mimeType))
+                val result = commit(directory, file, media)
                 saved = true
                 result
             }
@@ -161,13 +220,6 @@ internal class AudioImportPicker(
             }
             if (length > 0 && seekable) {
                 checkImportSize(length, MAX_VIDEO_BYTES)
-                val originalDuration = runCatching {
-                    MediaMetadataRetriever().use { metadata ->
-                        metadata.setDataSource(source.fileDescriptor, offset, length)
-                        metadata.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()
-                    }
-                }.getOrNull()
-                checkVideoDuration(originalDuration)
                 MediaAudioTrack.open { setDataSource(source.fileDescriptor, offset, length) }.use { track ->
                     val audio = File(directory, "import.${track.extension}")
                     writeVideoTrack(track, audio)
@@ -180,7 +232,6 @@ internal class AudioImportPicker(
         val staged = File.createTempFile("keyleaf-import-", ".media", cacheDir)
         try {
             copyFromUri(uri, staged, size, MAX_VIDEO_BYTES)
-            checkVideoDuration(readDuration(staged, requireAudio = false))
             MediaAudioTrack.open { setDataSource(staged.absolutePath) }.use { track ->
                 val audio = File(directory, "import.${track.extension}")
                 writeVideoTrack(track, audio)
@@ -193,19 +244,12 @@ internal class AudioImportPicker(
 
     private suspend fun writeVideoTrack(track: MediaAudioTrack, file: File) {
         try {
-            checkVideoDuration(track.durationMs)
-            val interval = track.writeNext(file, maxDurationUs = MAX_VIDEO_DURATION_MS * 1_000)
-            if (track.hasSample || interval.endMs - interval.startMs > MAX_VIDEO_DURATION_MS) {
-                throw MediaImportException(VIDEO_DURATION_ERROR)
-            }
+            track.writeNext(file, maxPayloadBytes = MAX_VIDEO_BYTES)
+            if (track.hasSample) throw MediaImportException(VIDEO_AUDIO_LIMIT_ERROR)
         } catch (error: Exception) {
             file.delete()
             throw error
         }
-    }
-
-    private fun checkVideoDuration(durationMs: Long?) {
-        if ((durationMs ?: 0L) > MAX_VIDEO_DURATION_MS) throw MediaImportException(VIDEO_DURATION_ERROR)
     }
 
     private fun readDuration(file: File, requireAudio: Boolean): Long? =
@@ -239,8 +283,7 @@ private val AUDIO_EXTENSIONS = setOf("aac", "aiff", "amr", "flac", "m4a", "mp3",
 internal const val MAX_VIDEO_BYTES = 2L * 1024 * 1024 * 1024
 internal const val MAX_FILE_BYTES = 200L * 1024 * 1024
 internal const val MAX_PDF_BYTES = 50_000_000L
-private const val MAX_VIDEO_DURATION_MS = 7_200_000L
-private const val VIDEO_DURATION_ERROR = "Choose a video up to 2 hours."
+private const val VIDEO_AUDIO_LIMIT_ERROR = "The video audio is too long to process in one file. Try splitting the video."
 
 private fun checkImportSize(size: Long, limit: Long) {
     if (size <= limit) return

@@ -1178,7 +1178,7 @@ const SOURCE_ID_KEYS = new Set(['sourceId']);
 const PERM_REQ_KEYS = new Set(['kind']);
 const PLAYBACK_SEEK_KEYS = new Set(['lectureId', 'positionMs', 'mediaId']);
 const PLAYBACK_TOGGLE_KEYS = new Set(['lectureId', 'mediaId']);
-const IMPORT_AUDIO_KEYS = new Set(['courseId', 'lectureId']);
+const IMPORT_AUDIO_KEYS = new Set(['courseId', 'lectureId', 'selection', 'selectionId']);
 const PLAYBACK_SPEED_KEYS = new Set(['lectureId', 'speed']);
 const THEME_KEYS = new Set(['theme']);
 const ENDPOINT_REQ_KEYS = new Set(['config', 'writeOnlySecrets']);
@@ -1191,7 +1191,10 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
         return hasOnlyKeys(payload, READY_KEYS) && isOptionalNullableString(payload.anchorBlockId);
       case 'notebook.importAudio':
         return hasOnlyKeys(payload, IMPORT_AUDIO_KEYS) &&
-          isMinLen1String(payload.courseId) && isOptionalNullableString(payload.lectureId);
+          isMinLen1String(payload.courseId) && isOptionalNullableString(payload.lectureId) &&
+          (payload.selection === undefined || payload.selection === 'pick'
+            ? payload.selectionId === undefined || payload.selectionId === null
+            : (payload.selection === 'import' || payload.selection === 'cancel') && isMinLen1String(payload.selectionId));
       case 'notebook.listMedia':
         return hasOnlyKeys(payload, LECTURE_ID_KEYS) && isMinLen1String(payload.lectureId);
       case 'notebook.openMedia':

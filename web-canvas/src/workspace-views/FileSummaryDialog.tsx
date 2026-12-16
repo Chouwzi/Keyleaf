@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { AndroidSelectedFile } from '../bridge-client/types';
 import {
   MAX_SUMMARY_FILES,
   SUMMARY_FILE_ACCEPT,
@@ -13,16 +14,22 @@ import { CustomButton, CustomDialog, Icon } from '../ui-primitives';
 import { sanitizePlainError } from './plainErrors';
 
 interface SelectedFile {
-  file: File;
+  file: File | AndroidSelectedFile;
   saved: boolean;
   error: string | null;
 }
 
+export interface NativeFileImport {
+  chooseFiles(): Promise<readonly AndroidSelectedFile[]>;
+  importFile(file: AndroidSelectedFile, signal: AbortSignal): Promise<void>;
+}
+
 type FileSummaryDialogProps = {
   onClose: () => void;
+  nativeImport?: NativeFileImport;
 } & (
-  | { importLectureFile: LectureFileImporter; lecture: { id: string; title: string } }
-  | { importCourseFile: CourseFileImporter; course: { id: string; title: string } }
+  | { importLectureFile?: LectureFileImporter; lecture: { id: string; title: string } }
+  | { importCourseFile?: CourseFileImporter; course: { id: string; title: string } }
 );
 
 const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
@@ -35,12 +42,13 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
 };
 
 export function FileSummaryDialog(props: FileSummaryDialogProps) {
-  const { onClose } = props;
+  const { nativeImport, onClose } = props;
   const isCourseImport = 'course' in props;
   const destination = isCourseImport ? props.course : props.lecture;
   const importFile = isCourseImport ? props.importCourseFile : props.importLectureFile;
   const [files, setFiles] = useState<SelectedFile[]>([]);
   const [selectionError, setSelectionError] = useState('');
+  const [choosingFiles, setChoosingFiles] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const [progress, setProgress] = useState<FileSummaryProgress | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -55,11 +63,27 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
   const savedCount = files.filter((item) => item.saved).length;
   const canImport = files.some((item) => !item.saved && !validateSummaryFile(item.file));
 
-  const selectFiles = (selected: File[]) => {
+  const selectFiles = (selected: readonly (File | AndroidSelectedFile)[]) => {
     setSelectionError(selected.length > MAX_SUMMARY_FILES ? 'Choose up to 10 files at a time.' : '');
     setFiles(selected.slice(0, MAX_SUMMARY_FILES).map((file) => ({
       file, saved: false, error: validateSummaryFile(file),
     })));
+  };
+
+  const chooseFiles = async () => {
+    if (!nativeImport) {
+      input.current?.click();
+      return;
+    }
+    setChoosingFiles(true);
+    try {
+      const selected = await nativeImport.chooseFiles();
+      if (selected.length) selectFiles(selected);
+    } catch {
+      setSelectionError('Could not open the file picker. Please try again.');
+    } finally {
+      setChoosingFiles(false);
+    }
   };
 
   const importFiles = async () => {
@@ -76,9 +100,15 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         setProgress(savesAudio ? { stage: 'preparing' } : { stage: 'uploading', percent: null });
         let error: string | null = null;
         try {
-          await importFile(destination.id, item.file, controller.signal, (update) => {
-            if (!controller.signal.aborted) setProgress(update);
-          });
+          if ('selectionId' in item.file && nativeImport) {
+            await nativeImport.importFile(item.file, controller.signal);
+          } else if (!('selectionId' in item.file) && importFile) {
+            await importFile(destination.id, item.file, controller.signal, (update) => {
+              if (!controller.signal.aborted) setProgress(update);
+            });
+          } else {
+            throw new Error('Could not open this file. Please try again.');
+          }
         } catch (cause) {
           if (controller.signal.aborted) break;
           const message = cause instanceof Error && cause.name !== 'TypeError' ? cause.message : '';
@@ -114,7 +144,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
               Stop
             </CustomButton>
           ) : (
-            <CustomButton variant="primary" onClick={() => void importFiles()} disabled={!canImport}>
+            <CustomButton variant="primary" onClick={() => void importFiles()} disabled={!canImport || choosingFiles}>
               {isCourseImport ? 'Import' : 'Summarize'}
             </CustomButton>
           )}
@@ -122,7 +152,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
       }
     >
       <div className="flex flex-col gap-3">
-        <input
+        {!nativeImport ? <input
           ref={input}
           type="file"
           aria-label={isCourseImport ? 'Files to import' : 'Files to summarize'}
@@ -133,8 +163,8 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
             selectFiles(Array.from(event.currentTarget.files ?? []));
             event.currentTarget.value = '';
           }}
-        />
-        <CustomButton variant="secondary" disabled={isWorking} onClick={() => input.current?.click()}>
+        /> : null}
+        <CustomButton variant="secondary" disabled={isWorking || choosingFiles} onClick={() => void chooseFiles()}>
           <Icon name="file-text" size={18} />
           Choose Files
         </CustomButton>

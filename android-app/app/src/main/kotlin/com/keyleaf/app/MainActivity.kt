@@ -128,6 +128,31 @@ class MainActivity : AppCompatActivity() {
 
             override suspend fun attachMedia(lectureId: String) = audioImportPicker.attachMedia(lectureId)
 
+            override suspend fun selectImportFiles() = audioImportPicker.selectFiles()
+
+            override fun selectedImportFile(selectionId: String) = audioImportPicker.selectedFile(selectionId)
+
+            override suspend fun importSelectedAudio(courseId: String, selectionId: String) =
+                audioImportPicker.importSelectedAudio(courseId, selectionId)
+
+            override suspend fun summarizeSelectedFile(courseId: String, selectionId: String): String =
+                audioImportPicker.summarizeSelectedFile(selectionId) { file, media ->
+                    val duration = media.durationMs
+                    when {
+                        duration != null -> appGraph.pipeline.summarizeImportedMedia(courseId, file, duration)
+                        media.canSummarizeWord -> appGraph.pipeline.summarizeWordDocument(file, inVietnamese = true)
+                        media.mimeType == "application/pdf" || file.extension.equals("pdf", ignoreCase = true) -> {
+                            val settings = appGraph.settingsRepository.getSettings()
+                            val endpoint = runCatching { java.net.URI(settings.baseUrl) }.getOrNull()
+                            if (endpoint == null || endpoint.scheme != "https" || endpoint.host != "generativelanguage.googleapis.com") {
+                                throw AiAdapterException("Connect Gemini in Settings to summarize PDF files.")
+                            }
+                            com.keyleaf.app.ui.GeminiPdfSummary.summarize(file, settings.apiKey)
+                        }
+                        else -> throw AiAdapterException("No readable content was found to summarize.")
+                    }
+                }
+
             override suspend fun deleteLectureMedia(lectureId: String) {
                 mediaStore.delete(lectureId)
             }

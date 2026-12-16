@@ -1,6 +1,7 @@
 package com.keyleaf.app.bridge
 
 import com.keyleaf.core.model.AppTheme
+import com.keyleaf.core.model.AndroidSelectedFile
 import com.keyleaf.core.model.Lecture
 import com.keyleaf.core.model.LectureMedia
 import com.keyleaf.core.model.PermissionStatus
@@ -24,6 +25,10 @@ interface PlatformActions {
     fun requestPermissions(kind: PermissionKind)
     suspend fun importAudio(courseId: String): Lecture? = null
     suspend fun attachMedia(lectureId: String): LectureMedia? = null
+    suspend fun selectImportFiles(): List<AndroidSelectedFile> = emptyList()
+    fun selectedImportFile(selectionId: String): AndroidSelectedFile? = null
+    suspend fun importSelectedAudio(courseId: String, selectionId: String): Lecture? = null
+    suspend fun summarizeSelectedFile(courseId: String, selectionId: String): String? = null
     suspend fun deleteLectureMedia(lectureId: String) = Unit
     fun listLectureMedia(lectureId: String): List<LectureMedia> = emptyList()
     fun findLectureMedia(lectureId: String, mediaId: String): Pair<LectureMedia, String>? = null

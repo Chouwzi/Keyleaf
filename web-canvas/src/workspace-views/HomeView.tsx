@@ -32,8 +32,6 @@ export type HomeViewProps = Readonly<{
   onOpenCourseDetail: (courseId: string) => void;
   onNewCourse: () => void;
   onStartNewLecture: (courseId: string) => void;
-  onPickAudioFile?: (courseId: string) => void;
-  importingMedia?: boolean;
   onImportAudioFile: (courseId: string, file: File) => void;
   onOpenFileImport?: (courseId: string) => void;
   onToggleStarred: (lectureId: string) => void;
@@ -110,8 +108,6 @@ export function HomeView({
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
-  onPickAudioFile,
-  importingMedia = false,
   onOpenFileImport,
   onToggleStarred,
   onOpenGlobalSearch,
@@ -211,8 +207,7 @@ export function HomeView({
       onNewCourse();
       return;
     }
-    if (onPickAudioFile) onPickAudioFile(targetCourseId);
-    else if (onOpenFileImport) onOpenFileImport(targetCourseId);
+    if (onOpenFileImport) onOpenFileImport(targetCourseId);
     else fileInputRef.current?.click();
   };
 
@@ -429,10 +424,9 @@ export function HomeView({
                     variant="secondary"
                     visualSize="md"
                     onClick={handleTriggerImportClick}
-                    disabled={importingMedia}
                   >
                     <Icon name="upload" size={15} />
-                    <span>{importingMedia ? 'Importing...' : onPickAudioFile ? 'Import File' : 'Import Audio'}</span>
+                    <span>Import Audio</span>
                   </CustomButton>
                   <CustomButton
                     variant="primary"
@@ -821,7 +815,6 @@ export function HomeView({
             <button
               type="button"
               onClick={handleTriggerImportClick}
-              disabled={importingMedia}
               className="inline-flex min-h-[44px] min-w-[44px] flex-1 items-center justify-center gap-1.5 rounded-full px-3.5 text-[13.5px] font-medium whitespace-nowrap transition-colors duration-150 hover:bg-[var(--bg-hover)]"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
@@ -829,7 +822,7 @@ export function HomeView({
               }}
             >
               <Icon name="upload" size={15} />
-              <span>{importingMedia ? 'Importing...' : 'Import'}</span>
+              <span>Import</span>
             </button>
 
             <button

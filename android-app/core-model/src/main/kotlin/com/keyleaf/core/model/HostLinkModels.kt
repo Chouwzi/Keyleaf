@@ -975,12 +975,24 @@ data class NotebookImportAudioPayload(
     val courseId: String,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val lectureId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val selection: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val selectionId: String? = null,
 ) {
     init {
         require(courseId.isNotBlank())
         require(lectureId == null || lectureId.isNotBlank())
+        require(when (selection) {
+            null, "pick" -> selectionId == null
+            "import", "cancel" -> !selectionId.isNullOrBlank()
+            else -> false
+        })
     }
 }
+
+@Serializable
+data class AndroidSelectedFile(val selectionId: String, val name: String, val type: String, val size: Long)
 
 @Serializable
 data class LectureMedia(val id: String, val title: String, val durationMs: Long?, val mimeType: String)

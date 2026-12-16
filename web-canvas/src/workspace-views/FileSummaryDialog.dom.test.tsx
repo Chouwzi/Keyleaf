@@ -104,3 +104,23 @@ it('Home import accepts all four formats at their limits and rejects oversized f
   expect(dialog.textContent).toContain('4 imported.');
   expect(dialog.querySelectorAll('[role="alert"]')).toHaveLength(4);
 });
+
+it('keeps the Android file picker separate from confirmation in the shared dialog', async () => {
+  const selection = { selectionId: 'android-selection', name: 'slides.pdf', size: 1024, type: 'application/pdf' };
+  const chooseFiles = vi.fn().mockResolvedValue([selection]);
+  const importFile = vi.fn().mockResolvedValue(undefined);
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  act(() => root?.render(<FileSummaryDialog lecture={{ id: 'lecture-1', title: 'Session 1' }}
+    nativeImport={{ chooseFiles, importFile }} onClose={() => {}} />));
+  const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+  click(dialog, 'Choose Files');
+  await act(async () => {});
+  expect(dialog.textContent).toContain('slides.pdf');
+  expect(importFile).not.toHaveBeenCalled();
+  click(dialog, 'Summarize');
+  await act(async () => {});
+  expect(importFile).toHaveBeenCalledWith(selection, expect.any(AbortSignal));
+  expect(dialog.textContent).toContain('1 added to notes.');
+});

@@ -8,6 +8,8 @@ import com.keyleaf.core.model.NotebookImportAudioPayload
 import kotlinx.serialization.json.JsonArray
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.BlockStatus
+import com.keyleaf.core.model.BlockType
+import com.keyleaf.core.model.LectureStatus
 import com.keyleaf.core.model.DocumentProjection
 import com.keyleaf.core.model.ExportMode
 import com.keyleaf.core.model.ExportResultPayload
@@ -41,13 +43,21 @@ import com.keyleaf.core.port.LecturePlayer
 import com.keyleaf.core.port.NotebookRepository
 import com.keyleaf.core.port.SettingsRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.put
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.ConcurrentHashMap
 
 internal class NotebookHostHandler(
     private val repository: NotebookRepository,
@@ -64,6 +74,7 @@ internal class NotebookHostHandler(
 
     private val json = HostLinkCodec.strictJson
     private val pendingFileExportIntentId = AtomicReference<String?>(null)
+    private val selectedImports = ConcurrentHashMap<String, Job>()
 
     /** Runs `block` on the IO dispatcher, collapsing non-cancellation failures to `null`. */
     private suspend fun <T> withIOResultOrNull(block: suspend () -> T): T? =
@@ -189,6 +200,10 @@ internal class NotebookHostHandler(
 
     private suspend fun handleImportAudio(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<NotebookImportAudioPayload>(request.payload)
+        if (payload.selection != null) {
+            handlePickedFile(request, payload)
+            return
+        }
         val previousLectureId = sessionStateStore.activeLectureId
         val previousCourseId = sessionStateStore.activeCourseId
         try {
@@ -219,6 +234,103 @@ internal class NotebookHostHandler(
         } catch (error: Exception) {
             replyMediaFailure(request, (error as? MediaImportException)?.userMessage
                 ?: "Could not read this file. Check available storage and try again.")
+        }
+    }
+
+    private suspend fun handlePickedFile(
+        request: IntentRequestFrame,
+        payload: NotebookImportAudioPayload,
+    ) {
+        try {
+            val fileId = payload.selectionId
+            when (payload.selection) {
+                "pick" -> {
+                    val files = platformActions.selectImportFiles()
+                    emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                        put("lectureId", JsonNull)
+                        put("files", JsonArray(files.map { HostLinkCodec.encodeObject(it) }))
+                    }))
+                }
+                "cancel" -> {
+                    selectedImports[checkNotNull(fileId)]?.cancel()
+                    emitter.emitReply(IntentReplyFrame.success(request.intentId))
+                }
+                "import" -> supervisorScope {
+                    val id = checkNotNull(fileId)
+                    val transfer = async(start = CoroutineStart.LAZY) {
+                        importPickedFile(payload.courseId, payload.lectureId, id)
+                    }
+                    if (selectedImports.putIfAbsent(id, transfer) != null) {
+                        transfer.cancel()
+                        throw MediaImportException("An import is already in progress.")
+                    }
+                    try {
+                        val lectureId = transfer.await()
+                        emitter.emitNotebookReset()
+                        emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                            put("lectureId", lectureId)
+                        }))
+                    } finally {
+                        selectedImports.remove(id, transfer)
+                    }
+                }
+            }
+        } catch (error: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            replyMediaFailure(request, "Import stopped.")
+        } catch (error: Exception) {
+            replyMediaFailure(request, when (error) {
+                is MediaImportException -> error.userMessage
+                is AiAdapterException -> error.userMessage
+                else -> "Could not read this file. Check available storage and try again."
+            })
+        }
+    }
+
+    private suspend fun importPickedFile(courseId: String, lectureId: String?, fileId: String): String {
+        val file = platformActions.selectedImportFile(fileId)
+            ?: throw MediaImportException("Choose this file again.")
+        if (captureController.activeLectureId() != null) {
+            throw MediaImportException("Finish recording before importing files.")
+        }
+        val document = file.name.substringAfterLast('.', "").lowercase() in setOf("doc", "docx", "pdf")
+        if (lectureId == null && !document) {
+            return platformActions.importSelectedAudio(courseId, fileId)?.id
+                ?: throw MediaImportException("Could not read the audio in this file.")
+        }
+        if (lectureId != null) withContext(ioDispatcher) { validateSummaryLecture(courseId, lectureId) }
+        val summary = platformActions.summarizeSelectedFile(courseId, fileId)
+            ?: throw MediaImportException("No readable content was found to summarize.")
+        currentCoroutineContext().ensureActive()
+        if (captureController.activeLectureId() != null) {
+            throw MediaImportException("Finish recording before importing files.")
+        }
+        return withContext(ioDispatcher + NonCancellable) {
+            val filename = file.name.replace(Regex("[^\\p{L}\\p{N} ._()-]"), " ").trim().take(160)
+                .ifBlank { "Imported file" }
+            val title = filename.substringBeforeLast('.').trim().take(120).ifBlank { "Imported file" }
+            val target = lectureId?.also { validateSummaryLecture(courseId, it) }
+                ?: repository.createLecture(courseId, title, "").id
+            try {
+                if (lectureId == null) repository.updateLectureStatus(target, LectureStatus.COMPLETED, 0)
+                repository.commitLivePatchBatch(target, listOf(
+                    SanitizedBlockMutation.AppendBlock(type = BlockType.H2, contentMd = "Summary: $filename",
+                        audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),
+                    SanitizedBlockMutation.AppendBlock(type = BlockType.PARAGRAPH, contentMd = summary,
+                        audioStartMs = 0, audioEndMs = 0, targetStatus = BlockStatus.STABLE),
+                ), "")
+                target
+            } catch (error: Exception) {
+                if (lectureId == null) repository.deleteLecture(target)
+                throw error
+            }
+        }
+    }
+
+    private suspend fun validateSummaryLecture(courseId: String, lectureId: String) {
+        val lecture = repository.getLectureSnapshot(lectureId).lecture
+        if (lecture.courseId != courseId || lecture.status != LectureStatus.COMPLETED) {
+            throw MediaImportException("Finish recording before summarizing files.")
         }
     }
 

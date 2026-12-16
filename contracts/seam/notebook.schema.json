@@ -373,8 +373,19 @@
               "required": ["courseId"],
               "properties": {
                 "courseId": { "type": "string", "minLength": 1 },
-                "lectureId": { "type": ["string", "null"] }
-              }
+                "lectureId": { "type": ["string", "null"] },
+                "selection": { "enum": ["pick", "import", "cancel"] },
+                "selectionId": { "type": ["string", "null"], "minLength": 1 }
+              },
+              "if": {
+                "required": ["selection"],
+                "properties": { "selection": { "enum": ["import", "cancel"] } }
+              },
+              "then": {
+                "required": ["selectionId"],
+                "properties": { "selectionId": { "type": "string" } }
+              },
+              "else": { "properties": { "selectionId": { "type": "null" } } }
             }
           }
         },
