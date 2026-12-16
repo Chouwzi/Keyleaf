@@ -22,8 +22,8 @@ type VariantTuple = readonly [bg: string, fg: string, border: string, hover: str
 
 const VARIANT_TABLE: Record<CustomButtonVariant, VariantTuple> = {
   primary: ['var(--accent)', 'var(--on-accent)', 'transparent', 'group-hover:bg-[var(--accent-hover)]'],
-  secondary: ['var(--bg-subtle)', 'var(--text-primary)', 'var(--border-hairline)', 'group-hover:bg-[var(--border-hairline)]'],
-  outline: ['var(--bg-canvas)', 'var(--text-primary)', 'var(--border-hairline)', 'group-hover:bg-[var(--bg-subtle)]'],
+  secondary: ['var(--bg-subtle)', 'var(--text-primary)', 'var(--border-control)', 'group-hover:bg-[var(--bg-hover)]'],
+  outline: ['var(--bg-card)', 'var(--text-primary)', 'var(--border-control)', 'group-hover:bg-[var(--bg-subtle)]'],
   ghost: ['transparent', 'var(--text-secondary)', 'transparent', 'group-hover:bg-[var(--bg-hover)] group-hover:text-[var(--text-primary)]'],
   danger: ['var(--danger)', 'var(--on-accent)', 'transparent', 'group-hover:opacity-90'],
   'danger-soft': ['var(--danger-soft)', 'var(--danger-text)', 'transparent', 'group-hover:opacity-85'],

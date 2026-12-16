@@ -1,8 +1,14 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   DEFAULT_EXPORT_OPTIONS,
   type LectureExportOptions,
 } from '../shared/noteFormatting';
+import {
+  STARRED_LECTURES_CHANGED,
+  STARRED_LECTURES_STORAGE_KEY,
+  readStarredLectureIds,
+  writeStarredLectureIds,
+} from '../shared/starredLectures';
 
 export type WorkspaceView = 'lecture' | 'home' | 'course' | 'welcome';
 
@@ -24,7 +30,7 @@ export interface WorkspaceUiPreferences {
 }
 
 export const USER_PROFILE_STORAGE_KEY = 'keyleaf_user_profile_v1';
-export const STARRED_LECTURES_STORAGE_KEY = 'keyleaf_starred_lectures_v1';
+export { STARRED_LECTURES_STORAGE_KEY, readStarredLectureIds, writeStarredLectureIds };
 export const WORKSPACE_UI_PREFS_STORAGE_KEY = 'keyleaf_workspace_ui_prefs_v1';
 
 export const GUEST_USER_PROFILE: UserProfile = {
@@ -52,8 +58,6 @@ const VALID_PROVIDERS: ReadonlySet<string> = new Set([
 
 const VALID_VIEWS: ReadonlySet<string> = new Set(['lecture', 'home', 'course', 'welcome']);
 const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const MAX_STARRED_LECTURE_IDS = 500;
-const MAX_STARRED_ID_LENGTH = 128;
 
 function sanitizeStoredText(value: string): string {
   return value.replace(CONTROL_AND_BIDI_RE, '').trim();
@@ -148,54 +152,6 @@ export function writeStoredUserProfile(
   try {
     const normalized = normalizeUserProfile(profile);
     target.setItem(USER_PROFILE_STORAGE_KEY, JSON.stringify(normalized));
-  } catch {
-    // Ignore restricted storage environments
-  }
-}
-
-export function readStarredLectureIds(storage?: Storage | null): string[] {
-  const target = resolveStorage(storage);
-  if (!target) return [];
-  try {
-    const raw = target.getItem(STARRED_LECTURES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const unique = new Set<string>();
-    for (const item of parsed) {
-      if (typeof item === 'string') {
-        const clean = sanitizeStoredText(item);
-        if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH) {
-          unique.add(clean);
-          if (unique.size >= MAX_STARRED_LECTURE_IDS) break;
-        }
-      }
-    }
-    return Array.from(unique);
-  } catch {
-    return [];
-  }
-}
-
-export function writeStarredLectureIds(
-  ids: readonly string[],
-  storage?: Storage | null,
-): void {
-  const target = resolveStorage(storage);
-  if (!target) return;
-  try {
-    const unique: string[] = [];
-    const seen = new Set<string>();
-    for (const id of ids) {
-      if (typeof id !== 'string') continue;
-      const clean = sanitizeStoredText(id);
-      if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH && !seen.has(clean)) {
-        seen.add(clean);
-        unique.push(clean);
-        if (unique.length >= MAX_STARRED_LECTURE_IDS) break;
-      }
-    }
-    target.setItem(STARRED_LECTURES_STORAGE_KEY, JSON.stringify(unique));
   } catch {
     // Ignore restricted storage environments
   }
@@ -311,6 +267,17 @@ export function useStarredLectures(): {
     () => new Set(readStarredLectureIds()),
   );
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleSync = () => {
+      setStarredIds(new Set(readStarredLectureIds()));
+    };
+    window.addEventListener(STARRED_LECTURES_CHANGED, handleSync);
+    return () => {
+      window.removeEventListener(STARRED_LECTURES_CHANGED, handleSync);
+    };
+  }, []);
+
   const isStarred = useCallback(
     (lectureId: string) => starredIds.has(lectureId),
     [starredIds],
@@ -320,12 +287,19 @@ export function useStarredLectures(): {
     if (!lectureId) return;
     setStarredIds((prev) => {
       const next = new Set(prev);
+      let nextStarred = false;
       if (next.has(lectureId)) {
         next.delete(lectureId);
+        nextStarred = false;
       } else {
         next.add(lectureId);
+        nextStarred = true;
       }
-      writeStarredLectureIds(Array.from(next));
+      writeStarredLectureIds(Array.from(next), undefined, {
+        source: 'local',
+        lectureId,
+        starred: nextStarred,
+      });
       return next;
     });
   }, []);

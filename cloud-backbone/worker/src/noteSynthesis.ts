@@ -24,10 +24,11 @@ import {
   type CalloutKind,
   type NoteLanguage,
   type StudioPreferences,
+  type SynthesisCacheStatus,
 } from './types';
 
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
   gemini: ['generativelanguage.googleapis.com'],
@@ -42,13 +43,13 @@ export type SynthesisProvider =
   | 'openai_transcriptions'
   | 'openai_chat_input_audio';
 
-export type AudioDeliveryMode =
+type AudioDeliveryMode =
   | 'ogg_passthrough'
   | 'wav_passthrough'
   | 'wav_transcode'
   | 'text_only';
 
-export type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
+type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
 
 export interface SynthesisContextBlock {
   id: string;
@@ -79,7 +80,7 @@ export interface SynthesisRequestInput {
   existingBlocks: readonly SynthesisContextBlock[];
 }
 
-export interface SanitizedBlockPayload {
+interface SanitizedBlockPayload {
   id: string;
   sortKey?: string;
   type: BlockType;
@@ -91,7 +92,7 @@ export interface SanitizedBlockPayload {
   status: Exclude<BlockStatus, 'user_locked'>;
 }
 
-export type SanitizedBlockMutation =
+type SanitizedBlockMutation =
   | {
       type: 'insert';
       afterBlockId: string | null;
@@ -114,7 +115,7 @@ export type SanitizedBlockMutation =
       replacement: SanitizedBlockPayload;
     };
 
-export interface SynthesisCitation {
+interface SynthesisCitation {
   label: string;
   blockId: string | null;
   audioStartMs: number | null;
@@ -123,7 +124,11 @@ export interface SynthesisCitation {
 export interface SynthesisUsageMeta {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  thoughtTokens?: number;
   totalTokens: number;
+  tokensSaved?: number;
+  cacheStatus?: SynthesisCacheStatus;
   latencyMs: number;
   audioBytes: number;
 }
@@ -143,7 +148,7 @@ export interface SynthesisResult {
   usage?: SynthesisUsageMeta;
 }
 
-export interface NoteSynthesisModuleConfig {
+interface NoteSynthesisModuleConfig {
   allowedUpstreamHosts?: readonly string[];
   geminiApiKey?: string;
   geminiKeyPool?: GeminiKeyPool;
@@ -168,7 +173,7 @@ function decodeBase64Strict(base64: string): Uint8Array {
   return bytes;
 }
 
-export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
+function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   return (
     bytes.byteLength >= 44 &&
     bytes[0] === 0x52 && // R
@@ -1360,12 +1365,45 @@ function safeNonNegInt(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
 }
 
-export interface ProviderProbeResult {
+interface GeminiUsageMetadataRaw {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  cachedContentTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+interface ParsedTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+}
+
+function parseGeminiUsageMetadata(raw?: GeminiUsageMetadataRaw): ParsedTokenUsage {
+  const inputTokens = safeNonNegInt(raw?.promptTokenCount);
+  const outputTokens = safeNonNegInt(raw?.candidatesTokenCount);
+  const cachedInputTokens = Math.min(inputTokens, safeNonNegInt(raw?.cachedContentTokenCount));
+  const thoughtTokens = safeNonNegInt(raw?.thoughtsTokenCount);
+  const computedTotal = inputTokens + outputTokens + thoughtTokens;
+  const reportedTotal = safeNonNegInt(raw?.totalTokenCount);
+  const totalTokens = Math.max(reportedTotal, computedTotal);
+  return { inputTokens, outputTokens, cachedInputTokens, thoughtTokens, totalTokens };
+}
+
+interface ProviderProbeResult {
   ok: boolean;
   responseMs: number;
   providerStatus: number;
   summary: string;
-  sampleTokens?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  sampleTokens?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
+    totalTokens: number;
+  };
 }
 
 /**
@@ -1589,6 +1627,8 @@ export class NoteSynthesisModule {
     lockedBlockIds: ReadonlySet<string>;
     inputTokens: number;
     outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
     totalTokens: number;
     latencyMs: number;
     audioBytes: number;
@@ -1607,6 +1647,11 @@ export class NoteSynthesisModule {
       params.input.action === 'polish' || params.input.action === 'rebuild'
         ? sanitizeSuggestedQuestions(parsed['suggestedQuestions'] ?? parsed['suggested_questions'])
         : [];
+    const cachedInputTokens = Math.min(params.inputTokens, safeNonNegInt(params.cachedInputTokens));
+    const thoughtTokens = safeNonNegInt(params.thoughtTokens);
+    const computedTotal = params.inputTokens + params.outputTokens + thoughtTokens;
+    const totalTokens = Math.max(safeNonNegInt(params.totalTokens), computedTotal);
+    const cacheStatus: SynthesisCacheStatus = cachedInputTokens > 0 ? 'prompt_hit' : 'miss';
 
     return {
       action: params.input.action,
@@ -1623,7 +1668,11 @@ export class NoteSynthesisModule {
       usage: {
         inputTokens: params.inputTokens,
         outputTokens: params.outputTokens,
-        totalTokens: params.totalTokens || params.inputTokens + params.outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens,
+        tokensSaved: cachedInputTokens,
+        cacheStatus,
         latencyMs: params.latencyMs,
         audioBytes: params.audioBytes,
       },
@@ -1676,6 +1725,8 @@ export class NoteSynthesisModule {
     let rawModelText = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let thoughtTokens = 0;
     let totalTokens = 0;
 
     if (provider === 'gemini') {
@@ -1714,16 +1765,15 @@ export class NoteSynthesisModule {
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
+        usageMetadata?: GeminiUsageMetadataRaw;
       };
       rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
-      inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-      outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
-      totalTokens = safeNonNegInt(body.usageMetadata?.totalTokenCount);
+      const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
+      inputTokens = parsedUsage.inputTokens;
+      outputTokens = parsedUsage.outputTokens;
+      cachedInputTokens = parsedUsage.cachedInputTokens;
+      thoughtTokens = parsedUsage.thoughtTokens;
+      totalTokens = parsedUsage.totalTokens;
     } else if (provider === 'openai_transcriptions') {
       const activeAudio = audioOggBytes ?? audioWavBytes;
       if (!activeAudio) {
@@ -1758,11 +1808,17 @@ export class NoteSynthesisModule {
       const body = (await this.readBoundedUpstreamJson(response)) as {
         text?: string;
         mutations?: unknown;
-        usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+        usage?: {
+          input_tokens?: number;
+          output_tokens?: number;
+          total_tokens?: number;
+          input_token_details?: { cached_tokens?: number };
+        };
       };
       inputTokens = safeNonNegInt(body.usage?.input_tokens);
       outputTokens = safeNonNegInt(body.usage?.output_tokens);
-      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+      cachedInputTokens = Math.min(inputTokens, safeNonNegInt(body.usage?.input_token_details?.cached_tokens));
+      totalTokens = Math.max(safeNonNegInt(body.usage?.total_tokens), inputTokens + outputTokens);
       if (typeof body.text === 'string' && body.mutations === undefined) {
         rawModelText = JSON.stringify({
           verbatimTranscript: body.text,
@@ -1835,12 +1891,32 @@ export class NoteSynthesisModule {
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         choices?: Array<{ message?: { content?: string } }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+          completion_tokens_details?: { reasoning_tokens?: number };
+        };
       };
       rawModelText = body.choices?.[0]?.message?.content ?? '{}';
       inputTokens = safeNonNegInt(body.usage?.prompt_tokens);
-      outputTokens = safeNonNegInt(body.usage?.completion_tokens);
-      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+      const rawCompletionTokens = safeNonNegInt(body.usage?.completion_tokens);
+      cachedInputTokens = Math.min(
+        inputTokens,
+        safeNonNegInt(body.usage?.prompt_tokens_details?.cached_tokens),
+      );
+      // OpenAI completion_tokens ALREADY includes reasoning_tokens; split cleanly so
+      // totalTokens = inputTokens + outputTokens + thoughtTokens never double-counts or double-bills.
+      thoughtTokens = Math.min(
+        rawCompletionTokens,
+        safeNonNegInt(body.usage?.completion_tokens_details?.reasoning_tokens),
+      );
+      outputTokens = Math.max(0, rawCompletionTokens - thoughtTokens);
+      totalTokens = Math.max(
+        safeNonNegInt(body.usage?.total_tokens),
+        inputTokens + outputTokens + thoughtTokens,
+      );
     }
 
     const latencyMs = Math.max(0, this.clock() - startedAt);
@@ -1853,6 +1929,8 @@ export class NoteSynthesisModule {
       lockedBlockIds,
       inputTokens,
       outputTokens,
+      cachedInputTokens,
+      thoughtTokens,
       totalTokens,
       latencyMs,
       audioBytes,
@@ -1867,7 +1945,7 @@ export class NoteSynthesisModule {
    */
   async synthesizeStream(
     input: SynthesisRequestInput,
-    onComplete?: (result: SynthesisResult) => Promise<void> | void,
+    onComplete?: (result: SynthesisResult, meta?: { cancelled: boolean }) => Promise<void> | void,
   ): Promise<Response> {
     const startedAt = this.clock();
     const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
@@ -1910,7 +1988,7 @@ export class NoteSynthesisModule {
 
     if (prep.provider !== 'gemini') {
       const result = await this.synthesize(input);
-      if (onComplete) await onComplete(result);
+      if (onComplete) await onComplete(result, { cancelled: false });
       const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
       return new Response(statusFrame + formatSynthesisSse(result), {
         status: 200,
@@ -1958,13 +2036,10 @@ export class NoteSynthesisModule {
     if (!contentType.includes('text/event-stream') || !upstreamResponse.body) {
       const body = (await this.readBoundedUpstreamJson(upstreamResponse)) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
+        usageMetadata?: GeminiUsageMetadataRaw;
       };
       const rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
       const result = this.finalizeResult({
         input,
         provider: prep.provider,
@@ -1972,13 +2047,15 @@ export class NoteSynthesisModule {
         audioDeliveryMode,
         rawModelText,
         lockedBlockIds: prep.lockedBlockIds,
-        inputTokens: safeNonNegInt(body.usageMetadata?.promptTokenCount),
-        outputTokens: safeNonNegInt(body.usageMetadata?.candidatesTokenCount),
-        totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount),
+        inputTokens: parsedUsage.inputTokens,
+        outputTokens: parsedUsage.outputTokens,
+        cachedInputTokens: parsedUsage.cachedInputTokens,
+        thoughtTokens: parsedUsage.thoughtTokens,
+        totalTokens: parsedUsage.totalTokens,
         latencyMs: Math.max(0, this.clock() - startedAt),
         audioBytes: prep.audioBytes,
       });
-      if (onComplete) await onComplete(result);
+      if (onComplete) await onComplete(result, { cancelled: false });
       const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
       return new Response(statusFrame + formatSynthesisSse(result), {
         status: 200,
@@ -1999,6 +2076,8 @@ export class NoteSynthesisModule {
     let accumulatedText = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let thoughtTokens = 0;
     let totalTokens = 0;
 
     const recordFinalUsage = async (): Promise<SynthesisResult> => {
@@ -2009,8 +2088,10 @@ export class NoteSynthesisModule {
           : accumulatedText.length > 0
             ? Math.max(1, Math.ceil(accumulatedText.length / 4))
             : 0;
-      const effectiveTotalTokens =
-        totalTokens > 0 ? totalTokens : inputTokens + effectiveOutputTokens;
+      const effectiveTotalTokens = Math.max(
+        totalTokens,
+        inputTokens + effectiveOutputTokens + thoughtTokens,
+      );
 
       const result = this.finalizeResult({
         input,
@@ -2021,6 +2102,8 @@ export class NoteSynthesisModule {
         lockedBlockIds: prep.lockedBlockIds,
         inputTokens,
         outputTokens: effectiveOutputTokens,
+        cachedInputTokens,
+        thoughtTokens,
         totalTokens: effectiveTotalTokens,
         latencyMs: Math.max(0, this.clock() - startedAt),
         audioBytes: prep.audioBytes,
@@ -2029,7 +2112,7 @@ export class NoteSynthesisModule {
       if (!accountingRecorded) {
         accountingRecorded = true;
         if (onComplete) {
-          await onComplete(result);
+          await onComplete(result, { cancelled });
         }
       }
       return result;
@@ -2059,11 +2142,7 @@ export class NoteSynthesisModule {
           try {
             const chunkObj = JSON.parse(jsonPayload) as {
               candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-              usageMetadata?: {
-                promptTokenCount?: number;
-                candidatesTokenCount?: number;
-                totalTokenCount?: number;
-              };
+              usageMetadata?: GeminiUsageMetadataRaw;
             };
             const piece = chunkObj.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
             if (piece) {
@@ -2071,10 +2150,12 @@ export class NoteSynthesisModule {
               enqueue(`event: delta\ndata: ${JSON.stringify({ text: piece })}\n\n`);
             }
             if (chunkObj.usageMetadata) {
-              inputTokens = safeNonNegInt(chunkObj.usageMetadata.promptTokenCount) || inputTokens;
-              outputTokens =
-                safeNonNegInt(chunkObj.usageMetadata.candidatesTokenCount) || outputTokens;
-              totalTokens = safeNonNegInt(chunkObj.usageMetadata.totalTokenCount) || totalTokens;
+              const u = parseGeminiUsageMetadata(chunkObj.usageMetadata);
+              inputTokens = u.inputTokens || inputTokens;
+              outputTokens = u.outputTokens || outputTokens;
+              cachedInputTokens = u.cachedInputTokens || cachedInputTokens;
+              thoughtTokens = u.thoughtTokens || thoughtTokens;
+              totalTokens = Math.max(u.totalTokens, totalTokens);
             }
           } catch {
             // Ignore malformed partial SSE frames safely.
@@ -2191,14 +2272,9 @@ export class NoteSynthesisModule {
             }
             try {
               const body = (await this.readBoundedUpstreamJson(res)) as {
-                usageMetadata?: {
-                  promptTokenCount?: number;
-                  candidatesTokenCount?: number;
-                  totalTokenCount?: number;
-                };
+                usageMetadata?: GeminiUsageMetadataRaw;
               };
-              const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-              const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+              const u = parseGeminiUsageMetadata(body.usageMetadata);
               return {
                 ok: true,
                 status: res.status,
@@ -2208,11 +2284,11 @@ export class NoteSynthesisModule {
                   providerStatus: res.status,
                   summary: `Model ${model} responded normally.`,
                   sampleTokens: {
-                    inputTokens,
-                    outputTokens,
-                    totalTokens:
-                      safeNonNegInt(body.usageMetadata?.totalTokenCount) ||
-                      inputTokens + outputTokens,
+                    inputTokens: u.inputTokens,
+                    outputTokens: u.outputTokens,
+                    cachedInputTokens: u.cachedInputTokens,
+                    thoughtTokens: u.thoughtTokens,
+                    totalTokens: u.totalTokens,
                   },
                 },
               };
@@ -2281,23 +2357,20 @@ export class NoteSynthesisModule {
           };
         }
         const body = (await this.readBoundedUpstreamJson(res)) as {
-          usageMetadata?: {
-            promptTokenCount?: number;
-            candidatesTokenCount?: number;
-            totalTokenCount?: number;
-          };
+          usageMetadata?: GeminiUsageMetadataRaw;
         };
-        const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-        const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+        const u = parseGeminiUsageMetadata(body.usageMetadata);
         return {
           ok: true,
           responseMs,
           providerStatus: res.status,
           summary: `Model ${model} responded normally.`,
           sampleTokens: {
-            inputTokens,
-            outputTokens,
-            totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount) || inputTokens + outputTokens,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            cachedInputTokens: u.cachedInputTokens,
+            thoughtTokens: u.thoughtTokens,
+            totalTokens: u.totalTokens,
           },
         };
       } catch {

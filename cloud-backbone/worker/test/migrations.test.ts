@@ -389,13 +389,171 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     }
   });
 
-  test('wrangler.live.jsonc configures Free-tier D1 + Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
+  test('d1/migrations/0003_oauth_identities.sql creates oauth_identities & oauth_exchange_codes with CASCADE FKs and idempotency', async () => {
+    const rawSql = await readRelativeText('../../d1/migrations/0003_oauth_identities.sql');
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+oauth_identities\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+oauth_exchange_codes\b/i);
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const db = await SqliteD1TestDatabase.createMigrated();
+    try {
+      // Idempotent re-application succeeds cleanly.
+      db.sqlite.exec(rawSql);
+
+      // Insert user + oauth identity + exchange code, then verify ON DELETE CASCADE.
+      await db
+        .prepare(
+          `INSERT INTO users (id, email, display_name, created_at, updated_at)
+           VALUES ('11111111-1111-4111-8111-111111111111', 'oauth@keyleaf.dev', 'OAuth User', 1, 1)`,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO oauth_identities (provider, provider_user_id, user_id, provider_email, email_verified, created_at, updated_at)
+           VALUES ('google', 'sub-123', '11111111-1111-4111-8111-111111111111', 'oauth@keyleaf.dev', 1, 1, 1)`,
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT INTO oauth_exchange_codes (code_hash, user_id, expires_at, created_at)
+           VALUES ('${'b'.repeat(64)}', '11111111-1111-4111-8111-111111111111', 999999, 1)`,
+        )
+        .run();
+
+      // Unsupported provider blocked by CHECK constraint.
+      let invalidProviderBlocked = false;
+      try {
+        await db
+          .prepare(
+            `INSERT INTO oauth_identities (provider, provider_user_id, user_id, created_at, updated_at)
+             VALUES ('twitter', 'sub-999', '11111111-1111-4111-8111-111111111111', 1, 1)`,
+          )
+          .run();
+      } catch {
+        invalidProviderBlocked = true;
+      }
+      expect(invalidProviderBlocked).toBe(true);
+
+      await db.prepare(`DELETE FROM users WHERE id = '11111111-1111-4111-8111-111111111111'`).run();
+      const remainingLinks = await db.prepare(`SELECT COUNT(*) AS cnt FROM oauth_identities`).first<{ cnt: number }>();
+      const remainingCodes = await db.prepare(`SELECT COUNT(*) AS cnt FROM oauth_exchange_codes`).first<{ cnt: number }>();
+      expect(remainingLinks?.cnt).toBe(0);
+      expect(remainingCodes?.cnt).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('d1/migrations/0004_usage_tokens_and_cache.sql upgrades pre-0004 D1 DBs cleanly, preserves existing cache flags, and enforces CASCADE & CHECKs', async () => {
+    const rawSql0001 = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
+    const rawSql0002 = await readRelativeText('../../d1/migrations/0002_provider_key_pool.sql');
+    const rawSql0003 = await readRelativeText('../../d1/migrations/0003_oauth_identities.sql');
+    const rawSql0004 = await readRelativeText('../../d1/migrations/0004_usage_tokens_and_cache.sql');
+    const sql = rawSql0004.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).toMatch(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+synthesis_cache\b/i);
+    expect(sql).toContain('cached_input_tokens');
+    expect(sql).toContain('thought_tokens');
+    expect(sql).toContain('monthly_cached_tokens_used');
+    expect(sql).toContain('responseCacheEnabled');
+    expect(sql).toContain('responseCacheTtlSec');
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const pre0004 = new SqliteD1TestDatabase();
+    try {
+      pre0004.sqlite.exec(rawSql0001);
+      pre0004.sqlite.exec(rawSql0002);
+      pre0004.sqlite.exec(rawSql0003);
+
+      // Seed existing pre-0004 user, usage event, and explicit false cache toggle
+      await pre0004
+        .prepare(
+          `INSERT INTO users (id, email, display_name, created_at, updated_at)
+           VALUES ('22222222-2222-4222-8222-222222222222', 'legacy@keyleaf.dev', 'Legacy', 1, 1)`,
+        )
+        .run();
+      await pre0004
+        .prepare(
+          `INSERT INTO usage_events (user_id, action, provider, model_id, status_code, latency_ms, input_tokens, output_tokens, estimated_cost_usd, created_at)
+           VALUES ('22222222-2222-4222-8222-222222222222', 'ask', 'gemini', 'gemini-flash-lite-latest', 200, 120, 500, 100, 0.001, 100)`,
+        )
+        .run();
+      await pre0004
+        .prepare(
+          `UPDATE system_config SET features_json = json_set(features_json, '$.responseCacheEnabled', json('false')) WHERE id = 1`,
+        )
+        .run();
+
+      // Upgrade with 0004
+      pre0004.sqlite.exec(rawSql0004);
+
+      const cfgRow = await pre0004
+        .prepare(`SELECT features_json FROM system_config WHERE id = 1`)
+        .first<Record<string, unknown>>();
+      const features = JSON.parse(String(cfgRow?.['features_json'])) as Record<string, unknown>;
+      // Explicit false MUST be preserved (never overwritten to true or 0!)
+      expect(features['responseCacheEnabled']).toBe(false);
+      expect(features['responseCacheTtlSec']).toBe(3600);
+
+      const legacyEv = await pre0004
+        .prepare(`SELECT cached_input_tokens, thought_tokens, cache_status FROM usage_events LIMIT 1`)
+        .first<Record<string, unknown>>();
+      expect(legacyEv).toEqual({
+        cached_input_tokens: 0,
+        thought_tokens: 0,
+        cache_status: 'miss',
+      });
+
+      // Invalid cache action blocked by CHECK constraint
+      let invalidActionBlocked = false;
+      try {
+        await pre0004
+          .prepare(
+            `INSERT INTO synthesis_cache (user_id, cache_key, lecture_id, action, provider, model_id, response_json, expires_at, created_at)
+             VALUES ('22222222-2222-4222-8222-222222222222', '${'c'.repeat(64)}', 'lec-1', 'chunk_synthesis', 'gemini', 'm', '{}', 999, 1)`,
+          )
+          .run();
+      } catch {
+        invalidActionBlocked = true;
+      }
+      expect(invalidActionBlocked).toBe(true);
+
+      // Valid synthesis_cache entry cascades cleanly on user deletion
+      await pre0004
+        .prepare(
+          `INSERT INTO synthesis_cache (user_id, cache_key, lecture_id, action, provider, model_id, response_json, size_bytes, expires_at, created_at)
+           VALUES ('22222222-2222-4222-8222-222222222222', '${'d'.repeat(64)}', 'lec-1', 'ask', 'gemini', 'm', '{}', 2, 999, 1)`,
+        )
+        .run();
+      await pre0004
+        .prepare(`DELETE FROM users WHERE id = '22222222-2222-4222-8222-222222222222'`)
+        .run();
+      const cacheCount = await pre0004
+        .prepare(`SELECT COUNT(*) AS cnt FROM synthesis_cache`)
+        .first<{ cnt: number }>();
+      expect(cacheCount?.cnt).toBe(0);
+    } finally {
+      pre0004.close();
+    }
+  });
+
+  test('wrangler.live.jsonc configures Free-tier D1 + unified dist-site Workers Static Assets without Paid cpu_ms, localhost CORS, or required R2', async () => {
     const live = await readRelativeText('../wrangler.live.jsonc');
     expect(live).toContain('"workers_dev": true');
-    expect(live).toContain('"directory": "../../admin-portal/dist"');
+    expect(live).toContain('"directory": "../../dist-site"');
     expect(live).toContain('"binding": "ASSETS"');
-    expect(live).toContain('"not_found_handling": "single-page-application"');
+    expect(live).toContain('"not_found_handling": "404-page"');
     expect(live).toContain('"/v1/*"');
+    expect(live).toContain('"/app/*"');
+    expect(live).toContain('"!/app/assets/*"');
+    expect(live).toContain('"/admin/*"');
+    expect(live).toContain('"!/admin/assets/*"');
     expect(live).toContain('"d1_databases"');
     expect(live).toContain('"observability"');
     expect(live).not.toContain('"cpu_ms": 30000');

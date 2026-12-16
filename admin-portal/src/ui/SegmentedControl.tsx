@@ -21,9 +21,9 @@ export type SegmentedControlProps<T extends string> = Readonly<{
 
 function segmentPillStyle(active: boolean): CSSProperties {
   return {
-    backgroundColor: active ? 'var(--bg-canvas)' : 'transparent',
+    backgroundColor: active ? 'var(--bg-elevated)' : 'transparent',
     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-    boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.08)' : undefined,
+    boxShadow: active ? '0 1px 2px rgba(15, 23, 42, 0.1)' : undefined,
   };
 }
 

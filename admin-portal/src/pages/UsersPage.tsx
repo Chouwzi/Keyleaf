@@ -3,6 +3,8 @@ import { useAdmin } from '../api/AdminContext';
 import { isAbortError } from '../api/adminApiClient';
 import type {
   AdminUserRecord,
+  UsageUserDetailResponse,
+  UserAccessMode,
   UserDetailResponse,
   UserQuotas,
   UserRole,
@@ -33,6 +35,7 @@ import {
   formatDurationMs,
   formatNumber,
   formatTimestamp,
+  formatUsd,
   shortId,
 } from '../utils/format';
 import { useDebouncedValue } from '../utils/hooks';
@@ -92,7 +95,11 @@ function parseQuotaFields(
   };
 }
 
-export function UsersPage() {
+export interface UsersPageProps {
+  onOpenUsage?: () => void;
+}
+
+export function UsersPage({ onOpenUsage }: UsersPageProps = {}) {
   const { client, adminUser, refreshNonce } = useAdmin();
   const { pushToast } = useToast();
 
@@ -103,7 +110,9 @@ export function UsersPage() {
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [modeFilter, setModeFilter] = useState('all');
-  const [sortBy, setSortBy] = useState<'lastActiveAt' | 'requests' | 'storage'>('lastActiveAt');
+  const [sortBy, setSortBy] = useState<'lastActiveAt' | 'requests' | 'tokens' | 'storage'>(
+    'lastActiveAt',
+  );
   const [page, setPage] = useState(1);
 
   // Add User modal
@@ -112,6 +121,7 @@ export function UsersPage() {
   const [newName, setNewName] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('user');
+  const [newAccessMode, setNewAccessMode] = useState<UserAccessMode>('hosted');
   const [newReqLimit, setNewReqLimit] = useState('2000');
   const [newUnitLimit, setNewUnitLimit] = useState('4000000');
   const [newStorageGb, setNewStorageGb] = useState('5');
@@ -121,13 +131,19 @@ export function UsersPage() {
   // Inspector drawer
   const [inspectingId, setInspectingId] = useState<string | null>(null);
   const [detail, setDetail] = useState<UserDetailResponse | null>(null);
+  const [usageDetail, setUsageDetail] = useState<UsageUserDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+
+  // Purge user cache confirm
+  const [purgeCacheTarget, setPurgeCacheTarget] = useState<AdminUserRecord | null>(null);
+  const [purgingCache, setPurgingCache] = useState(false);
 
   // Edit user modal
   const [editTarget, setEditTarget] = useState<AdminUserRecord | null>(null);
   const [editName, setEditName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('user');
   const [editStatus, setEditStatus] = useState<UserStatus>('active');
+  const [editAccessMode, setEditAccessMode] = useState<UserAccessMode>('hosted');
   const [editReason, setEditReason] = useState('');
   const [editReqLimit, setEditReqLimit] = useState('');
   const [editUnitLimit, setEditUnitLimit] = useState('');
@@ -140,6 +156,10 @@ export function UsersPage() {
   const [resetScope, setResetScope] = useState<'requests' | 'tokens' | 'all'>('all');
   const [resetReason, setResetReason] = useState('');
   const [resetting, setResetting] = useState(false);
+
+  // Revoke all sessions confirm
+  const [revokeTarget, setRevokeTarget] = useState<AdminUserRecord | null>(null);
+  const [revoking, setRevoking] = useState(false);
 
   // Suspend / Restore confirm
   const [suspendTarget, setSuspendTarget] = useState<AdminUserRecord | null>(null);
@@ -200,10 +220,15 @@ export function UsersPage() {
     setInspectingId(userId);
     setLoadingDetail(true);
     setDetail(null);
+    setUsageDetail(null);
     try {
-      const res = await client.getUserDetail(userId);
+      const [res, usageRes] = await Promise.all([
+        client.getUserDetail(userId),
+        client.getUsageUserDetail(userId, '30d').catch(() => null),
+      ]);
       if (reqId !== detailReqIdRef.current) return;
       setDetail(res);
+      setUsageDetail(usageRes);
     } catch (err) {
       if (reqId !== detailReqIdRef.current) return;
       pushToast({
@@ -219,11 +244,39 @@ export function UsersPage() {
     }
   };
 
+  const handlePurgeUserCache = async () => {
+    if (!purgeCacheTarget) return;
+    setPurgingCache(true);
+    try {
+      const res = await client.purgeCache('user', purgeCacheTarget.id);
+      pushToast({
+        kind: 'success',
+        title: 'User cache cleared',
+        description: `Removed ${formatNumber(res.deletedEntries)} cached entries (${formatBytes(res.freedBytes)}) for ${purgeCacheTarget.email}.`,
+      });
+      const targetId = purgeCacheTarget.id;
+      setPurgeCacheTarget(null);
+      if (inspectingId === targetId) {
+        const refreshedUsage = await client.getUsageUserDetail(targetId, '30d').catch(() => null);
+        if (refreshedUsage) setUsageDetail(refreshedUsage);
+      }
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not purge user cache',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setPurgingCache(false);
+    }
+  };
+
   const openEditModal = (user: AdminUserRecord) => {
     setEditTarget(user);
     setEditName(user.displayName);
     setEditRole(user.role);
     setEditStatus(user.status);
+    setEditAccessMode(user.accessMode);
     setEditReason(user.suspendedReason ?? '');
     setEditReqLimit(String(user.quotas.monthlyRequestLimit));
     setEditUnitLimit(String(user.quotas.monthlyTokenLimit));
@@ -255,6 +308,7 @@ export function UsersPage() {
         displayName: newName.trim() || undefined,
         password: newPassword || undefined,
         role: newRole,
+        accessMode: newAccessMode,
         quotas: parsedQuotas.quotas,
       });
       pushToast({
@@ -293,6 +347,7 @@ export function UsersPage() {
     try {
       const res = await client.updateUser(editTarget.id, {
         displayName: editName.trim(),
+        accessMode: editAccessMode,
         ...(isEditingSelf
           ? {}
           : {
@@ -347,6 +402,31 @@ export function UsersPage() {
       });
     } finally {
       setResetting(false);
+    }
+  };
+
+  const handleRevokeSessions = async () => {
+    if (!revokeTarget) return;
+    setRevoking(true);
+    try {
+      const res = await client.revokeUserSessions(revokeTarget.id);
+      pushToast({
+        kind: 'success',
+        title: 'Active sessions revoked',
+        description:
+          res.revokedCount > 0
+            ? `Signed out ${res.revokedCount} active ${res.revokedCount === 1 ? 'session' : 'sessions'} for ${revokeTarget.email}.`
+            : `No active sessions remained for ${revokeTarget.email}.`,
+      });
+      setRevokeTarget(null);
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not revoke sessions',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setRevoking(false);
     }
   };
 
@@ -528,9 +608,10 @@ export function UsersPage() {
               id="users-sort"
               ariaLabel="Sort users"
               value={sortBy}
-              onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'storage')}
+              onChange={(v) => setSortBy(v as 'lastActiveAt' | 'requests' | 'tokens' | 'storage')}
               options={[
                 { value: 'lastActiveAt', label: 'Sort: Last active' },
+                { value: 'tokens', label: 'Sort: AI units' },
                 { value: 'requests', label: 'Sort: Highest usage' },
                 { value: 'storage', label: 'Sort: Audio storage' },
               ]}
@@ -631,7 +712,10 @@ export function UsersPage() {
                             className="mt-0.5 truncate font-mono text-[11px] tabular-nums"
                             style={{ color: 'var(--text-muted)' }}
                           >
-                            {shortId(user.id)} · {user.usage.courseCount}c · {user.usage.lectureCount}l
+                            {shortId(user.id)} · {user.usage.courseCount}{' '}
+                            {user.usage.courseCount === 1 ? 'course' : 'courses'} ·{' '}
+                            {user.usage.lectureCount}{' '}
+                            {user.usage.lectureCount === 1 ? 'lecture' : 'lectures'}
                           </div>
                         </button>
                       </td>
@@ -671,7 +755,7 @@ export function UsersPage() {
                       </td>
 
                       <td className="px-3.5 py-3.5 align-top">
-                        <div className="flex flex-nowrap items-center justify-end gap-0">
+                        <div className="flex flex-nowrap items-center justify-end gap-0.5">
                           <CustomButton
                             variant="outline"
                             visualSize="xs"
@@ -686,7 +770,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               onClick={() => openEditModal(user)}
                             >
                               <Icon name="edit" size={14} />
@@ -697,7 +780,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               aria-label={`Reset quota for ${user.email}`}
                               onClick={() => {
                                 setResetTarget(user);
@@ -705,6 +787,16 @@ export function UsersPage() {
                               }}
                             >
                               <Icon name="rotate-ccw" size={14} />
+                            </CustomButton>
+                          </CustomTooltip>
+                          <CustomTooltip content={`Revoke all sessions for ${user.email}`}>
+                            <CustomButton
+                              variant="icon"
+                              visualSize="xs"
+                              aria-label={`Revoke sessions for ${user.email}`}
+                              onClick={() => setRevokeTarget(user)}
+                            >
+                              <Icon name="logout" size={14} />
                             </CustomButton>
                           </CustomTooltip>
                           <CustomTooltip
@@ -720,7 +812,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               disabled={isSelf}
                               aria-label={
                                 user.status === 'active'
@@ -742,7 +833,6 @@ export function UsersPage() {
                             <CustomButton
                               variant="icon"
                               visualSize="xs"
-                              className="-mx-1"
                               disabled={isSelf}
                               aria-label={`Delete ${user.email}`}
                               onClick={() => {
@@ -848,6 +938,13 @@ export function UsersPage() {
                       <CustomButton
                         variant="ghost"
                         visualSize="xs"
+                        onClick={() => setRevokeTarget(user)}
+                      >
+                        Revoke Sessions
+                      </CustomButton>
+                      <CustomButton
+                        variant="ghost"
+                        visualSize="xs"
                         disabled={isSelf}
                         onClick={() => {
                           setSuspendTarget(user);
@@ -892,17 +989,24 @@ export function UsersPage() {
         footer={
           detail ? (
             <>
-              <CustomButton variant="outline" onClick={() => openEditModal(detail.user)}>
-                Edit Quotas & Role
+              <CustomButton
+                variant="danger-soft"
+                onClick={() => setRevokeTarget(detail.user)}
+              >
+                <Icon name="logout" size={14} />
+                <span>Revoke All Sessions</span>
               </CustomButton>
               <CustomButton
-                variant="primary"
+                variant="outline"
                 onClick={() => {
                   setResetTarget(detail.user);
                   setResetScope('all');
                 }}
               >
                 Reset Quota
+              </CustomButton>
+              <CustomButton variant="primary" onClick={() => openEditModal(detail.user)}>
+                Edit Account
               </CustomButton>
             </>
           ) : null
@@ -966,6 +1070,91 @@ export function UsersPage() {
                 />
               </div>
             </div>
+
+            {usageDetail ? (
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <h3 className="m-0 text-[13.5px] font-semibold">AI Units & Cache (30d)</h3>
+                  {onOpenUsage ? (
+                    <CustomButton
+                      variant="ghost"
+                      visualSize="xs"
+                      onClick={() => {
+                        setInspectingId(null);
+                        onOpenUsage();
+                      }}
+                    >
+                      <span>Open Full Usage</span>
+                      <Icon name="chevron-right" size={14} />
+                    </CustomButton>
+                  ) : null}
+                </div>
+                <div
+                  className="grid grid-cols-2 gap-px overflow-hidden rounded-[9px]"
+                  style={{
+                    backgroundColor: 'var(--border-hairline)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Total AI Units
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatCompactNumber(usageDetail.period.totalTokens)}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      In {formatCompactNumber(usageDetail.period.inputTokens)} · Out{' '}
+                      {formatCompactNumber(usageDetail.period.outputTokens)}
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Cache Hit Rate
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {usageDetail.period.cacheHitRatePct.toFixed(1)}%
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatCompactNumber(usageDetail.period.tokensSaved)} saved
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Est. Net Spend
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatUsd(usageDetail.period.netCostUsd)}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--success-text)' }}>
+                      Saved {formatUsd(usageDetail.period.costSavedUsd)}
+                    </div>
+                  </div>
+                  <div className="p-3" style={{ backgroundColor: 'var(--bg-sidebar)' }}>
+                    <div className="text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                      Server Cache
+                    </div>
+                    <div className="mt-0.5 font-mono text-[14.5px] font-semibold tabular-nums">
+                      {formatNumber(usageDetail.cacheFootprint.activeEntries)} entries
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                      {formatBytes(usageDetail.cacheFootprint.totalBytes)} · {formatNumber(usageDetail.period.syncOps)} sync
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-2 flex items-center justify-end">
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    disabled={usageDetail.cacheFootprint.activeEntries === 0}
+                    onClick={() => setPurgeCacheTarget(detail.user)}
+                  >
+                    <Icon name="trash" size={13} />
+                    <span>Purge User Cache</span>
+                  </CustomButton>
+                </div>
+              </div>
+            ) : null}
 
             <div>
               <h3 className="m-0 mb-2 text-[13.5px] font-semibold">Quota Utilization</h3>
@@ -1093,16 +1282,29 @@ export function UsersPage() {
             value={newPassword}
             onChange={(e) => setNewPassword(e.target.value)}
           />
-          <CustomSelect
-            id="add-user-role"
-            label="Account Role"
-            value={newRole}
-            onChange={(v) => setNewRole(v as UserRole)}
-            options={[
-              { value: 'user', label: 'Standard User' },
-              { value: 'admin', label: 'Administrator' },
-            ]}
-          />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <CustomSelect
+              id="add-user-role"
+              label="Account Role"
+              value={newRole}
+              onChange={(v) => setNewRole(v as UserRole)}
+              options={[
+                { value: 'user', label: 'Standard User' },
+                { value: 'admin', label: 'Administrator' },
+              ]}
+            />
+            <CustomSelect
+              id="add-user-access-mode"
+              label="Access Mode"
+              value={newAccessMode}
+              onChange={(v) => setNewAccessMode(v as UserAccessMode)}
+              options={[
+                { value: 'hosted', label: 'Keyleaf Hosted' },
+                { value: 'byok', label: 'Free Personal' },
+                { value: 'hybrid', label: 'Hybrid' },
+              ]}
+            />
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <CustomInput
               id="add-user-req-limit"
@@ -1172,7 +1374,7 @@ export function UsersPage() {
             value={editName}
             onChange={(e) => setEditName(e.target.value)}
           />
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <CustomSelect
               id="edit-user-role"
               label="Role"
@@ -1193,6 +1395,17 @@ export function UsersPage() {
               options={[
                 { value: 'active', label: 'Active' },
                 { value: 'suspended', label: 'Suspended' },
+              ]}
+            />
+            <CustomSelect
+              id="edit-user-access-mode"
+              label="Access Mode"
+              value={editAccessMode}
+              onChange={(v) => setEditAccessMode(v as UserAccessMode)}
+              options={[
+                { value: 'hosted', label: 'Keyleaf Hosted' },
+                { value: 'byok', label: 'Free Personal' },
+                { value: 'hybrid', label: 'Hybrid' },
               ]}
             />
           </div>
@@ -1332,6 +1545,42 @@ export function UsersPage() {
           ) : undefined
         }
         confirmLabel={suspendTarget?.status === 'active' ? 'Suspend Account' : 'Activate Account'}
+      />
+
+      {/* Purge User Cache Confirmation */}
+      <CustomAlertDialog
+        open={Boolean(purgeCacheTarget)}
+        onCancel={() => setPurgeCacheTarget(null)}
+        onConfirm={() => {
+          void handlePurgeUserCache();
+        }}
+        loading={purgingCache}
+        confirmVariant="danger"
+        title="Purge user response cache?"
+        description={
+          purgeCacheTarget
+            ? `Clear cached AI responses for ${purgeCacheTarget.email}. Future repeat requests will compute fresh answers.`
+            : ''
+        }
+        confirmLabel="Purge User Cache"
+      />
+
+      {/* Revoke All Sessions Confirmation */}
+      <CustomAlertDialog
+        open={Boolean(revokeTarget)}
+        onCancel={() => setRevokeTarget(null)}
+        onConfirm={() => {
+          void handleRevokeSessions();
+        }}
+        loading={revoking}
+        confirmVariant="danger"
+        title="Sign out all active sessions?"
+        description={
+          revokeTarget
+            ? `Revoke all active sign-in sessions for ${revokeTarget.email}. They will need to sign in again on all devices.`
+            : ''
+        }
+        confirmLabel="Revoke All Sessions"
       />
 
       {/* Delete User Confirmation */}

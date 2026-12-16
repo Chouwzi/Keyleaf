@@ -18,16 +18,16 @@ import {
   type WorkerEnv,
 } from './types';
 
-export const MAX_BULK_IMPORT_KEYS = 50;
+const MAX_BULK_IMPORT_KEYS = 50;
 export const MAX_TOTAL_POOL_KEYS = 200;
-export const MIN_KEY_ENCRYPTION_SECRET_LENGTH = 16;
-export const HALF_OPEN_PROBE_MIN_INTERVAL_MS = 5_000;
-export const KEY_PROBE_TIMEOUT_MS = 10_000;
-export const RPM_WINDOW_MS = 60_000;
-export const EWMA_ALPHA = 0.3;
-export const MIN_RETRY_AFTER_SECONDS = 15;
-export const MAX_RETRY_AFTER_SECONDS = 3600;
-export const MAX_ROTATION_ATTEMPTS = 3;
+const MIN_KEY_ENCRYPTION_SECRET_LENGTH = 16;
+const HALF_OPEN_PROBE_MIN_INTERVAL_MS = 5_000;
+const KEY_PROBE_TIMEOUT_MS = 10_000;
+const RPM_WINDOW_MS = 60_000;
+const EWMA_ALPHA = 0.3;
+const MIN_RETRY_AFTER_SECONDS = 15;
+const MAX_RETRY_AFTER_SECONDS = 3600;
+const MAX_ROTATION_ATTEMPTS = 3;
 
 const AES_GCM_VERSION = 'v1';
 const AES_GCM_IV_BYTES = 12;
@@ -183,7 +183,7 @@ export function maskProviderKey(rawKey: string): string {
   return '****';
 }
 
-export function validateGeminiApiKeyInput(rawKey: unknown): string {
+function validateGeminiApiKeyInput(rawKey: unknown): string {
   if (typeof rawKey !== 'string') {
     throw new CloudApiError(400, 'KEY_INVALID');
   }
@@ -199,7 +199,7 @@ export function validateGeminiApiKeyInput(rawKey: unknown): string {
   return trimmed;
 }
 
-export function validateKeyWeight(weight: unknown, fallback: number = 1): number {
+function validateKeyWeight(weight: unknown, fallback: number = 1): number {
   if (weight === undefined) {
     return fallback;
   }
@@ -401,7 +401,7 @@ export function parseRetryAfterSeconds(
   return null;
 }
 
-export function computeRateLimitCooldownMs(
+function computeRateLimitCooldownMs(
   consecutiveErrors: number,
   retryAfterHeader: string | null | undefined,
   nowMs: number,
@@ -414,7 +414,7 @@ export function computeRateLimitCooldownMs(
   return BACKOFF_429_SECONDS[idx]! * 1000;
 }
 
-export function computeTransientCooldownMs(consecutiveErrors: number): number {
+function computeTransientCooldownMs(consecutiveErrors: number): number {
   const exp = Math.min(Math.max(0, consecutiveErrors - 1), 3);
   return 15_000 * 2 ** exp;
 }
@@ -564,14 +564,14 @@ export interface AddProviderKeyInput {
   enabled?: unknown;
 }
 
-export interface PatchProviderKeyRequest {
+interface PatchProviderKeyRequest {
   label?: unknown;
   weight?: unknown;
   enabled?: unknown;
   resetHealth?: unknown;
 }
 
-export interface RotationAttemptOutcome<T> {
+interface RotationAttemptOutcome<T> {
   ok: boolean;
   /** Upstream HTTP status code, or null on network/transport error. */
   status: number | null;
@@ -579,7 +579,7 @@ export interface RotationAttemptOutcome<T> {
   value?: T;
 }
 
-export type ExecuteWithRotationOutcome<T> =
+type ExecuteWithRotationOutcome<T> =
   | {
       ok: true;
       value: T;
@@ -598,7 +598,7 @@ export type ExecuteWithRotationOutcome<T> =
       latencyMs: number;
     };
 
-export interface KeyProbeResult {
+interface KeyProbeResult {
   keyId: string;
   maskedHint: string;
   ok: boolean;
@@ -615,10 +615,11 @@ interface InternalPoolEntry {
   envRawKey: string | null;
 }
 
-export interface GeminiKeyPoolConfig {
+interface GeminiKeyPoolConfig {
   store?: ControlPlaneStore;
   env?: Partial<WorkerEnv>;
   runtime?: GeminiKeyPoolRuntime;
+  strategyOverride?: KeyPoolStrategy;
   clock?: () => number;
   fetchFn?: typeof fetch;
   allowedUpstreamHosts?: readonly string[];
@@ -638,6 +639,7 @@ export class GeminiKeyPool {
   private readonly store?: ControlPlaneStore;
   private readonly env?: Partial<WorkerEnv>;
   private readonly runtime: GeminiKeyPoolRuntime;
+  private readonly strategyOverride?: KeyPoolStrategy;
   private readonly clock: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly allowedHosts: readonly string[];
@@ -647,6 +649,7 @@ export class GeminiKeyPool {
     this.store = config.store;
     this.env = config.env;
     this.runtime = config.runtime ?? new GeminiKeyPoolRuntime();
+    this.strategyOverride = config.strategyOverride;
     this.clock = config.clock ?? (() => Date.now());
     this.fetchFn = config.fetchFn ?? fetch;
     this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
@@ -658,6 +661,9 @@ export class GeminiKeyPool {
   }
 
   private async resolveStrategy(): Promise<KeyPoolStrategy> {
+    if (this.strategyOverride && isValidKeyPoolStrategy(this.strategyOverride)) {
+      return this.strategyOverride;
+    }
     if (this.store) {
       const cfg = await this.store.getSystemConfig();
       if (isValidKeyPoolStrategy(cfg.keyPoolStrategy)) {

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { useAdmin } from '../api/AdminContext';
+import { useAdmin, type AdminThemePreference } from '../api/AdminContext';
 import { AdminApiError } from '../api/adminApiClient';
 import { AdminValidationError } from '../utils/url';
 import {
@@ -10,16 +10,29 @@ import {
   SegmentedControl,
 } from '../ui';
 
-type AuthTab = 'password' | 'credential';
+type AuthMode = 'password' | 'credential';
+
+const APPEARANCE_OPTIONS: ReadonlyArray<{ value: AdminThemePreference; label: string }> = [
+  { value: 'system', label: 'Auto' },
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+];
 
 export function LoginPage() {
-  const { apiBase, theme, toggleTheme, signInWithPassword, signInWithCredential, enterPreviewMode } =
-    useAdmin();
+  const {
+    apiBase,
+    themePreference,
+    setThemePreference,
+    signInWithPassword,
+    signInWithCredential,
+    enterPreviewMode,
+  } = useAdmin();
 
-  const [authTab, setAuthTab] = useState<AuthTab>('password');
+  const [authMode, setAuthMode] = useState<AuthMode>('password');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [sessionCredential, setSessionCredential] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(Boolean(apiBase));
   const [showServerOverride, setShowServerOverride] = useState(Boolean(apiBase));
   const [customServerAddress, setCustomServerAddress] = useState(apiBase);
   const [submitting, setSubmitting] = useState(false);
@@ -27,7 +40,10 @@ export function LoginPage() {
 
   useEffect(() => {
     setCustomServerAddress(apiBase);
-    setShowServerOverride(Boolean(apiBase));
+    if (apiBase) {
+      setShowAdvanced(true);
+      setShowServerOverride(true);
+    }
   }, [apiBase]);
 
   const handleSubmit = async (event: FormEvent) => {
@@ -36,7 +52,7 @@ export function LoginPage() {
     setSubmitting(true);
     try {
       const serverAddr = showServerOverride ? customServerAddress.trim() : apiBase;
-      if (authTab === 'password') {
+      if (authMode === 'password') {
         if (!email.trim() || !password) {
           setErrorMessage('Enter both your administrator email and password.');
           return;
@@ -63,58 +79,47 @@ export function LoginPage() {
   return (
     <div
       className="flex min-h-dvh flex-col"
-      style={{ backgroundColor: 'var(--bg-sidebar)', color: 'var(--text-primary)' }}
+      style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
       <header
-        className="flex h-[56px] items-center justify-between px-4 sm:px-5"
+        className="flex h-[56px] items-center justify-between px-4 sm:px-6"
         style={{
-          backgroundColor: 'var(--bg-canvas)',
+          backgroundColor: 'var(--bg-card)',
           borderBottom: '1px solid var(--border-hairline)',
         }}
       >
         <KeyleafLogo size={24} subtitle="Operations Studio" />
-        <CustomButton
-          variant="ghost"
-          visualSize="sm"
-          onClick={toggleTheme}
-          aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-        >
-          <Icon name={theme === 'light' ? 'moon' : 'sun'} size={15} />
-          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-        </CustomButton>
+        <SegmentedControl<AdminThemePreference>
+          ariaLabel="Appearance preference"
+          size="sm"
+          value={themePreference}
+          onChange={setThemePreference}
+          options={APPEARANCE_OPTIONS}
+        />
       </header>
 
-      <main className="flex flex-1 items-center justify-center p-4 sm:p-5">
+      <main className="flex flex-1 flex-col items-center justify-center p-4 sm:p-6">
         <div
-          className="w-full max-w-[420px] rounded-[12px] p-5 sm:p-6"
+          className="w-full max-w-[416px] rounded-[14px] p-6 sm:p-7"
           style={{
             backgroundColor: 'var(--bg-card)',
             border: '1px solid var(--border-hairline)',
+            boxShadow: 'var(--shadow-settings)',
           }}
         >
-          <div className="mb-4">
-            <h1 className="m-0 text-[19px] font-semibold leading-[1.25] tracking-[-0.02em] text-balance">
+          <div className="mb-5">
+            <h1 className="m-0 text-[20px] font-semibold leading-[1.25] tracking-[-0.02em] text-balance">
               Sign in to Operations Studio
             </h1>
+            <p className="m-0 mt-1.5 text-[13px] leading-[1.45]" style={{ color: 'var(--text-secondary)' }}>
+              {authMode === 'password'
+                ? 'Use your Keyleaf administrator email and password.'
+                : 'Sign in with a signed administrator session key.'}
+            </p>
           </div>
 
-          <SegmentedControl<AuthTab>
-            ariaLabel="Sign in method"
-            fullWidth
-            value={authTab}
-            onChange={(next) => {
-              setAuthTab(next);
-              setErrorMessage(null);
-            }}
-            options={[
-              { value: 'password', label: 'Email & Password' },
-              { value: 'credential', label: 'Admin Session Key' },
-            ]}
-            className="mb-4"
-          />
-
           <form noValidate onSubmit={handleSubmit} className="flex flex-col gap-3.5">
-            {authTab === 'password' ? (
+            {authMode === 'password' ? (
               <>
                 <CustomInput
                   id="login-email"
@@ -138,8 +143,8 @@ export function LoginPage() {
             ) : (
               <CustomInput
                 id="login-session-key"
-                label="Admin Session Credential"
-                placeholder="Paste signed session credential"
+                label="Admin Session Key"
+                placeholder="Paste signed session key"
                 autoComplete="off"
                 spellCheck={false}
                 revealToggle
@@ -149,29 +154,16 @@ export function LoginPage() {
               />
             )}
 
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowServerOverride((v) => !v)}
-                className="inline-flex min-h-[44px] cursor-pointer items-center gap-1.5 border-0 bg-transparent p-0 text-[12.5px] font-medium"
-                style={{ color: 'var(--accent-text)' }}
-              >
-                <Icon name="server" size={14} />
-                <span>{showServerOverride ? 'Hide Server Address' : 'Set custom Server Address'}</span>
-              </button>
-              {showServerOverride ? (
-                <div className="mt-1">
-                  <CustomInput
-                    id="login-server-address"
-                    label="Server Address"
-                    placeholder="Leave blank for same-origin or https://api.keyleaf.dev"
-                    monospace
-                    value={customServerAddress}
-                    onChange={(e) => setCustomServerAddress(e.target.value)}
-                  />
-                </div>
-              ) : null}
-            </div>
+            {showServerOverride ? (
+              <CustomInput
+                id="login-server-address"
+                label="Server Address"
+                placeholder="Leave blank for same-origin or https://api.keyleaf.dev"
+                monospace
+                value={customServerAddress}
+                onChange={(e) => setCustomServerAddress(e.target.value)}
+              />
+            ) : null}
 
             {errorMessage ? (
               <div
@@ -194,26 +186,78 @@ export function LoginPage() {
               loading={submitting}
               className="mt-1 w-full"
             >
-              {submitting ? 'Verifying access...' : 'Sign in'}
+              {submitting ? 'Verifying Access...' : 'Sign In'}
             </CustomButton>
           </form>
 
+          {/* Calm secondary disclosures tucked beneath primary sign-in */}
           <div
-            className="mt-4 pt-4"
+            className="mt-5 pt-4"
             style={{ borderTop: '1px solid var(--border-hairline)' }}
           >
-            <CustomButton
-              variant="outline"
-              visualSize="md"
-              className="w-full"
-              onClick={() => {
-                void enterPreviewMode();
-              }}
+            <button
+              type="button"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((open) => !open)}
+              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between rounded-[8px] border-0 bg-transparent px-1 text-[12.5px] font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+              style={{ color: 'var(--text-secondary)' }}
             >
-              <Icon name="play" size={14} />
-              <span>Preview with Sample Data</span>
-            </CustomButton>
+              <span>Alternative Sign-In Options</span>
+              <span
+                className="inline-flex transition-transform duration-150"
+                style={{ transform: showAdvanced ? 'rotate(180deg)' : 'rotate(0deg)' }}
+              >
+                <Icon name="chevron-down" size={15} />
+              </span>
+            </button>
+
+            {showAdvanced ? (
+              <div className="mt-2 flex flex-col gap-1.5 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode((prev) => (prev === 'password' ? 'credential' : 'password'));
+                    setErrorMessage(null);
+                  }}
+                  className="inline-flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 text-left text-[12.5px] font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  <Icon name="key" size={14} />
+                  <span>
+                    {authMode === 'password'
+                      ? 'Use Admin Session Key'
+                      : 'Use Email & Password'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowServerOverride((v) => !v)}
+                  className="inline-flex min-h-[44px] w-full cursor-pointer items-center gap-2 rounded-[8px] border-0 bg-transparent px-2 text-left text-[12.5px] font-medium transition-colors hover:bg-[var(--bg-subtle)]"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  <Icon name="server" size={14} />
+                  <span>
+                    {showServerOverride ? 'Hide Server Address' : 'Set Custom Server Address'}
+                  </span>
+                </button>
+              </div>
+            ) : null}
           </div>
+        </div>
+
+        {/* Quiet sample-data evaluation option outside the primary card */}
+        <div className="mt-4 flex items-center justify-center">
+          <CustomButton
+            variant="ghost"
+            visualSize="sm"
+            onClick={() => {
+              void enterPreviewMode();
+            }}
+          >
+            <Icon name="play" size={14} />
+            <span>Preview with Sample Data</span>
+          </CustomButton>
         </div>
       </main>
     </div>

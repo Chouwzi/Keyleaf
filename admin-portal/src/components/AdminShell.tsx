@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { useAdmin } from '../api/AdminContext';
+import { useAdmin, type AdminThemePreference } from '../api/AdminContext';
 import type { AdminRoutePath } from '../api/types';
+import type { AdminNavigateFn } from '../router';
 import {
   Badge,
   CustomButton,
   CustomTooltip,
   Icon,
   KeyleafLogo,
+  SegmentedControl,
   cn,
   useBodyScrollLock,
   useOverlayFocus,
@@ -22,7 +24,8 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { path: '/', label: 'Overview', icon: 'overview' },
-  { path: '/models', label: 'AI Models', icon: 'cpu' },
+  { path: '/usage', label: 'Usage & Cache', icon: 'activity' },
+  { path: '/models', label: 'AI & Keys', icon: 'cpu' },
   { path: '/users', label: 'Users & Quotas', icon: 'users' },
   { path: '/content', label: 'Content & Audio', icon: 'folder' },
   { path: '/system', label: 'System & Logs', icon: 'settings' },
@@ -30,15 +33,31 @@ const NAV_ITEMS: readonly NavItem[] = [
 
 const ROUTE_TITLES: Record<AdminRoutePath, string> = {
   '/': 'Overview',
-  '/models': 'AI Models',
+  '/usage': 'Usage & Cache',
+  '/models': 'AI & Keys',
   '/users': 'Users & Quotas',
   '/content': 'Content & Audio',
   '/system': 'System & Logs',
 };
 
+const APPEARANCE_OPTIONS: ReadonlyArray<{ value: AdminThemePreference; label: string }> = [
+  { value: 'system', label: 'Auto' },
+  { value: 'light', label: 'Light' },
+  { value: 'dark', label: 'Dark' },
+];
+
+function getInitials(displayName?: string | null, email?: string | null): string {
+  const source = (displayName || email || 'KL').trim();
+  const parts = source.split(/[\s@._-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ''}${parts[1]![0] ?? ''}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
 export interface AdminShellProps {
   route: AdminRoutePath;
-  onNavigate: (route: AdminRoutePath) => void;
+  onNavigate: AdminNavigateFn;
   activeDefaultModel?: string;
   children: ReactNode;
 }
@@ -49,12 +68,23 @@ export function AdminShell({
   activeDefaultModel = 'gemini-flash-lite-latest',
   children,
 }: AdminShellProps) {
-  const { mode, adminUser, theme, toggleTheme, signOut, lastRefreshedAt, triggerRefresh } =
-    useAdmin();
+  const {
+    mode,
+    adminUser,
+    theme,
+    themePreference,
+    setThemePreference,
+    toggleTheme,
+    signOut,
+    lastRefreshedAt,
+    triggerRefresh,
+  } = useAdmin();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
   const mobileCloseRef = useRef<HTMLButtonElement | null>(null);
+  const accountWrapRef = useRef<HTMLDivElement | null>(null);
 
   const closeMobileNav = useCallback(() => {
     setMobileNavOpen(false);
@@ -68,6 +98,26 @@ export function AdminShell({
   });
 
   useBodyScrollLock(mobileNavOpen);
+
+  useEffect(() => {
+    if (!accountMenuOpen || typeof document === 'undefined') return;
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null;
+      if (target && accountWrapRef.current?.contains(target)) return;
+      setAccountMenuOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setAccountMenuOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [accountMenuOpen]);
 
   useEffect(() => {
     if (!mobileNavOpen || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -100,6 +150,7 @@ export function AdminShell({
   }, [mobileNavOpen]);
 
   const title = ROUTE_TITLES[route] ?? ROUTE_TITLES['/'];
+  const initials = getInitials(adminUser?.displayName, adminUser?.email);
 
   const handleSelectNav = (path: AdminRoutePath) => {
     onNavigate(path);
@@ -120,8 +171,9 @@ export function AdminShell({
             aria-label={isCollapsed ? item.label : undefined}
             onClick={() => handleSelectNav(item.path)}
             className={cn(
-              'flex min-h-[44px] w-full cursor-pointer items-center rounded-[8px] border-0 px-3 text-left text-[13.5px] font-medium transition-colors duration-150',
+              'flex min-h-[44px] w-full cursor-pointer items-center rounded-[9px] border-0 px-3 text-left text-[13.5px] font-medium transition-colors duration-150',
               isCollapsed ? 'justify-center px-0' : 'gap-2.5',
+              !active && 'hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
             )}
             style={{
               backgroundColor: active ? 'var(--accent-soft)' : 'transparent',
@@ -153,7 +205,7 @@ export function AdminShell({
       className="flex min-h-dvh w-full"
       style={{ backgroundColor: 'var(--bg-canvas)', color: 'var(--text-primary)' }}
     >
-      {/* Desktop persistent collapsible sidebar */}
+      {/* Desktop persistent collapsible sidebar — navigation only (Apple HIG sidebars.md) */}
       <aside
         aria-label="Sidebar navigation"
         className={cn(
@@ -186,49 +238,22 @@ export function AdminShell({
 
         {renderNavLinks(collapsed)}
 
-        <div
-          className="flex shrink-0 flex-col gap-2 p-3"
-          style={{ borderTop: '1px solid var(--border-hairline)' }}
-        >
-          {!collapsed ? (
-            <div className="px-1.5">
-              <div className="truncate text-[12.5px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                {adminUser?.displayName ?? 'Keyleaf Operator'}
-              </div>
-              <div className="truncate text-[11.5px]" style={{ color: 'var(--text-secondary)' }}>
-                {adminUser?.email ?? 'admin@keyleaf.dev'}
-              </div>
+        {!collapsed ? (
+          <div
+            className="shrink-0 px-4 py-3 text-[11.5px]"
+            style={{
+              borderTop: '1px solid var(--border-hairline)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="truncate">Keyleaf Studio</span>
+              <span className="font-mono tabular-nums">
+                {adminUser?.serviceVersion ? `v${adminUser.serviceVersion}` : 'Live'}
+              </span>
             </div>
-          ) : null}
-          <div className={cn('flex items-center gap-1', collapsed ? 'flex-col' : 'justify-between')}>
-            <CustomTooltip
-              content={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-              placement="right"
-              disabled={!collapsed}
-            >
-              <CustomButton
-                variant="ghost"
-                visualSize="sm"
-                onClick={toggleTheme}
-                aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-              >
-                <Icon name={theme === 'light' ? 'moon' : 'sun'} size={15} />
-                {!collapsed ? <span>{theme === 'light' ? 'Dark' : 'Light'}</span> : null}
-              </CustomButton>
-            </CustomTooltip>
-            <CustomTooltip content="Sign out" placement="right" disabled={!collapsed}>
-              <CustomButton
-                variant="ghost"
-                visualSize="sm"
-                onClick={signOut}
-                aria-label="Sign out"
-              >
-                <Icon name="logout" size={15} />
-                {!collapsed ? <span>Sign out</span> : null}
-              </CustomButton>
-            </CustomTooltip>
           </div>
-        </div>
+        ) : null}
       </aside>
 
       {/* Mobile slide-over navigation drawer */}
@@ -242,7 +267,7 @@ export function AdminShell({
             tabIndex={-1}
             aria-label="Dismiss navigation menu"
             onClick={closeMobileNav}
-            className="fixed inset-0 cursor-default border-0 p-0"
+            className="kl-backdrop-blur fixed inset-0 cursor-default border-0 p-0"
             style={{ backgroundColor: 'var(--scrim)' }}
           />
           <div
@@ -298,7 +323,7 @@ export function AdminShell({
                 </CustomButton>
                 <CustomButton variant="ghost" visualSize="sm" onClick={signOut}>
                   <Icon name="logout" size={15} />
-                  <span>Sign out</span>
+                  <span>Sign Out</span>
                 </CustomButton>
               </div>
             </div>
@@ -312,7 +337,7 @@ export function AdminShell({
           className="sticky top-0 flex h-[56px] shrink-0 flex-nowrap items-center justify-between gap-2 px-3 sm:px-4 lg:px-6"
           style={{
             zIndex: 'var(--z-sticky)',
-            backgroundColor: 'var(--bg-canvas)',
+            backgroundColor: 'var(--bg-card)',
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
@@ -358,63 +383,137 @@ export function AdminShell({
 
             <span className="hidden xl:inline-flex">
               <CustomTooltip
-                content="Active default Fast note model served to clients"
+                content="Active default Fast note model. Click to manage models and defaults."
                 placement="bottom"
-                tapToggle
               >
-                <button
-                  type="button"
-                  aria-label={`Default fast model: ${activeDefaultModel}`}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-[6px] px-2.5 py-1 font-mono text-[11.5px] tabular-nums"
-                  style={{
-                    backgroundColor: 'var(--bg-subtle)',
-                    border: '1px solid var(--border-hairline)',
-                    color: 'var(--text-secondary)',
-                  }}
+                <CustomButton
+                  variant="secondary"
+                  visualSize="xs"
+                  onClick={() => onNavigate('/models', 'catalog')}
+                  aria-label={`Default fast model: ${activeDefaultModel}. Open AI & Keys`}
                 >
                   <Icon name="sparkles" size={13} />
-                  <span>{activeDefaultModel}</span>
-                </button>
+                  <span className="font-mono text-[11.5px] tabular-nums">{activeDefaultModel}</span>
+                </CustomButton>
               </CustomTooltip>
             </span>
 
-            <span className="hidden md:inline-flex">
-              <CustomTooltip
-                content="Last refreshed timestamp (UTC)"
-                placement="bottom"
-                tapToggle
-              >
-                <button
-                  type="button"
-                  aria-label={`Last refreshed ${formatTimestamp(lastRefreshedAt)} UTC`}
-                  className="cursor-pointer border-0 bg-transparent p-0 font-mono text-[11.5px] whitespace-nowrap tabular-nums"
-                  style={{ color: 'var(--text-muted)' }}
-                >
-                  {formatTimestamp(lastRefreshedAt)} UTC
-                </button>
-              </CustomTooltip>
-            </span>
-
-            <CustomButton
-              variant="outline"
-              visualSize="sm"
-              onClick={triggerRefresh}
-              aria-label="Refresh view"
+            <CustomTooltip
+              content={`Last refreshed ${formatTimestamp(lastRefreshedAt)} UTC`}
+              placement="bottom"
             >
-              <Icon name="refresh" size={14} />
-              <span className="hidden sm:inline">Refresh</span>
-            </CustomButton>
-
-            <span className="inline-flex shrink-0 lg:hidden">
               <CustomButton
-                variant="icon"
+                variant="outline"
                 visualSize="sm"
-                onClick={toggleTheme}
-                aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+                onClick={triggerRefresh}
+                aria-label={`Refresh view (last refreshed ${formatTimestamp(lastRefreshedAt)} UTC)`}
               >
-                <Icon name={theme === 'light' ? 'moon' : 'sun'} size={16} />
+                <Icon name="refresh" size={14} />
+                <span className="hidden sm:inline">Refresh</span>
               </CustomButton>
-            </span>
+            </CustomTooltip>
+
+            {/* Top-right Operator Account & Appearance popover */}
+            <div ref={accountWrapRef} className="relative inline-flex shrink-0">
+              <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                aria-label="Operator account and appearance"
+                onClick={() => setAccountMenuOpen((open) => !open)}
+                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-2 rounded-[9px] border-0 bg-transparent px-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                <span
+                  className="inline-flex size-8 items-center justify-center rounded-full text-[12px] font-semibold"
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-text)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  {initials}
+                </span>
+                <span className="hidden max-w-[132px] truncate text-[12.5px] font-medium md:inline">
+                  {adminUser?.displayName ?? 'Operator'}
+                </span>
+                <span className="hidden md:inline-flex" style={{ color: 'var(--text-secondary)' }}>
+                  <Icon name="chevron-down" size={14} />
+                </span>
+              </button>
+
+              {accountMenuOpen ? (
+                <div
+                  role="menu"
+                  aria-label="Account and appearance options"
+                  className="kl-modal-enter absolute right-0 top-[calc(100%+6px)] w-[272px] rounded-[12px] p-3"
+                  style={{
+                    zIndex: 'var(--z-popover)',
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-hairline)',
+                    boxShadow: 'var(--shadow-popover)',
+                  }}
+                >
+                  <div
+                    className="pb-3"
+                    style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {adminUser?.displayName ?? 'Keyleaf Operator'}
+                      </span>
+                      <Badge tone={mode === 'preview' ? 'warning' : 'accent'}>
+                        {mode === 'preview' ? 'Preview' : 'Admin'}
+                      </Badge>
+                    </div>
+                    <div className="mt-0.5 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                      {adminUser?.email ?? 'admin@keyleaf.dev'}
+                    </div>
+                    <div
+                      className="mt-1.5 font-mono text-[11px] tabular-nums"
+                      style={{ color: 'var(--text-muted)' }}
+                    >
+                      Synced {formatTimestamp(lastRefreshedAt)} UTC
+                    </div>
+                  </div>
+
+                  <div
+                    className="py-3"
+                    style={{ borderBottom: '1px solid var(--border-hairline)' }}
+                  >
+                    <div
+                      className="mb-2 text-[11.5px] font-medium"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      Appearance
+                    </div>
+                    <SegmentedControl<AdminThemePreference>
+                      ariaLabel="Appearance preference"
+                      fullWidth
+                      size="sm"
+                      value={themePreference}
+                      onChange={setThemePreference}
+                      options={APPEARANCE_OPTIONS}
+                    />
+                  </div>
+
+                  <div className="pt-2">
+                    <CustomButton
+                      variant="ghost"
+                      visualSize="sm"
+                      className="w-full justify-start"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        signOut();
+                      }}
+                    >
+                      <Icon name="logout" size={15} />
+                      <span>Sign Out</span>
+                    </CustomButton>
+                  </div>
+                </div>
+              ) : null}
+            </div>
           </div>
         </header>
 

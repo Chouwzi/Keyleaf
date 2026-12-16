@@ -18,6 +18,7 @@ import {
   useToast,
   type SelectOption,
 } from '../ui-primitives';
+import { AccountStatusButton } from './AccountStatusButton';
 import {
   buildSortedCourseEntries,
   LibraryCourseSidebar,
@@ -119,7 +120,7 @@ export function HomeView({
   activeCourseId,
   initialLibraryTab = 'all',
   starredLectureIds,
-  userProfile: _userProfile,
+  userProfile,
   askPillSlot,
   askInspectorSlot,
   askInspectorOpen = false,
@@ -132,7 +133,7 @@ export function HomeView({
   onOpenGlobalSearch,
   onToggleTheme,
   onOpenSettings,
-  onOpenAccount: _onOpenAccount,
+  onOpenAccount,
   onNewBlankNote: _onNewBlankNote,
   onAskAiPrompt: _onAskAiPrompt,
 }: HomeViewProps) {
@@ -443,6 +444,13 @@ export function HomeView({
               ) : null}
             </CustomButton>
           </Tooltip>
+
+          <AccountStatusButton
+            userProfile={userProfile}
+            isCompact={isCompact}
+            onOpenAccount={onOpenAccount}
+            onOpenSettings={onOpenSettings}
+          />
 
           <Tooltip content={t('settings.title')} placement="bottom">
             <CustomButton
@@ -1009,13 +1017,9 @@ export function HomeView({
                                 }
                                 aria-pressed={isStarred}
                                 onClick={() => onToggleStarred(lecture.id)}
-                                className={`-mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent p-0 transition-opacity duration-150 hover:bg-[var(--bg-subtle)] ${
-                                  isStarred
-                                    ? 'opacity-100'
-                                    : 'opacity-50 group-hover:opacity-100 group-focus-within:opacity-100'
-                                }`}
+                                className="-mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent p-0 transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
                                 style={{
-                                  color: isStarred ? 'var(--warning)' : 'var(--text-secondary)',
+                                  color: isStarred ? 'var(--warning)' : 'var(--text-muted)',
                                 }}
                               >
                                 <Icon name="star" size={14} filled={isStarred} />

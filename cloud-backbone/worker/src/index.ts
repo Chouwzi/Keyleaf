@@ -1,5 +1,5 @@
 import { handleAdminRequest, type AdminActor } from './adminRoutes';
-import { InMemoryAdminStore, type ControlPlaneStore } from './adminStore';
+import type { ControlPlaneStore } from './adminStore';
 import {
   constantTimeEqual,
   createJwksFetcher,
@@ -20,30 +20,37 @@ import {
   type JwtVerificationConfig,
   type VerifiedSupabaseClaims,
 } from './auth';
-import { D1AdminStore, D1SyncStorageBackend } from './d1Storage';
-import { GeminiKeyPool, GeminiKeyPoolRuntime } from './geminiKeyPool';
+import {
+  D1AdminStore,
+  D1SyncStorageBackend,
+  getSystemConfigCacheStats,
+} from './d1Storage';
+import { GeminiKeyPool, GeminiKeyPoolRuntime, parseEnvGeminiKeys } from './geminiKeyPool';
 import {
   buildPublicModelCatalogResponse,
-  estimateUsageCostUsd,
+  estimateDetailedUsageCostUsd,
   resolveSynthesisModelFromCatalog,
 } from './modelCatalog';
 import {
   DEFAULT_GEMINI_MODEL,
+  formatSynthesisSse,
   NoteSynthesisModule,
   type SynthesisAction,
   type SynthesisRequestInput,
   type SynthesisResult,
 } from './noteSynthesis';
 import {
+  getOAuthProvidersPublicStatus,
+  handleOAuthCallback,
+  handleOAuthStart,
+  isOAuthProviderId,
+} from './oauth';
+import {
   createRequestId,
   logStructuredRequest,
   recordSanitizedError,
 } from './observability';
-import {
-  InMemorySyncStorageBackend,
-  OpLogSyncEngine,
-  type SyncOpInput,
-} from './opLogSync';
+import { OpLogSyncEngine, type SyncOpInput } from './opLogSync';
 import {
   DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
   handleR2AudioDelete,
@@ -64,6 +71,7 @@ import {
   isValidEmail,
   isValidModelId,
   jsonResponse,
+  maskSecretHint,
   normalizeEmail,
   parseCsvAllowlist,
   readLimitedBytes,
@@ -71,13 +79,22 @@ import {
   USER_ERROR_MESSAGES,
   VALID_SYNTHESIS_ACTIONS,
   validateCorsOriginEntry,
+  type CacheableSynthesisAction,
   type ExecutionContextLike,
+  type RuntimeCacheStatsSnapshot,
   type StoredUserRecord,
   type WorkerEnv,
 } from './types';
 
 const DEFAULT_MAX_JSON_BODY_BYTES = 1_048_576; // 1 MiB
 const DEFAULT_MAX_SYNTHESIS_BODY_BYTES = 8_388_608; // 8 MiB
+const MAX_SYNTHESIS_CACHE_ENTRY_BYTES = 131_072; // 128 KiB
+const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const CACHEABLE_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CacheableSynthesisAction>([
+  'ask',
+  'polish',
+  'rebuild',
+]);
 const DEFAULT_LOCAL_AUTH_ISSUER = 'https://auth.keyleaf.local/v1/auth';
 const ACCESS_TOKEN_TTL_SECONDS = 3600; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
@@ -85,15 +102,28 @@ const BOOTSTRAP_ADMIN_UUID = '00000000-0000-4000-8000-000000000001';
 const BOOTSTRAP_SYSTEM_EMAIL = 'bootstrap-system@keyleaf.local';
 const STATIC_ASSET_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+const APP_ASSET_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+const STATIC_FILE_EXTENSION_RE = /\.[a-z0-9]{1,8}$/i;
 
-export interface CloudBackboneDependencies {
+interface CloudBackboneDependencies {
   syncEngine?: OpLogSyncEngine;
   adminStore?: ControlPlaneStore;
   synthesisModule?: NoteSynthesisModule;
   jwksResolver?: () => Promise<JwksDocument>;
+  googleJwksResolver?: JwksResolverFn;
   clock?: () => number;
   fetchFn?: typeof fetch;
   logSink?: (line: string) => void;
+}
+
+interface AuthSessionUserPayload {
+  id: string;
+  email: string;
+  displayName: string;
+  role: string;
+  status: string;
+  accessMode: StoredUserRecord['accessMode'];
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -126,14 +156,20 @@ function parseAllowedOrigins(
   return normalized;
 }
 
-function applyStaticAssetSecurityHeaders(response: Response): Response {
+function applyStaticAssetSecurityHeaders(response: Response, pathname: string = '/'): Response {
+  const isAppPath = pathname === '/app' || pathname.startsWith('/app/');
   const headers = new Headers(response.headers);
-  headers.set('Content-Security-Policy', STATIC_ASSET_CSP);
+  headers.set('Content-Security-Policy', isAppPath ? APP_ASSET_CSP : STATIC_ASSET_CSP);
   headers.set('X-Frame-Options', 'DENY');
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
   headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  headers.set(
+    'Permissions-Policy',
+    isAppPath
+      ? 'camera=(), microphone=(self), display-capture=(self), geolocation=(), payment=()'
+      : 'camera=(), microphone=(), geolocation=(), payment=()',
+  );
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -149,6 +185,7 @@ function applySecurityAndCorsHeaders(
   const headers = new Headers(response.headers);
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'no-referrer');
+  headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   headers.set('X-Request-Id', requestId);
   if (!headers.has('Cache-Control')) {
     headers.set('Cache-Control', 'no-store');
@@ -159,11 +196,11 @@ function applySecurityAndCorsHeaders(
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     headers.set(
       'Access-Control-Allow-Headers',
-      'Authorization, Content-Type, Range, Accept',
+      'Authorization, Content-Type, Range, Accept, X-Keyleaf-Duration-Ms',
     );
     headers.set(
       'Access-Control-Expose-Headers',
-      'Content-Range, Accept-Ranges, Content-Length, ETag, Retry-After, X-Request-Id',
+      'Content-Range, Accept-Ranges, Content-Length, ETag, Retry-After, X-Request-Id, X-Keyleaf-Cache',
     );
   }
   return new Response(response.body, {
@@ -207,21 +244,6 @@ function isLocalAuthEnabled(env: WorkerEnv, deps: CloudBackboneDependencies): bo
   return envName === 'test' && !hasSupabaseJwtConfigured(env, deps);
 }
 
-function isInMemoryStoreAllowed(env: WorkerEnv, deps: CloudBackboneDependencies): boolean {
-  const envName = env.ENVIRONMENT?.trim().toLowerCase();
-  if (envName === 'test') {
-    return true;
-  }
-  if (envName && envName !== 'test') {
-    return false;
-  }
-  const hasRealSupabaseUrl = Boolean(
-    env.SUPABASE_URL?.trim() && !env.SUPABASE_URL.includes('project-ref.supabase.co'),
-  );
-  // Allow implicit InMemory store only for unit test harnesses injecting mock deps without real Supabase URL.
-  return !hasRealSupabaseUrl && Boolean(deps.jwksResolver || deps.syncEngine);
-}
-
 function hasSupabaseJwtConfigured(
   env: WorkerEnv,
   deps: CloudBackboneDependencies,
@@ -236,10 +258,78 @@ function hasSupabaseJwtConfigured(
   return true;
 }
 
+function hasSynthesisCacheBypassHeader(request: Request): boolean {
+  const cc = (request.headers.get('cache-control') ?? '').toLowerCase();
+  return cc.includes('no-cache') || cc.includes('no-store');
+}
+
+function hasCacheableSynthesisContent(input: SynthesisRequestInput): boolean {
+  return (
+    input.existingBlocks.length > 0 ||
+    (typeof input.question === 'string' && input.question.trim().length > 0) ||
+    (typeof input.transcriptHint === 'string' && input.transcriptHint.trim().length > 0) ||
+    (typeof input.fullTranscript === 'string' && input.fullTranscript.trim().length > 0)
+  );
+}
+
+async function computeSynthesisCacheKey(
+  userId: string,
+  input: SynthesisRequestInput,
+): Promise<string> {
+  if (
+    (input.courseGlossary !== undefined && typeof input.courseGlossary !== 'string') ||
+    (input.transcriptHint !== undefined && typeof input.transcriptHint !== 'string') ||
+    (input.fullTranscript !== undefined && typeof input.fullTranscript !== 'string') ||
+    (input.question !== undefined && typeof input.question !== 'string')
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  const normalizedBlocks: unknown[] = [];
+  for (const b of input.existingBlocks) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    normalizedBlocks.push([
+      b.id,
+      b.sortKey,
+      b.type,
+      b.status,
+      b.contentMd,
+      b.codeLang ?? null,
+      b.calloutKind ?? null,
+      b.revision ?? null,
+    ]);
+  }
+  const prefs = input.preferences
+    ? {
+        summaryStyle: input.preferences.summaryStyle ?? null,
+        customSummaryPrompt: input.preferences.customSummaryPrompt ?? null,
+        finalReviewDepth: input.preferences.finalReviewDepth ?? null,
+        capturePace: input.preferences.capturePace ?? null,
+      }
+    : null;
+  const canonical = JSON.stringify({
+    v: 1,
+    userId: userId.toLowerCase(),
+    action: input.action,
+    provider: input.provider ?? 'gemini',
+    model: input.model ?? '',
+    lectureId: input.lectureId,
+    question: input.question ?? null,
+    transcriptHint: input.transcriptHint ?? null,
+    fullTranscript: input.fullTranscript ?? null,
+    courseGlossary: input.courseGlossary ?? null,
+    preferences: prefs,
+    existingBlocks: normalizedBlocks,
+  });
+  return sha256HexString(canonical);
+}
+
 function resolveSupabaseJwtConfig(
   env: WorkerEnv,
   deps: CloudBackboneDependencies,
   jwksFetcherCache: Map<string, JwksResolverFn>,
+  onJwksCacheLookup?: (hit: boolean) => void,
 ): JwtVerificationConfig {
   const issuer = env.SUPABASE_ISSUER?.trim();
   if (!issuer) {
@@ -283,8 +373,10 @@ function resolveSupabaseJwtConfig(
     jwks = createJwksFetcher({
       jwksUrl,
       allowedHosts: [issuerHost],
+      cacheTtlMs: JWKS_CACHE_TTL_MS,
       fetchFn: deps.fetchFn,
       clock: deps.clock,
+      onCacheLookup: onJwksCacheLookup,
     });
     jwksFetcherCache.set(cacheKey, jwks);
   }
@@ -379,26 +471,17 @@ function scheduleBackground(ctx: ExecutionContextLike | undefined, work: Promise
  */
 export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) {
   const clock = deps.clock ?? (() => Date.now());
-  const defaultInMemorySync = new InMemorySyncStorageBackend(clock);
-  const defaultSyncEngine = deps.syncEngine ?? new OpLogSyncEngine(defaultInMemorySync);
-  const fallbackInMemorySync = defaultSyncEngine.getBackend() instanceof InMemorySyncStorageBackend
-    ? (defaultSyncEngine.getBackend() as InMemorySyncStorageBackend)
-    : defaultInMemorySync;
-  let fallbackInMemoryAdmin: ControlPlaneStore | null = deps.adminStore ?? null;
-
-  function getFallbackInMemoryAdmin(env: WorkerEnv): ControlPlaneStore {
-    if (!fallbackInMemoryAdmin) {
-      fallbackInMemoryAdmin = new InMemoryAdminStore({
-        syncBackend: fallbackInMemorySync,
-        env,
-        clock,
-      });
-    }
-    return fallbackInMemoryAdmin;
-  }
-
   const jwksFetcherCache = new Map<string, JwksResolverFn>();
+  const jwksCacheMetrics = { hits: 0, misses: 0 };
+  const recordJwksCacheLookup = (hit: boolean) => {
+    if (hit) jwksCacheMetrics.hits += 1;
+    else jwksCacheMetrics.misses += 1;
+  };
   const keyPoolRuntime = new GeminiKeyPoolRuntime();
+  // Lazy initialization avoids calling crypto.randomUUID() in Cloudflare Workers global scope.
+  let ephemeralOAuthCookieSeed: string | null = null;
+  const getEphemeralOAuthCookieSeed = (): string =>
+    (ephemeralOAuthCookieSeed ??= crypto.randomUUID());
   let cachedLocalSigningKey: Promise<Es256SigningKeyBundle> | null = null;
   let cachedPrivateJwkSource: string | undefined;
 
@@ -425,21 +508,16 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
   function resolveStores(
     env: WorkerEnv,
     userBearerToken?: string,
+    reuseAdminStore?: ControlPlaneStore,
   ): { syncEngine: OpLogSyncEngine; adminStore: ControlPlaneStore } {
-    if (deps.syncEngine && deps.adminStore) {
-      return { syncEngine: deps.syncEngine, adminStore: deps.adminStore };
-    }
-
-    let adminStore: ControlPlaneStore;
-    if (deps.adminStore) {
-      adminStore = deps.adminStore;
-    } else if (env.DB) {
-      adminStore = new D1AdminStore(env.DB, { env, clock });
-    } else if (isInMemoryStoreAllowed(env, deps)) {
-      adminStore = getFallbackInMemoryAdmin(env);
-    } else {
-      throw new CloudApiError(503, 'SERVICE_UNAVAILABLE');
-    }
+    const adminStore: ControlPlaneStore =
+      reuseAdminStore ??
+      deps.adminStore ??
+      (env.DB
+        ? new D1AdminStore(env.DB, { env, clock })
+        : (() => {
+            throw new CloudApiError(503, 'SERVICE_UNAVAILABLE');
+          })());
 
     if (deps.syncEngine) {
       return { syncEngine: deps.syncEngine, adminStore };
@@ -462,7 +540,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
       return { syncEngine: new OpLogSyncEngine(new D1SyncStorageBackend(env.DB, clock)), adminStore };
     }
 
-    return { syncEngine: defaultSyncEngine, adminStore };
+    throw new CloudApiError(503, 'SERVICE_UNAVAILABLE');
   }
 
   async function buildSignedSessionTokens(
@@ -477,13 +555,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     expiresAt: number;
     refreshExpiresAt: number;
     tokenType: 'Bearer';
-    user: {
-      id: string;
-      email: string;
-      displayName: string;
-      role: string;
-      status: string;
-    };
+    user: AuthSessionUserPayload;
   }> {
     const keyBundle = await getLocalEs256Key(env);
     const nowSec = Math.floor(clock() / 1000);
@@ -538,6 +610,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
         displayName: user.displayName,
         role: user.role,
         status: user.status,
+        accessMode: user.accessMode,
       },
     };
   }
@@ -551,13 +624,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     refreshToken: string;
     expiresAt: number;
     tokenType: 'Bearer';
-    user: {
-      id: string;
-      email: string;
-      displayName: string;
-      role: string;
-      status: string;
-    };
+    user: AuthSessionUserPayload;
   }> {
     const familyId = crypto.randomUUID();
     const jti = crypto.randomUUID();
@@ -626,7 +693,12 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
     }
 
     if (supaConfigured) {
-      const supaConfig = resolveSupabaseJwtConfig(env, deps, jwksFetcherCache);
+      const supaConfig = resolveSupabaseJwtConfig(
+        env,
+        deps,
+        jwksFetcherCache,
+        recordJwksCacheLookup,
+      );
       return verifySupabaseJwt(bearerToken, supaConfig, clock);
     }
 
@@ -758,13 +830,82 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
         trustXForwardedFor: env.TRUST_X_FORWARDED_FOR === 'true',
       });
 
-      // Delegate non-API static asset requests to Cloudflare Workers Static Assets with strict SPA security headers.
+      // Delegate non-API static asset requests to Cloudflare Workers Static Assets with path-scoped security headers.
       if (!rawPath.startsWith('/v1/') && rawPath !== '/v1' && env.ASSETS) {
-        const assetRes = await env.ASSETS.fetch(request);
-        return applyStaticAssetSecurityHeaders(assetRes);
+        const reqUrl = new URL(request.url);
+        if (rawPath === '/app' || rawPath === '/admin') {
+          const target = `${reqUrl.origin}${rawPath}/${reqUrl.search}`;
+          return applyStaticAssetSecurityHeaders(
+            new Response(null, { status: 308, headers: { Location: target } }),
+            `${rawPath}/`,
+          );
+        }
+        let assetRes = await env.ASSETS.fetch(request);
+        if (
+          assetRes.status === 404 &&
+          (request.method === 'GET' || request.method === 'HEAD') &&
+          !STATIC_FILE_EXTENSION_RE.test(rawPath)
+        ) {
+          if (rawPath.startsWith('/app/')) {
+            assetRes = await env.ASSETS.fetch(
+              new Request(`${reqUrl.origin}/app/index.html`, { method: request.method }),
+            );
+          } else if (rawPath.startsWith('/admin/')) {
+            assetRes = await env.ASSETS.fetch(
+              new Request(`${reqUrl.origin}/admin/index.html`, { method: request.method }),
+            );
+          }
+        }
+        return applyStaticAssetSecurityHeaders(assetRes, rawPath);
       }
 
       const requestOrigin = request.headers.get('origin');
+      let requestSelfOrigin: string | null = null;
+      try {
+        requestSelfOrigin = validateCorsOriginEntry(new URL(request.url).origin);
+      } catch {
+        requestSelfOrigin = null;
+      }
+      const isSameOriginRequest =
+        requestOrigin !== null && requestSelfOrigin !== null && requestOrigin === requestSelfOrigin;
+
+      // Fast edge health check without hitting remote D1 system_config when no cross-origin CORS header is present.
+      if (rawPath === '/v1/health' && requestOrigin === null) {
+        const healthRes =
+          request.method === 'GET'
+            ? jsonResponse({
+                ok: true,
+                service: 'keyleaf-cloud-backbone',
+                version: CLOUD_BACKBONE_VERSION,
+                environment: env.ENVIRONMENT?.trim() || 'production',
+              })
+            : jsonResponse(
+                {
+                  error: {
+                    code: 'METHOD_NOT_ALLOWED',
+                    userMessage: USER_ERROR_MESSAGES.METHOD_NOT_ALLOWED,
+                  },
+                },
+                405,
+              );
+        const secured = applySecurityAndCorsHeaders(healthRes, null, requestId);
+        logStructuredRequest(
+          {
+            requestId,
+            method: request.method,
+            route: rawPath,
+            status: secured.status,
+            durationMs: Math.max(0, clock() - startedAt),
+            userId: null,
+            action: null,
+            model: null,
+            errorCode: secured.status === 405 ? 'METHOD_NOT_ALLOWED' : null,
+            timestampMs: clock(),
+          },
+          deps.logSink,
+        );
+        return secured;
+      }
       let initialStores: { syncEngine: OpLogSyncEngine; adminStore: ControlPlaneStore } | null = null;
       let sysConfig: Awaited<ReturnType<ControlPlaneStore['getSystemConfig']>>;
       try {
@@ -773,7 +914,9 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
       } catch (err) {
         const fallbackAllowedOrigins = parseAllowedOrigins(env);
         const fallbackMatchedOrigin =
-          requestOrigin !== null && fallbackAllowedOrigins.has(requestOrigin) ? requestOrigin : null;
+          requestOrigin !== null && (isSameOriginRequest || fallbackAllowedOrigins.has(requestOrigin))
+            ? requestOrigin
+            : null;
         const apiErr =
           err instanceof CloudApiError
             ? err
@@ -791,8 +934,11 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
       const adminCorsOverride =
         sysConfig.updatedBy !== null ? sysConfig.corsAllowedOrigins : undefined;
       const allowedOrigins = parseAllowedOrigins(env, adminCorsOverride);
+      // Same-origin requests from unified /app/ or /admin/ assets must never be rejected by CORS self-lockout.
       const matchedOrigin =
-        requestOrigin !== null && allowedOrigins.has(requestOrigin) ? requestOrigin : null;
+        requestOrigin !== null && (isSameOriginRequest || allowedOrigins.has(requestOrigin))
+          ? requestOrigin
+          : null;
 
       let logUserId: string | null = null;
       let logAction: string | null = null;
@@ -898,6 +1044,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           store: storeForPool,
           env,
           runtime: keyPoolRuntime,
+          strategyOverride: sysConfig.keyPoolStrategy,
           clock,
           fetchFn: deps.fetchFn,
           allowedUpstreamHosts: resolveAllowedUpstreamHosts(),
@@ -1027,15 +1174,153 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             };
           }
 
-          const models = await initialStores.adminStore.listModels();
+          const models = await initialStores.adminStore.listModels({ includeUsageStats: false });
+          const enabledModels = models.filter((m) => m.enabled);
+          const hasGeminiEnvKey = parseEnvGeminiKeys(env).length > 0;
+          const needsGeminiKeyCheck =
+            !deps.synthesisModule &&
+            !hasGeminiEnvKey &&
+            enabledModels.some((m) => m.provider === 'gemini');
+          const hasGeminiKey =
+            Boolean(deps.synthesisModule) ||
+            hasGeminiEnvKey ||
+            (needsGeminiKeyCheck
+              ? await initialStores.adminStore.hasEnabledUsableProviderKey('gemini')
+              : false);
+          const rawOpenAiKey = env.OPENAI_API_KEY?.trim() ?? '';
+          const hasOpenAiKey =
+            Boolean(deps.synthesisModule) ||
+            (maskSecretHint(rawOpenAiKey).secretConfigured && !rawOpenAiKey.startsWith('REPLACE_WITH_'));
+          const hasConfiguredAiKey = enabledModels.some((m) =>
+            m.provider === 'gemini' ? hasGeminiKey : hasOpenAiKey,
+          );
+          const serverFeatureActive =
+            sysConfig.features.hostedSynthesisEnabled &&
+            !sysConfig.features.maintenanceMode &&
+            enabledModels.length > 0;
+          const serverModeAvailable = serverFeatureActive && hasConfiguredAiKey;
+          const serverModeReason: 'disabled' | 'no_provider_keys' | undefined = !serverFeatureActive
+            ? 'disabled'
+            : !hasConfiguredAiKey
+              ? 'no_provider_keys'
+              : undefined;
           const catalog = buildPublicModelCatalogResponse(models, {
             authenticated,
-            serverModeAvailable:
-              sysConfig.features.hostedSynthesisEnabled && !sysConfig.features.maintenanceMode,
+            serverModeAvailable,
+            serverModeReason,
             byokAllowed: sysConfig.features.byokAllowed,
             userQuota,
           });
           return finalize(jsonResponse(catalog, 200));
+        }
+
+        // -------------------------------------------------------------------
+        // Public Route 4: GET /v1/auth/providers & Plug-and-Play Social OAuth
+        // -------------------------------------------------------------------
+        if (rawPath === '/v1/auth/providers') {
+          if (request.method !== 'GET') {
+            throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          }
+          await applyLimit('public');
+          return finalize(
+            jsonResponse(
+              getOAuthProvidersPublicStatus(env, sysConfig.features.registrationEnabled),
+              200,
+            ),
+          );
+        }
+
+        if (rawPath === '/v1/auth/oauth/exchange') {
+          await guardLocalAuthPost();
+          const body = await readJsonBody(request, maxJsonBytes);
+          const rawCode = typeof body['code'] === 'string' ? body['code'].trim() : '';
+          if (!rawCode || rawCode.length > 256) {
+            throw new CloudApiError(401, 'AUTH_REQUIRED');
+          }
+          const codeHash = await sha256HexString(rawCode);
+          const consumedUserId = await initialStores.adminStore.consumeOAuthExchangeCode(
+            codeHash,
+            clock(),
+          );
+          if (!consumedUserId) {
+            throw new CloudApiError(401, 'AUTH_REQUIRED');
+          }
+          const user = await initialStores.adminStore.getStoredUserById(consumedUserId);
+          if (!user) {
+            throw new CloudApiError(401, 'AUTH_REQUIRED');
+          }
+          if (user.status === 'suspended') {
+            throw new CloudApiError(403, 'USER_SUSPENDED');
+          }
+          if (
+            user.role === 'admin' ||
+            isConfiguredAdminIdentity(env, user.id, user.email, true) ||
+            user.email === BOOTSTRAP_SYSTEM_EMAIL
+          ) {
+            throw new CloudApiError(403, 'FORBIDDEN');
+          }
+          logUserId = user.id;
+          const session = await issueAuthSession(user, env, initialStores.adminStore);
+          return finalize(jsonResponse(session, 200));
+        }
+
+        if (rawPath.startsWith('/v1/auth/oauth/')) {
+          if (request.method !== 'GET') {
+            throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+          }
+          const rest = rawPath.slice('/v1/auth/oauth/'.length);
+          const segments = rest.split('/');
+          const provider = segments[0] ?? '';
+          const action = segments[1] ?? '';
+          if (segments.length !== 2 || !isOAuthProviderId(provider) || (action !== 'start' && action !== 'callback')) {
+            throw new CloudApiError(404, 'NOT_FOUND');
+          }
+          await applyLimit('auth');
+          if (!isLocalAuthEnabled(env, deps)) {
+            throw new CloudApiError(403, 'FORBIDDEN');
+          }
+          if (action === 'start') {
+            const startRes = await handleOAuthStart({
+              provider,
+              requestUrl: url,
+              env,
+              allowedOrigins,
+              cookieFallbackSeed: getEphemeralOAuthCookieSeed(),
+              clock,
+            });
+            return finalize(startRes);
+          }
+          const googleJwksKey = 'google:oidc:jwks';
+          let googleJwks = deps.googleJwksResolver ?? jwksFetcherCache.get(googleJwksKey);
+          if (!googleJwks) {
+            googleJwks = createJwksFetcher({
+              jwksUrl: 'https://www.googleapis.com/oauth2/v3/certs',
+              allowedHosts: ['www.googleapis.com'],
+              cacheTtlMs: JWKS_CACHE_TTL_MS,
+              fetchFn: deps.fetchFn,
+              clock,
+              onCacheLookup: recordJwksCacheLookup,
+            });
+            jwksFetcherCache.set(googleJwksKey, googleJwks);
+          }
+          const cbResult = await handleOAuthCallback({
+            provider,
+            request,
+            requestUrl: url,
+            env,
+            adminStore: initialStores.adminStore,
+            registrationEnabled: sysConfig.features.registrationEnabled,
+            isReservedAdminEmail: (email) =>
+              isConfiguredAdminIdentity(env, '', email, true) || email === BOOTSTRAP_SYSTEM_EMAIL,
+            cookieFallbackSeed: getEphemeralOAuthCookieSeed(),
+            fetchFn: deps.fetchFn ?? fetch,
+            clock,
+            googleJwksResolver: googleJwks,
+          });
+          if (cbResult.userId) {
+            logUserId = cbResult.userId;
+          }
+          return finalize(cbResult.response);
         }
 
         // -------------------------------------------------------------------
@@ -1284,8 +1569,16 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           logUserId = actor.userId;
           await applyLimit('admin', actor.userId);
 
-          const geminiKeyPool = buildGeminiKeyPool(initialStores.adminStore);
-          const synthesisModule = buildSynthesisModule(initialStores.adminStore);
+          const getRuntimeCacheStats = (): RuntimeCacheStatsSnapshot => ({
+            systemConfigCache: getSystemConfigCacheStats(env.DB),
+            jwksCache: {
+              hits: jwksCacheMetrics.hits,
+              misses: jwksCacheMetrics.misses,
+              entries: jwksFetcherCache.size,
+              ttlSec: Math.floor(JWKS_CACHE_TTL_MS / 1000),
+              ttlMs: JWKS_CACHE_TTL_MS,
+            },
+          });
 
           const res = await handleAdminRequest({
             request,
@@ -1295,10 +1588,11 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             actor,
             store: initialStores.adminStore,
             syncEngine: initialStores.syncEngine,
-            synthesisModule,
-            geminiKeyPool,
+            synthesisModule: () => buildSynthesisModule(initialStores!.adminStore),
+            geminiKeyPool: () => buildGeminiKeyPool(initialStores!.adminStore),
             bucket: env.R2_AUDIO,
             readJsonBody: () => readJsonBody(request, maxJsonBytes),
+            getRuntimeCacheStats,
             clock,
           });
           return finalize(res);
@@ -1328,7 +1622,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
         const userId = claims.sub;
         logUserId = userId;
 
-        const { syncEngine, adminStore } = resolveStores(env, bearer);
+        const { syncEngine, adminStore } = resolveStores(env, bearer, initialStores.adminStore);
 
         const activeUser = await resolveAuthenticatedUser(claims, env, adminStore);
         if (sysConfig.features.maintenanceMode && activeUser.role !== 'admin') {
@@ -1489,6 +1783,13 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           if (!sysConfig.features.hostedSynthesisEnabled) {
             throw new CloudApiError(400, 'MODEL_NOT_AVAILABLE');
           }
+          if (activeUser.accessMode === 'byok') {
+            throw new CloudApiError(
+              403,
+              'FORBIDDEN',
+              'Hosted note processing is disabled for your account.',
+            );
+          }
 
           await applyLimit('synthesis', userId, adminStore);
 
@@ -1516,7 +1817,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             (typeof body['audioWavBase64'] === 'string' && body['audioWavBase64'].length > 0);
 
           // Issue #78: Enforce server model catalog allowlist and derive authoritative provider.
-          const catalogModels = await adminStore.listModels();
+          const catalogModels = await adminStore.listModels({ includeUsageStats: false });
           const requestedModel = typeof body['model'] === 'string' ? body['model'] : undefined;
           const envDefaultGemini = env.DEFAULT_GEMINI_MODEL?.trim();
           let resolvedModel = resolveSynthesisModelFromCatalog(
@@ -1565,16 +1866,142 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
                 : (body['existingBlocks'] as SynthesisRequestInput['existingBlocks']),
           };
 
-          // Atomically reserve 1 monthly synthesis request BEFORE calling upstream AI to prevent parallel TOCTOU & SSE abort bypasses.
-          await adminStore.reserveSynthesisRequest(userId, clock());
+          // Atomically reserve 1 monthly synthesis request BEFORE calling upstream AI (or serving cache)
+          // to prevent parallel TOCTOU & SSE abort bypasses while enforcing request quotas consistently.
+          const reservationNowMs = clock();
+          await adminStore.reserveSynthesisRequest(userId, reservationNowMs, { skipRollover: true });
 
-          const recordSynthesisAccounting = async (result: SynthesisResult) => {
+          const accept = request.headers.get('accept') ?? '';
+          const wantsSse = accept.includes('text/event-stream');
+          const responseCacheTtlSec = Math.max(
+            60,
+            Math.min(86_400, Math.floor(sysConfig.features.responseCacheTtlSec || 3600)),
+          );
+          const cacheEligible =
+            sysConfig.features.responseCacheEnabled &&
+            !hasAudio &&
+            CACHEABLE_SYNTHESIS_ACTIONS.has(action) &&
+            !hasSynthesisCacheBypassHeader(request) &&
+            hasCacheableSynthesisContent(synthesisInput);
+
+          let synthesisCacheKey: string | null = null;
+          if (cacheEligible) {
+            try {
+              synthesisCacheKey = await computeSynthesisCacheKey(userId, synthesisInput);
+            } catch (err) {
+              await adminStore.refundSynthesisRequest(userId, clock()).catch(() => undefined);
+              throw err;
+            }
+            const cachedEntry = await adminStore.getSynthesisCacheEntry(
+              userId,
+              synthesisCacheKey,
+              reservationNowMs,
+            );
+            if (cachedEntry) {
+              let parsedCached: SynthesisResult | null = null;
+              try {
+                const candidate = JSON.parse(cachedEntry.responseJson) as SynthesisResult;
+                if (candidate && typeof candidate === 'object' && candidate.lectureId === synthesisInput.lectureId) {
+                  parsedCached = candidate;
+                }
+              } catch {
+                parsedCached = null;
+              }
+              if (parsedCached) {
+                const hitNowMs = clock();
+                const hitLatencyMs = Math.max(0, hitNowMs - startedAt);
+                const savedTokens =
+                  cachedEntry.inputTokens + cachedEntry.outputTokens + cachedEntry.thoughtTokens;
+                const savedCostUsd = cachedEntry.estimatedCostUsd;
+                const hitResult: SynthesisResult = {
+                  ...parsedCached,
+                  usage: {
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    cachedInputTokens: 0,
+                    thoughtTokens: 0,
+                    totalTokens: 0,
+                    tokensSaved: savedTokens,
+                    cacheStatus: 'server_hit',
+                    latencyMs: hitLatencyMs,
+                    audioBytes: 0,
+                  },
+                };
+                scheduleBackground(
+                  ctx,
+                  Promise.all([
+                    adminStore.recordSynthesisCacheHit(userId, synthesisCacheKey, hitNowMs),
+                    adminStore.recordUsageEvent({
+                      userId,
+                      lectureId: hitResult.lectureId,
+                      action: hitResult.action,
+                      provider: hitResult.provider,
+                      modelId: hitResult.model,
+                      clientMode: 'hosted',
+                      statusCode: 200,
+                      latencyMs: hitLatencyMs,
+                      inputTokens: 0,
+                      outputTokens: 0,
+                      cachedInputTokens: 0,
+                      thoughtTokens: 0,
+                      tokensSaved: savedTokens,
+                      estimatedCostUsd: 0,
+                      grossCostUsd: savedCostUsd,
+                      costSavedUsd: savedCostUsd,
+                      cacheStatus: 'server_hit',
+                      cacheKey: synthesisCacheKey,
+                      audioBytes: 0,
+                      createdAt: hitNowMs,
+                    }),
+                    adminStore.recordUserUsage(userId, {
+                      requests: 0,
+                      tokens: 0,
+                      cachedTokens: savedTokens,
+                      nowMs: hitNowMs,
+                    }),
+                  ]),
+                );
+                if (wantsSse) {
+                  const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: hitResult.model, provider: hitResult.provider, cached: true })}\n\n`;
+                  return finalize(
+                    new Response(statusFrame + formatSynthesisSse(hitResult), {
+                      status: 200,
+                      headers: {
+                        'Content-Type': 'text/event-stream; charset=utf-8',
+                        'Cache-Control': 'no-store',
+                        'X-Keyleaf-Cache': 'HIT',
+                      },
+                    }),
+                  );
+                }
+                return finalize(jsonResponse(hitResult, 200, { 'X-Keyleaf-Cache': 'HIT' }));
+              }
+            }
+          }
+
+          const recordSynthesisAccounting = async (
+            result: SynthesisResult,
+            meta?: { cancelled?: boolean },
+          ) => {
             const inputTokens = result.usage?.inputTokens ?? 0;
             const outputTokens = result.usage?.outputTokens ?? 0;
-            const totalTokens = result.usage?.totalTokens ?? inputTokens + outputTokens;
-            const costUsd = estimateUsageCostUsd(resolvedModel, inputTokens, outputTokens);
+            const cachedInputTokens = Math.min(inputTokens, result.usage?.cachedInputTokens ?? 0);
+            const thoughtTokens = result.usage?.thoughtTokens ?? 0;
+            const totalTokens = Math.max(
+              result.usage?.totalTokens ?? 0,
+              inputTokens + outputTokens + thoughtTokens,
+            );
+            const cost = estimateDetailedUsageCostUsd(resolvedModel, {
+              inputTokens,
+              outputTokens,
+              cachedInputTokens,
+              thoughtTokens,
+              provider: result.provider,
+            });
+            const cacheStatus = cachedInputTokens > 0 ? 'prompt_hit' : 'miss';
             const nowMs = clock();
-            await Promise.all([
+
+            const tasks: Array<Promise<unknown>> = [
               adminStore.recordUsageEvent({
                 userId,
                 lectureId: result.lectureId,
@@ -1586,25 +2013,70 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
                 latencyMs: result.usage?.latencyMs ?? Math.max(0, nowMs - startedAt),
                 inputTokens,
                 outputTokens,
-                estimatedCostUsd: costUsd,
+                cachedInputTokens,
+                thoughtTokens,
+                tokensSaved: cachedInputTokens,
+                estimatedCostUsd: cost.netCostUsd,
+                grossCostUsd: cost.grossCostUsd,
+                costSavedUsd: cost.costSavedUsd,
+                cacheStatus,
+                cacheKey: synthesisCacheKey,
                 audioBytes: result.usage?.audioBytes ?? 0,
                 createdAt: nowMs,
               }),
-              // Request count was already atomically incremented by reserveSynthesisRequest; record token consumption only.
+              // Request count was already atomically incremented by reserveSynthesisRequest; record token & cache consumption.
               adminStore.recordUserUsage(userId, {
                 requests: 0,
                 tokens: totalTokens,
+                cachedTokens: cachedInputTokens,
                 nowMs,
               }),
-            ]);
+            ];
+
+            if (
+              synthesisCacheKey &&
+              !meta?.cancelled &&
+              (totalTokens > 0 || result.answerMd !== null || result.mutations.length > 0)
+            ) {
+              const cacheablePayload: SynthesisResult = {
+                ...result,
+                usage: undefined,
+              };
+              const serialized = JSON.stringify(cacheablePayload);
+              const sizeBytes = new TextEncoder().encode(serialized).byteLength;
+              if (sizeBytes <= MAX_SYNTHESIS_CACHE_ENTRY_BYTES) {
+                tasks.push(
+                  adminStore.upsertSynthesisCacheEntry({
+                    userId,
+                    cacheKey: synthesisCacheKey,
+                    lectureId: result.lectureId,
+                    action: result.action as CacheableSynthesisAction,
+                    provider: result.provider,
+                    modelId: result.model,
+                    responseJson: serialized,
+                    sizeBytes,
+                    inputTokens,
+                    outputTokens,
+                    thoughtTokens,
+                    estimatedCostUsd: cost.grossCostUsd,
+                    expiresAt: nowMs + responseCacheTtlSec * 1000,
+                    createdAt: nowMs,
+                  }),
+                );
+              }
+            }
+
+            await Promise.all(tasks);
           };
 
-          const accept = request.headers.get('accept') ?? '';
-          if (accept.includes('text/event-stream')) {
+          if (wantsSse) {
             try {
-              const streamRes = await synthesisModule.synthesizeStream(synthesisInput, (res) => {
-                scheduleBackground(ctx, recordSynthesisAccounting(res));
-              });
+              const streamRes = await synthesisModule.synthesizeStream(
+                synthesisInput,
+                (res, meta) => {
+                  scheduleBackground(ctx, recordSynthesisAccounting(res, meta));
+                },
+              );
               return finalize(streamRes);
             } catch (err) {
               await adminStore.refundSynthesisRequest(userId, clock()).catch(() => undefined);
@@ -1614,8 +2086,14 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
 
           try {
             const result = await synthesisModule.synthesize(synthesisInput);
-            scheduleBackground(ctx, recordSynthesisAccounting(result));
-            return finalize(jsonResponse(result, 200));
+            scheduleBackground(ctx, recordSynthesisAccounting(result, { cancelled: false }));
+            return finalize(
+              jsonResponse(
+                result,
+                200,
+                synthesisCacheKey ? { 'X-Keyleaf-Cache': 'MISS' } : undefined,
+              ),
+            );
           } catch (err) {
             await adminStore.refundSynthesisRequest(userId, clock()).catch(() => undefined);
             throw err;

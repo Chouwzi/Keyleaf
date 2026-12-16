@@ -187,9 +187,9 @@ export function CustomSelect({
         onKeyDown={onButtonKey}
         className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-between gap-2 rounded-[8px] px-3 text-[13px] font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-45"
         style={{
-          backgroundColor: 'var(--bg-canvas)',
+          backgroundColor: 'var(--bg-card)',
           color: current ? 'var(--text-primary)' : 'var(--text-muted)',
-          border: '1px solid var(--border-hairline)',
+          border: '1px solid var(--border-control)',
         }}
       >
         <span className="truncate">{current ? current.label : placeholder}</span>

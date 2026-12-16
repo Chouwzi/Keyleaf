@@ -34,7 +34,7 @@ const VARIANT_STYLES: Record<CustomButtonVariant, CSSProperties> = {
   outline: {
     backgroundColor: 'var(--bg-canvas)',
     color: 'var(--text-primary)',
-    border: '1px solid var(--border-hairline)',
+    border: '1px solid var(--border-control)',
   },
   ghost: {
     backgroundColor: 'transparent',

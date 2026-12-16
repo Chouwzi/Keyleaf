@@ -63,7 +63,12 @@ export type IconName =
   | 'clock'
   | 'paperclip'
   | 'lock'
-  | 'panel-right';
+  | 'panel-right'
+  | 'cloud'
+  | 'cloud-off'
+  | 'refresh-cw'
+  | 'log-out'
+  | 'user';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -522,6 +527,42 @@ function renderPaths(name: IconName) {
         <>
           <rect x="3" y="4" width="18" height="16" rx="2" />
           <path d="M15 4v16" />
+        </>
+      );
+    case 'cloud':
+      return (
+        <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+      );
+    case 'cloud-off':
+      return (
+        <>
+          <path d="M2 2 22 22" />
+          <path d="M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.3-.19" />
+          <path d="M21.15 16.43A4.5 4.5 0 0 0 17.5 10h-1.79a7 7 0 0 0-8.18-5.94" />
+        </>
+      );
+    case 'refresh-cw':
+      return (
+        <>
+          <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+          <path d="M21 3v5h-5" />
+          <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+          <path d="M8 16H3v5" />
+        </>
+      );
+    case 'log-out':
+      return (
+        <>
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+          <path d="m16 17 5-5-5-5" />
+          <path d="M21 12H9" />
+        </>
+      );
+    case 'user':
+      return (
+        <>
+          <circle cx="12" cy="8" r="4" />
+          <path d="M20 21a8 8 0 0 0-16 0" />
         </>
       );
   }

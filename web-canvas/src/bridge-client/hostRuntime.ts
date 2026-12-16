@@ -12,6 +12,7 @@ import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
+import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -84,6 +85,16 @@ export interface HostRuntime {
   readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
+  readonly getCloudBaseUrl?: () => string | null;
+  readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
+  readonly notifyCloudAuthChanged?: (
+    authenticated: boolean,
+    userId?: string | null,
+  ) => void | Promise<void>;
+  readonly triggerCloudSync?: () => Promise<void>;
+  readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
+  readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
+  readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -130,6 +141,16 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
+  readonly getCloudBaseUrl?: () => string | null;
+  readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
+  readonly notifyCloudAuthChanged?: (
+    authenticated: boolean,
+    userId?: string | null,
+  ) => void | Promise<void>;
+  readonly triggerCloudSync?: () => Promise<void>;
+  readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
+  readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
+  readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -166,6 +187,27 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.courseQa) {
       this.courseQa = link.courseQa;
+    }
+    if (link.getCloudBaseUrl) {
+      this.getCloudBaseUrl = link.getCloudBaseUrl.bind(link);
+    }
+    if (link.setCloudBaseUrl) {
+      this.setCloudBaseUrl = link.setCloudBaseUrl.bind(link);
+    }
+    if (link.notifyCloudAuthChanged) {
+      this.notifyCloudAuthChanged = link.notifyCloudAuthChanged.bind(link);
+    }
+    if (link.triggerCloudSync) {
+      this.triggerCloudSync = link.triggerCloudSync.bind(link);
+    }
+    if (link.getCloudSyncStatus) {
+      this.getCloudSyncStatus = link.getCloudSyncStatus.bind(link);
+    }
+    if (link.observeCloudSyncStatus) {
+      this.observeCloudSyncStatus = link.observeCloudSyncStatus.bind(link);
+    }
+    if (link.observeCloudAuthUnauthorized) {
+      this.observeCloudAuthUnauthorized = link.observeCloudAuthUnauthorized.bind(link);
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

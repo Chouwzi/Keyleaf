@@ -234,7 +234,7 @@ export function CustomSelect({
             : {
                 backgroundColor: 'var(--bg-canvas)',
                 color: selectedOption ? 'var(--text-primary)' : 'var(--text-muted)',
-                border: '1px solid var(--border-hairline)',
+                border: '1px solid var(--border-control)',
               }
         }
       >
@@ -269,7 +269,7 @@ export function CustomSelect({
                 minWidth: `${position.width}px`,
                 zIndex: position.inDialog ? 'calc(var(--z-modal) + 1)' : 'var(--z-popover)',
                 backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-hairline)',
+                border: '1px solid var(--border-control)',
                 boxShadow: 'var(--shadow-popover)',
               }}
             >

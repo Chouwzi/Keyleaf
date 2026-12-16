@@ -24,3 +24,12 @@ SUPABASE_SERVICE_ROLE_KEY=
 
 # Optional local-dev inline JWKS JSON override (public verification keys only; never private keys).
 SUPABASE_JWKS_JSON=
+
+# Optional Plug-and-Play Social OAuth credentials (provision via `wrangler secret put` in prod).
+# Each provider activates automatically on GET /v1/auth/providers once both ID & Secret are set.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+FACEBOOK_APP_ID=
+FACEBOOK_APP_SECRET=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=

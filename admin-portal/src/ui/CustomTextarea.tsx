@@ -27,9 +27,9 @@ export const CustomTextarea = forwardRef<HTMLTextAreaElement, CustomTextareaProp
             className,
           )}
           style={{
-            backgroundColor: 'var(--bg-canvas)',
+            backgroundColor: 'var(--bg-card)',
             color: 'var(--text-primary)',
-            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
+            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-control)'}`,
           }}
           {...props}
         />

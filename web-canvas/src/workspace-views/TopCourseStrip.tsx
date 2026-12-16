@@ -10,6 +10,7 @@ import type {
 import { useI18n } from '../i18n';
 import { formatTimestampMs } from '../living-editor';
 import { CustomButton, Icon, KeyleafLogo, Popover, Tooltip } from '../ui-primitives';
+import { AccountStatusButton } from './AccountStatusButton';
 import { formatLectureShortMeta, renderHighlightedSnippet } from './lectureDisplay';
 import { buildSortedCourseEntries } from './LibraryCourseSidebar';
 import { usePublicSearchHits } from './NotePrivacyControls';
@@ -63,7 +64,7 @@ export function TopCourseStrip({
   searchHits,
   blocks = [],
   searchInputRef,
-  userProfile: _userProfile,
+  userProfile,
   exportDisabled = false,
   exportResult = null,
   suppressSearchDropdown = false,
@@ -74,7 +75,7 @@ export function TopCourseStrip({
   onOpenGlobalSearch,
   onOpenExport,
   onClearExportResult,
-  onOpenAccount: _onOpenAccount,
+  onOpenAccount,
   onOpenWelcome: _onOpenWelcome,
   onOpenSettings,
   onToggleTheme,
@@ -515,6 +516,12 @@ export function TopCourseStrip({
             <span>{theme === 'light' ? t('settings.dark') : t('settings.light')}</span>
           </CustomButton>
         </Tooltip>
+
+        <AccountStatusButton
+          userProfile={userProfile}
+          onOpenAccount={onOpenAccount}
+          onOpenSettings={onOpenSettings}
+        />
 
         <Tooltip content={t('settings.title')} placement="bottom">
           <CustomButton
