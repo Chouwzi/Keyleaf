@@ -10,6 +10,17 @@ import type {
 
 export const STUDIO_ARTIFACTS_DB_NAME = 'keyleaf_studio_artifacts_v1';
 const STUDIO_ARTIFACTS_DB_VERSION = 1;
+const SCOPE_KEY_UNSAFE_RE = /[^a-zA-Z0-9_-]/g;
+
+export function buildScopedStudioArtifactsDbName(
+  userId: string | null | undefined,
+  baseName: string = STUDIO_ARTIFACTS_DB_NAME,
+): string {
+  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+  if (!trimmed) return baseName;
+  const safe = trimmed.replace(SCOPE_KEY_UNSAFE_RE, '_').slice(0, 48);
+  return safe ? `${baseName}__u_${safe}` : baseName;
+}
 
 export type StudioStoreName =
   | 'mindmaps'
@@ -37,6 +48,7 @@ export interface StudioStoreRecordMap {
 export interface StudioArtifactsStoreOptions {
   dbName?: string;
   useMemoryOnly?: boolean;
+  openDatabase?: (dbName: string) => Promise<IDBDatabase | null>;
 }
 
 export interface StudioStoreScopeCounts {
@@ -97,6 +109,7 @@ function readScopeFromDb<T extends ScopedRecord>(
   storeName: StudioStoreName,
   scopeKind: StudioScopeKind,
   scopeId: string,
+  onClosed?: (closedDb: IDBDatabase) => void,
 ): Promise<T[] | null> {
   return new Promise((resolve) => {
     let settled = false;
@@ -108,6 +121,7 @@ function readScopeFromDb<T extends ScopedRecord>(
       } catch {
         // Ignore close errors
       }
+      onClosed?.(db);
       resolve(value);
     };
     try {
@@ -127,6 +141,7 @@ function runDbMutation(
   db: IDBDatabase,
   storeNames: readonly StudioStoreName[],
   mutate: (tx: IDBTransaction) => void,
+  onClosed?: (closedDb: IDBDatabase) => void,
 ): Promise<boolean> {
   return new Promise((resolve) => {
     let settled = false;
@@ -138,6 +153,7 @@ function runDbMutation(
       } catch {
         // Ignore close errors
       }
+      onClosed?.(db);
       resolve(ok);
     };
     try {
@@ -153,8 +169,13 @@ function runDbMutation(
 }
 
 export class StudioArtifactsStore {
-  private readonly dbName: string;
+  private readonly baseDbName: string;
+  private activeDbName: string;
+  private activeUserScope: string | null = null;
+  private scopeEpoch = 0;
   private readonly useMemoryOnly: boolean;
+  private readonly openDatabaseImpl: (dbName: string) => Promise<IDBDatabase | null>;
+  private readonly openDbs = new Set<IDBDatabase>();
   private readonly memoryStores: { [K in StudioStoreName]: Map<string, StudioStoreRecordMap[K]> } = {
     mindmaps: new Map(),
     action_items: new Map(),
@@ -163,29 +184,105 @@ export class StudioArtifactsStore {
     reports: new Map(),
   };
   private readonly fallbackScopes = new Set<string>();
-  private readonly opChains = new Map<string, Promise<unknown>>();
+  private opChains = new Map<string, Promise<unknown>>();
   private readonly scopeGenerations = new Map<string, number>();
 
   constructor(options: StudioArtifactsStoreOptions = {}) {
-    this.dbName = options.dbName ?? STUDIO_ARTIFACTS_DB_NAME;
+    this.baseDbName = options.dbName ?? STUDIO_ARTIFACTS_DB_NAME;
+    this.activeDbName = this.baseDbName;
     this.useMemoryOnly = options.useMemoryOnly === true;
+    this.openDatabaseImpl = options.openDatabase ?? openStudioDatabase;
+  }
+
+  getScopeEpoch(): number {
+    return this.scopeEpoch;
+  }
+
+  getUserScope(): string | null {
+    return this.activeUserScope;
+  }
+
+  getActiveDbName(): string {
+    return this.activeDbName;
+  }
+
+  close(): void {
+    for (const db of this.openDbs) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+    this.openDbs.clear();
+  }
+
+  /**
+   * Switches active account scope with strict cross-account zombie-write isolation:
+   * increments `scopeEpoch`, detaches queued write chains, closes any open IndexedDB handles,
+   * clears all in-memory caches, and swaps to the per-user IndexedDB name.
+   */
+  setUserScope(userId: string | null | undefined): void {
+    const normalized = typeof userId === 'string' && userId.trim().length > 0 ? userId.trim() : null;
+    this.scopeEpoch += 1;
+    this.activeUserScope = normalized;
+    this.activeDbName = buildScopedStudioArtifactsDbName(normalized, this.baseDbName);
+    this.opChains = new Map();
+    this.close();
+    for (const storeName of STUDIO_STORE_NAMES) {
+      this.memoryStores[storeName].clear();
+    }
+    this.fallbackScopes.clear();
+    this.scopeGenerations.clear();
   }
 
   private getGeneration(key: string): number {
     return this.scopeGenerations.get(key) ?? 0;
   }
 
-  private enqueueOp<T>(key: string, op: () => Promise<T>): Promise<T> {
-    const prev = this.opChains.get(key) ?? Promise.resolve();
-    const run = prev.then(op);
+  private async openScopedDatabase(
+    targetDbName: string,
+    expectedEpoch: number,
+  ): Promise<IDBDatabase | null> {
+    if (this.scopeEpoch !== expectedEpoch) return null;
+    const db = await this.openDatabaseImpl(targetDbName);
+    if (!db) return null;
+    if (this.scopeEpoch !== expectedEpoch) {
+      try {
+        db.close();
+      } catch {
+        // Ignore close errors
+      }
+      return null;
+    }
+    this.openDbs.add(db);
+    return db;
+  }
+
+  private readonly handleDbClosed = (closedDb: IDBDatabase): void => {
+    this.openDbs.delete(closedDb);
+  };
+
+  private enqueueOp<T>(
+    key: string,
+    expectedEpoch: number,
+    staleFallback: T,
+    op: () => Promise<T>,
+  ): Promise<T> {
+    const chains = this.opChains;
+    const prev = chains.get(key) ?? Promise.resolve();
+    const run = prev.then(() => {
+      if (this.scopeEpoch !== expectedEpoch) return staleFallback;
+      return op();
+    });
     const settled = run
       .catch(() => undefined)
       .finally(() => {
-        if (this.opChains.get(key) === settled) {
-          this.opChains.delete(key);
+        if (this.opChains === chains && chains.get(key) === settled) {
+          chains.delete(key);
         }
       });
-    this.opChains.set(key, settled);
+    chains.set(key, settled);
     return run;
   }
 
@@ -238,11 +335,15 @@ export class StudioArtifactsStore {
     scopeId: string,
   ): Promise<StudioStoreRecordMap[K][]> {
     const key = scopeKey(scopeKind, scopeId);
-    return this.enqueueOp(key, async () => {
+    const expectedEpoch = this.scopeEpoch;
+    const targetDbName = this.activeDbName;
+    return this.enqueueOp(key, expectedEpoch, [] as StudioStoreRecordMap[K][], async () => {
+      if (this.scopeEpoch !== expectedEpoch) return [];
       if (this.useMemoryOnly || this.fallbackScopes.has(key)) {
         return this.listMemoryByScope(storeName, scopeKind, scopeId);
       }
-      const db = await openStudioDatabase(this.dbName);
+      const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
+      if (this.scopeEpoch !== expectedEpoch) return [];
       if (!db) {
         this.fallbackScopes.add(key);
         return this.listMemoryByScope(storeName, scopeKind, scopeId);
@@ -252,7 +353,9 @@ export class StudioArtifactsStore {
         storeName,
         scopeKind,
         scopeId,
+        this.handleDbClosed,
       );
+      if (this.scopeEpoch !== expectedEpoch) return [];
       if (records === null) {
         this.fallbackScopes.add(key);
         return this.listMemoryByScope(storeName, scopeKind, scopeId);
@@ -267,21 +370,31 @@ export class StudioArtifactsStore {
     record: StudioStoreRecordMap[K],
   ): Promise<StudioStoreRecordMap[K]> {
     const key = scopeKey(record.scopeKind, record.scopeId);
+    const expectedEpoch = this.scopeEpoch;
+    const targetDbName = this.activeDbName;
     const expectedGen = this.getGeneration(key);
-    return this.enqueueOp(key, async () => {
-      if (this.getGeneration(key) !== expectedGen) return record;
+    return this.enqueueOp(key, expectedEpoch, record, async () => {
+      if (this.scopeEpoch !== expectedEpoch || this.getGeneration(key) !== expectedGen) {
+        return record;
+      }
       this.memoryStores[storeName].set(record.id, record);
       if (this.useMemoryOnly) return record;
 
-      const db = await openStudioDatabase(this.dbName);
+      const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
+      if (this.scopeEpoch !== expectedEpoch) return record;
       if (!db) {
         this.fallbackScopes.add(key);
         return record;
       }
-      const ok = await runDbMutation(db, [storeName], (tx) => {
-        tx.objectStore(storeName).put(record);
-      });
-      if (!ok) {
+      const ok = await runDbMutation(
+        db,
+        [storeName],
+        (tx) => {
+          tx.objectStore(storeName).put(record);
+        },
+        this.handleDbClosed,
+      );
+      if (!ok && this.scopeEpoch === expectedEpoch) {
         this.fallbackScopes.add(key);
       }
       return record;
@@ -295,33 +408,41 @@ export class StudioArtifactsStore {
     records: readonly StudioStoreRecordMap[K][],
   ): Promise<StudioStoreRecordMap[K][]> {
     const key = scopeKey(scopeKind, scopeId);
+    const expectedEpoch = this.scopeEpoch;
+    const targetDbName = this.activeDbName;
     const expectedGen = this.getGeneration(key);
     const normalized = records.map((rec) => ({ ...rec, scopeKind, scopeId }));
-    return this.enqueueOp(key, async () => {
-      if (this.getGeneration(key) !== expectedGen) return [];
+    return this.enqueueOp(key, expectedEpoch, [] as StudioStoreRecordMap[K][], async () => {
+      if (this.scopeEpoch !== expectedEpoch || this.getGeneration(key) !== expectedGen) return [];
       this.replaceMemoryScope(storeName, scopeKind, scopeId, normalized);
       if (this.useMemoryOnly) return [...normalized];
 
-      const db = await openStudioDatabase(this.dbName);
+      const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
+      if (this.scopeEpoch !== expectedEpoch) return [];
       if (!db) {
         this.fallbackScopes.add(key);
         return [...normalized];
       }
-      const ok = await runDbMutation(db, [storeName], (tx) => {
-        const store = tx.objectStore(storeName);
-        const idx = store.index('by_scope');
-        const keysReq = idx.getAllKeys([scopeKind, scopeId]);
-        keysReq.onsuccess = () => {
-          const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
-          for (const existingKey of existingKeys) {
-            store.delete(existingKey);
-          }
-          for (const rec of normalized) {
-            store.put(rec);
-          }
-        };
-      });
-      if (!ok) {
+      const ok = await runDbMutation(
+        db,
+        [storeName],
+        (tx) => {
+          const store = tx.objectStore(storeName);
+          const idx = store.index('by_scope');
+          const keysReq = idx.getAllKeys([scopeKind, scopeId]);
+          keysReq.onsuccess = () => {
+            const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
+            for (const existingKey of existingKeys) {
+              store.delete(existingKey);
+            }
+            for (const rec of normalized) {
+              store.put(rec);
+            }
+          };
+        },
+        this.handleDbClosed,
+      );
+      if (!ok && this.scopeEpoch === expectedEpoch) {
         this.fallbackScopes.add(key);
       }
       return [...normalized];
@@ -333,6 +454,8 @@ export class StudioArtifactsStore {
     id: string,
     scope?: StudioScopeRef,
   ): Promise<void> {
+    const expectedEpoch = this.scopeEpoch;
+    const targetDbName = this.activeDbName;
     const existing = this.memoryStores[storeName].get(id);
     const resolvedKey = scope
       ? scopeKey(scope.scopeKind, scope.scopeId)
@@ -340,19 +463,26 @@ export class StudioArtifactsStore {
         ? scopeKey(existing.scopeKind, existing.scopeId)
         : `__global__::${storeName}`;
 
-    await this.enqueueOp(resolvedKey, async () => {
+    await this.enqueueOp(resolvedKey, expectedEpoch, undefined, async () => {
+      if (this.scopeEpoch !== expectedEpoch) return;
       this.memoryStores[storeName].delete(id);
       if (this.useMemoryOnly) return;
 
-      const db = await openStudioDatabase(this.dbName);
+      const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
+      if (this.scopeEpoch !== expectedEpoch) return;
       if (!db) {
         if (scope || existing) this.fallbackScopes.add(resolvedKey);
         return;
       }
-      const ok = await runDbMutation(db, [storeName], (tx) => {
-        tx.objectStore(storeName).delete(id);
-      });
-      if (!ok && (scope || existing)) {
+      const ok = await runDbMutation(
+        db,
+        [storeName],
+        (tx) => {
+          tx.objectStore(storeName).delete(id);
+        },
+        this.handleDbClosed,
+      );
+      if (!ok && this.scopeEpoch === expectedEpoch && (scope || existing)) {
         this.fallbackScopes.add(resolvedKey);
       }
     });
@@ -360,28 +490,36 @@ export class StudioArtifactsStore {
 
   async deleteScope(scopeKind: StudioScopeKind, scopeId: string): Promise<void> {
     const key = scopeKey(scopeKind, scopeId);
+    const expectedEpoch = this.scopeEpoch;
+    const targetDbName = this.activeDbName;
     this.scopeGenerations.set(key, this.getGeneration(key) + 1);
     this.clearMemoryScope(scopeKind, scopeId);
 
-    await this.enqueueOp(key, async () => {
+    await this.enqueueOp(key, expectedEpoch, undefined, async () => {
+      if (this.scopeEpoch !== expectedEpoch) return;
       this.clearMemoryScope(scopeKind, scopeId);
       if (this.useMemoryOnly) return;
 
-      const db = await openStudioDatabase(this.dbName);
-      if (!db) return;
-      await runDbMutation(db, STUDIO_STORE_NAMES, (tx) => {
-        for (const storeName of STUDIO_STORE_NAMES) {
-          const store = tx.objectStore(storeName);
-          const idx = store.index('by_scope');
-          const req = idx.getAllKeys([scopeKind, scopeId]);
-          req.onsuccess = () => {
-            const keys = Array.isArray(req.result) ? req.result : [];
-            for (const recordKey of keys) {
-              store.delete(recordKey);
-            }
-          };
-        }
-      });
+      const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
+      if (this.scopeEpoch !== expectedEpoch || !db) return;
+      await runDbMutation(
+        db,
+        STUDIO_STORE_NAMES,
+        (tx) => {
+          for (const storeName of STUDIO_STORE_NAMES) {
+            const store = tx.objectStore(storeName);
+            const idx = store.index('by_scope');
+            const req = idx.getAllKeys([scopeKind, scopeId]);
+            req.onsuccess = () => {
+              const keys = Array.isArray(req.result) ? req.result : [];
+              for (const recordKey of keys) {
+                store.delete(recordKey);
+              }
+            };
+          }
+        },
+        this.handleDbClosed,
+      );
     });
   }
 

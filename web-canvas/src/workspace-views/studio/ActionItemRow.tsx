@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
 import { useI18n } from '../../i18n';
 import { formatTimestampMs } from '../../living-editor';
 import {
@@ -108,9 +108,16 @@ export function ActionItemRow({
   const [dueDraft, setDueDraft] = useState(item.dueIsoDate ?? item.dueDate ?? '');
   const [priorityOpen, setPriorityOpen] = useState(false);
 
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
   const ownerBtnRef = useRef<HTMLButtonElement | null>(null);
   const dueBtnRef = useRef<HTMLButtonElement | null>(null);
   const priorityBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (editingTitle) {
+      titleInputRef.current?.focus();
+    }
+  }, [editingTitle]);
 
   const titleInputId = useId();
   const ownerInputId = useId();
@@ -268,11 +275,11 @@ export function ActionItemRow({
           {editingTitle ? (
             <div className="pr-1">
               <CustomInput
+                ref={titleInputRef}
                 id={titleInputId}
                 label={t('studio.tasks.editTitle')}
                 hideLabelVisually
                 value={titleDraft}
-                autoFocus
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onBlur={commitTitleEdit}
                 onKeyDown={handleTitleKeyDown}

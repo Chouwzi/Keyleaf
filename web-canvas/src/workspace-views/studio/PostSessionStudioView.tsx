@@ -32,6 +32,7 @@ export type PostSessionStudioViewProps = Readonly<{
   activeLectureBlocks: readonly NoteBlock[];
   lectures: readonly Lecture[];
   userName?: string | null;
+  accountScopeKey?: string;
   noteLanguage?: NoteLanguage;
   headerSlot?: ReactNode;
   onEditBlock?: (input: {
@@ -62,6 +63,7 @@ export function PostSessionStudioView({
   activeLectureBlocks,
   lectures,
   userName,
+  accountScopeKey,
   noteLanguage,
   headerSlot,
   onEditBlock,
@@ -82,6 +84,7 @@ export function PostSessionStudioView({
     activeLectureBlocks,
     lectures,
     userName,
+    accountScopeKey,
     noteLanguage,
     onEditBlock,
     onCreateBlock,

@@ -67,7 +67,6 @@ import {
   type PostSessionTool,
 } from '../shared/workspaceIntents';
 import { useVisualViewportHeight } from '../shared/useVisualViewportHeight';
-import type { AiChatLaunchIntent } from '../shared/workspaceIntents';
 import { mergeSlideVocabulary, visualRecordingId } from '../shared/lectureVisuals';
 import {
   CustomButton,
@@ -2715,6 +2714,10 @@ function WorkspaceShellInner() {
 
   const handleExploreInAiFromStudio = useCallback(
     (intent: AiChatLaunchIntent) => {
+      if (runtime.aiChat) {
+        openAiChatView(intent);
+        return;
+      }
       if (intent.scope.kind === 'course') {
         setCourseAskCourseId(intent.scope.courseId);
         if (!supportsLectureQa || !runtime.courseQa) {
@@ -2741,8 +2744,10 @@ function WorkspaceShellInner() {
       handleAskAiPrompt,
       handleManualToggleStudioRail,
       isWide,
+      openAiChatView,
       openMobileAskSheet,
       pushToast,
+      runtime.aiChat,
       runtime.courseQa,
       supportsLectureQa,
       t,
@@ -3403,6 +3408,7 @@ function WorkspaceShellInner() {
               activeLectureBlocks={doc.state.blocks}
               lectures={doc.state.lectures}
               userName={userProfile.name}
+              accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
               noteLanguage={noteLanguage}
               onEditBlock={(input) => doc.editBlock(input)}
               onCreateBlock={(input) => doc.createBlock(input)}
@@ -3846,6 +3852,7 @@ function WorkspaceShellInner() {
                     activeLectureBlocks={doc.state.blocks}
                     lectures={doc.state.lectures}
                     userName={userProfile.name}
+                    accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
                     noteLanguage={noteLanguage}
                     headerSlot={!isCompact ? renderDesktopMetaBar() : undefined}
                     onEditBlock={(input) => doc.editBlock(input)}

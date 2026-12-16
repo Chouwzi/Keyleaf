@@ -56,6 +56,7 @@ export interface UseStudioArtifactsParams {
   activeLectureBlocks: readonly NoteBlock[];
   lectures: readonly Lecture[];
   userName?: string | null;
+  accountScopeKey?: string;
   noteLanguage?: NoteLanguage;
   onEditBlock?: (input: {
     lectureId: string;
@@ -110,6 +111,7 @@ export function useStudioArtifacts({
   activeLectureBlocks,
   lectures,
   userName = null,
+  accountScopeKey = 'guest',
   noteLanguage = 'auto',
   onEditBlock,
   onCreateBlock,
@@ -124,9 +126,24 @@ export function useStudioArtifacts({
 
   const itemsRef = useRef<StudioActionItem[]>(items);
   itemsRef.current = items;
+  const activeScopeEpochRef = useRef(0);
+  const prevAccountScopeKeyRef = useRef(accountScopeKey);
 
   const scopeKind = scope?.scopeKind ?? null;
   const scopeId = scope?.scopeId ?? null;
+
+  useEffect(() => {
+    activeScopeEpochRef.current += 1;
+    if (prevAccountScopeKeyRef.current !== accountScopeKey) {
+      prevAccountScopeKeyRef.current = accountScopeKey;
+      itemsRef.current = [];
+      setItems([]);
+      setDetectedParticipants([]);
+      setSummary(EMPTY_SUMMARY);
+      setPrivacy(EMPTY_PRIVACY);
+      setExtracting(false);
+    }
+  }, [accountScopeKey, scopeId, scopeKind]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -270,6 +287,7 @@ export function useStudioArtifacts({
       cancelled = true;
     };
   }, [
+    accountScopeKey,
     blocksRevisionSignature,
     lecturesCountSignature,
     privacyNonce,
@@ -284,6 +302,7 @@ export function useStudioArtifacts({
   const extractFromNotes = useCallback(
     async (useAi = true) => {
       if (!scopeKind || !scopeId || !studioArtifacts) return null;
+      const startEpoch = activeScopeEpochRef.current;
       setExtracting(true);
       try {
         const res = await studioArtifacts.extractActionItems(
@@ -295,6 +314,9 @@ export function useStudioArtifacts({
             existingItems: itemsRef.current,
           },
         );
+        if (activeScopeEpochRef.current !== startEpoch) {
+          return null;
+        }
         setItems(res.items);
         setDetectedParticipants((prev) =>
           [...new Set([...res.detectedParticipants, ...prev])].slice(0, 24),
@@ -303,7 +325,9 @@ export function useStudioArtifacts({
         recomputeSummaryFromItems(res.items, res.privacy);
         return res;
       } finally {
-        setExtracting(false);
+        if (activeScopeEpochRef.current === startEpoch) {
+          setExtracting(false);
+        }
       }
     },
     [noteLanguage, recomputeSummaryFromItems, scopeId, scopeKind, studioArtifacts, userName],

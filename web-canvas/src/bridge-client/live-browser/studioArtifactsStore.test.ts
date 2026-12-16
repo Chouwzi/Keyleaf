@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { StudioActionItem } from '../../shared/studioArtifactTypes';
 import { InMemoryHostLink } from '../inMemoryHostLink';
 import { createIntentRequest } from '../hostLink';
-import { StudioArtifactsStore } from './studioArtifactsStore';
+import {
+  STUDIO_ARTIFACTS_DB_NAME,
+  StudioArtifactsStore,
+  buildScopedStudioArtifactsDbName,
+} from './studioArtifactsStore';
 
 function makeAction(overrides: Partial<StudioActionItem> = {}): StudioActionItem {
   return {
@@ -226,5 +230,147 @@ describe('StudioArtifactsStore — IndexedDB CRUD, memory fallback & cascade cle
       });
       expect(remaining).toHaveLength(0);
     });
+  });
+
+  it('isolates IndexedDB names per account and blocks cross-account zombie writes on setUserScope', async () => {
+    expect(buildScopedStudioArtifactsDbName(null)).toBe(STUDIO_ARTIFACTS_DB_NAME);
+    expect(buildScopedStudioArtifactsDbName('  ')).toBe(STUDIO_ARTIFACTS_DB_NAME);
+    expect(buildScopedStudioArtifactsDbName('user-a@example.com')).toBe(
+      `${STUDIO_ARTIFACTS_DB_NAME}__u_user-a_example_com`,
+    );
+    expect(buildScopedStudioArtifactsDbName('user_a')).not.toBe(
+      buildScopedStudioArtifactsDbName('user_b'),
+    );
+
+    const backingByDb = new Map<string, Map<string, Map<string, StudioActionItem>>>();
+    const closedLateDbs: Array<{ dbName: string; close: ReturnType<typeof vi.fn> }> = [];
+
+    const makeMockDbForName = (dbName: string) => {
+      let dbStores = backingByDb.get(dbName);
+      if (!dbStores) {
+        dbStores = new Map();
+        for (const name of ['mindmaps', 'action_items', 'quizzes', 'flashcard_decks', 'reports']) {
+          dbStores.set(name, new Map());
+        }
+        backingByDb.set(dbName, dbStores);
+      }
+      const closeSpy = vi.fn();
+      const db = {
+        objectStoreNames: { contains: (name: string) => dbStores!.has(name) },
+        close: closeSpy,
+        transaction: (names: string | string[]) => {
+          void names;
+          const tx: Record<string, unknown> = {
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            objectStore: (storeName: string) => {
+              const map = dbStores!.get(storeName)!;
+              return {
+                put: (rec: StudioActionItem) => {
+                  map.set(rec.id, rec);
+                },
+                delete: (id: string) => {
+                  map.delete(id);
+                },
+                index: () => ({
+                  getAll: ([sk, sid]: [string, string]) => {
+                    const req: Record<string, unknown> = { result: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      req.result = [...map.values()].filter(
+                        (r) => r.scopeKind === sk && r.scopeId === sid,
+                      );
+                      (req.onsuccess as (() => void) | null)?.();
+                    });
+                    return req;
+                  },
+                  getAllKeys: ([sk, sid]: [string, string]) => {
+                    const req: Record<string, unknown> = { result: null, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      req.result = [...map.values()]
+                        .filter((r) => r.scopeKind === sk && r.scopeId === sid)
+                        .map((r) => r.id);
+                      (req.onsuccess as (() => void) | null)?.();
+                    });
+                    return req;
+                  },
+                }),
+              };
+            },
+          };
+          setTimeout(() => {
+            (tx.oncomplete as (() => void) | null)?.();
+          }, 0);
+          return tx;
+        },
+      };
+      return { db: db as unknown as IDBDatabase, closeSpy };
+    };
+
+    let releaseSlowUserAOpen: (() => void) | null = null;
+    const store = new StudioArtifactsStore({
+      dbName: 'test_cross_account_studio',
+      openDatabase: (dbName) => {
+        if (dbName.endsWith('__u_user_a') && !releaseSlowUserAOpen) {
+          return new Promise<IDBDatabase | null>((resolve) => {
+            releaseSlowUserAOpen = () => {
+              const { db, closeSpy } = makeMockDbForName(dbName);
+              closedLateDbs.push({ dbName, close: closeSpy });
+              resolve(db);
+            };
+          });
+        }
+        return Promise.resolve(makeMockDbForName(dbName).db);
+      },
+    });
+
+    // User A starts two queued writes on lec_shared while DB open is still pending
+    store.setUserScope('user_a');
+    expect(store.getActiveDbName()).toBe('test_cross_account_studio__u_user_a');
+    const pendingUserASave1 = store.saveActionItem(
+      makeAction({ id: 'user_a_secret_1', scopeKind: 'lecture', scopeId: 'lec_shared', title: 'User A secret' }),
+    );
+    const pendingUserASave2 = store.saveActionItems(
+      { scopeKind: 'lecture', scopeId: 'lec_shared' },
+      [makeAction({ id: 'user_a_secret_2', scopeKind: 'lecture', scopeId: 'lec_shared', title: 'User A batch' })],
+    );
+
+    // Let pendingUserASave1 enter openDatabase while pendingUserASave2 stays queued behind it
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(releaseSlowUserAOpen).not.toBeNull();
+
+    // Account switches to User B BEFORE User A's IndexedDB open resolves
+    store.setUserScope('user_b');
+    expect(store.getActiveDbName()).toBe('test_cross_account_studio__u_user_b');
+
+    // Now release User A's late DB handle and await both stale writes
+    releaseSlowUserAOpen!();
+    await Promise.all([pendingUserASave1, pendingUserASave2]);
+
+    // Late-opened User A DB handle MUST have been closed immediately without mutating User B
+    expect(closedLateDbs).toHaveLength(1);
+    expect(closedLateDbs[0]!.close).toHaveBeenCalledTimes(1);
+
+    // User B MUST see 0 items from User A in memory AND IndexedDB
+    expect(await store.listActionItems({ scopeKind: 'lecture', scopeId: 'lec_shared' })).toEqual([]);
+    expect(
+      backingByDb.get('test_cross_account_studio__u_user_b')?.get('action_items')?.size ?? 0,
+    ).toBe(0);
+    expect(
+      backingByDb.get('test_cross_account_studio__u_user_a')?.get('action_items')?.size ?? 0,
+    ).toBe(0);
+
+    // User B saves its own task -> signing out to guest clears memory & isolates DB cleanly
+    await store.saveActionItem(
+      makeAction({ id: 'user_b_only', scopeKind: 'lecture', scopeId: 'lec_shared', title: 'User B task' }),
+    );
+    expect((await store.listActionItems({ scopeKind: 'lecture', scopeId: 'lec_shared' })).map((i) => i.id)).toEqual([
+      'user_b_only',
+    ]);
+
+    store.setUserScope(null);
+    expect(store.getActiveDbName()).toBe('test_cross_account_studio');
+    expect(await store.listActionItems({ scopeKind: 'lecture', scopeId: 'lec_shared' })).toEqual([]);
   });
 });

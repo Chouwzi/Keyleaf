@@ -94,10 +94,7 @@ import {
   subscribeCourseQaStream,
 } from './live-browser/pcCourseQa';
 import { runLiveStudioActionExtraction } from './live-browser/pcStudioArtifacts';
-import {
-  getSharedStudioArtifactsStore,
-  type StudioArtifactsStore,
-} from './live-browser/studioArtifactsStore';
+import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
   buildStudioSourceContext,
   extractPrivacyInfo,
@@ -374,7 +371,7 @@ export class BrowserLiveHostLink implements HostLink {
         this.askCourseQuestion(courseId, question),
     };
 
-    this.studioStore = options.studioArtifactsStore ?? getSharedStudioArtifactsStore();
+    this.studioStore = options.studioArtifactsStore ?? new StudioArtifactsStore();
     this.studioArtifacts = {
       getScopeSummary: async (scope) => {
         const counts = await this.studioStore.getScopeCounts(scope, this.clock());
@@ -420,7 +417,17 @@ export class BrowserLiveHostLink implements HostLink {
       saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
       deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
       extractActionItems: async (scope, extractOptions) => {
-        const stored = extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const stored =
+          extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return {
+            items: [],
+            detectedParticipants: [],
+            privacy: extractPrivacyInfo(null),
+            usedAi: false,
+          };
+        }
         const res = await runLiveStudioActionExtraction({
           store: this.store,
           scopeKind: scope.scopeKind,
@@ -437,6 +444,9 @@ export class BrowserLiveHostLink implements HostLink {
           maskSensitive: extractOptions?.maskSensitive ?? false,
           clock: this.clock,
         });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return res;
+        }
         await this.studioStore.saveActionItems(scope, res.items);
         return res;
       },
@@ -628,6 +638,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncStatusListeners.clear();
     this.authUnauthorizedListeners.clear();
     this.aiChatEngine.abortAll();
+    this.studioStore.close();
     this.sessionController.dispose();
     this.player.cleanup();
     this.listeners.clear();
@@ -743,6 +754,7 @@ export class BrowserLiveHostLink implements HostLink {
         this.qaUndoSnapshots.clear();
         this.courseQaTurns.clear();
         this.aiChatEngine.setUserScope(null);
+        this.studioStore.setUserScope(null);
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
@@ -763,6 +775,7 @@ export class BrowserLiveHostLink implements HostLink {
       this.qaUndoSnapshots.clear();
       this.courseQaTurns.clear();
       this.aiChatEngine.setUserScope(nextUserId);
+      this.studioStore.setUserScope(nextUserId);
       this.emitNotebookReset();
       this.emitPlaybackReset();
     }

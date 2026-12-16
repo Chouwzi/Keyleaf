@@ -366,6 +366,16 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
     // Switch back to Lectures list cleanly
     await clickEl(queryTestId('course-mode-lectures')!);
     expect(queryTestId('post-session-studio-view')).toBeNull();
+
+    // Re-enter Course Study Studio and click "Explore in Ask AI" -> opens PR #104 full-page AiChatView
+    await clickEl(queryTestId('course-mode-studio')!);
+    const exploreBtn = queryTestId('studio-explore-in-ai');
+    expect(exploreBtn).not.toBeNull();
+    await clickEl(exploreBtn!);
+    await vi.waitFor(() => {
+      const rootEl = document.body.querySelector<HTMLElement>('[data-workspace-view]');
+      expect(rootEl?.getAttribute('data-workspace-view')).toBe('ai-chat');
+    });
   });
 
   it('syncs unlocked AI-generated checkboxes 2-way while protecting user_locked blocks (Guardrail M4)', async () => {
