@@ -63,11 +63,13 @@ import {
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
   isValidEmail,
   isValidModelId,
+  jsonResponse,
   normalizeEmail,
   parseCsvAllowlist,
   readLimitedBytes,
   stripTrailingSlashes,
   USER_ERROR_MESSAGES,
+  VALID_SYNTHESIS_ACTIONS,
   validateCorsOriginEntry,
   type ExecutionContextLike,
   type StoredUserRecord,
@@ -83,13 +85,6 @@ const BOOTSTRAP_ADMIN_UUID = '00000000-0000-4000-8000-000000000001';
 const BOOTSTRAP_SYSTEM_EMAIL = 'bootstrap-system@keyleaf.local';
 const STATIC_ASSET_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
-
-const SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<SynthesisAction>([
-  'chunk_synthesis',
-  'ask',
-  'polish',
-  'rebuild',
-]);
 
 export interface CloudBackboneDependencies {
   syncEngine?: OpLogSyncEngine;
@@ -175,22 +170,6 @@ function applySecurityAndCorsHeaders(
     status: response.status,
     statusText: response.statusText,
     headers,
-  });
-}
-
-function jsonResponse(
-  body: unknown,
-  status: number = 200,
-  extraHeaders?: Record<string, string>,
-): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
-      ...(extraHeaders ?? {}),
-    },
   });
 }
 
@@ -327,13 +306,25 @@ function getRawPathname(requestUrl: string): string {
   return requestUrl.slice(pathStart, end);
 }
 
+/**
+ * Checks whether an external JWT carries a server-verified email claim.
+ *
+ * Security boundary: NEVER trust `user_metadata.email_verified` — in Supabase Auth (GoTrue),
+ * `user_metadata` is client-writable via `supabase.auth.updateUser({ data })`.
+ *
+ * Note on Supabase Auth compatibility: Standard Supabase JWTs omit top-level and
+ * `app_metadata.email_verified`. External Supabase admins must therefore be authorized via
+ * `ADMIN_USER_IDS`, `app_metadata.role === 'admin'`, Worker-native
+ * `ADMIN_BOOTSTRAP_EMAIL`/`ADMIN_BOOTSTRAP_PASSWORD`, or a Supabase Custom Access Token Hook
+ * emitting top-level `email_verified: true` or `app_metadata.email_verified: true`.
+ */
 function hasVerifiedEmailClaim(claims: VerifiedSupabaseClaims): boolean {
   if (claims.raw['email_verified'] === true) {
     return true;
   }
-  const userMeta = claims.raw['user_metadata'];
-  if (userMeta && typeof userMeta === 'object' && !Array.isArray(userMeta)) {
-    return (userMeta as Record<string, unknown>)['email_verified'] === true;
+  const appMeta = claims.raw['app_metadata'];
+  if (appMeta && typeof appMeta === 'object' && !Array.isArray(appMeta)) {
+    return (appMeta as Record<string, unknown>)['email_verified'] === true;
   }
   return false;
 }
@@ -1200,17 +1191,38 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           if (rawRefresh) {
             const refreshClaims = await verifyBearerClaims(rawRefresh, env, 'refresh');
             logUserId = refreshClaims.sub;
-            const jti = typeof refreshClaims.raw['jti'] === 'string' ? refreshClaims.raw['jti'] : undefined;
-            const familyId =
-              typeof refreshClaims.raw['fam'] === 'string' ? refreshClaims.raw['fam'] : undefined;
-            revokedCount = allSessions
-              ? await initialStores.adminStore.revokeAllUserRefreshTokens(refreshClaims.sub, clock())
-              : await initialStores.adminStore.revokeRefreshToken({
-                  jti,
-                  familyId,
-                  userId: refreshClaims.sub,
-                  nowMs: clock(),
-                });
+            const jti =
+              typeof refreshClaims.raw['jti'] === 'string' ? refreshClaims.raw['jti'].trim() : '';
+            if (!jti) {
+              throw new CloudApiError(401, 'AUTH_REQUIRED');
+            }
+            const nowMs = clock();
+            const tokenHash = await sha256HexString(rawRefresh);
+            const tokenState = await initialStores.adminStore.inspectRefreshTokenForLogout({
+              jti,
+              userId: refreshClaims.sub,
+              tokenHash,
+              nowMs,
+            });
+            if (tokenState.status === 'NOT_FOUND') {
+              throw new CloudApiError(401, 'AUTH_REQUIRED');
+            }
+            if (allSessions) {
+              if (tokenState.status !== 'ACTIVE') {
+                throw new CloudApiError(401, 'AUTH_REQUIRED');
+              }
+              revokedCount = await initialStores.adminStore.revokeAllUserRefreshTokens(
+                refreshClaims.sub,
+                nowMs,
+              );
+            } else {
+              revokedCount = await initialStores.adminStore.revokeRefreshToken({
+                jti,
+                familyId: tokenState.familyId,
+                userId: refreshClaims.sub,
+                nowMs,
+              });
+            }
           } else {
             const bearer = extractBearerToken(request.headers.get('authorization'));
             const accessClaims = await verifyBearerClaims(bearer, env, 'access');
@@ -1469,7 +1481,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
           }
           const action = rawPath.slice('/v1/synthesis/'.length);
-          if (!SYNTHESIS_ACTIONS.has(action)) {
+          if (!VALID_SYNTHESIS_ACTIONS.has(action)) {
             throw new CloudApiError(404, 'NOT_FOUND');
           }
           logAction = action;

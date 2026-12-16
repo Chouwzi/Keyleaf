@@ -4,6 +4,7 @@ import {
   decodeBase64UrlToBytes,
   generateEs256KeyPair,
   hashPasswordPbkdf2,
+  importEs256SigningKey,
   signEs256Jwt,
   verifyPasswordPbkdf2,
   verifySupabaseJwt,
@@ -17,7 +18,11 @@ import { InMemoryR2Bucket } from '../src/r2Audio';
 import {
   CloudApiError,
   isValidEmail,
+  readBoundedResponseBytes,
+  readStreamBytesLimited,
+  StreamBodyExceededError,
   stripTrailingSlashes,
+  validateCorsOriginEntry,
   type D1DatabaseLike,
   type WorkerEnv,
 } from '../src/types';
@@ -1051,7 +1056,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         ADMIN_BOOTSTRAP_EMAIL: 'boss@keyleaf.dev',
         ADMIN_BOOTSTRAP_PASSWORD: 'BossPassword!2026',
         ADMIN_BOOTSTRAP_SECRET: 'super-secret-bootstrap-token-1234',
-        ADMIN_EMAILS: 'ext-admin@keyleaf.dev',
+        ADMIN_EMAILS: 'ext-admin@keyleaf.dev,appmeta-admin@keyleaf.dev',
       };
       const recoveredJwks = await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/auth/.well-known/jwks.json'),
@@ -1801,6 +1806,262 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       );
       expect(verified2.sub).toBe(uid);
       expect(jwksCalls).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Bucket C security regressions: C-1 user_metadata spoofing blocked, C-2 revoked refresh token logout isolation, MISSED-2 strict CORS origin, C-4 bounded stream helpers', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('bucket-c-kid');
+    const extKeys = await generateEs256KeyPair('ext-bucket-c');
+    const extIssuer = 'https://bucket-c.supabase.co/auth/v1';
+    const now = FIXED_NOW;
+    const nowSec = Math.floor(now / 1000);
+
+    try {
+      const worker = createCloudBackboneWorker({
+        clock: () => now,
+        jwksResolver: async () => ({ keys: [extKeys.publicJwk] }),
+        logSink: () => {},
+      });
+      const env: WorkerEnv = {
+        DB: db,
+        AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+        SUPABASE_ISSUER: extIssuer,
+        SUPABASE_AUDIENCE: 'authenticated',
+        ADMIN_BOOTSTRAP_EMAIL: 'boss@keyleaf.dev',
+        ADMIN_BOOTSTRAP_PASSWORD: 'BossPassword!2026',
+        ADMIN_EMAILS: 'ext-admin@keyleaf.dev,appmeta-admin@keyleaf.dev',
+      };
+
+      // C-1: Client-writable user_metadata.email_verified MUST NOT promote an external user to admin!
+      const spoofedUid = '55555555-5555-4555-8555-555555555555';
+      const spoofedUserMetaJwt = await signEs256Jwt(
+        {
+          iss: extIssuer,
+          aud: 'authenticated',
+          sub: spoofedUid,
+          email: 'ext-admin@keyleaf.dev',
+          user_metadata: { email_verified: true },
+          role: 'authenticated',
+          iat: nowSec - 5,
+          exp: nowSec + 3600,
+        },
+        extKeys,
+      );
+      const spoofedAdminRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/me', {
+          headers: { Authorization: `Bearer ${spoofedUserMetaJwt}` },
+        }),
+        env,
+      );
+      expect(spoofedAdminRes.status).toBe(403);
+
+      // Hydrating via /v1/auth/me with user_metadata.email_verified MUST persist role='user', never 'admin'.
+      const spoofedMeRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/auth/me', {
+          headers: { Authorization: `Bearer ${spoofedUserMetaJwt}` },
+        }),
+        env,
+      );
+      expect(spoofedMeRes.status).toBe(200);
+      const spoofedMe = (await spoofedMeRes.json()) as { role: string };
+      expect(spoofedMe.role).toBe('user');
+
+      // Server-controlled app_metadata.email_verified=true DOES satisfy verified-email check for ADMIN_EMAILS.
+      const appMetaAdminUid = '66666666-6666-4666-8666-666666666666';
+      const appMetaVerifiedJwt = await signEs256Jwt(
+        {
+          iss: extIssuer,
+          aud: 'authenticated',
+          sub: appMetaAdminUid,
+          email: 'appmeta-admin@keyleaf.dev',
+          app_metadata: { email_verified: true },
+          role: 'authenticated',
+          iat: nowSec - 5,
+          exp: nowSec + 3600,
+        },
+        extKeys,
+      );
+      const appMetaAdminRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/me', {
+          headers: { Authorization: `Bearer ${appMetaVerifiedJwt}` },
+        }),
+        env,
+      );
+      expect(appMetaAdminRes.status).toBe(200);
+
+      // C-2: Multi-device refresh token isolation on POST /v1/auth/logout (both D1 and InMemory stores).
+      const loginBoss = async (targetEnv: WorkerEnv) => {
+        const res = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: 'boss@keyleaf.dev', password: 'BossPassword!2026' }),
+          }),
+          targetEnv,
+        );
+        expect(res.status).toBe(200);
+        return (await res.json()) as { accessToken: string; refreshToken: string; user: { id: string } };
+      };
+
+      const memEnv: WorkerEnv = {
+        AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+        ADMIN_BOOTSTRAP_EMAIL: 'boss@keyleaf.dev',
+        ADMIN_BOOTSTRAP_PASSWORD: 'BossPassword!2026',
+      };
+
+      const localKeyBundle = await importEs256SigningKey(privateJwkJson);
+
+      for (const targetEnv of [env, memEnv]) {
+        const deviceA = await loginBoss(targetEnv);
+        const deviceB = await loginBoss(targetEnv);
+        const deviceC = await loginBoss(targetEnv);
+
+        // An untracked refresh token signed with the Worker key (jti absent from refresh_tokens)
+        // MUST fail closed (401) for both single-session and allSessions logout.
+        const untrackedRefreshToken = await signEs256Jwt(
+          {
+            iss: 'https://auth.keyleaf.local/v1/auth',
+            aud: 'authenticated',
+            sub: deviceA.user.id,
+            token_use: 'refresh',
+            jti: '99999999-9999-4999-8999-999999999999',
+            iat: nowSec - 5,
+            exp: nowSec + 3600,
+          },
+          localKeyBundle,
+        );
+        for (const allSessions of [false, true]) {
+          const untrackedLogout = await worker.fetch(
+            new Request('https://api.keyleaf.dev/v1/auth/logout', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ refreshToken: untrackedRefreshToken, allSessions }),
+            }),
+            targetEnv,
+          );
+          expect(untrackedLogout.status).toBe(401);
+        }
+
+        // Device A logs out its own session family.
+        const logoutA = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceA.refreshToken }),
+          }),
+          targetEnv,
+        );
+        expect(logoutA.status).toBe(200);
+        expect(((await logoutA.json()) as { revokedCount: number }).revokedCount).toBe(1);
+
+        // Replaying Device A's already-revoked token with allSessions=true MUST fail closed (401)
+        // and MUST NOT terminate Device B or Device C!
+        const revokedAllLogout = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceA.refreshToken, allSessions: true }),
+          }),
+          targetEnv,
+        );
+        expect(revokedAllLogout.status).toBe(401);
+
+        // Repeated single-session logout with Device A's already-revoked token stays idempotent (revokedCount=0).
+        const repeatLogoutA = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceA.refreshToken }),
+          }),
+          targetEnv,
+        );
+        expect(repeatLogoutA.status).toBe(200);
+        expect(((await repeatLogoutA.json()) as { revokedCount: number }).revokedCount).toBe(0);
+
+        // Device B is still completely healthy and can rotate its refresh token.
+        const refreshB = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceB.refreshToken }),
+          }),
+          targetEnv,
+        );
+        expect(refreshB.status).toBe(200);
+        const deviceB2 = (await refreshB.json()) as { refreshToken: string };
+
+        // Device B's old (now-rotated) refresh token also MUST NOT be allowed to trigger allSessions=true!
+        const rotatedAllLogout = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceB.refreshToken, allSessions: true }),
+          }),
+          targetEnv,
+        );
+        expect(rotatedAllLogout.status).toBe(401);
+
+        // Device B's ACTIVE rotated token with allSessions=true DOES revoke both Device B2 and Device C!
+        const activeAllLogout = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/logout', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceB2.refreshToken, allSessions: true }),
+          }),
+          targetEnv,
+        );
+        expect(activeAllLogout.status).toBe(200);
+        expect(((await activeAllLogout.json()) as { revokedCount: number }).revokedCount).toBeGreaterThanOrEqual(2);
+
+        // Device C's refresh token is now revoked.
+        const refreshCAfterAll = await worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/auth/refresh', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ refreshToken: deviceC.refreshToken }),
+          }),
+          targetEnv,
+        );
+        expect(refreshCAfterAll.status).toBe(401);
+      }
+
+      // MISSED-2: validateCorsOriginEntry rejects credentials, non-root paths, queries, fragments, and backslashes.
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev')).toBe('https://app.keyleaf.dev');
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev/')).toBe('https://app.keyleaf.dev');
+      expect(validateCorsOriginEntry('http://127.0.0.1:5173')).toBe('http://127.0.0.1:5173');
+      expect(validateCorsOriginEntry('http://localhost:5173/')).toBe('http://localhost:5173');
+      expect(validateCorsOriginEntry('https://user:pass@app.keyleaf.dev')).toBeNull();
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev/subpath')).toBeNull();
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev?x=1')).toBeNull();
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev#frag')).toBeNull();
+      expect(validateCorsOriginEntry('https://app.keyleaf.dev\\evil')).toBeNull();
+      expect(validateCorsOriginEntry('http://app.keyleaf.dev')).toBeNull();
+      expect(validateCorsOriginEntry('*')).toBeNull();
+
+      // C-4: Unified stream readers enforce Content-Length early reject, strict overflow, and safe truncation.
+      const hugeDeclaredRes = new Response('small', { headers: { 'Content-Length': '999999' } });
+      let threwExceeded = false;
+      try {
+        await readBoundedResponseBytes(hugeDeclaredRes, 128);
+      } catch (err) {
+        threwExceeded = err instanceof StreamBodyExceededError;
+      }
+      expect(threwExceeded).toBe(true);
+      expect(await readBoundedResponseBytes(new Response(null), 128)).toBeNull();
+
+      const multiByte = new TextEncoder().encode('Tiếng Việt dài hơn giới hạn');
+      const truncStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(multiByte);
+          controller.close();
+        },
+      });
+      const truncated = await readStreamBytesLimited(truncStream, 5, { truncate: true });
+      expect(truncated.byteLength).toBe(5);
+      expect(new TextDecoder('utf-8', { fatal: false }).decode(truncated).length).toBeGreaterThan(0);
     } finally {
       db.close();
     }

@@ -73,7 +73,7 @@ function parseIpv4Octets(host: string): readonly [number, number, number, number
 }
 
 function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
-  if (a === 0 && b === 0 && c === 0 && d === 0) return true;
+  if (a === 0) return true;
   if (a === 169 && b === 254) return true;
   if (a === 100 && b === 100 && c === 100 && d === 200) return true;
   if (a === 192 && b === 0 && c === 0 && d === 192) return true;
@@ -161,7 +161,14 @@ export function isBlockedMetadataHost(rawHostname: string): boolean {
   const host = normalizeHostForChecks(rawHostname);
   if (!host) return true;
   if (BLOCKED_METADATA_HOSTNAMES.has(host)) return true;
-  if (host.endsWith('.metadata.google.internal') || host.endsWith('.metadata.goog')) return true;
+  if (
+    host.endsWith('.metadata.google.internal') ||
+    host.endsWith('.metadata.goog') ||
+    host.endsWith('.ec2.internal') ||
+    host.endsWith('.metadata.internal')
+  ) {
+    return true;
+  }
 
   const ipv4 = parseIpv4Octets(host);
   if (ipv4) {

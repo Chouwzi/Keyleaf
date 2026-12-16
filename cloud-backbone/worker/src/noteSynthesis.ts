@@ -2,13 +2,21 @@ import { isValidKey } from './fractionalIndex';
 import { classifyGeminiHttpError, type GeminiKeyPool } from './geminiKeyPool';
 import { validateOggMagicBytes } from './r2Audio';
 import {
+  base64ToBytes,
+  bytesToBase64,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
   isValidEntityId,
   isValidModelId,
+  readBoundedResponseBytes,
   VALID_BLOCK_STATUSES,
   VALID_BLOCK_TYPES,
   VALID_CALLOUT_KINDS,
+  VALID_CAPTURE_PACES,
+  VALID_FINAL_REVIEW_DEPTHS,
+  VALID_MODEL_PROVIDERS,
+  VALID_SUMMARY_STYLES,
+  VALID_SYNTHESIS_ACTIONS,
   validateUpstreamUrl,
   type BlockStatus,
   type BlockType,
@@ -24,16 +32,6 @@ const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
   openai_transcriptions: ['api.openai.com'],
   openai_chat_input_audio: ['api.openai.com'],
 };
-
-const VALID_SUMMARY_STYLES: ReadonlySet<string> = new Set([
-  'auto',
-  'study',
-  'meeting',
-  'concise',
-  'custom',
-]);
-const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
-const VALID_CAPTURE_PACES: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
 export type SynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
 
@@ -159,43 +157,12 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 
-const VALID_ACTIONS: ReadonlySet<string> = new Set([
-  'chunk_synthesis',
-  'ask',
-  'polish',
-  'rebuild',
-]);
-
-const VALID_PROVIDERS: ReadonlySet<string> = new Set([
-  'gemini',
-  'openai_transcriptions',
-  'openai_chat_input_audio',
-]);
-
 function decodeBase64Strict(base64: string): Uint8Array {
-  const cleaned = base64.replace(/\s+/g, '');
-  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+  const bytes = base64ToBytes(base64, true);
+  if (!bytes) {
     throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
-  }
-  let binary: string;
-  try {
-    binary = atob(cleaned);
-  } catch {
-    throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
-  }
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
-}
-
-function encodeBytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]!);
-  }
-  return btoa(binary);
 }
 
 export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
@@ -872,7 +839,7 @@ export class NoteSynthesisModule {
     if (!input || typeof input !== 'object' || Array.isArray(input)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
-    if (!VALID_ACTIONS.has(input.action)) {
+    if (!VALID_SYNTHESIS_ACTIONS.has(input.action)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
     if (!isValidEntityId(input.lectureId)) {
@@ -903,7 +870,7 @@ export class NoteSynthesisModule {
     }
 
     const provider: SynthesisProvider = input.provider ?? 'gemini';
-    if (!VALID_PROVIDERS.has(provider)) {
+    if (!VALID_MODEL_PROVIDERS.has(provider)) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
 
@@ -1061,7 +1028,7 @@ export class NoteSynthesisModule {
         parts.push({
           inline_data: {
             mime_type: 'audio/ogg',
-            data: encodeBytesToBase64(audioOggBytes),
+            data: bytesToBase64(audioOggBytes),
           },
         });
       } else if (audioWavBytes) {
@@ -1070,7 +1037,7 @@ export class NoteSynthesisModule {
         parts.push({
           inline_data: {
             mime_type: 'audio/wav',
-            data: encodeBytesToBase64(audioWavBytes),
+            data: bytesToBase64(audioWavBytes),
           },
         });
       }
@@ -1159,7 +1126,7 @@ export class NoteSynthesisModule {
         userContent.push({
           type: 'input_audio',
           input_audio: {
-            data: encodeBytesToBase64(audioWavBytes),
+            data: bytesToBase64(audioWavBytes),
             format: 'wav',
           },
         });
@@ -1182,7 +1149,7 @@ export class NoteSynthesisModule {
         userContent.push({
           type: 'input_audio',
           input_audio: {
-            data: encodeBytesToBase64(wavBytes),
+            data: bytesToBase64(wavBytes),
             format: 'wav',
           },
         });
@@ -1267,7 +1234,7 @@ export class NoteSynthesisModule {
       parts.push({
         inline_data: {
           mime_type: 'audio/ogg',
-          data: encodeBytesToBase64(prep.audioOggBytes),
+          data: bytesToBase64(prep.audioOggBytes),
         },
       });
     } else if (prep.audioWavBytes) {
@@ -1275,7 +1242,7 @@ export class NoteSynthesisModule {
       parts.push({
         inline_data: {
           mime_type: 'audio/wav',
-          data: encodeBytesToBase64(prep.audioWavBytes),
+          data: bytesToBase64(prep.audioWavBytes),
         },
       });
     }
@@ -1799,43 +1766,14 @@ export class NoteSynthesisModule {
   }
 
   private async readBoundedUpstreamJson(response: Response): Promise<Record<string, unknown>> {
-    const contentLength = response.headers.get('content-length');
-    if (contentLength !== null && /^\d+$/.test(contentLength.trim())) {
-      const declared = Number.parseInt(contentLength.trim(), 10);
-      if (!Number.isSafeInteger(declared) || declared > MAX_UPSTREAM_RESPONSE_BYTES) {
-        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
-      }
-    }
-    if (!response.body) {
-      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
-    }
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
+    let combined: Uint8Array | null;
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        total += value.byteLength;
-        if (total > MAX_UPSTREAM_RESPONSE_BYTES) {
-          await reader.cancel();
-          throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
-        }
-        chunks.push(value);
-      }
-    } catch (err) {
-      if (err instanceof CloudApiError) throw err;
+      combined = await readBoundedResponseBytes(response, MAX_UPSTREAM_RESPONSE_BYTES);
+    } catch {
       throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
-    } finally {
-      reader.releaseLock();
     }
-
-    const combined = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      combined.set(chunk, offset);
-      offset += chunk.byteLength;
+    if (!combined) {
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
     }
 
     let parsed: unknown;

@@ -2,6 +2,7 @@ import type { NoteBlock, SearchHit } from '../bridge-client/types';
 import { useEffect, useId, useRef, useState } from 'react';
 import { CustomButton, Icon } from '../ui-primitives';
 import { usePublicSearchHits } from './NotePrivacyControls';
+import { useDismissibleDisclosure } from './useDismissibleDisclosure';
 import { collectTaskLines, type ParsedTaskLine } from '../shared/taskMarkdown';
 
 type Task = ParsedTaskLine & { block?: NoteBlock; hit?: SearchHit };
@@ -50,7 +51,6 @@ export function TaskOverview({
 }) {
   const [showCompleted, setShowCompleted] = useState(false);
   const [allNotesSelected, setAllNotesSelected] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const containerRef = useRef<HTMLElement | null>(null);
   const toggleBtnRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
@@ -61,9 +61,6 @@ export function TaskOverview({
   useEffect(() => {
     if (!hasOtherLectures) setAllNotesSelected(false);
   }, [hasOtherLectures]);
-  useEffect(() => {
-    setExpanded(false);
-  }, [activeLectureId, variant]);
   useEffect(() => {
     if (!showAllNotes) return;
     onLoadAllNotes(activeLectureId);
@@ -86,48 +83,12 @@ export function TaskOverview({
   const isHidden = variant !== 'rail' && tasks.length === 0 && !hasOtherLectures;
   const openTasks = tasks.filter((task) => !task.done);
   const visibleTasks = showCompleted ? tasks : openTasks;
-  useEffect(() => {
-    if (isHidden) {
-      setExpanded(false);
-    }
-  }, [isHidden]);
-  useEffect(() => {
-    if (variant !== 'collapsible' || !expanded || isHidden) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null;
-      if (target && !containerRef.current?.contains(target)) {
-        setExpanded(false);
-      }
-    };
-    const handleFocusIn = (event: FocusEvent) => {
-      const target = event.target as Node | null;
-      if (target && !containerRef.current?.contains(target)) {
-        setExpanded(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-vn-floating="true"]')) {
-        return;
-      }
-      const focusInside = Boolean(
-        document.activeElement && containerRef.current?.contains(document.activeElement),
-      );
-      event.preventDefault();
-      setExpanded(false);
-      if (focusInside) {
-        toggleBtnRef.current?.focus();
-      }
-    };
-    window.addEventListener('pointerdown', handlePointerDown);
-    document.addEventListener('focusin', handleFocusIn);
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
-      document.removeEventListener('focusin', handleFocusIn);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [expanded, isHidden, variant]);
+  const { expanded, setExpanded } = useDismissibleDisclosure({
+    containerRef,
+    toggleBtnRef,
+    enabled: variant === 'collapsible' && !isHidden,
+    resetKey: `${variant}:${activeLectureId ?? ''}`,
+  });
   useEffect(() => {
     if (!pendingFocusRestoreRef.current || savingRemoteTask) return;
     pendingFocusRestoreRef.current = false;

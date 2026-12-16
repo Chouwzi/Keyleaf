@@ -1,4 +1,5 @@
 import {
+  bytesToHex,
   CloudApiError,
   ENTITY_ID_REGEX,
   normalizeUuid,
@@ -142,12 +143,7 @@ export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
   const digest = await crypto.subtle.digest('SHA-256', copy.buffer);
-  const view = new Uint8Array(digest);
-  let hex = '';
-  for (let i = 0; i < view.byteLength; i += 1) {
-    hex += view[i]!.toString(16).padStart(2, '0');
-  }
-  return hex;
+  return bytesToHex(new Uint8Array(digest));
 }
 
 /**

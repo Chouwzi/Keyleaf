@@ -13,6 +13,8 @@ import type {
 import {
   CloudApiError,
   normalizeUuid,
+  readBoundedResponseBytes,
+  StreamBodyExceededError,
   validateUpstreamUrl,
   type BlockStatus,
   type BlockType,
@@ -39,32 +41,16 @@ const ENTITY_RPC_OP_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 async function readBoundedJson(response: Response): Promise<unknown> {
-  if (!response.body) return null;
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
+  let combined: Uint8Array | null;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > MAX_POSTGREST_RESPONSE_BYTES) {
-        await reader.cancel();
-        throw new CloudApiError(502, 'INTERNAL_ERROR');
-      }
-      chunks.push(value);
+    combined = await readBoundedResponseBytes(response, MAX_POSTGREST_RESPONSE_BYTES);
+  } catch (err) {
+    if (err instanceof StreamBodyExceededError) {
+      throw new CloudApiError(502, 'INTERNAL_ERROR');
     }
-  } finally {
-    reader.releaseLock();
+    throw err;
   }
-  if (total === 0) return null;
-  const combined = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    combined.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
+  if (!combined || combined.byteLength === 0) return null;
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(combined));
   } catch {
