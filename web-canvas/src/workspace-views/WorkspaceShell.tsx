@@ -3400,6 +3400,7 @@ function WorkspaceShellInner() {
               scopeId={viewedCourse.id}
               scopeTitle={viewedCourse.title}
               courseId={viewedCourse.id}
+              theme={vault.state.theme}
               isCompact={isCompact}
               tool={studioTool}
               onChangeTool={setStudioTool}
@@ -3844,6 +3845,7 @@ function WorkspaceShellInner() {
                     scopeId={activeLecture.id}
                     scopeTitle={activeLecture.title}
                     courseId={activeCourse?.id ?? activeLecture.courseId}
+                    theme={vault.state.theme}
                     isCompact={isCompact}
                     tool={studioTool}
                     onChangeTool={setStudioTool}

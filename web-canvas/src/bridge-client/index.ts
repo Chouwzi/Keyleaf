@@ -22,9 +22,13 @@ export {
   type CourseQaTurn,
 } from './courseQaTypes';
 export type {
+  MindmapBranchAction,
   StudioActionExtractOptions,
   StudioActionExtractResult,
   StudioArtifactsBridge,
+  StudioMindmapBranchResult,
+  StudioMindmapGenerateOptions,
+  StudioMindmapGenerateResult,
   StudioScopeNoteEntry,
 } from './studioArtifactBridge';
 export {

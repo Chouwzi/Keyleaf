@@ -547,6 +547,19 @@ export class StudioArtifactsStore {
     return this.deleteRecord('action_items', id, scope);
   }
 
+  // Convenience typed Mindmap Studio helpers
+  listMindmaps(scope: StudioScopeRef): Promise<MindmapDocument[]> {
+    return this.listByScope('mindmaps', scope.scopeKind, scope.scopeId);
+  }
+
+  saveMindmap(doc: MindmapDocument): Promise<MindmapDocument> {
+    return this.putRecord('mindmaps', doc);
+  }
+
+  deleteMindmap(id: string, scope?: StudioScopeRef): Promise<void> {
+    return this.deleteRecord('mindmaps', id, scope);
+  }
+
   async getScopeCounts(
     scope: StudioScopeRef,
     nowMs: number = Date.now(),

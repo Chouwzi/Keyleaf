@@ -24,6 +24,10 @@ import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
 import { runMockStudioActionExtraction } from './live-browser/pcStudioArtifacts';
+import {
+  runMockStudioMindmapGeneration,
+  runOfflineMindmapBranchAction,
+} from './live-browser/pcStudioMindmap';
 import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
   buildStudioSourceContext,
@@ -291,6 +295,20 @@ export class InMemoryHostLink implements HostLink {
       },
       deleteScopeArtifacts: (scopeKind, scopeId) =>
         this.studioStore.deleteScope(scopeKind, scopeId),
+      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
+      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
+      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
+      generateMindmap: async (scope, genOptions) =>
+        runMockStudioMindmapGeneration({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+          layout: genOptions?.layout,
+          stylePreset: genOptions?.stylePreset,
+          clock: this.clock,
+        }),
+      transformMindmapBranch: async (_scope, doc, nodeId, action) =>
+        runOfflineMindmapBranchAction(doc, nodeId, action, this.clock()),
     };
   }
 

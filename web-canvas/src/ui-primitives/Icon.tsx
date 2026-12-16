@@ -79,7 +79,14 @@ export type IconName =
   | 'help-circle'
   | 'rotate-cw'
   | 'mail'
-  | 'link';
+  | 'link'
+  | 'undo'
+  | 'redo'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'minus'
+  | 'palette'
+  | 'layout-grid';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -661,6 +668,57 @@ function renderPaths(name: IconName) {
         <>
           <path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.5 5.4" />
           <path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 1 0 7.07 7.07l1.6-1.6" />
+        </>
+      );
+    case 'undo':
+      return (
+        <>
+          <path d="M9 14 4 9l5-5" />
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+        </>
+      );
+    case 'redo':
+      return (
+        <>
+          <path d="m15 14 5-5-5-5" />
+          <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+        </>
+      );
+    case 'zoom-in':
+      return (
+        <>
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+          <path d="M11 8v6" />
+          <path d="M8 11h6" />
+        </>
+      );
+    case 'zoom-out':
+      return (
+        <>
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+          <path d="M8 11h6" />
+        </>
+      );
+    case 'minus':
+      return <path d="M5 12h14" />;
+    case 'palette':
+      return (
+        <>
+          <path d="M12 21a9 9 0 1 1 8.48-12 3.2 3.2 0 0 1-3 4.25h-1.8a2 2 0 0 0-1.6 3.2c.5.7.2 1.75-.6 2.1A7.6 7.6 0 0 1 12 21Z" />
+          <circle cx="8.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="7.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="16" cy="9.5" r="1" fill="currentColor" stroke="none" />
+        </>
+      );
+    case 'layout-grid':
+      return (
+        <>
+          <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
         </>
       );
   }
