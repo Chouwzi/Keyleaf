@@ -1535,7 +1535,6 @@ function renderRailQuickActions(params: Readonly<{
   if (!showEdit && !showPlay && !inlineQuickMarkSlot) return null;
 
   const isEditing = editorMode === 'edit';
-  const actionVisualSize = inlineQuickMarkSlot ? 'md' : 'sm';
 
   return (
     <div
@@ -1551,7 +1550,7 @@ function renderRailQuickActions(params: Readonly<{
         >
           <CustomButton
             variant={isEditing ? 'primary' : 'secondary'}
-            visualSize={actionVisualSize}
+            visualSize="md"
             className="w-full"
             pillClassName="w-full justify-center"
             data-testid="studio-rail-edit-toggle"
@@ -1574,7 +1573,7 @@ function renderRailQuickActions(params: Readonly<{
       {showPlay && onTogglePlayAudio && activeLecture ? (
         <CustomButton
           variant="secondary"
-          visualSize={actionVisualSize}
+          visualSize="md"
           className={showEdit ? 'shrink-0' : 'flex-1'}
           pillClassName={showEdit ? undefined : 'w-full justify-center'}
           data-testid="studio-rail-play-audio"

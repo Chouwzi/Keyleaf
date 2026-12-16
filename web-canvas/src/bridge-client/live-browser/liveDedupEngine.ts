@@ -521,15 +521,22 @@ function extractRawLeadSegment(rawMd: string): { rawLabel: string; body: string 
  */
 function extractLeadTechnicalIds(rawLabel: string): Set<string> {
   const ids = new Set<string>();
-  const bigOMatches = rawLabel.match(/[OΘΩ]\([^)\n]{1,40}\)/g) ?? [];
-  for (const m of bigOMatches) {
-    ids.add(`bigo:${m.toLowerCase().replaceAll(/\s+/g, '')}`);
+  if (!/[A-Z0-9`$ΘΩ]/.test(rawLabel)) return ids;
+  if (rawLabel.includes('(')) {
+    const bigOMatches = rawLabel.match(/[OΘΩ]\([^)\n]{1,40}\)/g) ?? [];
+    for (const m of bigOMatches) {
+      ids.add(`bigo:${m.toLowerCase().replaceAll(/\s+/g, '')}`);
+    }
   }
-  for (const span of extractInlineDelimitedSpans(rawLabel, '`')) {
-    if (span.length > 0) ids.add(`code:${span}`);
+  if (rawLabel.includes('`')) {
+    for (const span of extractInlineDelimitedSpans(rawLabel, '`')) {
+      if (span.length > 0) ids.add(`code:${span}`);
+    }
   }
-  for (const span of extractInlineDelimitedSpans(rawLabel, '$')) {
-    if (span.length > 0) ids.add(`math:${span}`);
+  if (rawLabel.includes('$')) {
+    for (const span of extractInlineDelimitedSpans(rawLabel, '$')) {
+      if (span.length > 0) ids.add(`math:${span}`);
+    }
   }
   const numMatches = rawLabel.match(/\d+(?:\.\d+)*/g) ?? [];
   for (const num of numMatches) {
@@ -598,7 +605,15 @@ function isSynonymLeadBodyMatch(
   rawB: { rawLabel: string; body: string } | null,
   labelShared: number,
 ): boolean {
-  if (!rawA || !rawB) return false;
+  if (!rawA || !rawB || !rawA.body.trim() || !rawB.body.trim()) return false;
+  // Cheap token pre-filter before full critical-fact signature extraction (keeps 500-block audit O(n) fast)
+  const fastTokA = tokenizeNfcSalient(rawA.body);
+  const fastTokB = tokenizeNfcSalient(rawB.body);
+  const minSharedNeeded = labelShared >= 1 ? 4 : 5;
+  if (fastTokA.size < 4 || fastTokB.size < 4 || setIntersectionCount(fastTokA, fastTokB) < minSharedNeeded) {
+    return false;
+  }
+
   const overlap = evaluateLeadBodyOverlap(rawA.body, rawB.body);
   if (!overlap.compatible || overlap.minSize < 4) return false;
   if (
