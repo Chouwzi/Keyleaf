@@ -166,6 +166,40 @@ function formatMmSs(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+/**
+ * Linear-time O(n) stripper for closed `[...]` and `(...)` stage/sound annotations
+ * (avoids super-linear regex backtracking on malformed brackets).
+ */
+function stripBracketedAnnotations(input: string): string {
+  let out = '';
+  let i = 0;
+  let noCloseSquare = false;
+  let noCloseParen = false;
+  while (i < input.length) {
+    const ch = input[i];
+    if (ch === '[' && !noCloseSquare) {
+      const end = input.indexOf(']', i + 1);
+      if (end !== -1) {
+        out += ' ';
+        i = end + 1;
+        continue;
+      }
+      noCloseSquare = true;
+    } else if (ch === '(' && !noCloseParen) {
+      const end = input.indexOf(')', i + 1);
+      if (end !== -1) {
+        out += ' ';
+        i = end + 1;
+        continue;
+      }
+      noCloseParen = true;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | null> {
   if (signal.aborted) return Promise.resolve(null);
   return new Promise<T | null>((resolve, reject) => {
@@ -512,9 +546,6 @@ function computeBoundedLocalRebalance(params: {
   let winEnd = Math.min(allBlocks.length, bmIdx + 2);
 
   for (let expand = 0; expand < 12; expand += 1) {
-    while (winStart > 0 && winStart <= bmIdx && allBlocks[winStart - 1]!.status === 'user_locked') {
-      break;
-    }
     // Never include a user_locked neighbor inside the rebalanced mutable span
     let hasLockedInWindow = false;
     for (let i = winStart; i < winEnd; i += 1) {
@@ -2020,7 +2051,7 @@ export class AudioRecoveryScheduler {
       }));
 
     if (rawCandidates.length === 0) {
-      const cleanedSpeech = parsed.verbatimHeard.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').trim();
+      const cleanedSpeech = stripBracketedAnnotations(parsed.verbatimHeard).trim();
       const words = cleanedSpeech.split(/[\s.,;:!?"'…—–-]+/).filter((w) => w.length > 0);
       if (words.length >= 5) {
         rawCandidates.push({
