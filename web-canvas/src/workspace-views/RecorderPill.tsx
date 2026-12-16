@@ -311,7 +311,7 @@ export function RecorderPill({
               label={label(isEditing ? 'recorderPill.closeTools' : 'recorderPill.openTools')}
               pressed={isEditing}
               placement={tipPlacement}
-              disabled={!canEdit || isCapturing}
+              disabled={!canEdit}
               onClick={onToggleEdit}
             >
               <PenGlyph />

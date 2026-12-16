@@ -437,10 +437,10 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     // Switch DesktopStudioRail to Ask WHILE recording is actively running (In-Session Q&A)
     const studioViewGroup = overviewRail.getByRole('radiogroup', { name: 'Studio view' });
     await studioViewGroup.getByRole('radio', { name: 'Ask' }).click();
-    await expect(overviewRail.getByText('Ask anything about this session')).toBeVisible();
     await expect(
-      overviewRail.getByText('Recording continues uninterrupted while you ask.'),
+      overviewRail.getByPlaceholder('Ask a question about this session...'),
     ).toBeVisible();
+    await expect(overviewRail.getByText('Ask anything about this session')).toHaveCount(0);
     await expect(overviewRail.getByTestId('ask-dynamic-suggestion')).toHaveCount(0);
 
     await assertPageZeroJargon(page);

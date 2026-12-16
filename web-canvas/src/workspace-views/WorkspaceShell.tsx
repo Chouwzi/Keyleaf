@@ -495,13 +495,10 @@ function WorkspaceShellInner() {
       const resolved = typeof nextOpen === 'boolean' ? nextOpen : !studioRailOpen;
       if (resolved) {
         setDesktopAskOpen(false);
-        if (editorMode === 'edit') {
-          setEditorMode('live');
-        }
       }
       setStudioRailOpen(resolved);
     },
-    [editorMode, setStudioRailOpen, studioRailOpen],
+    [setStudioRailOpen, studioRailOpen],
   );
 
   const openMobileAskSheet = useCallback(() => {
@@ -2637,7 +2634,7 @@ function WorkspaceShellInner() {
             <button
               type="button"
               data-testid="mobile-edit-toggle"
-              aria-label="Edit notes"
+              aria-label={t('lectureHeader.editNotes')}
               aria-pressed={false}
               onClick={() => handleChangeEditorMode('edit')}
               className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center bg-transparent py-1.5"
@@ -2650,7 +2647,7 @@ function WorkspaceShellInner() {
                 }}
               >
                 <Icon name="pencil" size={12} />
-                <span>Edit</span>
+                <span>{t('lectureHeader.editShort')}</span>
               </span>
             </button>
           ) : !isEditing ? (
@@ -2684,7 +2681,7 @@ function WorkspaceShellInner() {
           (activeLecture.status === 'COMPLETED' || activeLecture.status === 'PAUSED') ? (
             <button
               type="button"
-              aria-label={exportResult?.ok ? exportResult.message : 'Export'}
+              aria-label={exportResult?.ok ? exportResult.message : t('topCourseStrip.export')}
               onClick={() => setExportModalOpen(true)}
               className="inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center bg-transparent p-0"
               style={{

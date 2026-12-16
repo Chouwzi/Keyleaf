@@ -601,7 +601,6 @@ function MeetingQuickCopies({
 
 export function LectureAssistantPanel({
   lectureId,
-  isCapturing,
   turns,
   onAskQuestion,
   onUndoEdit,
@@ -739,56 +738,34 @@ export function LectureAssistantPanel({
 
       <div ref={scrollRef} className="kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
         {!hasMessages ? (
-          <div className="flex flex-col gap-3 py-1">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-1.5">
-                <Icon name="sparkles" size={14} style={{ color: 'var(--accent-text)' }} />
-                <h3
-                  className="m-0 text-[14px] font-semibold leading-[1.35]"
-                  style={{ color: 'var(--text-primary)' }}
-                >
-                  {t('lectureAssistantPanel.askAnythingAboutThis')}
-                </h3>
-              </div>
-              <p
-                className="m-0 text-[13px] leading-[1.48]"
-                style={{ color: 'var(--text-secondary)' }}
+          dynamicSuggestions.length > 0 ? (
+            <div className="flex flex-col gap-1.5 py-1">
+              <span
+                className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+                style={{ color: 'var(--text-muted)' }}
               >
-                {isCapturing
-                  ? 'Recording continues uninterrupted while you ask.'
-                  : t('lectureAssistantPanel.askQuestionsTranslateRewrite')}
-              </p>
-            </div>
-
-            {dynamicSuggestions.length > 0 ? (
-              <div className="flex flex-col gap-1.5">
-                <span
-                  className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-                  style={{ color: 'var(--text-muted)' }}
+                {t('lectureAssistantPanel.suggested')}
+              </span>
+              {dynamicSuggestions.map((question) => (
+                <button
+                  key={question}
+                  type="button"
+                  data-testid="ask-dynamic-suggestion"
+                  onClick={() => {
+                    void submitQuestion(question);
+                  }}
+                  className="flex min-h-[44px] w-full cursor-pointer items-center rounded-[10px] px-3 py-2 text-left text-[13px] font-medium leading-[1.38] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-hairline)',
+                    color: 'var(--text-primary)',
+                  }}
                 >
-                  {t('lectureAssistantPanel.suggested')}
-                </span>
-                {dynamicSuggestions.map((question) => (
-                  <button
-                    key={question}
-                    type="button"
-                    data-testid="ask-dynamic-suggestion"
-                    onClick={() => {
-                      void submitQuestion(question);
-                    }}
-                    className="flex min-h-[44px] w-full cursor-pointer items-center rounded-[10px] px-3 py-2 text-left text-[13px] font-medium leading-[1.38] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                    style={{
-                      backgroundColor: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-hairline)',
-                      color: 'var(--text-primary)',
-                    }}
-                  >
-                    <span>{question}</span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </div>
+                  <span>{question}</span>
+                </button>
+              ))}
+            </div>
+          ) : null
         ) : (
           <>
             {visibleTurns.map((turn) =>
@@ -942,12 +919,12 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-1 pt-3"
+        className="mt-3 flex items-stretch gap-1.5 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         {studyRecapEnabled && lecture?.status === 'COMPLETED' && onBuildStudyRecap ? (
           <>
-            <span ref={actionsRef} className="inline-flex shrink-0">
+            <span ref={actionsRef} className="inline-flex shrink-0 items-center">
               <button
                 type="button"
                 aria-label={t('assistantActions.open')}
@@ -1004,13 +981,13 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          visualSize="sm"
-          pillClassName="px-2.5 text-[12px]"
+          size="sm"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label={t('lectureAssistantPanel.sendQuestion')}
+          className="aspect-square min-h-[44px] min-w-[44px] self-stretch !rounded-[9px] !px-0"
         >
-          <span>{t('lectureAssistantPanel.send')}</span>
+          <Icon name="arrow-up" size={18} strokeWidth={2} />
         </CustomButton>
       </form>
     </div>

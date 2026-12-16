@@ -144,7 +144,7 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
             onFocus={() => pauseToast(toast.id)}
             onBlur={handleBlur}
             className={cn(
-              'kl-toast-enter kl-glass-surface pointer-events-auto flex min-h-[48px] rounded-[14px]',
+              'kl-toast-enter pointer-events-auto flex min-h-[48px] rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] shadow-[var(--shadow-popover)]',
               hasDescription ? 'items-start' : 'items-center',
               isCompact ? 'gap-2.5 py-2 pl-3 pr-1.5' : 'gap-3 py-2.5 pl-3.5 pr-2',
             )}

@@ -390,7 +390,7 @@ export function NotePrivacyTool({
         <div
           id={panelId}
           data-placement="bottom"
-          className="kl-glass-surface kl-scroll-subtle absolute left-0 right-0 top-full mt-1.5 max-h-[min(52dvh,360px)] overflow-y-auto overscroll-contain rounded-[14px] p-3"
+          className="kl-scroll-subtle absolute left-0 right-0 top-full mt-1.5 max-h-[min(52dvh,360px)] overflow-y-auto overscroll-contain rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-popover)]"
           style={{ zIndex: 'var(--z-popover)' }}
         >
           <p className="m-0 pb-2 text-xs leading-[1.45] text-[var(--text-secondary)]">

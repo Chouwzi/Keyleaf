@@ -14,7 +14,13 @@ export const MOBILE_TS_PEEK_CONFIG = {
 const HORIZONTAL_SCROLL_EXCLUSION_SELECTOR =
   'pre, code, table, .vn-code-card, .vn-table-scroll, .vn-table-wrap, .vn-math-card, .vn-svg-stage, [data-horizontal-scroll="true"], input, textarea, [contenteditable="true"]';
 
-const SETTLE_FALLBACK_MS = 380;
+const SETTLE_SPRING = {
+  stiffness: 240,
+  damping: 31,
+  stopEpsilonPx: 0.25,
+  stopVelocityPxPerSec: 0.8,
+  maxDtSec: 0.032,
+} as const;
 
 export function computeRubberBandPeekPx(
   rawLeftDragPx: number,
@@ -68,8 +74,10 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
- * Single-layer GPU right-edge swipe-left timestamp peek for mobile read mode.
- * Animates ONLY `peekTrackRef.current.style.transform` via coalesced rAF with zero React re-renders.
+ * Right-to-left mobile timestamp peek that preserves the left margin of every line:
+ * increases `paddingRight` in coalesced rAF so prose wraps naturally onto the next line
+ * (zero left-edge clipping, zero CSS layout transitions for UX-8), while timestamp chips
+ * glide smoothly into the opened right gutter via GPU `transform` + `opacity`.
  */
 export function useMobileTimestampPeek({
   proseRef,
@@ -83,60 +91,108 @@ export function useMobileTimestampPeek({
     const trackEl = peekTrackRef.current;
     if (!proseEl || !trackEl) return;
 
-    if (!enabled) {
+    const resetTrackStyles = () => {
       proseEl.dataset.tsPeeking = 'idle';
+      trackEl.style.paddingRight = '';
       trackEl.style.transform = '';
+      trackEl.style.removeProperty('--ts-peek-progress');
+    };
+
+    if (!enabled) {
+      resetTrackStyles();
       return;
     }
 
     let active: ActiveSwipeState | null = null;
+    let currentPeekPx = 0;
+    let velocityPx = 0;
     let pendingPeekPx: number | null = null;
-    let rafId: number | null = null;
-    let settleTimer: ReturnType<typeof setTimeout> | null = null;
+    let dragRafId: number | null = null;
+    let settleRafId: number | null = null;
+    let lastSettleTs = 0;
 
-    const clearSettleTimer = () => {
-      if (settleTimer !== null) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
+    const cancelDragFrame = () => {
+      if (dragRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(dragRafId);
       }
+      dragRafId = null;
+      pendingPeekPx = null;
     };
 
-    const cancelFrame = () => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId);
+    const cancelSettleFrame = () => {
+      if (settleRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(settleRafId);
       }
-      rafId = null;
-      pendingPeekPx = null;
+      settleRafId = null;
+      lastSettleTs = 0;
+    };
+
+    const applyPeekPx = (px: number) => {
+      const clamped = Math.max(0, px);
+      currentPeekPx = clamped;
+      const progress = Math.min(1, clamped / MOBILE_TS_PEEK_CONFIG.naturalRevealPx);
+      trackEl.style.paddingRight = `${clamped.toFixed(2)}px`;
+      trackEl.style.setProperty('--ts-peek-progress', progress.toFixed(3));
     };
 
     const finishSettle = () => {
-      clearSettleTimer();
-      trackEl.removeEventListener('transitionend', handleTransitionEnd);
-      proseEl.dataset.tsPeeking = 'idle';
-      trackEl.style.transform = '';
+      cancelSettleFrame();
+      currentPeekPx = 0;
+      velocityPx = 0;
+      resetTrackStyles();
     };
 
-    const handleTransitionEnd = (event: TransitionEvent) => {
-      if (event.target !== trackEl || event.propertyName !== 'transform') return;
-      finishSettle();
+    const stepSettle = (now: number) => {
+      settleRafId = null;
+      const dt =
+        lastSettleTs > 0
+          ? Math.min(SETTLE_SPRING.maxDtSec, Math.max(0.001, (now - lastSettleTs) / 1000))
+          : 0.016;
+      lastSettleTs = now;
+
+      const accel = -SETTLE_SPRING.stiffness * currentPeekPx - SETTLE_SPRING.damping * velocityPx;
+      velocityPx += accel * dt;
+      currentPeekPx += velocityPx * dt;
+
+      if (currentPeekPx <= 0) {
+        currentPeekPx = 0;
+        velocityPx = 0;
+        finishSettle();
+        return;
+      }
+
+      if (
+        currentPeekPx < SETTLE_SPRING.stopEpsilonPx &&
+        Math.abs(velocityPx) < SETTLE_SPRING.stopVelocityPxPerSec
+      ) {
+        finishSettle();
+        return;
+      }
+
+      applyPeekPx(currentPeekPx);
+      if (typeof requestAnimationFrame === 'function') {
+        settleRafId = requestAnimationFrame(stepSettle);
+      } else {
+        finishSettle();
+      }
     };
 
-    const applyPeekFrame = () => {
-      rafId = null;
+    const applyDragFrame = () => {
+      dragRafId = null;
       if (pendingPeekPx === null) return;
       const px = pendingPeekPx;
       pendingPeekPx = null;
-      trackEl.style.transform = `translate3d(${(-px).toFixed(2)}px, 0, 0)`;
+      applyPeekPx(px);
     };
 
     const schedulePeekPx = (px: number) => {
       pendingPeekPx = px;
       if (typeof requestAnimationFrame !== 'function') {
-        applyPeekFrame();
+        applyDragFrame();
         return;
       }
-      if (rafId === null) {
-        rafId = requestAnimationFrame(applyPeekFrame);
+      if (dragRafId === null) {
+        dragRafId = requestAnimationFrame(applyDragFrame);
       }
     };
 
@@ -160,8 +216,7 @@ export function useMobileTimestampPeek({
         return;
       }
 
-      clearSettleTimer();
-      trackEl.removeEventListener('transitionend', handleTransitionEnd);
+      cancelSettleFrame();
       active = {
         pointerId: event.pointerId,
         startX: event.clientX,
@@ -205,21 +260,19 @@ export function useMobileTimestampPeek({
       if (!active || event.pointerId !== active.pointerId) return;
       const wasLocked = active.locked;
       active = null;
-      cancelFrame();
+      cancelDragFrame();
       if (!wasLocked) return;
 
       lastPeekEndedAtRef.current = Date.now();
-      if (prefersReducedMotion()) {
-        proseEl.dataset.tsPeeking = 'idle';
-        trackEl.style.transform = '';
+      if (prefersReducedMotion() || currentPeekPx <= 0.1 || typeof requestAnimationFrame !== 'function') {
+        finishSettle();
         return;
       }
 
       proseEl.dataset.tsPeeking = 'settling';
-      trackEl.style.transform = 'translate3d(0px, 0, 0)';
-      trackEl.addEventListener('transitionend', handleTransitionEnd);
-      clearSettleTimer();
-      settleTimer = setTimeout(finishSettle, SETTLE_FALLBACK_MS);
+      velocityPx = 0;
+      lastSettleTs = 0;
+      settleRafId = requestAnimationFrame(stepSettle);
     };
 
     proseEl.addEventListener('pointerdown', handlePointerDown, { passive: true });
@@ -228,15 +281,13 @@ export function useMobileTimestampPeek({
     window.addEventListener('pointercancel', releasePointer, { passive: true });
 
     return () => {
-      cancelFrame();
-      clearSettleTimer();
-      trackEl.removeEventListener('transitionend', handleTransitionEnd);
+      cancelDragFrame();
+      cancelSettleFrame();
       proseEl.removeEventListener('pointerdown', handlePointerDown);
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', releasePointer);
       window.removeEventListener('pointercancel', releasePointer);
-      proseEl.dataset.tsPeeking = 'idle';
-      trackEl.style.transform = '';
+      resetTrackStyles();
     };
   }, [enabled, peekTrackRef, proseRef]);
 

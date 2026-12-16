@@ -127,7 +127,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       askTab!.click();
     });
     expect(inspector.getAttribute('data-inspector-mode')).toBe('ask');
-    expect(inspector.textContent).toContain('Ask anything about this session');
+    expect(inspector.textContent).not.toContain('Ask anything about this session');
     expect(
       inspector.querySelector('input[placeholder="Ask a question about this session..."]'),
     ).not.toBeNull();

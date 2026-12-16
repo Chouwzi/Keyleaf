@@ -121,20 +121,21 @@ function resolveMobileStaticSubtitle(params: Readonly<{
   isInterruptedPaused: boolean;
   isAwaitingCaptureStart: boolean;
   pendingCaptureSourceKind: CaptureSourceKind | null;
+  t: ReturnType<typeof useI18n>['t'];
 }>): string {
   if (params.isAwaitingCaptureStart) {
     return params.pendingCaptureSourceKind === 'meeting'
-      ? 'Choose screen to start...'
-      : 'Waiting for microphone...';
+      ? params.t('lectureHeader.chooseScreen')
+      : params.t('lectureHeader.waitingMicrophone');
   }
   if (params.syncLabel !== null) return params.syncLabel;
   if (params.activeLecture !== null) {
-    if (params.isEditing) return 'Editing notes';
-    if (params.isInterruptedPaused) return 'Paused · Ready to continue';
-    return 'Saved · Ready';
+    if (params.isEditing) return params.t('lectureHeader.editingNotes');
+    if (params.isInterruptedPaused) return params.t('lectureHeader.pausedReady');
+    return params.t('lectureHeader.savedReady');
   }
-  if (params.activeCourse !== null) return 'Empty · Ready';
-  return 'Ready';
+  if (params.activeCourse !== null) return params.t('lectureHeader.emptyReady');
+  return params.t('lectureHeader.ready');
 }
 
 function resolveMobileDotColor(params: Readonly<{
@@ -163,6 +164,7 @@ function renderDesktopStatusPill(
   isRecording: boolean,
   isSilenced: boolean,
   isInterruptedPaused: boolean,
+  t: ReturnType<typeof useI18n>['t'],
 ): ReactNode {
   if (syncLabel !== null) {
     return (
@@ -200,7 +202,7 @@ function renderDesktopStatusPill(
           className="kl-status-dot"
           style={{ backgroundColor: 'var(--warning-border)' }}
         />
-        <span>Paused</span>
+        <span>{t('lectureHeader.paused')}</span>
       </span>
     );
   }
@@ -212,7 +214,7 @@ function renderDesktopStatusPill(
         className="kl-status-dot"
         style={{ backgroundColor: 'var(--success)' }}
       />
-      <span>Saved</span>
+      <span>{t('lectureHeader.saved')}</span>
     </span>
   );
 }
@@ -261,8 +263,10 @@ function CompactCaptureSubtitle({
   syncLabel: string | null;
   fallbackElapsedMs?: number;
 }>) {
+  const { t } = useI18n();
   const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
-  const label = syncLabel !== null && syncLabel !== 'Connected' ? syncLabel : 'Recording';
+  const label =
+    syncLabel !== null && syncLabel !== 'Connected' ? syncLabel : t('lectureHeader.recording');
   return <span className="truncate">{`${label} · ${formatTimestampMs(elapsedMs)}`}</span>;
 }
 
@@ -275,6 +279,7 @@ type DesktopHeaderLeftParams = Readonly<{
   isSilenced: boolean;
   isInterruptedPaused: boolean;
   isStarred: boolean;
+  t: ReturnType<typeof useI18n>['t'];
   onOpenCourseDetail?: (courseId: string) => void;
   onToggleStarred?: (lectureId: string) => void;
 }>;
@@ -291,8 +296,12 @@ function renderDesktopCourseCrumb(
         className="size-[7px] shrink-0 rounded-full"
         style={{ backgroundColor: activeCourse.colorHex }}
       />
-      <Tooltip content={activeCourse.title} placement="bottom" wrapperClassName="min-w-0">
-        <span className="max-w-[260px] truncate">{activeCourse.title}</span>
+      <Tooltip
+        content={activeCourse.title}
+        placement="bottom"
+        wrapperClassName="min-w-[56px] overflow-hidden"
+      >
+        <span className="block max-w-[240px] truncate">{activeCourse.title}</span>
       </Tooltip>
       {shortMeta ? <span className="shrink-0 whitespace-nowrap tabular-nums">· {shortMeta}</span> : null}
     </>
@@ -304,7 +313,7 @@ function renderDesktopCourseCrumb(
         type="button"
         data-testid="lecture-course-crumb"
         onClick={() => onOpenCourseDetail(activeCourse.id)}
-        className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-lg bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
+        className="inline-flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 overflow-hidden rounded-lg bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
         style={{ color: 'var(--text-secondary)' }}
       >
         {crumbContent}
@@ -314,7 +323,7 @@ function renderDesktopCourseCrumb(
 
   return (
     <span
-      className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium"
+      className="inline-flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden text-[12.5px] font-medium"
       style={{ color: 'var(--text-secondary)' }}
     >
       {crumbContent}
@@ -331,6 +340,7 @@ function renderDesktopHeaderLeft({
   isSilenced,
   isInterruptedPaused,
   isStarred,
+  t,
   onOpenCourseDetail,
   onToggleStarred,
 }: DesktopHeaderLeftParams): ReactNode {
@@ -341,7 +351,7 @@ function renderDesktopHeaderLeft({
       <>
         {renderDesktopCourseCrumb(activeCourse, shortMeta, onOpenCourseDetail)}
 
-        {renderDesktopStatusPill(syncLabel, isRecording, isSilenced, isInterruptedPaused)}
+        {renderDesktopStatusPill(syncLabel, isRecording, isSilenced, isInterruptedPaused, t)}
 
         {onToggleStarred ? (
           <CustomButton
@@ -378,7 +388,7 @@ function renderDesktopHeaderLeft({
             className="kl-status-dot"
             style={{ backgroundColor: 'var(--border-strong)' }}
           />
-          <span>Empty</span>
+          <span>{t('lectureHeader.empty')}</span>
         </span>
       </>
     );
@@ -518,6 +528,7 @@ export function LectureHeader({
       isInterruptedPaused,
       isAwaitingCaptureStart,
       pendingCaptureSourceKind,
+      t,
     });
     const dotColor = resolveMobileDotColor({
       isRecording,
@@ -644,7 +655,7 @@ export function LectureHeader({
   return (
     <>
       <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 pb-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <div className="flex min-w-[min(100%,340px)] flex-1 items-center gap-2">
           {renderDesktopHeaderLeft({
             activeCourse,
             activeLecture,
@@ -654,6 +665,7 @@ export function LectureHeader({
             isSilenced: audioStatus.isSilenced,
             isInterruptedPaused,
             isStarred,
+            t,
             onOpenCourseDetail,
             onToggleStarred,
           })}

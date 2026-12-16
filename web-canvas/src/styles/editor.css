@@ -12,7 +12,7 @@
   max-width: 72ch;
   width: 100%;
   margin-inline: auto;
-  padding: 16px 20px 144px;
+  padding: 16px 10px 144px;
   font-size: 1rem;
   line-height: 1.66;
   color: var(--text-primary);
@@ -66,8 +66,8 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: 4px;
+  padding: 8px 12px;
+  margin-bottom: 6px;
   border: 1px solid transparent;
   border-radius: 10px;
 }
@@ -103,7 +103,8 @@
   display: none;
 }
 
-/* Single-layer GPU mobile swipe-left timestamp peek (iOS Messages clip-edge architecture) */
+/* Mobile swipe-left timestamp peek: reflows prose cleanly inside the viewport (0px left-edge clip)
+   while gliding timestamps into the opened right gutter using GPU transform + opacity. */
 .vn-ts-peek-track {
   position: relative;
 }
@@ -114,38 +115,26 @@
     touch-action: pan-y pinch-zoom;
   }
 
-  .vn-editor-prose[data-timestamps="peek"][data-ts-peeking="dragging"] .vn-ts-peek-track {
-    will-change: transform;
-  }
-
-  .vn-editor-prose[data-timestamps="peek"][data-ts-peeking="settling"] .vn-ts-peek-track {
-    transition: transform 340ms var(--ease-apple-spring);
-  }
-
   .vn-editor-prose[data-timestamps="peek"] .vn-block {
     position: relative;
     gap: 0;
-    padding: 6px 4px;
+    padding: 8px 10px;
+  }
+
+  .vn-editor-prose[data-timestamps="peek"] .vn-block:has(> .vn-block-content > :is(h1, h2, h3):first-child) {
+    padding: 10px;
   }
 
   .vn-editor-prose[data-timestamps="peek"] .vn-ts-chip {
     position: absolute;
-    top: 4px;
-    left: calc(100% + 20px);
+    top: 2px;
+    left: calc(100% + 6px);
     width: 52px;
     min-width: 44px;
     min-height: 44px;
     opacity: 1;
     margin-top: 0;
     margin-block: 0;
-  }
-
-  .vn-editor-prose[data-timestamps="peek"] .vn-block:has(> .vn-block-content > h2) > .vn-ts-chip {
-    top: 20px;
-  }
-
-  .vn-editor-prose[data-timestamps="peek"] .vn-block:has(> .vn-block-content > h3) > .vn-ts-chip {
-    top: 14px;
   }
 
   .vn-editor-prose[data-timestamps="peek"][data-ts-peeking="idle"] .vn-ts-chip {
@@ -157,6 +146,9 @@
   .vn-editor-prose[data-timestamps="peek"][data-ts-peeking="settling"] .vn-ts-chip {
     visibility: visible;
     pointer-events: none;
+    opacity: var(--ts-peek-progress, 0);
+    transform: translate3d(calc((1 - var(--ts-peek-progress, 0)) * 16px), 0, 0);
+    will-change: transform, opacity;
   }
 }
 
@@ -194,23 +186,18 @@
 }
 
 /* Keep right-margin timestamps aligned vertically with section headings */
-.vn-block:has(> .vn-block-content > h2) > .vn-ts-chip {
-  margin-top: 16px;
+.vn-block:has(> .vn-block-content > :is(h1, h2, h3):first-child) {
+  padding-block: 10px;
 }
 
-.vn-block:has(> .vn-block-content > h3) > .vn-ts-chip {
-  margin-top: 10px;
-}
-
-@media (min-width: 960px) {
-  .vn-block:has(> .vn-block-content > h2) > .vn-ts-chip {
-    margin-top: 20px;
-  }
+.vn-block:has(> .vn-block-content > h1:first-child) {
+  margin-top: 4px;
+  margin-bottom: 10px;
 }
 
 /* Typography Hierarchy */
 .vn-block-content h1 {
-  margin: 4px 0 12px;
+  margin: 0;
   font-size: 1.5rem;
   font-weight: 600;
   letter-spacing: -0.025em;
@@ -220,7 +207,7 @@
 }
 
 .vn-block-content h2 {
-  margin: 24px 0 0;
+  margin: 0;
   font-size: 1.1875rem;
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -230,7 +217,7 @@
 }
 
 .vn-block:has(> .vn-block-content > h2:first-child) {
-  margin-top: 28px;
+  margin-top: 24px;
   margin-bottom: 8px;
 }
 
@@ -245,12 +232,12 @@
   }
 
   .vn-block:has(> .vn-block-content > h2:first-child) {
-    margin-top: 32px;
+    margin-top: 28px;
   }
 }
 
 .vn-block-content h3 {
-  margin: 18px 0 0;
+  margin: 0;
   font-size: 1.125rem;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -259,26 +246,23 @@
   color: var(--text-primary);
 }
 
-.vn-block-content > :is(h2, h3) {
-  margin-top: 0;
-}
-
 .vn-block:has(> .vn-block-content > h3:first-child) {
-  margin-top: 22px;
+  margin-top: 18px;
   margin-bottom: 6px;
 }
 
-.vn-block:has(> .vn-block-content > :is(h2, h3):first-child) > .vn-ts-chip {
+.vn-block:has(> .vn-block-content > :is(h1, h2, h3):first-child) > .vn-ts-chip {
   align-items: center;
   line-height: 1;
+  margin-block: -6px;
 }
 
-.vn-block:has(> .vn-block-content > h2:first-child) > .vn-ts-chip {
-  margin-block: -8px;
+.vn-block-content > :first-child {
+  margin-top: 0;
 }
 
-.vn-block:has(> .vn-block-content > h3:first-child) > .vn-ts-chip {
-  margin-block: -9px;
+.vn-block-content > :last-child {
+  margin-bottom: 0;
 }
 
 .vn-block-content p {
@@ -967,16 +951,16 @@
 /* Unified Apple HIG Liquid Glass Material (Functional Layer ONLY) */
 .kl-glass-surface {
   background-color: var(--glass-bg-regular);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-glass);
 }
 
 .kl-mobile-glass-header {
   background-color: var(--glass-bg-regular);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   border-bottom: 1px solid var(--glass-border);
 }
 
@@ -986,8 +970,8 @@
   .kl-pill,
   .kl-floating-dock,
   .kl-mobile-mini-player {
-    backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
   }
 }
 
@@ -1008,16 +992,16 @@
 
 .kl-floating-dock {
   background-color: var(--bg-dock);
-  backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-float);
 }
 
 .kl-mobile-mini-player {
   background-color: var(--bg-dock);
-  backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
   border: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-float);
 }
@@ -1142,8 +1126,8 @@ button[aria-pressed="true"] > .vn-color-dot { box-shadow: 0 0 0 2px var(--accent
   padding: 4px;
   border-radius: 9999px;
   background-color: var(--glass-bg-regular);
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-glass);
   transform-origin: left center;

@@ -373,8 +373,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
       askTab!.click();
     });
 
-    expect(rail.textContent).toContain('Ask anything about this session');
-    // Zero hardcoded starter chips when no dynamic Deep Summary suggestions exist
+    // Clean Ask empty state: no redundant intro heading/subtitle and zero hardcoded starter chips
+    expect(rail.textContent).not.toContain('Ask anything about this session');
     expect(rail.textContent).not.toContain('Explain key points');
     expect(rail.textContent).not.toContain('Check formulas');
     expect(rail.textContent).not.toContain('Practice questions');
@@ -423,7 +423,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     act(() => {
       clearBtn!.click();
     });
-    expect(rail.textContent).toContain('Ask anything about this session');
+    expect(rail.querySelectorAll('[data-lecture-content="true"]')).toHaveLength(0);
+    expect(rail.querySelector('input[placeholder="Ask a question about this session..."]')).not.toBeNull();
   });
 
   it('shows Listening to meeting while recording in meeting mode and sanitizes errors while preserving input text', async () => {
@@ -475,7 +476,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     act(() => {
       askTab!.click();
     });
-    expect(rail.textContent).toContain('Recording continues uninterrupted while you ask.');
+    expect(rail.textContent).not.toContain('Recording continues uninterrupted while you ask.');
 
     const input = rail.querySelector(
       'input[placeholder="Ask a question about this session..."]',
@@ -486,9 +487,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const sendBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Send',
-    )!;
+    const sendBtn = rail.querySelector<HTMLButtonElement>('button[aria-label="Send question"]')!;
     await act(async () => {
       sendBtn.click();
     });
@@ -548,10 +547,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
       input!.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const sendBtn = Array.from(panel!.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Send',
-    );
-    expect(sendBtn).toBeDefined();
+    const sendBtn = panel!.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
     expect(sendBtn!.disabled).toBe(false);
 
     await act(async () => {

@@ -10,7 +10,7 @@ const LEGACY_AUDIO_CLIP_RE =
   /^(?:Saved )?audio clip(?:\s*(?:\(tap timestamp[^)]*\)|[·-]\s*\d{1,2}:\d{2}(?::\d{2})?))?$/i;
 
 export function resolveBookmarkDisplayLabel(rawNote: string, defaultLabel: string): string {
-  const cleaned = rawNote.trim().replace(/\s*—\s*/g, ' - ');
+  const cleaned = rawNote.trim().replaceAll('—', ' - ').replace(/\s+/g, ' ').trim();
   if (!cleaned || LEGACY_AUDIO_CLIP_RE.test(cleaned)) {
     return defaultLabel;
   }

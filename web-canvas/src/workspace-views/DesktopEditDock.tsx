@@ -98,6 +98,7 @@ export function DesktopEditDock({
   useMagneticEdgePill({
     enabled: showDock && isEditing && editPhase === 'open',
     hasOpenPopover: formattingPopoverOpen || askOpen,
+    layoutKey: studioRailOpen,
     editBarRef,
     pillTrackRef,
   });

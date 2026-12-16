@@ -602,21 +602,31 @@ export function sanitizeAiMutations(
   };
 }
 
+const SUGGESTION_QUOTE_CHARS = new Set(['"', "'", '“', '”', '‘', '’']);
+const SUGGESTION_EMOJI_RE = /(?:\p{Extended_Pictographic}|\u200d|\ufe0f)/gu;
+
+function stripSurroundingSuggestionQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && SUGGESTION_QUOTE_CHARS.has(value[start]!)) start += 1;
+  while (end > start && SUGGESTION_QUOTE_CHARS.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
+
 function sanitizeSuggestedQuestions(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    const cleaned = item
-      .replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, '')
+    const base = item
+      .replace(SUGGESTION_EMOJI_RE, '')
       .replace(/[*_`~#]+/g, '')
       .replace(/\s+/g, ' ')
       .trim()
       .replace(/^(?:[-*•–—]|\d+[.)])\s+/, '')
-      .trim()
-      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
       .trim();
+    const cleaned = stripSurroundingSuggestionQuotes(base).trim();
     if (cleaned.length < 6 || cleaned.length > 120) continue;
     const key = cleaned.normalize('NFC').toLowerCase();
     if (seen.has(key)) continue;

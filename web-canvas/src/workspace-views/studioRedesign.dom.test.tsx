@@ -13,10 +13,12 @@ import {
   NotebookStore,
   type HostRuntime,
 } from '../bridge-client';
+import { I18nProvider, LANGUAGE_STORAGE_KEY } from '../i18n';
 import {
   computeRubberBandPeekPx,
   isInsideHorizontalScrollContainer,
   MOBILE_TS_PEEK_CONFIG,
+  useMobileTimestampPeek,
 } from '../living-editor';
 import { resolveBookmarkDisplayLabel } from '../living-editor/extensions/AudioBookmarkNode';
 import {
@@ -665,5 +667,231 @@ describe('Apple HIG Studio Redesign — Group 8: Honest Playback Feedback, Chore
     });
     expect(el.querySelector('[data-testid="mobile-edit-dock"]')).not.toBeNull();
     expect(el.querySelector('.kl-mobile-edit-shell')?.getAttribute('data-lifted')).toBe('true');
+  });
+});
+
+describe('Apple HIG Studio Redesign — Group 9: Round 2 Visual QA & User Refinements', () => {
+  it('places -webkit-backdrop-filter before backdrop-filter in editor.css so LightningCSS preserves Liquid Glass blur', () => {
+    const cssPath = resolve(process.cwd(), 'src/styles/editor.css');
+    const css = readFileSync(cssPath, 'utf8');
+    const lines = css.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (/^\s*backdrop-filter:/i.test(lines[i]!)) {
+        expect(lines[i - 1]?.trim().startsWith('-webkit-backdrop-filter:')).toBe(true);
+      }
+    }
+  });
+
+  it('uses grid-cols-1 when studio-document-tools has 1 tool and keeps Edit mode active when manually reopening StudioRail', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const toolsBar = el.querySelector<HTMLElement>('[data-testid="studio-document-tools"]');
+    expect(toolsBar).not.toBeNull();
+    // InMemoryHostLink exposes Private Notes only (no addLectureVisualNote) -> single full-width column
+    expect(toolsBar!.className).toContain('grid-cols-1');
+    expect(toolsBar!.className).not.toContain('grid-cols-2');
+
+    // Enter Edit mode -> auto-collapses StudioRail and mounts DesktopEditDock
+    const editBtn = el.querySelector<HTMLButtonElement>('[data-testid="edit-notes-toggle"]');
+    act(() => {
+      editBtn!.click();
+    });
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('false');
+    expect(el.querySelector('[data-testid="desktop-edit-rail"]')).not.toBeNull();
+
+    // Manually reopen StudioRail -> Edit mode and DesktopEditDock MUST remain mounted side-by-side
+    const railToggle = el.querySelector<HTMLButtonElement>('[data-testid="top-studio-rail-toggle"]');
+    act(() => {
+      railToggle!.click();
+    });
+    expect(el.querySelector('.kl-rail-dock')?.getAttribute('data-open')).toBe('true');
+    expect(el.querySelector('[data-testid="desktop-edit-rail"]')).not.toBeNull();
+  });
+
+  it('keeps RecorderPill Edit button enabled while paused/recording when notes can be edited', async () => {
+    const { el, runtime } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const lectureId = runtime.read().document.activeLectureId!;
+    // Collapse StudioRail so right-edge RecorderPill is visible
+    const railToggle = el.querySelector<HTMLButtonElement>('[data-testid="top-studio-rail-toggle"]');
+    act(() => {
+      railToggle!.click();
+    });
+    await act(async () => {
+      await runtime.submit('capture.resume', { lectureId });
+      await runtime.submit('capture.pause', { lectureId });
+    });
+
+    const editPillBtn = el.querySelector<HTMLButtonElement>(
+      'button[aria-label="Open editing toolbar"]',
+    );
+    expect(editPillBtn).not.toBeNull();
+    expect(editPillBtn!.disabled).toBe(false);
+  });
+
+  it('omits redundant Ask AI empty-state heading/description and uses an upward arrow submit button', () => {
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const askTab = el.querySelector<HTMLButtonElement>(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    );
+    expect(askTab).not.toBeNull();
+    act(() => {
+      askTab!.click();
+    });
+    const askPanel = el.querySelector<HTMLElement>('#inspector-panel-ask');
+    expect(askPanel).not.toBeNull();
+    expect(askPanel!.textContent).not.toContain('Ask anything about this session');
+    expect(askPanel!.textContent).not.toContain('Ask questions, translate, rewrite');
+    const sendBtn = askPanel!.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
+    expect(sendBtn!.textContent?.trim()).toBe('');
+    expect(sendBtn!.querySelector('svg')).not.toBeNull();
+  });
+
+  it('wraps mobile swipe-left timestamp peek via paddingRight without shifting track left off-screen', () => {
+    vi.useFakeTimers();
+    const rafQueue: FrameRequestCallback[] = [];
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    }) as typeof requestAnimationFrame;
+    globalThis.cancelAnimationFrame = vi.fn();
+
+    let proseEl: HTMLDivElement | null = null;
+    let trackEl: HTMLDivElement | null = null;
+
+    function PeekHarness() {
+      const proseRef = useRef<HTMLDivElement | null>(null);
+      const trackRef = useRef<HTMLDivElement | null>(null);
+      useMobileTimestampPeek({ proseRef, peekTrackRef: trackRef, enabled: true });
+      return (
+        <div
+          ref={(node) => {
+            proseRef.current = node;
+            proseEl = node;
+          }}
+          data-timestamps="peek"
+          data-ts-peeking="idle"
+        >
+          <div
+            ref={(node) => {
+              trackRef.current = node;
+              trackEl = node;
+            }}
+            className="vn-ts-peek-track"
+          />
+        </div>
+      );
+    }
+
+    mockViewport(390, true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(<PeekHarness />);
+    });
+
+    vi.spyOn(proseEl!, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      right: 390,
+      top: 0,
+      bottom: 800,
+      width: 390,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    act(() => {
+      proseEl!.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          pointerId: 1,
+          pointerType: 'touch',
+          isPrimary: true,
+          clientX: 300,
+          clientY: 200,
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          pointerId: 1,
+          pointerType: 'touch',
+          clientX: 240,
+          clientY: 202,
+          bubbles: true,
+        }),
+      );
+      while (rafQueue.length > 0) {
+        const cb = rafQueue.shift()!;
+        cb(performance.now());
+      }
+    });
+
+    expect(proseEl!.dataset.tsPeeking).toBe('dragging');
+    // Left edge MUST NOT be translated off-screen; right gutter grows so prose wraps cleanly
+    expect(trackEl!.style.transform).toBe('');
+    expect(Number.parseFloat(trackEl!.style.paddingRight)).toBeCloseTo(60, 1);
+    expect(Number.parseFloat(trackEl!.style.getPropertyValue('--ts-peek-progress'))).toBeCloseTo(1, 2);
+
+    // Release resets cleanly under reduced motion
+    act(() => {
+      window.dispatchEvent(
+        new PointerEvent('pointerup', {
+          pointerId: 1,
+          pointerType: 'touch',
+          clientX: 240,
+          clientY: 202,
+          bubbles: true,
+        }),
+      );
+    });
+    expect(proseEl!.dataset.tsPeeking).toBe('idle');
+    expect(trackEl!.style.paddingRight).toBe('');
+
+    globalThis.requestAnimationFrame = origRaf;
+    globalThis.cancelAnimationFrame = origCancelRaf;
+    vi.useRealTimers();
+  });
+
+  it('localizes mobile LectureHeader status subtitles and Export aria-label in Vietnamese', () => {
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'vi');
+    mockViewport(780, true);
+    const runtime = createHostRuntime(
+      new InMemoryHostLink({
+        targetWindow: window,
+        autoInstallHook: true,
+        seedDemo: true,
+      }),
+    );
+    activeRuntime = runtime;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <HostRuntimeProvider runtime={runtime}>
+            <ToastProvider>
+              <WorkspaceShell />
+            </ToastProvider>
+          </HostRuntimeProvider>
+        </I18nProvider>,
+      );
+    });
+
+    const header = container.querySelector('header[data-studio-header="mobile"]');
+    expect(header?.textContent).toContain('Đã lưu · Sẵn sàng');
+    expect(container.querySelector('button[aria-label="Xuất"]')).not.toBeNull();
+
+    const editBtn = container.querySelector<HTMLButtonElement>('[data-testid="mobile-edit-toggle"]');
+    expect(editBtn).not.toBeNull();
+    act(() => {
+      editBtn!.click();
+    });
+    expect(header?.textContent).toContain('Đang sửa ghi chú');
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
   });
 });

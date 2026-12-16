@@ -6,10 +6,18 @@ export const EMPTY_ASK_SUGGESTIONS: readonly string[] = Object.freeze([]);
 const STORAGE_PREFIX = 'keyleaf:ask-suggestions:v1:';
 const CHANGE_EVENT = 'keyleaf:ask-suggestions-changed';
 
-const EMOJI_AND_ZWJ_RE = /[\p{Extended_Pictographic}\u200d\ufe0f]/gu;
+const EMOJI_AND_ZWJ_RE = /(?:\p{Extended_Pictographic}|\u200d|\ufe0f)/gu;
 const LEADING_LIST_MARKER_RE = /^(?:[-*•–—]|\d+[.)])\s+/;
 const MARKDOWN_NOISE_RE = /[*_`~#]+/g;
-const SURROUNDING_QUOTES_RE = /^["'“”‘’]+|["'“”‘’]+$/g;
+const QUOTE_CHARS = new Set(['"', "'", '“', '”', '‘', '’']);
+
+function stripSurroundingQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && QUOTE_CHARS.has(value[start]!)) start += 1;
+  while (end > start && QUOTE_CHARS.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
 
 const memoryCache = new Map<string, readonly string[]>();
 const listeners = new Set<() => void>();
@@ -57,15 +65,14 @@ export function sanitizeSuggestedQuestions(raw: unknown): string[] {
 
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    let cleaned = item
+    const base = item
       .replace(EMOJI_AND_ZWJ_RE, '')
       .replace(MARKDOWN_NOISE_RE, '')
       .replace(/\s+/g, ' ')
       .trim()
       .replace(LEADING_LIST_MARKER_RE, '')
-      .trim()
-      .replace(SURROUNDING_QUOTES_RE, '')
       .trim();
+    const cleaned = stripSurroundingQuotes(base).trim();
 
     if (cleaned.length < 6 || cleaned.length > 120) continue;
     const dedupeKey = cleaned.normalize('NFC').toLowerCase();

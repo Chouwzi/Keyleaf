@@ -65,6 +65,7 @@ export function computeMagneticTargetY(
 export interface UseMagneticEdgePillOptions {
   enabled: boolean;
   hasOpenPopover: boolean;
+  layoutKey?: boolean | string | number;
   editBarRef: RefObject<HTMLElement | null>;
   pillTrackRef: RefObject<HTMLElement | null>;
 }
@@ -83,18 +84,29 @@ function prefersReducedMotion(): boolean {
 export function useMagneticEdgePill({
   enabled,
   hasOpenPopover,
+  layoutKey,
   editBarRef,
   pillTrackRef,
 }: UseMagneticEdgePillOptions): void {
   const hasOpenPopoverRef = useRef(hasOpenPopover);
   hasOpenPopoverRef.current = hasOpenPopover;
   const centerTriggerRef = useRef<(() => void) | null>(null);
+  const remeasureRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (hasOpenPopover) {
       centerTriggerRef.current?.();
     }
   }, [hasOpenPopover]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    remeasureRef.current?.();
+    const timer = setTimeout(() => {
+      remeasureRef.current?.();
+    }, 380);
+    return () => clearTimeout(timer);
+  }, [enabled, layoutKey]);
 
   useEffect(() => {
     const pillEl = pillTrackRef.current;
@@ -239,6 +251,7 @@ export function useMagneticEdgePill({
       startLoop();
     };
     centerTriggerRef.current = returnToCenter;
+    remeasureRef.current = measureRects;
 
     measureRects();
     applyTransform(0);
@@ -266,6 +279,9 @@ export function useMagneticEdgePill({
       });
       resizeObserver.observe(editEl);
       resizeObserver.observe(pillEl);
+      if (editEl.parentElement) {
+        resizeObserver.observe(editEl.parentElement);
+      }
     }
 
     const handlePointerMove = (event: PointerEvent) => {
@@ -295,6 +311,7 @@ export function useMagneticEdgePill({
 
     return () => {
       centerTriggerRef.current = null;
+      remeasureRef.current = null;
       stopLoop();
       if (settleMeasureTimer !== null) {
         clearTimeout(settleMeasureTimer);

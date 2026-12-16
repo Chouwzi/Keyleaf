@@ -1836,7 +1836,9 @@ export function DesktopStudioRail({
         <div
           data-testid="studio-document-tools"
           aria-label={t('desktopStudioRail.documentTools')}
-          className="relative grid shrink-0 grid-cols-2 gap-2"
+          className={`relative grid shrink-0 gap-2 ${
+            renderSlidesTool && renderPrivacyTool ? 'grid-cols-2' : 'grid-cols-1'
+          }`}
         >
           {renderSlidesTool
             ? renderSlidesTool({

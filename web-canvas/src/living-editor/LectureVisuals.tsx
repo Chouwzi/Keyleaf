@@ -434,7 +434,7 @@ export function LectureVisuals({
           {isExpanded ? (
             <div
               id={panelId}
-              className="kl-glass-surface absolute left-0 right-0 top-full mt-1.5 flex max-h-[min(52dvh,360px)] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[14px] p-3"
+              className="absolute left-0 right-0 top-full mt-1.5 flex max-h-[min(52dvh,360px)] flex-col gap-2 overflow-y-auto overscroll-contain rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-3 shadow-[var(--shadow-popover)]"
               style={{ zIndex: 'var(--z-popover)' }}
             >
               {attachmentBody}

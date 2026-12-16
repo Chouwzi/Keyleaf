@@ -722,13 +722,15 @@ export function LivingEditor({
     };
   }, [selectedReadBlock]);
 
-  const handleReadModeBlockClick = useCallback(
-    (event: React.MouseEvent<HTMLDivElement>) => {
-      if (mode === 'edit' || !lectureId) return;
+  useEffect(() => {
+    const trackEl = peekTrackRef.current;
+    if (!trackEl || mode === 'edit' || !lectureId) return;
+
+    const handleReadModeBlockClick = (event: MouseEvent) => {
       if (Date.now() - lastPeekEndedAtRef.current < 260) return;
       const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
       if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) return;
-      const target = event.target as Element | null;
+      const target = event.target instanceof Element ? event.target : null;
       if (!target) return;
       if (
         target.closest(
@@ -748,17 +750,21 @@ export function LivingEditor({
         setSelectedReadBlock(null);
         return;
       }
-      const trackRect = peekTrackRef.current?.getBoundingClientRect();
+      const trackRect = trackEl.getBoundingClientRect();
       const blockRect = blockEl.getBoundingClientRect();
-      const topPx = trackRect ? Math.max(0, blockRect.top - trackRect.top - 4) : 0;
+      const topPx = Math.max(-20, blockRect.top - trackRect.top - 24);
       setSelectedReadBlock((prev) =>
         prev?.blockId === blockId
           ? null
           : { blockId, audioStartMs: Math.round(rawStart), topPx },
       );
-    },
-    [lastPeekEndedAtRef, lectureId, mode],
-  );
+    };
+
+    trackEl.addEventListener('click', handleReadModeBlockClick);
+    return () => {
+      trackEl.removeEventListener('click', handleReadModeBlockClick);
+    };
+  }, [lastPeekEndedAtRef, lectureId, mode]);
 
   useEffect(() => {
     slashSelectionRef.current = null;
@@ -1813,11 +1819,7 @@ export function LivingEditor({
           data-ts-peeking="idle"
         >
           {headerSlot}
-          <div
-            ref={peekTrackRef}
-            className="vn-ts-peek-track relative"
-            onClick={handleReadModeBlockClick}
-          >
+          <div ref={peekTrackRef} className="vn-ts-peek-track relative">
             <EditorEditableContext.Provider value={mode === 'edit'}>
               <EditorThemeContext.Provider value={theme}>
                 <EditorContent editor={editor} />
@@ -1828,8 +1830,8 @@ export function LivingEditor({
                 type="button"
                 data-testid="block-inline-replay-pill"
                 aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
-                className="absolute right-0 z-20 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end border-0 bg-transparent p-0 focus-visible:outline-none"
-                style={{ top: `${Math.max(0, selectedReadBlock.topPx)}px` }}
+                className="absolute right-1.5 z-20 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-start justify-end border-0 bg-transparent p-0 focus-visible:outline-none"
+                style={{ top: `${selectedReadBlock.topPx}px` }}
                 onClick={(event) => {
                   event.stopPropagation();
                   if (lectureId) {
@@ -1838,7 +1840,7 @@ export function LivingEditor({
                 }}
               >
                 <span
-                  className="kl-glass-surface inline-flex h-[30px] items-center gap-1.5 rounded-full px-2.5 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:opacity-95"
+                  className="inline-flex h-[28px] items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 font-mono text-[12px] font-medium tabular-nums shadow-[var(--shadow-popover)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                   style={{ color: 'var(--accent-text)' }}
                 >
                   <Icon name="play" size={11} />
