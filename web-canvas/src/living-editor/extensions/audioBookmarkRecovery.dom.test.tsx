@@ -414,5 +414,128 @@ describe('AudioBookmark recovery UI, outage folding, and ScrollAnchor stability'
 
     // Sign-out confirmation warning shows calm 1-line pending audio warning
     expect(document.body.textContent).toContain('Còn 3 đoạn âm thanh đang chờ bổ sung ghi chú');
+
+    // Vision QA #5 regression: CanvasAudioRecoveryPill uses rounded-2xl on narrow mobile and sm:rounded-full on desktop
+    const pillEl = container.querySelector('[data-testid="canvas-audio-recovery-pill"]')!;
+    expect(pillEl.className).toContain('rounded-2xl');
+    expect(pillEl.className).toContain('sm:rounded-full');
+  });
+
+  it('stacks OutageFoldGroupCard cleanly on narrow mobile, uses WCAG AA --accent fill on Settings CTAs, and ignores display:none folded followers in isBlockAboveViewport', async () => {
+    const bm1 = makeBookmark('bm_auth_1', 'B', 788_000, 809_000);
+    const bm2 = makeBookmark('bm_auth_2', 'C', 809_000, 831_000);
+    const bm3 = makeBookmark('bm_auth_3', 'D', 831_000, 852_000);
+    const authRecoveryMap: Record<string, AudioRecoveryView> = {
+      bm_auth_1: makeRecoveryView('bm_auth_1', 788_000, 809_000, {
+        state: 'needs_attention',
+        failureCategory: 'auth_config',
+        openSettingsSuggested: true,
+      }),
+      bm_auth_2: makeRecoveryView('bm_auth_2', 809_000, 831_000, {
+        state: 'needs_attention',
+        failureCategory: 'auth_config',
+        openSettingsSuggested: true,
+      }),
+      bm_auth_3: makeRecoveryView('bm_auth_3', 831_000, 852_000, {
+        state: 'needs_attention',
+        failureCategory: 'auth_config',
+        openSettingsSuggested: true,
+      }),
+    };
+
+    const container = mountUi(
+      <>
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          blocks={[bm1, bm2, bm3]}
+          mode="live"
+          theme="dark"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          audioRecoveryByBlockId={authRecoveryMap}
+          onRetryAudioClip={vi.fn()}
+          onRetryLectureAudioClips={vi.fn()}
+          onDismissAudioClip={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+        <StudioRailAudioRecoveryRow
+          lectureId="lec_1"
+          recoveryByBlockId={authRecoveryMap}
+          batch={null}
+          onRetryAll={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+        <CanvasAudioRecoveryPill
+          lectureId="lec_1"
+          recoveryByBlockId={authRecoveryMap}
+          batch={null}
+          onRetryAll={vi.fn()}
+          onJumpToBlock={vi.fn()}
+          onOpenSettings={vi.fn()}
+        />
+      </>,
+      'vi',
+    );
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="audio-outage-group"]')).not.toBeNull();
+    });
+
+    // Vision QA #5 regression: OutageFoldGroupCard stacks vertically on mobile (`flex-col sm:flex-row`)
+    const outageGroup = container.querySelector('[data-testid="audio-outage-group"]')!;
+    expect(outageGroup.className).toContain('flex-col');
+    expect(outageGroup.className).toContain('sm:flex-row');
+
+    // Vision QA #6 regression: ALL Settings primary CTAs use WCAG AA var(--accent) base fill (5.17:1 in dark mode), NOT --accent-hover (3.68:1)
+    for (const testId of [
+      'audio-outage-settings-btn',
+      'studio-rail-recovery-settings-btn',
+      'canvas-recovery-settings-btn',
+    ]) {
+      const btn = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+      expect(btn).not.toBeNull();
+      const visualSpan = btn!.querySelector('span')!;
+      expect(visualSpan.className).toContain('bg-[var(--accent)]');
+      expect(visualSpan.style.backgroundColor).not.toContain('accent-hover');
+    }
+
+    // Vision QA #7 regression: ScrollAnchorController.isBlockAboveViewport ignores display:none folded followers
+    const scrollEl = document.createElement('div');
+    const visibleLead = document.createElement('div');
+    visibleLead.setAttribute('data-block-id', 'bm_lead');
+    const foldedFollower = document.createElement('div');
+    foldedFollower.setAttribute('data-block-id', 'bm_follower');
+    foldedFollower.setAttribute('data-outage-folded', 'true');
+    scrollEl.append(visibleLead, foldedFollower);
+    document.body.appendChild(scrollEl);
+
+    scrollEl.getBoundingClientRect = () =>
+      ({ top: 52, bottom: 652, left: 0, right: 800, width: 800, height: 600 } as DOMRect);
+    // Lead is VISIBLE INSIDE viewport (NOT above), while folded follower has zero rect {top:0, bottom:0}
+    visibleLead.getBoundingClientRect = () =>
+      ({ top: 200, bottom: 268, left: 0, right: 800, width: 800, height: 68 } as DOMRect);
+    foldedFollower.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 } as DOMRect);
+
+    const ctrl = new ScrollAnchorController({
+      scrollElement: scrollEl,
+      liveMode: true,
+      onPinnedChange: vi.fn(),
+    });
+    ctrl.resetPinned(false);
+
+    // Zero-rect folded element must NOT falsely report as above viewport!
+    expect(ctrl.isBlockAboveViewport('bm_follower')).toBe(false);
+    expect(ctrl.isBlockAboveViewport('bm_follower', 'bm_lead')).toBe(false);
+
+    // When visible lead IS above viewport, follower with fallbackLeadBlockId accurately reports true
+    visibleLead.getBoundingClientRect = () =>
+      ({ top: -40, bottom: 28, left: 0, right: 800, width: 800, height: 68 } as DOMRect);
+    expect(ctrl.isBlockAboveViewport('bm_follower', 'bm_lead')).toBe(true);
+
+    ctrl.dispose();
+    scrollEl.remove();
   });
 });

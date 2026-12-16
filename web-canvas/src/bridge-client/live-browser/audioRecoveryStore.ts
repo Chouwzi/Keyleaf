@@ -264,6 +264,7 @@ export class AudioRecoveryStore {
   private scopeEpoch = 0;
   private readonly openDbs = new Set<IDBDatabase>();
   private opChain: Promise<unknown> = Promise.resolve();
+  private readonly detachedOpChainsByScope = new Map<string, Promise<unknown>>();
 
   // Active-scope fast metadata cache (hydrated from clip_meta)
   private readonly metaCache = new Map<string, AudioRecoveryRecord>();
@@ -312,7 +313,16 @@ export class AudioRecoveryStore {
    * and clears the active-scope metadata cache so User A never leaks into User B.
    */
   setUserScope(userId: string | null | undefined): void {
+    const prevScope = this.activeUserScope;
+    const prevChain = this.opChain;
     const nextScope = normalizeAudioRecoveryUserScope(userId);
+    if (prevScope !== nextScope) {
+      const prior = this.detachedOpChainsByScope.get(prevScope);
+      this.detachedOpChainsByScope.set(
+        prevScope,
+        prior ? Promise.all([prior, prevChain]).then(() => undefined) : prevChain,
+      );
+    }
     this.scopeEpoch += 1;
     this.activeUserScope = nextScope;
     this.opChain = Promise.resolve();
@@ -827,18 +837,30 @@ export class AudioRecoveryStore {
    * on explicit Sign-Out when `saveLocalAudioBackup === false`, ensuring zero raw audio
    * remains on a shared device after sign-out.
    */
-  async purgeEphemeralAudioOnSignOut(saveLocalAudioBackup: boolean): Promise<number> {
+  async purgeEphemeralAudioOnSignOut(
+    saveLocalAudioBackup: boolean,
+    targetScope?: string | null,
+  ): Promise<number> {
     if (saveLocalAudioBackup) return 0;
 
-    const scope = this.activeUserScope;
-    const now = this.clock();
-    const audioKeysToDelete = new Set<string>();
-    const updatedRows: StoredMetaRow[] = [];
+    let scope = this.activeUserScope;
+    if (targetScope !== undefined) {
+      if (targetScope === '__local__' || targetScope?.startsWith('user:')) {
+        scope = targetScope;
+      } else {
+        scope = normalizeAudioRecoveryUserScope(targetScope);
+      }
+    }
 
-    for (const [blockId, rec] of [...this.metaCache.entries()]) {
-      if (rec.userScope !== scope) continue;
-      if (rec.hasDirectWav || isActionableRecoveryState(rec.state)) {
-        audioKeysToDelete.add(buildRecoveryRecordKey(scope, blockId));
+    const executePurge = async (): Promise<number> => {
+      const now = this.clock();
+      const audioKeysToDelete = new Set<string>();
+      const updatedRows: StoredMetaRow[] = [];
+      const seenKeys = new Set<string>();
+
+      const markUnavailable = (rec: AudioRecoveryRecord): void => {
+        const key = buildRecoveryRecordKey(scope, rec.bookmarkBlockId);
+        audioKeysToDelete.add(key);
         const nextRec: AudioRecoveryRecord = {
           ...rec,
           state: 'audio_unavailable',
@@ -847,60 +869,97 @@ export class AudioRecoveryStore {
           nextAutoRetryAtMs: null,
           updatedAtMs: now,
         };
-        this.metaCache.set(blockId, nextRec);
-        this.getOrCreateMemoryMetaMap(scope).set(blockId, nextRec);
-        updatedRows.push(toStoredMetaRow(nextRec));
-      }
-    }
+        if (this.activeUserScope === scope) {
+          this.metaCache.set(rec.bookmarkBlockId, nextRec);
+        }
+        this.getOrCreateMemoryMetaMap(scope).set(rec.bookmarkBlockId, nextRec);
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          updatedRows.push(toStoredMetaRow(nextRec));
+        }
+      };
 
-    const memAudio = this.memoryAudioByScope.get(scope);
-    if (memAudio) {
-      for (const blockId of memAudio.keys()) {
-        audioKeysToDelete.add(buildRecoveryRecordKey(scope, blockId));
+      if (this.activeUserScope === scope) {
+        for (const rec of [...this.metaCache.values()]) {
+          if (rec.userScope !== scope) continue;
+          if (rec.hasDirectWav || isActionableRecoveryState(rec.state)) {
+            markUnavailable(rec);
+          }
+        }
       }
-      memAudio.clear();
-    }
 
-    if (!this.useMemoryOnly) {
-      const db = await this.openDatabaseImpl(this.dbName);
-      if (db) {
-        const rows = await readAllMetaByScope(db, scope);
-        if (rows) {
-          for (const row of rows) {
-            if (row.hasDirectWav || isActionableRecoveryState(row.state)) {
-              audioKeysToDelete.add(row.recordKey);
-              if (!updatedRows.some((u) => u.recordKey === row.recordKey)) {
-                updatedRows.push({
-                  ...row,
-                  state: 'audio_unavailable',
-                  hasDirectWav: false,
-                  wavByteLength: 0,
-                  nextAutoRetryAtMs: null,
-                  updatedAtMs: now,
-                });
+      const memMeta = this.memoryMetaByScope.get(scope);
+      if (memMeta) {
+        for (const rec of [...memMeta.values()]) {
+          if (rec.hasDirectWav || isActionableRecoveryState(rec.state)) {
+            markUnavailable(rec);
+          }
+        }
+      }
+
+      const memAudio = this.memoryAudioByScope.get(scope);
+      if (memAudio) {
+        for (const blockId of memAudio.keys()) {
+          audioKeysToDelete.add(buildRecoveryRecordKey(scope, blockId));
+        }
+        memAudio.clear();
+      }
+
+      if (!this.useMemoryOnly) {
+        const db = await this.openDatabaseImpl(this.dbName);
+        if (db) {
+          const rows = await readAllMetaByScope(db, scope);
+          if (rows) {
+            for (const row of rows) {
+              if (row.hasDirectWav || isActionableRecoveryState(row.state)) {
+                audioKeysToDelete.add(row.recordKey);
+                if (!seenKeys.has(row.recordKey)) {
+                  seenKeys.add(row.recordKey);
+                  updatedRows.push({
+                    ...row,
+                    state: 'audio_unavailable',
+                    hasDirectWav: false,
+                    wavByteLength: 0,
+                    nextAutoRetryAtMs: null,
+                    updatedAtMs: now,
+                  });
+                }
               }
             }
           }
-        }
-        if (audioKeysToDelete.size > 0 || updatedRows.length > 0) {
-          const mutDb = await this.openDatabaseImpl(this.dbName);
-          if (mutDb) {
-            await runRecoveryDbMutation(mutDb, [META_STORE_NAME, AUDIO_STORE_NAME], (tx) => {
-              const metaStore = tx.objectStore(META_STORE_NAME);
-              const audioStore = tx.objectStore(AUDIO_STORE_NAME);
-              for (const key of audioKeysToDelete) {
-                audioStore.delete(key);
-              }
-              for (const row of updatedRows) {
-                metaStore.put(row);
-              }
-            });
+          if (audioKeysToDelete.size > 0 || updatedRows.length > 0) {
+            const mutDb = await this.openDatabaseImpl(this.dbName);
+            if (mutDb) {
+              await runRecoveryDbMutation(mutDb, [META_STORE_NAME, AUDIO_STORE_NAME], (tx) => {
+                const metaStore = tx.objectStore(META_STORE_NAME);
+                const audioStore = tx.objectStore(AUDIO_STORE_NAME);
+                for (const key of audioKeysToDelete) {
+                  audioStore.delete(key);
+                }
+                for (const row of updatedRows) {
+                  metaStore.put(row);
+                }
+              });
+            }
           }
         }
       }
+
+      return audioKeysToDelete.size;
+    };
+
+    if (scope === this.activeUserScope) {
+      const run = this.opChain.catch(() => undefined).then(() => executePurge());
+      this.opChain = run.catch(() => undefined);
+      return run;
     }
 
-    return audioKeysToDelete.size;
+    const detached = this.detachedOpChainsByScope.get(scope);
+    if (detached) {
+      this.detachedOpChainsByScope.delete(scope);
+      await detached.catch(() => undefined);
+    }
+    return executePurge();
   }
 
   private enforceDiskBudgetInCache(scope: string, protectedBlockId: string): string[] {

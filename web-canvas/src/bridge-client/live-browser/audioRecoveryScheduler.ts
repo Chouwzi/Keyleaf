@@ -484,18 +484,46 @@ export function buildPositionalSpliceDeltas(params: {
     });
   }
 
-  // Last-resort full even-key rebalance for all mutable blocks in the lecture (preserving locked keys)
-  const evenKeys = FractionalIndex.generateEvenKeys(allBlocks.length + candidates.length);
-  const candidateStartIdx = bmIdx + (preserveLockedBookmark ? 1 : 0);
-  const candidateKeys = evenKeys.slice(candidateStartIdx, candidateStartIdx + candidates.length);
-  const trailingShift = preserveLockedBookmark ? candidates.length : candidates.length - 1;
+  // Last-resort fence-bounded rebalance strictly inside the mutable span around bmIdx
+  // (never mutates user_locked blocks and never assigns keys across user_locked fences).
+  let segStart = preserveLockedBookmark ? bmIdx + 1 : bmIdx;
+  while (!preserveLockedBookmark && segStart > 0 && allBlocks[segStart - 1]!.status !== 'user_locked') {
+    segStart -= 1;
+  }
+  let segEnd = bmIdx + 1;
+  while (segEnd < allBlocks.length && allBlocks[segEnd]!.status !== 'user_locked') {
+    segEnd += 1;
+  }
+  const leftFence = segStart > 0 ? allBlocks[segStart - 1]!.sortKey : null;
+  const rightFence = segEnd < allBlocks.length ? allBlocks[segEnd]!.sortKey : null;
+  const beforeCount = preserveLockedBookmark ? 0 : bmIdx - segStart;
+  const afterCount = segEnd - (bmIdx + 1);
+  const totalNeeded = beforeCount + candidates.length + afterCount;
+  const spanKeys =
+    leftFence === null && rightFence === null
+      ? FractionalIndex.generateEvenKeys(totalNeeded)
+      : allocateBisectedSortKeys(leftFence, rightFence, totalNeeded, FRACTIONAL_INDEX_SOFT_MAX_LENGTH) ??
+        FractionalIndex.generateEvenKeys(totalNeeded);
+  const candidateKeys = spanKeys.slice(beforeCount, beforeCount + candidates.length);
   const rebalanceUpdates: BlockDelta[] = [];
-  for (let i = 0; i < allBlocks.length; i += 1) {
-    if (i === bmIdx && !preserveLockedBookmark) continue;
-    const targetBlock = allBlocks[i]!;
-    if (targetBlock.status === 'user_locked') continue;
-    const keyIdx = i < bmIdx ? i : i + trailingShift;
-    const nextKey = evenKeys[keyIdx]!;
+  for (let i = 0; i < beforeCount; i += 1) {
+    const targetBlock = allBlocks[segStart + i]!;
+    const nextKey = spanKeys[i]!;
+    if (nextKey !== targetBlock.sortKey) {
+      rebalanceUpdates.push({
+        type: 'update',
+        block: {
+          ...targetBlock,
+          sortKey: nextKey,
+          revision: nextRevision,
+          updatedAt: nowMs,
+        },
+      });
+    }
+  }
+  for (let i = 0; i < afterCount; i += 1) {
+    const targetBlock = allBlocks[bmIdx + 1 + i]!;
+    const nextKey = spanKeys[beforeCount + candidates.length + i]!;
     if (nextKey !== targetBlock.sortKey) {
       rebalanceUpdates.push({
         type: 'update',
@@ -1049,6 +1077,9 @@ export class AudioRecoveryScheduler {
 
   // Two-tier pacing & half-open canary state
   private running = false;
+  private activePumpPromise: Promise<void> | null = null;
+  private yieldPumpToDrain = false;
+  private pumpSleepAbort: AbortController | null = null;
   private activeBlockId: string | null = null;
   private activeAbort: AbortController | null = null;
   private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1301,6 +1332,40 @@ export class AudioRecoveryScheduler {
       return { processed: 0, remaining: this.getPendingRecoveryCount(lectureId) };
     }
 
+    const capMs = Math.min(Math.max(1_000, budgetMs), 15_000);
+    const deadlineMs = now + capMs;
+    const expectedEpoch = this.runEpoch;
+    this.clearScheduledTimer();
+
+    // Enforce strict concurrency = 1: wait boundedly for any active kickPump() to yield
+    // before entering Stop drain so two clips can never execute simultaneously.
+    if (this.running) {
+      this.yieldPumpToDrain = true;
+      this.pumpSleepAbort?.abort();
+      const pendingPump = this.activePumpPromise;
+      if (pendingPump) {
+        const remainingWaitMs = Math.max(0, deadlineMs - this.clock());
+        if (remainingWaitMs > 0) {
+          const waitAbort = new AbortController();
+          const waitTimer = this.setTimerFn(() => {
+            waitAbort.abort();
+            this.activeAbort?.abort();
+          }, remainingWaitMs);
+          try {
+            await raceWithAbort(pendingPump, waitAbort.signal);
+          } finally {
+            this.clearTimerFn(waitTimer);
+          }
+        } else {
+          this.activeAbort?.abort();
+        }
+      }
+      this.yieldPumpToDrain = false;
+      if (this.disposed || this.runEpoch !== expectedEpoch || this.running) {
+        return { processed: 0, remaining: this.getPendingRecoveryCount(lectureId) };
+      }
+    }
+
     const eligible = this.store
       .listCachedMeta(lectureId)
       .filter((r) => r.state === 'queued');
@@ -1308,43 +1373,47 @@ export class AudioRecoveryScheduler {
       return { processed: 0, remaining: this.getPendingRecoveryCount(lectureId) };
     }
 
-    const capMs = Math.min(Math.max(1_000, budgetMs), 15_000);
-    const deadlineMs = now + capMs;
-    const expectedEpoch = this.runEpoch;
+    this.clearScheduledTimer();
+    this.running = true;
     let processed = 0;
 
-    this.host.onRefinementPhase?.(lectureId, 'finishing_audio', 'Finishing saved audio clips...', 25);
+    try {
+      this.host.onRefinementPhase?.(lectureId, 'finishing_audio', 'Finishing saved audio clips...', 25);
 
-    for (const rec of eligible) {
-      if (this.disposed || this.runEpoch !== expectedEpoch) break;
-      if (this.clock() >= deadlineMs) break;
-      if (!this.isOnlineFn() || this.recoveryCooldownUntilMs > this.clock()) break;
-      if (this.host.getCaptureState() === 'RECORDING') break;
+      for (const rec of eligible) {
+        if (this.disposed || this.runEpoch !== expectedEpoch) break;
+        if (this.clock() >= deadlineMs) break;
+        if (!this.isOnlineFn() || this.recoveryCooldownUntilMs > this.clock()) break;
+        if (this.host.getCaptureState() === 'RECORDING') break;
 
-      const fresh = this.store.getCachedMeta(rec.bookmarkBlockId);
-      if (!fresh || fresh.state !== 'queued') continue;
+        const fresh = this.store.getCachedMeta(rec.bookmarkBlockId);
+        if (!fresh || fresh.state !== 'queued') continue;
 
-      const outcome = await this.executeSingleClipWithBudget(fresh, false, deadlineMs);
-      if (outcome === 'resolved') {
-        processed += 1;
-        const remainingMs = deadlineMs - this.clock();
-        const pacingMs = this.recentRateLimited
-          ? RECOVERY_IDLE_POST_429_PACING_MS
-          : RECOVERY_IDLE_NORMAL_PACING_MS;
-        if (remainingMs > pacingMs + 500 && processed < eligible.length) {
-          await this.sleepFn(pacingMs);
+        const outcome = await this.executeSingleClipWithBudget(fresh, false, deadlineMs);
+        if (outcome === 'resolved') {
+          processed += 1;
+          const remainingMs = deadlineMs - this.clock();
+          const pacingMs = this.recentRateLimited
+            ? RECOVERY_IDLE_POST_429_PACING_MS
+            : RECOVERY_IDLE_NORMAL_PACING_MS;
+          if (remainingMs > pacingMs + 500 && processed < eligible.length) {
+            await this.sleepFn(pacingMs);
+          }
+        } else {
+          // Canary failed or timed out — stop synchronous pre-review drain immediately
+          break;
         }
-      } else {
-        // Canary failed or timed out — stop synchronous pre-review drain immediately
-        break;
+      }
+    } finally {
+      this.running = false;
+      this.clearScheduledTimer();
+      const remainingAfter = this.getPendingRecoveryCount(lectureId);
+      if (remainingAfter > 0 && !this.disposed && this.runEpoch === expectedEpoch) {
+        this.scheduleNextTick();
       }
     }
 
-    const remaining = this.getPendingRecoveryCount(lectureId);
-    if (remaining > 0 && !this.disposed && this.runEpoch === expectedEpoch) {
-      this.scheduleNextTick();
-    }
-    return { processed, remaining };
+    return { processed, remaining: this.getPendingRecoveryCount(lectureId) };
   }
 
   /**
@@ -1507,8 +1576,14 @@ export class AudioRecoveryScheduler {
     nextUserId: string | null;
     isSignOut: boolean;
   }): Promise<number> {
+    const prevScope = this.store.getUserScope();
+    const shouldKeepLocalAudio = this.host.shouldKeepLocalAudio();
+
     this.runEpoch += 1;
     this.clearScheduledTimer();
+    this.yieldPumpToDrain = false;
+    this.pumpSleepAbort?.abort();
+    this.pumpSleepAbort = null;
     this.activeAbort?.abort();
     this.activeAbort = null;
     this.activeBlockId = null;
@@ -1519,14 +1594,15 @@ export class AudioRecoveryScheduler {
     this.manualPriorityIds.clear();
     this.activeBatch = null;
 
-    let purged = 0;
-    if (options.isSignOut) {
-      purged = await this.store.purgeEphemeralAudioOnSignOut(this.host.shouldKeepLocalAudio());
-    }
-
+    // Synchronously bump scopeEpoch, detach opChain, and switch to nextUserId FIRST
+    // so queued zombie writes abort immediately and fast Sign-Out -> Sign-In cannot clobber scope.
     this.store.setUserScope(options.nextUserId);
     this.notifySnapshotChanged();
-    return purged;
+
+    if (options.isSignOut) {
+      return this.store.purgeEphemeralAudioOnSignOut(shouldKeepLocalAudio, prevScope);
+    }
+    return 0;
   }
 
   dispose(): void {
@@ -1534,6 +1610,9 @@ export class AudioRecoveryScheduler {
     this.disposed = true;
     this.runEpoch += 1;
     this.clearScheduledTimer();
+    this.yieldPumpToDrain = false;
+    this.pumpSleepAbort?.abort();
+    this.pumpSleepAbort = null;
     this.activeAbort?.abort();
     this.activeAbort = null;
     this.activeBlockId = null;
@@ -1707,67 +1786,89 @@ export class AudioRecoveryScheduler {
     return now;
   }
 
-  private async kickPump(): Promise<void> {
-    if (this.disposed || this.running) return;
+  private kickPump(): Promise<void> {
+    if (this.disposed || this.running) return this.activePumpPromise ?? Promise.resolve();
     this.running = true;
     const expectedEpoch = this.runEpoch;
 
-    try {
-      while (!this.disposed && this.runEpoch === expectedEpoch) {
-        const next = this.selectNextEligibleClip();
-        if (!next) {
-          if (this.activeBatch) {
-            this.activeBatch = null;
-            this.notifySnapshotChanged();
+    let pumpRun!: Promise<void>;
+    pumpRun = (async () => {
+      try {
+        while (!this.disposed && !this.yieldPumpToDrain && this.runEpoch === expectedEpoch) {
+          const next = this.selectNextEligibleClip();
+          if (!next) {
+            if (this.activeBatch) {
+              this.activeBatch = null;
+              this.notifySnapshotChanged();
+            }
+            break;
           }
-          break;
-        }
 
-        const waitUntil = this.computeNextRunAtMs(next.record, next.manual);
-        if (waitUntil === null) {
-          break;
-        }
-        const now = this.clock();
-        if (waitUntil > now) {
-          this.scheduleTimerAt(waitUntil);
-          break;
-        }
-
-        const isRecordingAuto = !next.manual && this.host.getCaptureState() === 'RECORDING';
-        if (isRecordingAuto) {
-          this.liveRecoveryTokens = Math.max(0, this.liveRecoveryTokens - 1);
-        }
-
-        const outcome = await this.executeSingleClipWithBudget(next.record, next.manual, null);
-        if (this.disposed || this.runEpoch !== expectedEpoch) break;
-
-        if (outcome === 'failed_pause') {
-          // Half-open canary failed: pause remaining clips immediately
-          this.scheduleNextTick();
-          break;
-        }
-
-        // Serial pacing gap before next clip when idle / manual batch
-        const hasMore = this.selectNextEligibleClip() !== null;
-        if (hasMore && (next.manual || this.host.getCaptureState() !== 'RECORDING')) {
-          const pacingMs = this.recentRateLimited
-            ? RECOVERY_IDLE_POST_429_PACING_MS
-            : RECOVERY_IDLE_NORMAL_PACING_MS;
-          await this.sleepFn(pacingMs);
-        }
-      }
-    } finally {
-      this.running = false;
-      if (!this.disposed && this.runEpoch === expectedEpoch && this.scheduleTimer === null) {
-        const remaining = this.selectNextEligibleClip();
-        if (remaining) {
-          const waitUntil = this.computeNextRunAtMs(remaining.record, remaining.manual);
-          if (waitUntil !== null && waitUntil > this.clock()) {
+          const waitUntil = this.computeNextRunAtMs(next.record, next.manual);
+          if (waitUntil === null) {
+            break;
+          }
+          const now = this.clock();
+          if (waitUntil > now) {
             this.scheduleTimerAt(waitUntil);
+            break;
+          }
+
+          const isRecordingAuto = !next.manual && this.host.getCaptureState() === 'RECORDING';
+          if (isRecordingAuto) {
+            this.liveRecoveryTokens = Math.max(0, this.liveRecoveryTokens - 1);
+          }
+
+          const outcome = await this.executeSingleClipWithBudget(next.record, next.manual, null);
+          if (this.disposed || this.yieldPumpToDrain || this.runEpoch !== expectedEpoch) break;
+
+          if (outcome === 'failed_pause') {
+            // Half-open canary failed: pause remaining clips immediately
+            this.scheduleNextTick();
+            break;
+          }
+
+          // Serial pacing gap before next clip when idle / manual batch
+          const hasMore = this.selectNextEligibleClip() !== null;
+          if (hasMore && (next.manual || this.host.getCaptureState() !== 'RECORDING')) {
+            const pacingMs = this.recentRateLimited
+              ? RECOVERY_IDLE_POST_429_PACING_MS
+              : RECOVERY_IDLE_NORMAL_PACING_MS;
+            const sleepAbort = new AbortController();
+            this.pumpSleepAbort = sleepAbort;
+            try {
+              await raceWithAbort(this.sleepFn(pacingMs), sleepAbort.signal);
+            } finally {
+              if (this.pumpSleepAbort === sleepAbort) {
+                this.pumpSleepAbort = null;
+              }
+            }
+          }
+        }
+      } finally {
+        this.running = false;
+        if (this.activePumpPromise === pumpRun) {
+          this.activePumpPromise = null;
+        }
+        if (
+          !this.disposed &&
+          !this.yieldPumpToDrain &&
+          this.runEpoch === expectedEpoch &&
+          this.scheduleTimer === null
+        ) {
+          const remaining = this.selectNextEligibleClip();
+          if (remaining) {
+            const waitUntil = this.computeNextRunAtMs(remaining.record, remaining.manual);
+            if (waitUntil !== null && waitUntil > this.clock()) {
+              this.scheduleTimerAt(waitUntil);
+            }
           }
         }
       }
-    }
+    })();
+
+    this.activePumpPromise = pumpRun;
+    return pumpRun;
   }
 
   private async executeSingleClipWithBudget(

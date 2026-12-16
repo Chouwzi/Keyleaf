@@ -27,6 +27,7 @@ export class ScrollAnchorController {
   private lastSmoothRetargetAt = 0;
   private smoothScrollTimerId: ReturnType<typeof setTimeout> | null = null;
   private scrollEndFallbackTimerId: ReturnType<typeof setTimeout> | null = null;
+  private postPortalAnchorRafId: number | null = null;
   private programmaticScrollTarget: number | null = null;
   private programmaticRafId: number | null = null;
   private programmaticTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -118,6 +119,10 @@ export class ScrollAnchorController {
     if (!target) return false;
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.followingBottom = false;
     target.scrollIntoView({ behavior, block: 'center' });
     const distFromBottom =
@@ -133,6 +138,10 @@ export class ScrollAnchorController {
   restoreAnchor(blockId: string, onDone?: () => void): void {
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.clearRestoreTimers();
     this.followingBottom = false;
 
@@ -214,6 +223,27 @@ export class ScrollAnchorController {
     return true;
   }
 
+  /**
+   * Runs one deferred animation-frame anchor check after a synchronous restore so
+   * asynchronously mounted TipTap ReactNodeView portals (e.g. code/math/table/audio cards)
+   * above the viewport cannot shift an unpinned reader once their portals commit.
+   * Aborts immediately if the user manually scrolls before the frame fires.
+   */
+  schedulePostPortalAnchorRestore(snapshot: ViewportAnchorSnapshot | null): void {
+    if (!snapshot || this.pinned || typeof window === 'undefined') return;
+    if (this.postPortalAnchorRafId !== null) {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
+    const expectedScrollTop = this.scrollEl.scrollTop;
+    this.postPortalAnchorRafId = window.requestAnimationFrame(() => {
+      this.postPortalAnchorRafId = null;
+      if (this.pinned) return;
+      if (Math.abs(this.scrollEl.scrollTop - expectedScrollTop) > 1.5) return;
+      this.restoreViewportAnchor(snapshot);
+    });
+  }
+
   runPreservingViewportAnchor<T>(
     mutate: () => T,
     excludeBlockIds?: ReadonlySet<string>,
@@ -226,13 +256,24 @@ export class ScrollAnchorController {
     return result;
   }
 
-  isBlockAboveViewport(blockId: string): boolean {
-    const el = this.scrollEl.querySelector<HTMLElement>(
-      `[data-block-id="${CSS.escape(blockId)}"]`,
-    );
-    if (!el) return false;
+  isBlockAboveViewport(blockId: string, fallbackLeadBlockId?: string): boolean {
+    const resolveVisibleElement = (id: string): HTMLElement | null => {
+      const el = this.scrollEl.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(id)}"]`,
+      );
+      if (!el) return null;
+      if (el.getAttribute('data-outage-folded') === 'true') return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0 && rect.width <= 0) return null;
+      return el;
+    };
+
+    const targetEl =
+      resolveVisibleElement(blockId) ??
+      (fallbackLeadBlockId ? resolveVisibleElement(fallbackLeadBlockId) : null);
+    if (!targetEl) return false;
     const containerRect = this.scrollEl.getBoundingClientRect();
-    const rect = el.getBoundingClientRect();
+    const rect = targetEl.getBoundingClientRect();
     return rect.bottom <= containerRect.top + 8;
   }
 
@@ -253,6 +294,10 @@ export class ScrollAnchorController {
     this.scrollEl.removeEventListener('touchstart', this.handleTouchStart);
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.clearRestoreTimers();
     this.programmaticScrollTarget = null;
     if (this.anchorTimer) {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { FractionalIndex } from '../../shared/fractionalIndex';
+import { BrowserLiveHostLink } from '../browserLiveHostLink';
 import { NotebookStore, InMemoryNotebookPersistence } from '../notebookStore';
 import {
   CloudSyncClient,
@@ -19,6 +20,7 @@ import {
 import { AudioRecoveryStore } from './audioRecoveryStore';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
 import { encodePcm16Wav } from './pcAudioDsp';
+import { PcAudioPlayerController } from './pcAudioEngine';
 import { classifyPipelineError } from './pipelineRetry';
 
 const BASE_SETTINGS: AppSettings = Object.freeze({
@@ -774,5 +776,292 @@ describe('AudioRecoveryScheduler two-tier pacing, Hosted context, Stop cap & sil
     scheduler.setResolvedInterceptor(null);
     unobserve();
     scheduler.dispose();
+  });
+
+  it('enforces strict concurrency = 1 when drainBeforeFinalReview() is invoked while kickPump() is active', async () => {
+    const timers = createFakeTimerHarness(600_000);
+    const notebook = new NotebookStore();
+    const lecture = notebook.createLecture('Concurrency = 1 Stop Drain Test');
+    const bm1 = notebook.insertAudioBookmark(lecture.id, 10_000, 30_000)[0] as Extract<BlockDelta, { type: 'insert' }>;
+    const bm2 = notebook.insertAudioBookmark(lecture.id, 30_000, 50_000)[0] as Extract<BlockDelta, { type: 'insert' }>;
+
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+
+    const completeAudioChunk = vi.fn(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      inFlight -= 1;
+      return {
+        rawContent: JSON.stringify({
+          verbatim_heard: 'Recovered segment content for concurrency test.',
+          ops: [{ op: 'insert', after_block_id: null, type: 'paragraph', content_md: 'Recovered note', start_ms: 10_000, end_ms: 20_000 }],
+        }),
+        latencyMs: 25,
+      };
+    });
+
+    const scheduler = new AudioRecoveryScheduler({
+      store: recoveryStore,
+      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts: vi.fn() } as unknown as PcAiClientLike,
+      clock: timers.clock,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      sleep: timers.sleep,
+      host: {
+        getActiveLectureId: () => lecture.id,
+        getCaptureState: () => 'IDLE',
+        isLivePipelineBusy: () => false,
+        hasLecture: () => true,
+        getLectureGlossary: () => '',
+        getBlocks: (id) => notebook.getBlocks(id),
+        getProtectedBlockIds: () => new Set(),
+        getInternalSettings: () => BASE_SETTINGS,
+        getCapturePreferences: () => ({ summaryStyle: 'auto', customSummaryPrompt: '', finalReviewDepth: 'standard', capturePace: 'balanced', micSensitivity: 75, autoRecordMeetings: false, saveLocalAudioBackup: false }),
+        getNextRevision: () => notebook.getRevision() + 1,
+        isHostedModeActive: () => false,
+        getServiceFingerprintContext: () => ({ serviceMode: 'personal', cloudBaseUrl: '' }),
+        getHostedBridge: () => null,
+        classifyError: classifyPipelineError,
+        shouldKeepLocalAudio: () => false,
+        commitBlockDeltas: (id, deltas) => notebook.applyBlockDeltas(id, deltas),
+        deleteBookmarkBlock: (id, blockId) => notebook.applyUserDeleteBlock(id, blockId).length > 0,
+      },
+    });
+
+    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bm1.block.id,
+      lectureId: lecture.id,
+      startMs: 10_000,
+      endMs: 30_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+    await scheduler.recordDroppedChunk({
+      bookmarkBlockId: bm2.block.id,
+      lectureId: lecture.id,
+      startMs: 30_000,
+      endMs: 50_000,
+      wavBytes: makeValidWav(800),
+      classified: netErr,
+      configFingerprint: 'fp',
+      originServiceMode: 'personal',
+    });
+
+    // Kick off clip 1 via retryClip so kickPump() is actively running
+    await scheduler.retryClip(lecture.id, bm1.block.id);
+    await timers.advance(10);
+    expect(inFlight).toBe(1);
+
+    // Invoke Stop drain WHILE kickPump() is mid-flight -> MUST wait for clip 1, never overlap!
+    const drainPromise = scheduler.drainBeforeFinalReview(lecture.id, 12_000);
+    await timers.advance(10);
+    expect(maxInFlight).toBe(1);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(1);
+
+    // Finish clip 1 -> drain takes over cleanly for clip 2
+    resolvers.shift()?.();
+    await timers.advance(50);
+    expect(maxInFlight).toBe(1);
+    expect(completeAudioChunk).toHaveBeenCalledTimes(2);
+
+    // Finish clip 2 -> drain resolves cleanly with 0 remaining
+    resolvers.shift()?.();
+    await timers.advance(50);
+    const res = await drainPromise;
+    expect(maxInFlight).toBe(1);
+    expect(res.remaining).toBe(0);
+    scheduler.dispose();
+  });
+
+  it('preserves Guest recovery WAVs across unauthenticated bootstrap and Sign-Out/Sign-In transitions while purging signed-out cloud account WAVs', async () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const guestLecture = store.createLecture('Guest Lecture');
+    const guestBm = store.insertAudioBookmark(guestLecture.id, 10_000, 30_000)[0] as Extract<
+      BlockDelta,
+      { type: 'insert' }
+    >;
+    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true });
+    const guestWav = makeValidWav(600);
+    await recoveryStore.saveFailedClip(
+      {
+        bookmarkBlockId: guestBm.block.id,
+        lectureId: guestLecture.id,
+        startMs: 10_000,
+        endMs: 30_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: Date.now() + 60_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'personal',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      },
+      guestWav,
+    );
+
+    const link = new BrowserLiveHostLink({
+      store,
+      audioRecoveryStore: recoveryStore,
+    });
+    link.start();
+    await Promise.resolve();
+
+    // 1. Unauthenticated bootstrap (`hadCloudUser === false`): MUST NOT purge __local__ Guest WAV!
+    await link.notifyCloudAuthChanged(false, null);
+    expect((await recoveryStore.loadClipWav(guestBm.block.id))?.byteLength).toBe(guestWav.byteLength);
+    expect(link.audioRecovery?.getPendingRecoveryCount()).toBe(1);
+
+    // 2. Sign-In to cloud user: pre-sync hydration MUST NOT orphan-wipe cloud user's persisted clips
+    recoveryStore.setUserScope('user_cloud_1');
+    const cloudWav = makeValidWav(600);
+    await recoveryStore.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_cloud_persisted',
+        lectureId: 'lec_cloud_not_synced_yet',
+        startMs: 20_000,
+        endMs: 40_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: Date.now() + 60_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'hosted',
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      },
+      cloudWav,
+    );
+    recoveryStore.setUserScope(null);
+
+    await link.notifyCloudAuthChanged(true, 'user_cloud_1');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect((await recoveryStore.loadClipWav('bm_cloud_persisted'))?.byteLength).toBe(
+      cloudWav.byteLength,
+    );
+
+    // 3. Explicit Sign-Out (`hadCloudUser === true`): purges user_cloud_1 WAV, preserves __local__ Guest clips even after clearDocumentDataInMemory()!
+    await link.notifyCloudAuthChanged(false, null);
+    await Promise.resolve();
+    expect((await recoveryStore.loadClipWav(guestBm.block.id))?.byteLength).toBe(guestWav.byteLength);
+
+    recoveryStore.setUserScope('user_cloud_1');
+    expect(await recoveryStore.loadClipWav('bm_cloud_persisted')).toBeNull();
+    link.dispose();
+  });
+
+  it('preserves clipOffsetMs on buffered recovery clip pause/resume and switches cleanly between clips', async () => {
+    let fakeCtxTimeSec = 10;
+    const createdSources: Array<{ startedAt: number; offsetSec: number; stopped: boolean }> = [];
+
+    class FakeAudioContext {
+      state: AudioContextState = 'running';
+      get currentTime() {
+        return fakeCtxTimeSec;
+      }
+      destination = {};
+      async resume() {
+        this.state = 'running';
+      }
+      async close() {
+        this.state = 'closed';
+      }
+      createAnalyser() {
+        return {
+          fftSize: 256,
+          smoothingTimeConstant: 0.72,
+          connect: vi.fn(),
+        };
+      }
+      createBufferSource() {
+        const rec = { startedAt: 0, offsetSec: 0, stopped: false };
+        createdSources.push(rec);
+        return {
+          buffer: null as unknown,
+          playbackRate: { value: 1 },
+          onended: null as (() => void) | null,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: (_when: number, offsetSec: number) => {
+            rec.startedAt = fakeCtxTimeSec;
+            rec.offsetSec = offsetSec;
+          },
+          stop: () => {
+            rec.stopped = true;
+          },
+        };
+      }
+      async decodeAudioData() {
+        return {
+          duration: 21,
+          sampleRate: 16_000,
+          numberOfChannels: 1,
+          length: 21 * 16_000,
+          getChannelData: () => new Float32Array(21 * 16_000),
+        };
+      }
+    }
+
+    const origAudioCtx = (globalThis as { AudioContext?: unknown }).AudioContext;
+    (globalThis as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+    try {
+      const states: Array<{ positionMs: number; durationMs: number; isPlaying: boolean }> = [];
+      const wavBlob = new Blob([new Uint8Array(makeValidWav(400)).buffer], { type: 'audio/wav' });
+      const resolveClipAudio = vi.fn(async (_lectureId: string, posMs: number) => {
+        if (posMs >= 805_000) {
+          return { blob: wavBlob, startMs: 809_000, durationMs: 22_000 };
+        }
+        return { blob: wavBlob, startMs: 788_000, durationMs: 21_000 };
+      });
+
+      const player = new PcAudioPlayerController(
+        (s) => states.push({ positionMs: s.positionMs, durationMs: s.durationMs, isPlaying: s.isPlaying }),
+        { resolveClipAudio },
+      );
+
+      // Play Clip A at 13:08 (788_000ms)
+      expect(await player.seek('lec_clip', 788_000, 900_000)).toBe(true);
+      expect(resolveClipAudio).toHaveBeenCalledTimes(1);
+      expect(player.getState().isPlaying).toBe(true);
+      expect(player.getState().positionMs).toBe(788_000);
+
+      // Advance 4s -> Pause at 13:12 (792_000ms) -> MUST NOT jump back to 00:04 (4_000ms)!
+      fakeCtxTimeSec += 4;
+      expect(await player.togglePlayPause('lec_clip', 'lec_clip', 900_000)).toBe(true);
+      expect(player.getState().isPlaying).toBe(false);
+      expect(player.getState().positionMs).toBe(792_000);
+
+      // Resume -> MUST reuse loaded Clip A buffer (no NOT_FOUND, no extra resolveClipAudio) and resume from 13:12!
+      expect(await player.togglePlayPause('lec_clip', 'lec_clip', 900_000)).toBe(true);
+      expect(player.getState().isPlaying).toBe(true);
+      expect(player.getState().positionMs).toBe(792_000);
+      expect(resolveClipAudio).toHaveBeenCalledTimes(1);
+
+      // Switch directly to Clip B at 13:29 (809_000ms) -> resolves Clip B cleanly
+      expect(await player.seek('lec_clip', 809_000, 900_000)).toBe(true);
+      expect(resolveClipAudio).toHaveBeenCalledTimes(2);
+      expect(player.getState().positionMs).toBe(809_000);
+      expect(player.getState().isPlaying).toBe(true);
+
+      player.cleanup();
+    } finally {
+      (globalThis as { AudioContext?: unknown }).AudioContext = origAudioCtx;
+    }
   });
 });

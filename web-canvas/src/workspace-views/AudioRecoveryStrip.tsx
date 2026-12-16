@@ -134,7 +134,7 @@ export function StudioRailAudioRecoveryRow({
         border: `1px solid ${surface.border}`,
       }}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
         <span
           className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium leading-[1.35]"
           style={{ color: surface.text }}
@@ -144,7 +144,7 @@ export function StudioRailAudioRecoveryRow({
             size={13}
             className={isWorking ? 'shrink-0 animate-spin motion-reduce:animate-none' : 'shrink-0'}
           />
-          <span className="truncate">{label}</span>
+          <span className="min-w-0 break-words">{label}</span>
         </span>
 
         {activeForLecture && onPauseBatch ? (
@@ -173,9 +173,8 @@ export function StudioRailAudioRecoveryRow({
             className="kl-hit-target-btn group -my-2 -mr-1 inline-flex min-h-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent px-1"
           >
             <span
-              className="inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium"
+              className="inline-flex h-[28px] items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 text-[11.5px] font-medium transition-colors duration-150 group-hover:bg-[var(--accent-hover)]"
               style={{
-                backgroundColor: 'var(--accent-hover)',
                 color: 'var(--on-accent)',
               }}
             >
@@ -268,7 +267,7 @@ export function CanvasAudioRecoveryPill({
     <div
       role="status"
       data-testid="canvas-audio-recovery-pill"
-      className="kl-glass-surface mx-auto mb-2 flex max-w-[760px] flex-wrap items-center justify-between gap-2 rounded-full px-3.5 py-1"
+      className="kl-glass-surface mx-auto mb-2 flex max-w-[760px] flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-2xl px-3.5 py-1.5 sm:rounded-full sm:py-1"
     >
       <span
         className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium"
@@ -279,7 +278,7 @@ export function CanvasAudioRecoveryPill({
           size={13}
           className={isWorking ? 'shrink-0 animate-spin motion-reduce:animate-none' : 'shrink-0'}
         />
-        <span className="truncate">{label}</span>
+        <span className="min-w-0 break-words">{label}</span>
       </span>
 
       <div className="flex shrink-0 items-center gap-1">
@@ -288,12 +287,11 @@ export function CanvasAudioRecoveryPill({
             type="button"
             data-testid="canvas-recovery-settings-btn"
             onClick={onOpenSettings}
-            className="kl-hit-target-btn -my-1.5 inline-flex min-h-[44px] cursor-pointer items-center justify-center border-0 bg-transparent px-0.5"
+            className="kl-hit-target-btn group -my-1.5 inline-flex min-h-[44px] cursor-pointer items-center justify-center border-0 bg-transparent px-0.5"
           >
             <span
-              className="inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium"
+              className="inline-flex h-[28px] items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 text-[12px] font-medium transition-colors duration-150 group-hover:bg-[var(--accent-hover)]"
               style={{
-                backgroundColor: 'var(--accent-hover)',
                 color: 'var(--on-accent)',
               }}
             >

@@ -492,4 +492,154 @@ describe('AudioRecoveryStore', () => {
     // Target window [2160ms..4150ms] overlaps only segment 2 (2000..4000ms), NOT segment 1 (0..2000ms)!
     expect(decodeCalls).toHaveLength(1);
   });
+
+  it('prevents Sign-Out purge race against queued saveFailedClip and never clobbers a fast subsequent Sign-In scope', async () => {
+    const idb = createFakeRecoveryIdbHarness();
+    const nowMs = 1_700_000_000_000;
+    const releaseHold: { fn?: () => void } = {};
+    let holdNextOpen = false;
+
+    const store = new AudioRecoveryStore({
+      clock: () => nowMs,
+      openDatabase: async () => {
+        if (holdNextOpen) {
+          holdNextOpen = false;
+          await new Promise<void>((resolve) => {
+            releaseHold.fn = resolve;
+          });
+        }
+        return idb.openDatabase();
+      },
+    });
+
+    // Save an existing User A clip first
+    store.setUserScope('user-alpha');
+    const wavA1 = makeSpeechWav(300);
+    await store.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_a_existing',
+        lectureId: 'lec_a',
+        startMs: 1_000,
+        endMs: 11_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: nowMs + 8_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'hosted',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      wavA1,
+    );
+
+    // Queue a second slow save on User A that is still waiting to open IDB
+    holdNextOpen = true;
+    const queuedSave = store.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_a_queued',
+        lectureId: 'lec_a',
+        startMs: 12_000,
+        endMs: 22_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: nowMs + 8_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'hosted',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      makeSpeechWav(300),
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Sign-Out switches scope synchronously FIRST, then purges prevScope asynchronously
+    const prevScope = store.getUserScope();
+    store.setUserScope(null);
+    const signOutPurge = store.purgeEphemeralAudioOnSignOut(false, prevScope);
+
+    // Fast subsequent Sign-In to User B BEFORE Sign-Out purge finishes
+    store.setUserScope('user-beta');
+    const wavB = makeSpeechWav(300);
+    await store.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_b_1',
+        lectureId: 'lec_b',
+        startMs: 5_000,
+        endMs: 15_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: nowMs + 8_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'hosted',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      wavB,
+    );
+
+    // Release User A's stalled IDB open and wait for everything to settle
+    releaseHold.fn?.();
+    await Promise.all([queuedSave, signOutPurge]);
+
+    // User B scope MUST NOT be clobbered back to __local__ and User B WAV stays intact
+    expect(store.getUserScope()).toBe(normalizeAudioRecoveryUserScope('user-beta'));
+    expect((await store.loadClipWav('bm_b_1'))?.byteLength).toBe(wavB.byteLength);
+
+    // Switch back to User A -> BOTH existing and queued User A WAVs are gone!
+    store.setUserScope('user-alpha');
+    await store.hydrateScope({ saveLocalAudioBackup: false });
+    expect(await store.loadClipWav('bm_a_existing')).toBeNull();
+    expect(await store.loadClipWav('bm_a_queued')).toBeNull();
+  });
+
+  it('preserves persisted clips when hydrateScope runs without validBookmarkIds (auth transitions / pre-sync)', async () => {
+    const idb = createFakeRecoveryIdbHarness();
+    const nowMs = 1_700_000_000_000;
+    const store = new AudioRecoveryStore({
+      clock: () => nowMs,
+      openDatabase: idb.openDatabase,
+    });
+
+    store.setUserScope(null);
+    const wav = makeSpeechWav(300);
+    await store.saveFailedClip(
+      {
+        bookmarkBlockId: 'bm_guest_keep',
+        lectureId: 'lec_guest',
+        startMs: 10_000,
+        endMs: 30_000,
+        state: 'queued',
+        failureCategory: 'network',
+        lastErrorMessage: 'Offline',
+        openSettingsSuggested: false,
+        autoAttemptCount: 0,
+        totalAttemptCount: 0,
+        nextAutoRetryAtMs: nowMs + 8_000,
+        configFingerprintAtFailure: 'fp',
+        originServiceMode: 'personal',
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      wav,
+    );
+
+    // Hydrate without validBookmarkIds (e.g. after clearDocumentDataInMemory or before cloud sync)
+    store.setUserScope(null);
+    const hydrated = await store.hydrateScope({ saveLocalAudioBackup: false, validBookmarkIds: undefined });
+    expect(hydrated.map((r) => r.bookmarkBlockId)).toContain('bm_guest_keep');
+    expect((await store.loadClipWav('bm_guest_keep'))?.byteLength).toBe(wav.byteLength);
+  });
 });

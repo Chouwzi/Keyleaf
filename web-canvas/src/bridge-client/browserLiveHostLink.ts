@@ -806,15 +806,17 @@ export class BrowserLiveHostLink implements HostLink {
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
       this.aiChatEngine.abortAll();
-      const purgePromise = this.sessionController
-        .handleUserScopeChange({ nextUserId: null, isSignOut: true })
-        .then(() => {
-          if (!this.disposed && hadCloudUser) {
-            return this.sessionController.hydrateAudioRecovery();
-          }
-          return undefined;
-        })
-        .catch(() => undefined);
+      const purgePromise = hadCloudUser
+        ? this.sessionController
+            .handleUserScopeChange({ nextUserId: null, isSignOut: true })
+            .then(() => {
+              if (!this.disposed && this.activeCloudUserId === null) {
+                return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
+              }
+              return undefined;
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
         setStarredLecturesUserScope(null);
@@ -848,8 +850,8 @@ export class BrowserLiveHostLink implements HostLink {
       void this.sessionController
         .handleUserScopeChange({ nextUserId, isSignOut: false })
         .then(() => {
-          if (!this.disposed) {
-            return this.sessionController.hydrateAudioRecovery();
+          if (!this.disposed && this.activeCloudUserId === nextUserId) {
+            return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
           }
           return undefined;
         })

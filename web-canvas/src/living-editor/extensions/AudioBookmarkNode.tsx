@@ -160,7 +160,7 @@ function OutageFoldGroupCard({
       aria-label={titleText}
       data-testid="audio-outage-group"
       data-group-id={group.groupId}
-      className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 transition-colors duration-150"
+      className="flex flex-col gap-2.5 rounded-xl px-3.5 py-2.5 transition-colors duration-150 sm:flex-row sm:items-center sm:justify-between"
       style={{
         backgroundColor: surface.bg,
         border: `1px solid ${surface.border}`,
@@ -193,7 +193,7 @@ function OutageFoldGroupCard({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1 sm:justify-start">
         {group.allAuthBlocked ? (
           onOpenSettings ? (
             <button
@@ -203,9 +203,8 @@ function OutageFoldGroupCard({
               className="kl-hit-target-btn group -my-1.5 inline-flex min-h-[44px] cursor-pointer items-center justify-center border-0 bg-transparent px-0.5"
             >
               <span
-                className="inline-flex h-[32px] items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors duration-150"
+                className="inline-flex h-[32px] items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 text-[12.5px] font-medium transition-colors duration-150 group-hover:bg-[var(--accent-hover)]"
                 style={{
-                  backgroundColor: 'var(--accent-hover)',
                   color: 'var(--on-accent)',
                 }}
               >
@@ -570,9 +569,8 @@ function AudioBookmarkView({ node, extension }: NodeViewProps) {
                   className="kl-hit-target-btn group -my-1 inline-flex min-h-[44px] cursor-pointer items-center justify-center border-0 bg-transparent px-0.5"
                 >
                   <span
-                    className="inline-flex h-[32px] items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors duration-150"
+                    className="inline-flex h-[32px] items-center gap-1.5 rounded-full bg-[var(--accent)] px-3 text-[12.5px] font-medium transition-colors duration-150 group-hover:bg-[var(--accent-hover)]"
                     style={{
-                      backgroundColor: 'var(--accent-hover)',
                       color: 'var(--on-accent)',
                     }}
                   >

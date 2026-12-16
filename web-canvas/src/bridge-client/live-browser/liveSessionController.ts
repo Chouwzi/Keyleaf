@@ -516,7 +516,10 @@ export class LiveSessionController {
     this.audioRecoveryScheduler.onNetworkOnline();
   }
 
-  hydrateAudioRecovery(): Promise<void> {
+  hydrateAudioRecovery(options?: { pruneOrphans?: boolean }): Promise<void> {
+    if (options?.pruneOrphans === false) {
+      return this.audioRecoveryScheduler.hydrateForCurrentScope(undefined);
+    }
     const validBookmarkIds = new Set<string>();
     for (const lecture of this.store.getLectures()) {
       for (const block of this.store.getBlocks(lecture.id)) {
