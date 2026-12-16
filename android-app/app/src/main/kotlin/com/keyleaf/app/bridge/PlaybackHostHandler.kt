@@ -28,10 +28,15 @@ internal class PlaybackHostHandler(
     private val repository: NotebookRepository,
     private val player: LecturePlayer,
     private val sessionStateStore: SessionStateStore,
+    private val platformActions: PlatformActions,
     private val emitter: HostBridgeEmitter,
     private val ioDispatcher: CoroutineDispatcher,
 ) {
     private val json = HostLinkCodec.strictJson
+    private var playingMedia: Pair<String, String>? = null
+
+    private fun mediaIdFor(lectureId: String?): String? =
+        playingMedia?.takeIf { it.first == lectureId }?.second
 
     suspend fun buildProjection(): PlaybackProjection {
         val progress = player.progressFlow.value
@@ -53,6 +58,7 @@ internal class PlaybackHostHandler(
             isPlaying = progress.isPlaying,
             speed = progress.speed,
             available = activeAudioAvailable,
+            mediaId = mediaIdFor(progress.lectureId),
         )
     }
 
@@ -76,6 +82,7 @@ internal class PlaybackHostHandler(
             durationMs = progress.durationMs,
             isPlaying = progress.isPlaying,
             speed = progress.speed,
+            mediaId = mediaIdFor(progress.lectureId),
         )
         emitter.emitTelemetry(
             TelemetryFrame(
@@ -102,7 +109,8 @@ internal class PlaybackHostHandler(
 
     private suspend fun handleSeek(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<PlaybackSeekPayload>(request.payload)
-        val lectureWithCourse = loadLectureWithCourseTitle(payload.lectureId)
+        val lectureWithCourse = loadLectureWithCourseTitle(payload.lectureId, payload.mediaId)
+        if (rejectStaleSelection(request, payload.lectureId)) return
         if (lectureWithCourse == null) {
             emitter.emitReply(
                 IntentReplyFrame.failure(
@@ -114,7 +122,7 @@ internal class PlaybackHostHandler(
             return
         }
         val (lecture, courseTitle) = lectureWithCourse
-        playLectureAt(lecture, courseTitle, payload.positionMs.coerceAtLeast(0L))
+        playLectureAt(lecture, courseTitle, payload.positionMs.coerceAtLeast(0L), payload.mediaId)
         emitPlaybackReset()
         emitCurrentTelemetry()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
@@ -124,15 +132,18 @@ internal class PlaybackHostHandler(
         val payload = json.decodeFromJsonElement<PlaybackTogglePlayPausePayload>(request.payload)
         val lectureId = payload.lectureId?.takeIf { it.isNotBlank() }
         if (lectureId == null) {
+            playingMedia = null
             player.stop()
             emitPlaybackReset()
             emitCurrentTelemetry()
             emitter.emitReply(IntentReplyFrame.success(request.intentId))
             return
         }
+        if (rejectStaleSelection(request, lectureId)) return
         val currentLectureId = player.progressFlow.value.lectureId
-        if (currentLectureId != lectureId) {
-            val lectureWithCourse = loadLectureWithCourseTitle(lectureId)
+        if (currentLectureId != lectureId || mediaIdFor(lectureId) != payload.mediaId) {
+            val lectureWithCourse = loadLectureWithCourseTitle(lectureId, payload.mediaId)
+            if (rejectStaleSelection(request, lectureId)) return
             if (lectureWithCourse == null) {
                 emitter.emitReply(
                     IntentReplyFrame.failure(
@@ -144,7 +155,7 @@ internal class PlaybackHostHandler(
                 return
             }
             val (lecture, courseTitle) = lectureWithCourse
-            playLectureAt(lecture, courseTitle, 0L)
+            playLectureAt(lecture, courseTitle, 0L, payload.mediaId)
         } else {
             player.togglePlayPause()
         }
@@ -153,7 +164,20 @@ internal class PlaybackHostHandler(
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 
-    private suspend fun loadLectureWithCourseTitle(lectureId: String): Pair<Lecture, String?>? =
+    private fun rejectStaleSelection(request: IntentRequestFrame, lectureId: String): Boolean {
+        val selected = sessionStateStore.activeLectureId ?: return false
+        if (selected == lectureId) return false
+        emitter.emitReply(
+            IntentReplyFrame.failure(
+                request.intentId,
+                HostErrorCode.CONFLICT,
+                "Open this lecture to play its audio.",
+            ),
+        )
+        return true
+    }
+
+    private suspend fun loadLectureWithCourseTitle(lectureId: String, mediaId: String?): Pair<Lecture, String?>? =
         withContext(ioDispatcher) {
             val lecture = try {
                 repository.getLectureSnapshot(lectureId).lecture
@@ -169,10 +193,18 @@ internal class PlaybackHostHandler(
             } catch (_: Throwable) {
                 null
             }
-            lecture to courseTitle
+            if (mediaId == null) {
+                lecture to courseTitle
+            } else {
+                val (media, path) = platformActions.findLectureMedia(lectureId, mediaId)
+                    ?: return@withContext null
+                val duration = media.durationMs ?: return@withContext null
+                lecture.copy(title = media.title, audioPath = path, durationMs = duration) to courseTitle
+            }
         }
 
-    private fun playLectureAt(lecture: Lecture, courseTitle: String?, startMs: Long) {
+    private fun playLectureAt(lecture: Lecture, courseTitle: String?, startMs: Long, mediaId: String?) {
+        playingMedia = mediaId?.let { lecture.id to it }
         if (player is MetadataAwareLecturePlayer) {
             player.playAt(
                 lectureId = lecture.id,

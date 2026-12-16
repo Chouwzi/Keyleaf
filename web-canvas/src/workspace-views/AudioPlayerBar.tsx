@@ -13,6 +13,7 @@ export type AudioPlayerBarProps = Readonly<{
   playback: (PlaybackProjection | PlaybackProgress) & { positionMs?: number };
   theme?: AppTheme;
   isCompact?: boolean;
+  embedded?: boolean;
   label?: string;
   reviewSegments?: readonly number[];
   reviewInterruptKey?: number;
@@ -44,6 +45,7 @@ export function AudioPlayerBar({
   playback,
   theme: _theme = 'light',
   isCompact = false,
+  embedded = false,
   label,
   reviewSegments = [],
   reviewInterruptKey = 0,
@@ -179,8 +181,9 @@ export function AudioPlayerBar({
   }, []);
 
   const lectureId = playback.lectureId;
-  const matchedTel = telemetry && telemetry.lectureId === lectureId ? telemetry : null;
-  const duration = Math.max(1000, matchedTel?.durationMs ?? playback.durationMs);
+  const matchedTel = telemetry?.lectureId === lectureId && telemetry.mediaId === ('mediaId' in playback ? playback.mediaId : undefined)
+    ? telemetry : null;
+  const duration = Math.max(1000, matchedTel?.durationMs || playback.durationMs);
   const livePosition = Math.min(
     duration,
     Math.max(0, matchedTel?.positionMs ?? playback.positionMs ?? 0),
@@ -339,13 +342,13 @@ export function AudioPlayerBar({
     <CustomButton
       variant="icon"
       visualSize="sm"
-      aria-label="Close audio player"
+      aria-label={embedded ? "Stop audio" : "Close audio player"}
       onClick={() => {
         stopReviewSequence();
         onClose();
       }}
     >
-      <Icon name="x" size={16} />
+      <Icon name={embedded ? "stop" : "x"} size={16} />
     </CustomButton>
   );
 
@@ -355,7 +358,9 @@ export function AudioPlayerBar({
       aria-label="Audio player"
       data-layout={isCompact ? 'mobile-two-row' : 'desktop-bar'}
       className={
-        isCompact
+        embedded
+          ? 'flex min-h-[44px] flex-col gap-1'
+          : isCompact
           ? 'kl-mobile-mini-player mx-3 mb-[calc(78px+env(safe-area-inset-bottom))] flex min-h-[94px] shrink-0 flex-col gap-1.5 rounded-[14px] px-2.5 py-1.5'
           : 'flex h-[52px] shrink-0 items-center gap-3 px-6'
       }

@@ -18,7 +18,7 @@ android {
         versionName = "1.5.0"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += providers.gradleProperty("keyleafAndroidAbi").orElse("arm64-v8a").get()
         }
     }
 
@@ -41,7 +41,20 @@ android {
         }
     }
 
+    val androidPreview = providers.gradleProperty("keyleafAndroidPreview").orNull == "true"
     buildTypes {
+        debug {
+            val preview = when {
+                providers.gradleProperty("keyleafA13Media").orNull == "true" -> ".a13.media" to "Keyleaf A13 Media"
+                providers.gradleProperty("keyleafA13Layout").orNull == "true" -> ".a13.layout" to "Keyleaf A13 UI"
+                providers.gradleProperty("keyleafA13").orNull == "true" -> ".a13" to "Keyleaf A13"
+                else -> null
+            }
+            if (preview != null) {
+                applicationIdSuffix = preview.first
+                resValue("string", "app_name", preview.second)
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -49,7 +62,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            if (releaseKeystorePath.isNotEmpty()) {
+            if (androidPreview) {
+                applicationIdSuffix = ".preview"
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (releaseKeystorePath.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }
         }

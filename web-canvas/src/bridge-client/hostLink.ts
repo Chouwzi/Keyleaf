@@ -21,6 +21,7 @@ import {
   type HostError,
   type HostErrorCode,
   type Lecture,
+  type NotebookImportAudioPayload,
   type LectureStatus,
   type NoteBlock,
   type NoteSummaryStyle,
@@ -127,6 +128,7 @@ export type CaptureDeltaPatch = Partial<CaptureProjection>;
 
 export interface PlaybackProjection {
   lectureId: string | null;
+  mediaId?: string | null;
   durationMs: number;
   isPlaying: boolean;
   speed: number;
@@ -185,6 +187,10 @@ export type RunAssistantPayload =
 
 export interface NotebookIntentPayloads {
   'notebook.ready': { anchorBlockId?: string | null };
+  'notebook.importAudio': NotebookImportAudioPayload;
+  'notebook.listMedia': { lectureId: string };
+  'notebook.openMedia': { lectureId: string; mediaId: string };
+  'notebook.summarizeMedia': { lectureId: string; mediaId: string };
   'notebook.selectCourse': { courseId: string };
   'notebook.saveCourse': {
     id?: string | null;
@@ -229,8 +235,8 @@ export interface CaptureIntentPayloads {
 }
 
 export interface PlaybackIntentPayloads {
-  'playback.seek': { lectureId: string; positionMs: number };
-  'playback.togglePlayPause': { lectureId?: string | null };
+  'playback.seek': { lectureId: string; positionMs: number; mediaId?: string | null };
+  'playback.togglePlayPause': { lectureId?: string | null; mediaId?: string | null };
   'playback.setSpeed': { lectureId?: string | null; speed: number };
 }
 
@@ -414,6 +420,7 @@ export interface CaptureTelemetryPayload {
 
 export interface PlaybackTelemetryPayload {
   lectureId: string | null;
+  mediaId?: string | null;
   positionMs: number;
   durationMs: number;
   isPlaying: boolean;
@@ -908,10 +915,11 @@ function isCaptureDeltaPatch(v: unknown): v is CaptureDeltaPatch {
   );
 }
 
-const PLAYBACK_PROJECTION_KEYS = new Set(['lectureId', 'durationMs', 'isPlaying', 'speed', 'available']);
+const PLAYBACK_PROJECTION_KEYS = new Set(['lectureId', 'durationMs', 'isPlaying', 'speed', 'available', 'mediaId']);
 export function isPlaybackProjection(v: unknown): v is PlaybackProjection {
   if (!isPlainObject(v) || !hasOnlyKeys(v, PLAYBACK_PROJECTION_KEYS)) return false;
   return (
+    isOptionalNullableString(v.mediaId) &&
     isNullableString(v.lectureId) &&
     isNonNegativeNumber(v.durationMs) &&
     isBoolean(v.isPlaying) &&
@@ -923,6 +931,7 @@ export function isPlaybackProjection(v: unknown): v is PlaybackProjection {
 function isPlaybackDeltaPatch(v: unknown): v is PlaybackDeltaPatch {
   if (!isPlainObject(v) || !hasOnlyKeys(v, PLAYBACK_PROJECTION_KEYS)) return false;
   return (
+    isOptionalNullableString(v.mediaId) &&
     (v.lectureId === undefined || isNullableString(v.lectureId)) &&
     (v.durationMs === undefined || isNonNegativeNumber(v.durationMs)) &&
     (v.isPlaying === undefined || isBoolean(v.isPlaying)) &&
@@ -1100,10 +1109,11 @@ function isCaptureTelemetryPayload(v: unknown): v is CaptureTelemetryPayload {
   );
 }
 
-const PLAYBACK_TELEMETRY_KEYS = new Set(['lectureId', 'positionMs', 'durationMs', 'isPlaying', 'speed']);
+const PLAYBACK_TELEMETRY_KEYS = new Set(['lectureId', 'positionMs', 'durationMs', 'isPlaying', 'speed', 'mediaId']);
 function isPlaybackTelemetryPayload(v: unknown): v is PlaybackTelemetryPayload {
   if (!isPlainObject(v) || !hasOnlyKeys(v, PLAYBACK_TELEMETRY_KEYS)) return false;
   return (
+    isOptionalNullableString(v.mediaId) &&
     isNullableString(v.lectureId) &&
     isNonNegativeNumber(v.positionMs) &&
     isNonNegativeNumber(v.durationMs) &&
@@ -1166,7 +1176,9 @@ const ANCHOR_KEYS = new Set(['lectureId', 'blockId']);
 const CAPTURE_START_KEYS = new Set(['courseId', 'title', 'sourceId']);
 const SOURCE_ID_KEYS = new Set(['sourceId']);
 const PERM_REQ_KEYS = new Set(['kind']);
-const PLAYBACK_SEEK_KEYS = new Set(['lectureId', 'positionMs']);
+const PLAYBACK_SEEK_KEYS = new Set(['lectureId', 'positionMs', 'mediaId']);
+const PLAYBACK_TOGGLE_KEYS = new Set(['lectureId', 'mediaId']);
+const IMPORT_AUDIO_KEYS = new Set(['courseId', 'lectureId']);
 const PLAYBACK_SPEED_KEYS = new Set(['lectureId', 'speed']);
 const THEME_KEYS = new Set(['theme']);
 const ENDPOINT_REQ_KEYS = new Set(['config', 'writeOnlySecrets']);
@@ -1177,6 +1189,15 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
     switch (op) {
       case 'notebook.ready':
         return hasOnlyKeys(payload, READY_KEYS) && isOptionalNullableString(payload.anchorBlockId);
+      case 'notebook.importAudio':
+        return hasOnlyKeys(payload, IMPORT_AUDIO_KEYS) &&
+          isMinLen1String(payload.courseId) && isOptionalNullableString(payload.lectureId);
+      case 'notebook.listMedia':
+        return hasOnlyKeys(payload, LECTURE_ID_KEYS) && isMinLen1String(payload.lectureId);
+      case 'notebook.openMedia':
+      case 'notebook.summarizeMedia':
+        return hasOnlyKeys(payload, PLAYBACK_TOGGLE_KEYS) &&
+          isMinLen1String(payload.lectureId) && isMinLen1String(payload.mediaId);
       case 'notebook.selectCourse':
       case 'notebook.deleteCourse':
         return hasOnlyKeys(payload, COURSE_ID_KEYS) && isMinLen1String(payload.courseId);
@@ -1277,11 +1298,13 @@ function validateIntentPayload(domain: HostDomain, op: string, payload: unknown)
       case 'playback.seek':
         return (
           hasOnlyKeys(payload, PLAYBACK_SEEK_KEYS) &&
+          isOptionalNullableString(payload.mediaId) &&
           isMinLen1String(payload.lectureId) &&
           isNonNegativeNumber(payload.positionMs)
         );
       case 'playback.togglePlayPause':
-        return hasOnlyKeys(payload, LECTURE_ID_KEYS) && isOptionalNullableString(payload.lectureId);
+        return hasOnlyKeys(payload, PLAYBACK_TOGGLE_KEYS) &&
+          isOptionalNullableString(payload.lectureId) && isOptionalNullableString(payload.mediaId);
       case 'playback.setSpeed':
         return (
           hasOnlyKeys(payload, PLAYBACK_SPEED_KEYS) &&

@@ -366,6 +366,46 @@
             "frame": { "const": "intent_req" },
             "intentId": { "type": "string", "minLength": 1 },
             "domain": { "const": "notebook" },
+            "op": { "const": "notebook.importAudio" },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["courseId"],
+              "properties": {
+                "courseId": { "type": "string", "minLength": 1 },
+                "lectureId": { "type": ["string", "null"] }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
+            "op": { "enum": ["notebook.openMedia", "notebook.summarizeMedia"] },
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["lectureId", "mediaId"],
+              "properties": {
+                "lectureId": { "type": "string", "minLength": 1 },
+                "mediaId": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["frame", "intentId", "domain", "op", "payload"],
+          "properties": {
+            "frame": { "const": "intent_req" },
+            "intentId": { "type": "string", "minLength": 1 },
+            "domain": { "const": "notebook" },
             "op": { "const": "notebook.ready" },
             "payload": {
               "type": "object",
@@ -438,7 +478,7 @@
             "frame": { "const": "intent_req" },
             "intentId": { "type": "string", "minLength": 1 },
             "domain": { "const": "notebook" },
-            "op": { "const": "notebook.selectLecture" },
+            "op": { "enum": ["notebook.selectLecture", "notebook.listMedia"] },
             "payload": {
               "type": "object",
               "additionalProperties": false,

@@ -103,6 +103,23 @@ export type PermissionKind = 'microphone' | 'notifications' | 'battery' | 'all';
 
 // Domain models matching :core-model Kotlin data classes
 
+export interface NotebookImportAudioPayload {
+  courseId: string;
+  lectureId?: string | null;
+}
+
+export interface LectureFile {
+  id: string;
+  title: string;
+  durationMs: number | null;
+  canGenerateNotes?: boolean;
+  summary: string | null;
+}
+
+export interface NotebookImportAudioResult {
+  lectureId: string | null;
+}
+
 export interface Course {
   id: string;
   title: string;

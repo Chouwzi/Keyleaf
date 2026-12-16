@@ -5,6 +5,7 @@ import com.keyleaf.core.model.AppSettings
 import com.keyleaf.core.model.BlockStatus
 import com.keyleaf.core.model.BlockType
 import com.keyleaf.core.model.CasCommitStatus
+import com.keyleaf.core.model.LectureStatus
 import com.keyleaf.core.model.SanitizedBlockMutation
 import com.keyleaf.core.port.NotebookRepository
 import com.keyleaf.core.testutil.FakeAiCompletionPort
@@ -16,8 +17,19 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
 import java.io.File
 import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -42,6 +54,188 @@ class LecturePatchPipelineTest {
     @AfterTest
     fun tearDown() {
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun retriesTemporarySummaryErrorAndReplacesAudioOnlyBookmarksWithoutDuplicatingNotes() = runTest {
+        val course = repo.createCourse("Lecture topics", "#2563EB", "")
+        val master = File(tempDir, "master.ogg").apply { writeText("audio-fixture") }
+        val lecture = repo.createLecture(course.id, "Lecture 1", master.absolutePath)
+        repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 60_000L)
+        repo.commitLivePatchBatch(lecture.id, listOf(
+            SanitizedBlockMutation.AppendBlock(
+                type = BlockType.AUDIO_BOOKMARK,
+                contentMd = LecturePatchPipeline.AUDIO_BOOKMARK_TEXT,
+                audioStartMs = 0L,
+                audioEndMs = 60_000L,
+                targetStatus = BlockStatus.STABLE,
+            ),
+        ), "")
+        var requests = 0
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, audio ->
+                assertEquals("audio-fixture", audio.decodeToString())
+                if (++requests == 1) {
+                    throw AiAdapterException("Server had a temporary problem. Please try again.", 529)
+                }
+                AiRawResponse(
+                    rawContent = """{"verbatim_heard":"Three parts","no_lecture_content":false,"ops":[{"op":"append_block","type":"paragraph","content_md":"Three parts: setup, practice, and review."}]}""",
+                    model = "fixture-model",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("The saved recording should be used directly.") },
+        )
+
+        assertTrue(pipeline.summarizeSavedAudio(lecture.id))
+        val blocks = repo.getLectureSnapshot(lecture.id).blocks.filter { it.status != BlockStatus.RETRACTED }
+        assertEquals(listOf("Three parts: setup, practice, and review."), blocks.map { it.contentMd })
+        assertFalse(pipeline.summarizeSavedAudio(lecture.id))
+        assertEquals(2, requests)
+        assertTrue(master.exists())
+    }
+
+    @Test
+    fun summarizesWordDocumentTextWithoutChangingTheLecture() = runTest {
+        val course = repo.createCourse("Project", "#2563EB", "")
+        val lecture = repo.createLecture(course.id, "Meeting", "/saved-audio.ogg")
+        val file = File(tempDir, "Đề xuất mua máy chủ.docx")
+        ZipOutputStream(file.outputStream()).use { archive ->
+            archive.putNextEntry(ZipEntry("word/document.xml"))
+            archive.write(
+                """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <w:body><w:p><w:r><w:t>Đề xuất mua máy chủ</w:t></w:r></w:p>
+                    <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Ngân sách:</w:t></w:r>
+                    <w:r><w:tab/><w:t>48 triệu đồng.</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body>
+                    </w:document>""".encodeToByteArray(),
+            )
+            archive.closeEntry()
+            archive.putNextEntry(ZipEntry("word/media/example.txt"))
+            archive.write("Unrelated embedded file".encodeToByteArray())
+            archive.closeEntry()
+        }
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("/v1beta/models/gemini-flash-lite-latest:generateContent", request.url.encodedPath)
+            assertEquals("fixture-key", request.header("x-goog-api-key"))
+            val bodyBytes = Buffer()
+            request.body!!.writeTo(bodyBytes)
+            val body = Json.parseToJsonElement(bodyBytes.readUtf8()).jsonObject
+            val text = body.getValue("contents").jsonArray.single().jsonObject
+                .getValue("parts").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content
+            assertEquals("Đề xuất mua máy chủ\nNgân sách: 48 triệu đồng.", text)
+            assertFalse("generationConfig" in body)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("""{"candidates":[{"content":{"parts":[
+                    {"text":"Đề xuất mua máy chủ với ngân sách 48 triệu đồng."}
+                ]}}]}""".toResponseBody())
+                .build()
+        }.build()
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = FakeSettingsRepository(AppSettings(
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiKey = "fixture-key",
+                consolidatorModel = "gemini-flash-lite-latest",
+            )),
+            aiPort = OkHttpAiAdapter(client),
+            oggCoalescer = { error("A Word document does not have audio tracks.") },
+        )
+
+        assertEquals("Đề xuất mua máy chủ với ngân sách 48 triệu đồng.", pipeline.summarizeWordDocument(file))
+        val original = repo.getLectureSnapshot(lecture.id)
+        assertEquals(lecture.audioPath, original.lecture.audioPath)
+        assertTrue(original.blocks.isEmpty())
+    }
+
+    @Test
+    fun summarizesLargeSavedAudioOnePartAtATimeWithRecordingTimestamps() = runTest {
+        val course = repo.createCourse("Lecture topics", "#2563EB", "")
+        val master = File(tempDir, "long.ogg")
+        java.io.RandomAccessFile(master, "rw").use { it.setLength(12_000_000L) }
+        val lecture = repo.createLecture(course.id, "Long recording", master.absolutePath)
+        repo.updateLectureStatus(lecture.id, LectureStatus.COMPLETED, 360_000L)
+        val receivedParts = mutableListOf<String>()
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, audio ->
+                val topic = audio.decodeToString()
+                receivedParts.add(topic)
+                AiRawResponse(
+                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"$topic","audio_start_ms":1000,"audio_end_ms":4000}]}""",
+                    model = "fixture-model",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("Saved audio should use the part reader.") },
+            audioFileReader = { file ->
+                check(file != master) { "The complete recording must not be loaded into memory." }
+                file.readBytes()
+            },
+            readSavedAudioParts = { file, consume ->
+                assertEquals(master, file)
+                val first = File(tempDir, "first.ogg").apply { writeText("Introduction and definitions") }
+                consume(SavedAudioPart(first, "audio/ogg", 0L, 180_000L))
+                assertEquals(1, receivedParts.size)
+                val second = File(tempDir, "second.ogg").apply { writeText("Exercises for the next class") }
+                consume(SavedAudioPart(second, "audio/ogg", 180_000L, 360_000L))
+            },
+        )
+
+        assertTrue(pipeline.summarizeSavedAudio(lecture.id))
+        val blocks = repo.getLectureSnapshot(lecture.id).blocks
+        assertEquals(receivedParts, blocks.map { it.contentMd })
+        assertEquals(listOf(1_000L, 181_000L), blocks.map { it.audioStartMs })
+        assertEquals(listOf(4_000L, 184_000L), blocks.map { it.audioEndMs })
+        assertEquals(12_000_000L, master.length())
+    }
+
+    @Test
+    fun resumesTheSummaryOfA70MinuteRecordingWithoutSendingCompletedPartsAgain() = runTest {
+        val course = repo.createCourse("History", "#2563EB", "")
+        val master = File(tempDir, "70-minute.ogg").apply { writeText("compressed recording") }
+        val parts = (0..8).map { index ->
+            val start = index * 480_000L
+            val file = File(tempDir, "part-$index.ogg").apply { writeText("Section $index") }
+            SavedAudioPart(file, "audio/ogg", start, minOf(start + 480_000L, 4_200_000L))
+        }
+        val received = mutableListOf<String>()
+        var quotaReached = true
+        val pipeline = LecturePatchPipeline(
+            repository = repo,
+            settingsRepository = settingsRepo,
+            aiPort = FakeAiCompletionPort(onAudio = { _, _, payload ->
+                val title = payload.decodeToString()
+                received += title
+                if (title == "Section 1" && quotaReached) {
+                    throw AiAdapterException("Usage limit reached for this note mode.", 429)
+                }
+                AiRawResponse(
+                    rawContent = """{"ops":[{"op":"append_block","type":"paragraph","content_md":"$title"}]}""",
+                    model = "fixture",
+                    latencyMs = 1,
+                )
+            }),
+            oggCoalescer = { error("Recorded file should be read in parts.") },
+            audioFileReader = { file ->
+                check(file != master)
+                file.readBytes()
+            },
+            savedAudioSummaryCacheDir = File(tempDir, "checkpoint"),
+            readSavedAudioParts = { _, consume -> parts.forEach { consume(it) } },
+        )
+
+        assertTrue(runCatching {
+            pipeline.summarizeImportedMedia(course.id, master, 4_200_000L)
+        }.exceptionOrNull() is AiAdapterException)
+        quotaReached = false
+        val summary = pipeline.summarizeImportedMedia(course.id, master, 4_200_000L)
+        assertEquals((0..8).map { "Section $it" }, summary.split("\n\n"))
+        assertEquals(1, received.count { it == "Section 0" })
+        assertEquals(2, received.count { it == "Section 1" })
     }
 
     @Test

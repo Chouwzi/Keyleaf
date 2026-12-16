@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactNode } from 'react';
+import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -9,10 +9,12 @@ import type {
   NoteBlock,
   SearchHit,
 } from '../bridge-client/types';
+import type { HostRuntime } from '../bridge-client';
 import { escapeMarkdownText } from '../shared/markdownText';
 import { ToastProvider, ToastViewport } from '../ui-primitives';
 import { ExportShareModal } from './ExportShareModal';
 import { GlobalSearchModal } from './GlobalSearchModal';
+import { LectureFiles } from './LectureFiles';
 import { SettingsDialog } from './SettingsDialog';
 import type { UserProfile } from './useWorkspaceStorage';
 
@@ -396,6 +398,43 @@ describe('GlobalSearchModal', () => {
   });
 });
 
+describe('LectureFiles', () => {
+  it('generates and opens the summary for an existing Word attachment', async () => {
+    const submit = vi.fn(async () => ({ ok: true, data: { summary: 'Budget approved.' } }));
+    const onRefresh = vi.fn();
+    function Attachment() {
+      const [summary, setSummary] = useState<string | null>(null);
+      return (
+        <LectureFiles
+          runtime={{ submit } as unknown as HostRuntime}
+          lectureId="lecture-1"
+          files={[{ id: 'word-1', title: 'Report.docx', durationMs: null, summary, canGenerateNotes: true }]}
+          canSummarize
+          isRecording={false}
+          onSettings={vi.fn()}
+          onRefresh={() => {
+            onRefresh();
+            setSummary('Budget approved.');
+          }}
+        />
+      );
+    }
+    const el = mount(<Attachment />);
+    const buttons = [...el.querySelectorAll<HTMLButtonElement>('li button')];
+    expect(buttons.map((button) => button.textContent?.trim())).toEqual(['Open file', 'Generate notes']);
+    await act(async () => buttons[1]!.click());
+    expect(submit).toHaveBeenCalledWith(
+      'notebook.summarizeMedia',
+      { lectureId: 'lecture-1', mediaId: 'word-1' },
+      { timeoutMs: 60 * 60_000 },
+    );
+    expect(onRefresh).toHaveBeenCalledOnce();
+    const summary = el.querySelector<HTMLDetailsElement>('li details');
+    expect(summary?.open).toBe(true);
+    expect(summary?.textContent).toContain('Budget approved.');
+  });
+});
+
 describe('ExportShareModal', () => {
   it.each(['COMPLETED', 'PAUSED', 'RECORDING'] as const)('only offers upload for completed sessions on mobile (%s)', (status) => {
     const onOpenFileSummary = vi.fn();
@@ -425,6 +464,30 @@ describe('ExportShareModal', () => {
       expect(upload).toBeUndefined();
       expect(onOpenFileSummary).not.toHaveBeenCalled();
     }
+  });
+
+  it('puts Import File directly after Copy Notes in the compact export sheet', () => {
+    const onImportFile = vi.fn();
+    mount(
+      <ExportShareModal
+        open
+        isCompact
+        course={SAMPLE_COURSES[0]!}
+        lecture={SAMPLE_LECTURES[0]!}
+        blocks={SAMPLE_BLOCKS}
+        onClose={vi.fn()}
+        onExportBridge={vi.fn()}
+        hasSavedAudio
+        onImportFile={onImportFile}
+      />,
+    );
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] footer button'));
+    const copyIndex = buttons.findIndex((button) => button.textContent?.trim() === 'Copy Notes');
+    expect(copyIndex).toBeGreaterThanOrEqual(0);
+    const importButton = buttons[copyIndex + 1]!;
+    expect(importButton.textContent?.trim()).toBe('Import File');
+    act(() => importButton.click());
+    expect(onImportFile).toHaveBeenCalledOnce();
   });
 
   it('renders single unique Copy Notes and Save Note File buttons, radiogroup format selector, switches, and triggers real export actions + toasts', async () => {

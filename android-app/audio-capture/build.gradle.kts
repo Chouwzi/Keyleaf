@@ -13,7 +13,7 @@ android {
     defaultConfig {
         minSdk = 29
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += providers.gradleProperty("keyleafAndroidAbi").orElse("arm64-v8a").get()
         }
         externalNativeBuild {
             cmake {

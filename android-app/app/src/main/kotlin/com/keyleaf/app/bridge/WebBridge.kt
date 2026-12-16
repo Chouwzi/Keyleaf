@@ -77,6 +77,7 @@ class WebBridge(
         CaptureProjection.DEFAULT_ANDROID_CAPTURE_SOURCES
     },
     private val onSourceSelected: (String) -> Unit = {},
+    private val summarizeSavedAudio: (suspend (String) -> Boolean)? = null,
 ) {
     private val observing = AtomicBoolean(false)
     private val actorLock = Any()
@@ -153,6 +154,7 @@ class WebBridge(
         emitter = emitter,
         ioDispatcher = ioDispatcher,
         clock = clock,
+        summarizeSavedAudio = summarizeSavedAudio,
     )
 
     private val captureHandler: CaptureHostHandler = CaptureHostHandler(
@@ -170,6 +172,7 @@ class WebBridge(
         repository = repository,
         player = player,
         sessionStateStore = sessionStateStore,
+        platformActions = platformActions,
         emitter = emitter,
         ioDispatcher = ioDispatcher,
     )
@@ -300,6 +303,9 @@ class WebBridge(
         if (
             request.op == HostIntentOp.VAULT_TEST_ENDPOINT ||
             request.op == HostIntentOp.NOTEBOOK_SEARCH ||
+            request.op == HostIntentOp.NOTEBOOK_RUN_ASSISTANT ||
+            request.op == HostIntentOp.NOTEBOOK_IMPORT_AUDIO ||
+            request.op == HostIntentOp.NOTEBOOK_SUMMARIZE_MEDIA ||
             request.op == HostIntentOp.NOTEBOOK_SEARCH_TASKS
         ) {
             scope.launch {

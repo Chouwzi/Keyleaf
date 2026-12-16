@@ -1,5 +1,11 @@
 package com.keyleaf.app.bridge
 
+import com.keyleaf.app.ui.MediaImportException
+import com.keyleaf.app.ui.canSummarizeWord
+import com.keyleaf.aipipeline.AiAdapterException
+import com.keyleaf.core.model.LectureMediaPayload
+import com.keyleaf.core.model.NotebookImportAudioPayload
+import kotlinx.serialization.json.JsonArray
 import com.keyleaf.core.model.BlockDelta
 import com.keyleaf.core.model.BlockStatus
 import com.keyleaf.core.model.DocumentProjection
@@ -53,6 +59,7 @@ internal class NotebookHostHandler(
     private val emitter: HostBridgeEmitter,
     private val ioDispatcher: CoroutineDispatcher,
     private val clock: () -> Long,
+    private val summarizeSavedAudio: (suspend (String) -> Boolean)?,
 ) {
 
     private val json = HostLinkCodec.strictJson
@@ -71,6 +78,10 @@ internal class NotebookHostHandler(
     suspend fun handle(request: IntentRequestFrame) {
         when (request.op) {
             HostIntentOp.NOTEBOOK_READY -> handleReady(request)
+            HostIntentOp.NOTEBOOK_IMPORT_AUDIO -> handleImportAudio(request)
+            HostIntentOp.NOTEBOOK_LIST_MEDIA -> handleListMedia(request)
+            HostIntentOp.NOTEBOOK_OPEN_MEDIA -> handleOpenMedia(request)
+            HostIntentOp.NOTEBOOK_SUMMARIZE_MEDIA -> handleSummarizeMedia(request)
             HostIntentOp.NOTEBOOK_SELECT_COURSE -> handleSelectCourse(request)
             HostIntentOp.NOTEBOOK_SAVE_COURSE -> handleSaveCourse(request)
             HostIntentOp.NOTEBOOK_DELETE_COURSE -> handleDeleteCourse(request)
@@ -176,13 +187,105 @@ internal class NotebookHostHandler(
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 
+    private suspend fun handleImportAudio(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<NotebookImportAudioPayload>(request.payload)
+        val previousLectureId = sessionStateStore.activeLectureId
+        val previousCourseId = sessionStateStore.activeCourseId
+        try {
+            val lectureId = payload.lectureId
+            if (lectureId != null) {
+                val lecture = withContext(ioDispatcher) { repository.getLectureSnapshot(lectureId).lecture }
+                check(lecture.courseId == payload.courseId)
+                val attached = platformActions.attachMedia(lectureId)
+                emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                    put("lectureId", lectureId.takeIf { attached != null })
+                }))
+                return
+            }
+            val lecture = platformActions.importAudio(payload.courseId)
+            if (lecture != null) {
+                val selectImportedLecture = captureController.activeLectureId() == null &&
+                    sessionStateStore.activeLectureId == previousLectureId &&
+                    sessionStateStore.activeCourseId == previousCourseId
+                if (selectImportedLecture) selectLecture(lecture.courseId, lecture.id)
+                emitter.emitNotebookReset()
+                if (selectImportedLecture) emitter.emitPlaybackReset()
+            }
+            emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                put("lectureId", lecture?.id)
+            }))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (error: Exception) {
+            replyMediaFailure(request, (error as? MediaImportException)?.userMessage
+                ?: "Could not read this file. Check available storage and try again.")
+        }
+    }
+
+    private suspend fun handleListMedia(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<LectureIdPayload>(request.payload)
+        val files = withContext(ioDispatcher) {
+            platformActions.listLectureMedia(payload.lectureId).map {
+                buildJsonObject {
+                    put("id", it.id)
+                    put("title", it.title)
+                    put("durationMs", it.durationMs)
+                    put("canGenerateNotes", it.durationMs != null || it.canSummarizeWord)
+                    put("summary", platformActions.lectureMediaSummary(payload.lectureId, it.id))
+                }
+            }
+        }
+        emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+            put("files", JsonArray(files))
+        }))
+    }
+
+    private suspend fun handleOpenMedia(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<LectureMediaPayload>(request.payload)
+        val file = withContext(ioDispatcher) {
+            platformActions.findLectureMedia(payload.lectureId, payload.mediaId)
+        }
+        if (file == null || payload.lectureId != sessionStateStore.activeLectureId) {
+            replyMediaFailure(request, "Open this lecture to view its files.")
+            return
+        }
+        val (media, path) = file
+        if (!platformActions.openLectureFile(path, media.mimeType, media.title)) {
+            replyMediaFailure(request, "No app can open this file.")
+            return
+        }
+        emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private suspend fun handleSummarizeMedia(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<LectureMediaPayload>(request.payload)
+        try {
+            val summary = platformActions.summarizeLectureMedia(payload.lectureId, payload.mediaId)
+            if (summary == null) {
+                replyMediaFailure(request, "This file is unavailable. Import it again to generate notes.")
+                return
+            }
+            emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject {
+                put("summary", summary)
+            }))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            replyMediaFailure(request, (error as? AiAdapterException)?.userMessage
+                ?: "Could not generate notes for this file.")
+        }
+    }
+
+    private fun replyMediaFailure(request: IntentRequestFrame, message: String) {
+        emitter.emitReply(IntentReplyFrame.failure(request.intentId, HostErrorCode.VALIDATION_ERROR, message))
+    }
+
     private suspend fun handleSelectCourse(request: IntentRequestFrame) {
         val payload = json.decodeFromJsonElement<CourseIdPayload>(request.payload)
-        sessionStateStore.activeCourseId = payload.courseId
         val firstLectureId = withContext(ioDispatcher) {
             repository.listLectures(payload.courseId).firstOrNull()?.id
         }
-        sessionStateStore.activeLectureId = firstLectureId
+        selectLecture(payload.courseId, firstLectureId)
         emitter.emitNotebookReset()
         emitter.emitPlaybackReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
@@ -208,8 +311,6 @@ internal class NotebookHostHandler(
         val courseId = withContext(ioDispatcher) {
             if (id == null) {
                 val created = repository.createCourse(courseName, colorHex, keywords)
-                sessionStateStore.activeCourseId = created.id
-                sessionStateStore.activeLectureId = null
                 created.id
             } else {
                 val existing = repository.listCourses().firstOrNull { it.id == id }
@@ -226,7 +327,9 @@ internal class NotebookHostHandler(
                 id
             }
         }
+        if (id == null) selectLecture(courseId, null)
         emitter.emitNotebookReset()
+        if (id == null) emitter.emitPlaybackReset()
         emitter.emitReply(
             IntentReplyFrame.success(
                 request.intentId,
@@ -264,6 +367,7 @@ internal class NotebookHostHandler(
                 emitter.clearSentRevision(lecture.id)
             }
             repository.deleteCourse(payload.courseId)
+            lecturesInCourse.forEach { platformActions.deleteLectureMedia(it.id) }
         }
         if (sessionStateStore.activeCourseId == payload.courseId) {
             sessionStateStore.activeCourseId = null
@@ -289,11 +393,19 @@ internal class NotebookHostHandler(
             )
             return
         }
-        sessionStateStore.activeCourseId = snapshot.lecture.courseId
-        sessionStateStore.activeLectureId = snapshot.lecture.id
+        selectLecture(snapshot.lecture.courseId, snapshot.lecture.id)
         emitter.emitNotebookReset()
         emitter.emitPlaybackReset()
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
+    }
+
+    private fun selectLecture(courseId: String, lectureId: String?) {
+        sessionStateStore.activeCourseId = courseId
+        sessionStateStore.activeLectureId = lectureId
+        val playingLectureId = player.progressFlow.value.lectureId
+        if (playingLectureId != null && playingLectureId != lectureId) {
+            player.stop()
+        }
     }
 
     private suspend fun handleDeleteLecture(request: IntentRequestFrame) {
@@ -324,6 +436,7 @@ internal class NotebookHostHandler(
                 null
             }
             repository.deleteLecture(lectureId)
+            platformActions.deleteLectureMedia(lectureId)
             sessionStateStore.clearAnchorIfMatches(lectureId)
             if (snapshot != null) {
                 platformActions.deleteAudioDirectory(snapshot.lecture.audioPath)
@@ -661,16 +774,28 @@ internal class NotebookHostHandler(
         emitter.emitReply(IntentReplyFrame.success(request.intentId))
     }
 
-    private fun handleRunAssistant(request: IntentRequestFrame) {
-        // Validate assistant payload strictly before returning UNSUPPORTED_CAPABILITY in Phase 1A
-        json.decodeFromJsonElement<RunAssistantPayload>(request.payload)
-        emitter.emitReply(
-            IntentReplyFrame.failure(
-                intentId = request.intentId,
-                code = HostErrorCode.UNSUPPORTED_CAPABILITY,
-                userMessage = UNSUPPORTED_ASSISTANT_MESSAGE,
-            ),
-        )
+    private suspend fun handleRunAssistant(request: IntentRequestFrame) {
+        val payload = json.decodeFromJsonElement<RunAssistantPayload>(request.payload)
+        val summarize = summarizeSavedAudio
+        if (payload !is RunAssistantPayload.Rebuild || summarize == null) {
+            emitter.emitReply(
+                IntentReplyFrame.failure(
+                    request.intentId,
+                    HostErrorCode.UNSUPPORTED_CAPABILITY,
+                    userMessage = UNSUPPORTED_ASSISTANT_MESSAGE,
+                ),
+            )
+            return
+        }
+        try {
+            val updated = withContext(ioDispatcher) { summarize(payload.lectureId) }
+            if (updated) emitter.emitNotebookReset()
+            emitter.emitReply(IntentReplyFrame.success(request.intentId, buildJsonObject { put("updated", updated) }))
+        } catch (error: AiAdapterException) {
+            emitter.emitReply(
+                IntentReplyFrame.failure(request.intentId, HostErrorCode.NETWORK_ERROR, error.userMessage),
+            )
+        }
     }
 
     private fun sanitizeFileName(raw: String): String {

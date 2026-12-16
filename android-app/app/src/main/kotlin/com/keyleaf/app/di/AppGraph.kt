@@ -7,6 +7,8 @@ import com.keyleaf.aipipeline.LecturePatchPipeline
 import com.keyleaf.aipipeline.OggCoalescer
 import com.keyleaf.aipipeline.OkHttpAiAdapter
 import com.keyleaf.app.BuildConfig
+import com.keyleaf.app.ui.readSavedAudioParts
+import com.keyleaf.core.model.AppSettings
 import com.keyleaf.app.bridge.SessionStateStore
 import com.keyleaf.app.bridge.SharedPrefsKeyValueStorage
 import com.keyleaf.app.capture.AndroidAbnormalExitProvider
@@ -62,9 +64,21 @@ class AppGraph(context: Context) {
     }
 
     val settingsRepository: SettingsRepository by lazy {
+        val defaults = if (
+            BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.preview.") ||
+            BuildConfig.APPLICATION_ID.startsWith("com.keyleaf.app.a13")
+        ) {
+            AppSettings.default(isDebugBuild = false).copy(
+                baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                liveModel = "gemini-flash-lite-latest",
+                consolidatorModel = "gemini-flash-lite-latest",
+            )
+        } else {
+            AppSettings.default(BuildConfig.DEBUG)
+        }
         PersistentSettingsRepository(
             context = appContext,
-            isDebugBuild = BuildConfig.DEBUG,
+            defaultSettings = defaults,
         )
     }
 
@@ -115,6 +129,8 @@ class AppGraph(context: Context) {
             settingsRepository = settingsRepository,
             aiPort = aiPort,
             oggCoalescer = oggCoalescer,
+            savedAudioSummaryCacheDir = File(appContext.cacheDir, "saved-audio-summary"),
+            readSavedAudioParts = { audio, consume -> readSavedAudioParts(audio, appContext.cacheDir, consume) },
         )
     }
 

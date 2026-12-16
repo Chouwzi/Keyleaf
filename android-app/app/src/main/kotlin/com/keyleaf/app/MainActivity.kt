@@ -1,5 +1,10 @@
 package com.keyleaf.app
 
+import androidx.core.content.FileProvider
+import com.keyleaf.app.ui.LectureMediaStore
+import com.keyleaf.app.ui.canSummarizeWord
+import com.keyleaf.aipipeline.AiAdapterException
+import kotlinx.coroutines.sync.Mutex
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -18,6 +23,7 @@ import com.keyleaf.app.bridge.PermissionKind
 import com.keyleaf.app.bridge.PlatformActions
 import com.keyleaf.app.bridge.WebBridge
 import com.keyleaf.app.bridge.WebMessageBridgeTransport
+import com.keyleaf.app.ui.AudioImportPicker
 import com.keyleaf.app.ui.ExportHelper
 import com.keyleaf.app.ui.PermissionHelper
 import com.keyleaf.app.ui.SystemBarsSync
@@ -25,6 +31,7 @@ import com.keyleaf.app.ui.WebViewHost
 import com.keyleaf.core.model.AppTheme
 import com.keyleaf.core.model.PermissionStatus
 import java.io.File
+import java.io.IOException
 
 class MainActivity : AppCompatActivity() {
 
@@ -86,6 +93,9 @@ class MainActivity : AppCompatActivity() {
                 webBridge.refreshPermissions()
             }
         }
+        val mediaStore = LectureMediaStore(File(filesDir, "lecture-media"), appGraph.repository)
+        val audioImportPicker = AudioImportPicker(this, appGraph.repository, mediaStore)
+        val mediaSummaryLock = Mutex()
         exportHelper = ExportHelper(this) { ok ->
             if (::webBridge.isInitialized) {
                 webBridge.onFileExportCompleted(ok)
@@ -112,6 +122,67 @@ class MainActivity : AppCompatActivity() {
 
             override fun requestPermissions(kind: PermissionKind) {
                 runOnUiThread { permissionHelper.request(kind) }
+            }
+
+            override suspend fun importAudio(courseId: String) = audioImportPicker.importAudio(courseId)
+
+            override suspend fun attachMedia(lectureId: String) = audioImportPicker.attachMedia(lectureId)
+
+            override suspend fun deleteLectureMedia(lectureId: String) {
+                mediaStore.delete(lectureId)
+            }
+
+            override fun listLectureMedia(lectureId: String) = mediaStore.list(lectureId)
+
+            override fun findLectureMedia(lectureId: String, mediaId: String) =
+                mediaStore.find(lectureId, mediaId)
+
+            override fun lectureMediaSummary(lectureId: String, mediaId: String) =
+                mediaStore.summary(lectureId, mediaId)
+
+            override fun openLectureFile(filePath: String, mimeType: String, displayName: String): Boolean {
+                val uri = FileProvider.getUriForFile(
+                    this@MainActivity, "${this@MainActivity.packageName}.lecture-files", File(filePath), displayName,
+                )
+                val viewer = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                    .setDataAndType(uri, mimeType)
+                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                return try {
+                    startActivity(viewer)
+                    true
+                } catch (_: android.content.ActivityNotFoundException) {
+                    false
+                }
+            }
+
+            override suspend fun summarizeLectureMedia(lectureId: String, mediaId: String): String? {
+                if (!mediaSummaryLock.tryLock()) {
+                    throw AiAdapterException("Notes are already being generated.")
+                }
+                try {
+                    return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        mediaStore.summary(lectureId, mediaId)?.let { return@withContext it }
+                        val (media, path) = mediaStore.find(lectureId, mediaId) ?: return@withContext null
+                        val file = File(path)
+                        val duration = media.durationMs
+                        val summary = when {
+                            duration != null -> {
+                                val lecture = appGraph.repository.getLectureSnapshot(lectureId).lecture
+                                appGraph.pipeline.summarizeImportedMedia(lecture.courseId, file, duration)
+                            }
+                            media.canSummarizeWord -> appGraph.pipeline.summarizeWordDocument(file)
+                            else -> return@withContext null
+                        }
+                        try {
+                            mediaStore.saveSummary(lectureId, mediaId, summary)
+                        } catch (error: IOException) {
+                            throw AiAdapterException("Could not save the summary. Check available storage and try again.", cause = error)
+                        }
+                        summary
+                    }
+                } finally {
+                    mediaSummaryLock.unlock()
+                }
             }
 
             override fun copyToClipboard(text: String): Boolean =
@@ -153,6 +224,7 @@ class MainActivity : AppCompatActivity() {
             lastAbnormalTerminationFlow = appGraph.lastAbnormalTerminationFlow,
             captureSourcesProvider = { appGraph.audioInputDeviceSelector.listAvailableSources() },
             onSourceSelected = { sourceId -> appGraph.selectCaptureSource(sourceId) },
+            summarizeSavedAudio = appGraph.pipeline::summarizeSavedAudio,
         )
         webBridge.startObserving()
         webViewHost.mount()
