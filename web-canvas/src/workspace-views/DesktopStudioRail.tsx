@@ -126,6 +126,11 @@ export type DesktopStudioRailProps = Readonly<{
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
   onRebuildFromAudio?: (lectureId: string) => Promise<boolean>;
   isMeetingSource?: boolean;
+  meetingTabAudioFallback?: Readonly<{
+    hint: string;
+    onRecordWithMicrophone: () => void;
+    onContinueWithMicrophone?: (lectureId: string) => void;
+  }> | null;
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
@@ -511,6 +516,12 @@ type DesktopCaptureControlsParams = Readonly<{
   isAwaitingCaptureStart: boolean;
   isAwaitingScreenSelection: boolean;
   showEmptyInspector: boolean;
+  meetingTabAudioFallback?: Readonly<{
+    hint: string;
+    onRecordWithMicrophone: () => void;
+    onContinueWithMicrophone?: (lectureId: string) => void;
+  }> | null;
+  resolvedIsMeetingSource?: boolean;
   onStartLecture?: (courseId: string) => void;
   onPauseLecture?: (lectureId: string) => void;
   onResumeLecture?: (lectureId: string) => void;
@@ -525,6 +536,8 @@ function renderDesktopCaptureControls({
   isAwaitingCaptureStart,
   isAwaitingScreenSelection,
   showEmptyInspector,
+  meetingTabAudioFallback = null,
+  resolvedIsMeetingSource = false,
   onStartLecture,
   onPauseLecture,
   onResumeLecture,
@@ -613,6 +626,35 @@ function renderDesktopCaptureControls({
             : 'Waiting for permission...'}
         </span>
       </CustomButton>
+    );
+  }
+
+  if (!isCapturing && resolvedIsMeetingSource && meetingTabAudioFallback) {
+    return (
+      <div className="flex flex-col gap-2">
+        <CustomButton
+          variant="primary"
+          visualSize="md"
+          className="w-full"
+          disabled={captureBusy}
+          onClick={meetingTabAudioFallback.onRecordWithMicrophone}
+        >
+          <Icon name="mic" size={14} />
+          <span>Record with Microphone</span>
+        </CustomButton>
+        {activeLecture !== null && meetingTabAudioFallback.onContinueWithMicrophone ? (
+          <CustomButton
+            variant="secondary"
+            visualSize="md"
+            className="w-full"
+            disabled={captureBusy}
+            onClick={() => meetingTabAudioFallback.onContinueWithMicrophone!(activeLecture.id)}
+          >
+            <Icon name="play" size={14} />
+            <span>Continue with Microphone</span>
+          </CustomButton>
+        ) : null}
+      </div>
     );
   }
 
@@ -1439,6 +1481,49 @@ function useStudioRailResize(enabled: boolean) {
   };
 }
 
+function renderRailMeetingNotice(params: Readonly<{
+  isAwaitingScreenSelection: boolean;
+  showUnsupportedHint: boolean;
+  unsupportedHint: string | null;
+}>): ReactNode {
+  if (params.isAwaitingScreenSelection) {
+    return (
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        style={{
+          backgroundColor: 'var(--warning-bg)',
+          color: 'var(--warning-text)',
+          borderLeft: '2.5px solid var(--warning-border)',
+        }}
+      >
+        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <span>
+          Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
+        </span>
+      </div>
+    );
+  }
+  if (params.showUnsupportedHint && params.unsupportedHint) {
+    return (
+      <div
+        role="status"
+        data-testid="studio-rail-meeting-unsupported"
+        className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
+        style={{
+          backgroundColor: 'var(--warning-bg)',
+          color: 'var(--warning-text)',
+          borderLeft: '2.5px solid var(--warning-border)',
+        }}
+      >
+        <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
+        <span>{params.unsupportedHint}</span>
+      </div>
+    );
+  }
+  return null;
+}
+
 export function DesktopStudioRail({
   theme,
   activeLecture,
@@ -1474,6 +1559,7 @@ export function DesktopStudioRail({
   onPolishLecture,
   onRebuildFromAudio,
   isMeetingSource = false,
+  meetingTabAudioFallback = null,
   pendingCaptureSourceKind = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
@@ -1623,22 +1709,11 @@ export function DesktopStudioRail({
           onToggleSessionMenu={() => setSessionMenuOpen((prev) => !prev)}
         />
 
-        {isAwaitingScreenSelection ? (
-          <div
-            role="status"
-            className="flex items-start gap-2 rounded-lg px-2.5 py-2 text-[12px] leading-[1.45]"
-            style={{
-              backgroundColor: 'var(--warning-bg)',
-              color: 'var(--warning-text)',
-              borderLeft: '2.5px solid var(--warning-border)',
-            }}
-          >
-            <Icon name="monitor" size={14} className="mt-0.5 shrink-0" />
-            <span>
-              Choose a meeting tab or screen with audio enabled in the browser prompt to begin.
-            </span>
-          </div>
-        ) : null}
+        {renderRailMeetingNotice({
+          isAwaitingScreenSelection,
+          showUnsupportedHint: resolvedIsMeetingSource && !isCapturing,
+          unsupportedHint: meetingTabAudioFallback?.hint ?? null,
+        })}
 
         <div className="flex flex-col gap-2">
           {renderDesktopAudioSourceControl({
@@ -1661,6 +1736,8 @@ export function DesktopStudioRail({
             isAwaitingCaptureStart,
             isAwaitingScreenSelection,
             showEmptyInspector,
+            meetingTabAudioFallback,
+            resolvedIsMeetingSource,
             onStartLecture,
             onPauseLecture,
             onResumeLecture,
