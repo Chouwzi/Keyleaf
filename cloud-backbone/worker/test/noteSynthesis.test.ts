@@ -1671,4 +1671,104 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       }),
     ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
   });
+
+  test('Hosted Wave 2 parity: splits embedded ### headings, GFM pipe tables, raw admonitions, giant headings with bullets, and deduplicates identical intra-batch inserts', async () => {
+    const raw = [
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-mix-1',
+          type: 'paragraph',
+          contentMd: [
+            '### So sánh Thực chứng vs Chuẩn tắc',
+            '| Tiêu chí | Thực chứng | Chuẩn tắc |',
+            '| --- | --- | --- |',
+            '| Bản chất | Khách quan | Chủ quan |',
+            '> [!IMPORTANT] Exam Tip',
+            '> Phân biệt kỹ hai khái niệm này trong đề thi.',
+          ].join('\n'),
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-dup-1',
+          type: 'bullet',
+          contentMd: '- Chi phí cơ hội là giá trị của phương án tốt nhất bị bỏ qua.',
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-dup-2',
+          type: 'bullet',
+          contentMd: '- Chi phí cơ hội là giá trị của phương án tốt nhất bị bỏ qua.',
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-giant-h2',
+          type: 'h2',
+          contentMd: '## Phân loại\n- Kinh tế vi mô\n- Kinh tế vĩ mô',
+          status: 'draft',
+        },
+      },
+    ];
+
+    const res = sanitizeAiMutations(raw, new Set());
+    const insertedBlocks = res.mutations
+      .filter((m): m is Extract<typeof m, { type: 'insert' }> => m.type === 'insert')
+      .map((m) => m.block);
+
+    // w-mix-1 split into h3 + table paragraph + native exam_tip callout (3)
+    // w-dup-2 dropped as exact duplicate (1 surviving)
+    // w-giant-h2 split into h2 + body (2) -> total 6
+    expect(insertedBlocks).toHaveLength(6);
+    expect(insertedBlocks[0]!.type).toBe('h3');
+    expect(insertedBlocks[0]!.contentMd).toBe('So sánh Thực chứng vs Chuẩn tắc');
+    expect(insertedBlocks[1]!.type).toBe('paragraph');
+    expect(insertedBlocks[1]!.contentMd).toContain('| Tiêu chí | Thực chứng | Chuẩn tắc |');
+    expect(insertedBlocks[2]!.type).toBe('callout');
+    expect(insertedBlocks[2]!.calloutKind).toBe('exam_tip');
+    expect(insertedBlocks[2]!.contentMd).toBe('Phân biệt kỹ hai khái niệm này trong đề thi.');
+    expect(res.absorbedBlockIdMap['w-dup-2']).toBe('w-dup-1');
+    expect(insertedBlocks[4]!.type).toBe('h2');
+    expect(insertedBlocks[4]!.contentMd).toBe('Phân loại');
+    expect(insertedBlocks[5]!.contentMd).toContain('Kinh tế vi mô');
+
+    // System instructions include delta anti-dup + idempotency guidance
+    const seenPrompts: Record<string, string> = {};
+    const mod = new NoteSynthesisModule({
+      geminiApiKey: 'test-key-parity',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+        };
+        const txt = parsed.system_instruction.parts[0]?.text ?? '';
+        if (txt.includes('(chunk_synthesis)')) seenPrompts['chunk'] = txt;
+        if (txt.includes('(polish)')) seenPrompts['polish'] = txt;
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"mutations":[]}' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    await mod.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-p1',
+      transcriptHint: 'hello',
+      existingBlocks: [],
+    });
+    await mod.synthesize({ action: 'polish', lectureId: 'lec-p2', existingBlocks: [] });
+    expect(seenPrompts['chunk']).toContain('Delta & No Dupes');
+    expect(seenPrompts['polish']).toContain('Idempotency');
+  });
 });

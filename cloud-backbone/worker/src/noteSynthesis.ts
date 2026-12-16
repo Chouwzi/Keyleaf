@@ -272,11 +272,14 @@ export function hasAudiblePcm16WaveSpeech(bytes: Uint8Array): boolean {
 
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
-const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:[ \t]+|$)/;
 const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
 const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
 const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const ATX_HEADING_LINE_RE = /^[ \t]{0,3}(#{1,6})[ \t]+(.+)$/;
+const ADMONITION_HEADER_RE = /^[ \t]*>[ \t]*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|DEFINITION|EXAM[_\s-]?TIP)\][ \t]*(.*)$/i;
+const BRACE_CALLOUT_TAG_RE = /^[ \t]*\{(exam_tip|definition|warning|note)\}[ \t]*:?[ \t]*(.*)$/i;
 const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
@@ -404,10 +407,10 @@ function buildSystemInstruction(
 
   const actionNote =
     action === 'polish' || action === 'rebuild'
-      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
+      ? 'Reorganization & Idempotency: merge adjacent fragmented numbered blocks, deduplicate repeated content, and insert missing h2/h3 section headings. Never insert rewrites without retracting superseded originals; if existingBlocks are already clean and non-redundant, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).'
       : action === 'ask'
         ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
-        : '';
+        : 'Delta & No Dupes: emit ONLY new facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
 
   const expectedKeys =
     action === 'polish' || action === 'rebuild'
@@ -421,7 +424,7 @@ function buildSystemInstruction(
     silenceGuard,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
-    'Headings: start with h1/h2 when outline is empty and clear speech is heard; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Headings & Atomic Blocks: start with h1/h2 when outline is empty and clear speech is heard; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks).',
     'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
     actionNote,
     lockedNote,
@@ -493,8 +496,10 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
       }
     }
   } else if (isHeadingBlockType(type)) {
-    contentMd = stripHeadingPrefix(contentMd);
-    if (contentMd.length === 0) {
+    if (!LINE_BREAK_RE.test(contentMd)) {
+      contentMd = stripHeadingPrefix(contentMd);
+    }
+    if (stripHeadingPrefix(contentMd).length === 0) {
       return null;
     }
   }
@@ -541,6 +546,388 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
   };
 }
 
+function workerMapAdmonitionKind(rawKind: string, bodyHint: string): CalloutKind {
+  const upper = rawKind.trim().toUpperCase().replaceAll(/[\s-]+/g, '_');
+  if (upper === 'EXAM_TIP' || upper === 'TIP') return 'exam_tip';
+  if (upper === 'IMPORTANT') {
+    return /exam\s*tip|trắc\s*nghiệm|đề\s*thi/i.test(bodyHint) ? 'exam_tip' : 'warning';
+  }
+  if (upper === 'WARNING' || upper === 'CAUTION') return 'warning';
+  if (upper === 'DEFINITION') return 'definition';
+  return 'note';
+}
+
+function workerIsDelimiterCell(part: string): boolean {
+  const cell = part.trim();
+  if (cell.length < 3) return false;
+  let start = 0;
+  let end = cell.length;
+  if (cell[start] === ':') start += 1;
+  if (end > start && cell[end - 1] === ':') end -= 1;
+  if (end - start < 3) return false;
+  for (let i = start; i < end; i += 1) {
+    if (cell[i] !== '-') return false;
+  }
+  return true;
+}
+
+function workerIsTableDelimiterLine(line: string): boolean {
+  let trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('-')) return false;
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const parts = trimmed.split('|');
+  return parts.length >= 2 && parts.every(workerIsDelimiterCell);
+}
+
+function workerHasUnescapedPipe(line: string): boolean {
+  let inCode = false;
+  let inMath = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (!inCode && ch === '$') {
+      inMath = !inMath;
+      continue;
+    }
+    if (!inCode && !inMath && ch === '|') return true;
+  }
+  return false;
+}
+
+function workerStripBlockquotePrefix(line: string): string {
+  const trimmedStart = line.trimStart();
+  if (!trimmedStart.startsWith('>')) return line;
+  const after = trimmedStart.slice(1);
+  return after.startsWith(' ') ? after.slice(1) : after;
+}
+
+function workerParseFirstCalloutHeader(
+  rawLine: string,
+  rawMd: string,
+): { kind: CalloutKind; remainder: string | null } | null {
+  const adm = ADMONITION_HEADER_RE.exec(rawLine);
+  if (adm) {
+    const rest = (adm[2] ?? '').trim();
+    return {
+      kind: workerMapAdmonitionKind(adm[1]!, `${rest} ${rawMd}`),
+      remainder: rest && !/^exam\s*tip$/i.test(rest) ? rest : null,
+    };
+  }
+  const brace = BRACE_CALLOUT_TAG_RE.exec(rawLine);
+  if (brace) {
+    const rest = (brace[2] ?? '').trim();
+    return {
+      kind: workerMapAdmonitionKind(brace[1]!, rawMd),
+      remainder: rest || null,
+    };
+  }
+  return null;
+}
+
+function workerCleanCalloutContent(
+  rawMd: string,
+  fallbackKind: CalloutKind | null,
+): { calloutKind: CalloutKind; contentMd: string } {
+  const lines = rawMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  let kind: CalloutKind = fallbackKind ?? 'note';
+  const cleaned: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const header = i === 0 ? workerParseFirstCalloutHeader(rawLine, rawMd) : null;
+    if (header) {
+      kind = header.kind;
+      if (header.remainder) cleaned.push(header.remainder);
+      continue;
+    }
+    cleaned.push(workerStripBlockquotePrefix(rawLine));
+  }
+
+  return { calloutKind: kind, contentMd: cleaned.join('\n').trim() };
+}
+
+function workerCleanHeadingLine(raw: string): string {
+  let text = raw.trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+  while (text.endsWith('#')) {
+    const prev = text.slice(0, -1);
+    if (prev.length === 0 || prev.endsWith(' ') || prev.endsWith('\t') || prev.endsWith('#')) {
+      text = prev.trimEnd();
+    } else {
+      break;
+    }
+  }
+  if (text.startsWith('**') && text.endsWith('**') && text.length > 4) {
+    const inner = text.slice(2, -2);
+    if (!inner.includes('**')) text = inner.trim();
+  }
+  return text;
+}
+
+const WORKER_STRUCTURED_LINE_RE =
+  /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S|#{1,6}[ \t]+\S|>[ \t]*\[!|\{(?:exam_tip|definition|warning|note)\})/i;
+
+type WorkerAtomicPart = {
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+};
+
+function workerStartsTableAt(lines: readonly string[], idx: number): boolean {
+  return (
+    idx + 1 < lines.length &&
+    workerHasUnescapedPipe(lines[idx]!) &&
+    workerIsTableDelimiterLine(lines[idx + 1]!)
+  );
+}
+
+function workerHasEmbeddedStructure(md: string): boolean {
+  const lines = md.split(LINE_BREAK_RE);
+  let headingCount = 0;
+  let hasSubheadingH3Plus = false;
+  let hasListOrBlank = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (ADMONITION_HEADER_RE.test(line) || BRACE_CALLOUT_TAG_RE.test(line) || workerStartsTableAt(lines, i)) {
+      return true;
+    }
+    const hMatch = ATX_HEADING_LINE_RE.exec(line);
+    if (hMatch?.[1]) {
+      headingCount += 1;
+      if (hMatch[1].length >= 3) hasSubheadingH3Plus = true;
+    } else if (!line.trim() || /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S)/.test(line)) {
+      hasListOrBlank = true;
+    }
+  }
+  return headingCount >= 2 || (headingCount >= 1 && (hasSubheadingH3Plus || hasListOrBlank));
+}
+
+function workerHeadingTypeForLevel(level: number): BlockType {
+  if (level === 1) return 'h1';
+  if (level === 2) return 'h2';
+  return 'h3';
+}
+
+function workerConsumeAdmonitionAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } {
+  const calloutLines = [lines[startIdx]!];
+  let j = startIdx + 1;
+  while (j < lines.length && lines[j]!.trimStart().startsWith('>')) {
+    calloutLines.push(lines[j]!);
+    j += 1;
+  }
+  const cleaned = workerCleanCalloutContent(calloutLines.join('\n'), null);
+  return {
+    part: cleaned.contentMd
+      ? { type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }
+      : null,
+    nextIdx: j,
+  };
+}
+
+function workerConsumeTableAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart; nextIdx: number } {
+  const tableLines = [lines[startIdx]!.trim(), lines[startIdx + 1]!.trim()];
+  let j = startIdx + 2;
+  while (j < lines.length && lines[j]!.trim().length > 0 && workerHasUnescapedPipe(lines[j]!)) {
+    tableLines.push(lines[j]!.trim());
+    j += 1;
+  }
+  return {
+    part: { type: 'paragraph', contentMd: tableLines.join('\n'), codeLang: null, calloutKind: null },
+    nextIdx: j,
+  };
+}
+
+function workerSplitHeadingParts(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const firstIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstIdx < 0) return [];
+  const restLines = lines.slice(firstIdx + 1).filter((l) => l.trim().length > 0);
+  const hasStructuredBody =
+    restLines.some((l) => WORKER_STRUCTURED_LINE_RE.test(l)) ||
+    restLines.some((_, idx) => workerStartsTableAt(restLines, idx));
+  if (!hasStructuredBody) {
+    const collapsed = stripHeadingPrefix(rawContentMd);
+    return collapsed ? [{ type, contentMd: collapsed, codeLang: null, calloutKind: null }] : [];
+  }
+  const title = workerCleanHeadingLine(lines[firstIdx]!);
+  const out: WorkerAtomicPart[] = [];
+  if (title) out.push({ type, contentMd: title, codeLang: null, calloutKind: null });
+  const rest = lines.slice(firstIdx + 1).join('\n').trim();
+  if (rest) out.push(...workerSplitToAtomicParts('paragraph', rest, null, null));
+  return out;
+}
+
+function workerAdvanceFenceState(
+  trimmed: string,
+  state: { inFence: string | null; inMath: boolean },
+): boolean {
+  const isFenceBoundary = trimmed === '$$' || trimmed.startsWith('```') || trimmed.startsWith('~~~');
+  if (!state.inFence && !state.inMath && !isFenceBoundary) return false;
+  if (state.inFence && trimmed.startsWith(state.inFence)) state.inFence = null;
+  else if (!state.inFence && trimmed === '$$') state.inMath = !state.inMath;
+  else if (!state.inFence && !state.inMath && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
+    state.inFence = trimmed.slice(0, 3);
+  }
+  return true;
+}
+
+function workerTryConsumeEmbeddedPart(
+  lines: readonly string[],
+  idx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } | null {
+  const line = lines[idx]!;
+  const headingMatch = ATX_HEADING_LINE_RE.exec(line);
+  if (headingMatch?.[1] && headingMatch[2]) {
+    const title = workerCleanHeadingLine(headingMatch[2]);
+    return {
+      part: title
+        ? { type: workerHeadingTypeForLevel(headingMatch[1].length), contentMd: title, codeLang: null, calloutKind: null }
+        : null,
+      nextIdx: idx + 1,
+    };
+  }
+  if (ADMONITION_HEADER_RE.test(line) || BRACE_CALLOUT_TAG_RE.test(line)) {
+    return workerConsumeAdmonitionAt(lines, idx);
+  }
+  if (workerStartsTableAt(lines, idx)) {
+    return workerConsumeTableAt(lines, idx);
+  }
+  return null;
+}
+
+function workerSplitBodyLines(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const out: WorkerAtomicPart[] = [];
+  let buf: string[] = [];
+  const fenceState = { inFence: null as string | null, inMath: false };
+
+  const flushBuf = () => {
+    const joined = buf.join('\n').trim();
+    buf = [];
+    if (joined) out.push({ type, contentMd: joined, codeLang: null, calloutKind: null });
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (workerAdvanceFenceState(line.trim(), fenceState)) {
+      buf.push(line);
+      i += 1;
+      continue;
+    }
+    const consumed = workerTryConsumeEmbeddedPart(lines, i);
+    if (consumed) {
+      flushBuf();
+      if (consumed.part) out.push(consumed.part);
+      i = consumed.nextIdx;
+      continue;
+    }
+    buf.push(line);
+    i += 1;
+  }
+  flushBuf();
+  return out;
+}
+
+function workerSplitToAtomicParts(
+  type: BlockType,
+  rawContentMd: string,
+  codeLang: string | null,
+  calloutKind: CalloutKind | null,
+): WorkerAtomicPart[] {
+  if (type === 'code' || type === 'math' || type === 'divider' || type === 'audio_bookmark') {
+    return [{ type, contentMd: rawContentMd, codeLang, calloutKind }];
+  }
+  if (isHeadingBlockType(type)) {
+    return workerSplitHeadingParts(type, rawContentMd);
+  }
+  if (type === 'callout') {
+    const cleaned = workerCleanCalloutContent(rawContentMd, calloutKind);
+    return cleaned.contentMd
+      ? [{ type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }]
+      : [];
+  }
+  if (!workerHasEmbeddedStructure(rawContentMd)) {
+    return [{ type, contentMd: rawContentMd, codeLang: null, calloutKind: null }];
+  }
+  return workerSplitBodyLines(type, rawContentMd);
+}
+
+function expandNormalizedBlockMutation(
+  mutation: SanitizedBlockMutation,
+  out: SanitizedBlockMutation[],
+): void {
+  if (mutation.type === 'retract') {
+    out.push(mutation);
+    return;
+  }
+  const sourceBlock = mutation.type === 'replace' ? mutation.replacement : mutation.block;
+  const parts = workerSplitToAtomicParts(
+    sourceBlock.type,
+    sourceBlock.contentMd,
+    sourceBlock.codeLang,
+    sourceBlock.calloutKind,
+  );
+  if (parts.length === 0) return;
+
+  const first = parts[0]!;
+  const primaryBlock: SanitizedBlockPayload = {
+    ...sourceBlock,
+    type: first.type,
+    contentMd: first.contentMd,
+    codeLang: first.codeLang,
+    calloutKind: first.calloutKind,
+  };
+
+  if (mutation.type === 'insert') {
+    out.push({ type: 'insert', afterBlockId: mutation.afterBlockId, block: primaryBlock });
+  } else if (mutation.type === 'update') {
+    out.push({ type: 'update', block: primaryBlock });
+  } else {
+    out.push({
+      type: 'replace',
+      retractedBlockId: mutation.retractedBlockId,
+      reason: mutation.reason,
+      replacement: primaryBlock,
+    });
+  }
+
+  let prevId = primaryBlock.id;
+  for (let p = 1; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    const childId = `${primaryBlock.id}_p${p}`;
+    out.push({
+      type: 'insert',
+      afterBlockId: prevId,
+      block: {
+        ...primaryBlock,
+        id: childId,
+        sortKey: undefined,
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: part.codeLang,
+        calloutKind: part.calloutKind,
+      },
+    });
+    prevId = childId;
+  }
+}
+
 /**
  * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
  * from AI updates, retractions, replacements, or colliding inserts.
@@ -580,7 +967,7 @@ export function sanitizeAiMutations(
       const afterBlockId = isValidEntityId(candidate['afterBlockId'])
         ? candidate['afterBlockId']
         : null;
-      mutations.push({ type: 'insert', afterBlockId, block });
+      expandNormalizedBlockMutation({ type: 'insert', afterBlockId, block }, mutations);
     } else if (kind === 'update') {
       const block = sanitizeBlockPayload(candidate['block']);
       if (!block) continue;
@@ -588,7 +975,7 @@ export function sanitizeAiMutations(
         skippedLocked.add(block.id);
         continue;
       }
-      mutations.push({ type: 'update', block });
+      expandNormalizedBlockMutation({ type: 'update', block }, mutations);
     } else if (kind === 'retract') {
       if (!isValidEntityId(candidate['blockId'])) continue;
       if (lockedBlockIds.has(candidate['blockId'])) {
@@ -613,12 +1000,15 @@ export function sanitizeAiMutations(
         skippedLocked.add(replacement.id);
         continue;
       }
-      mutations.push({
-        type: 'replace',
-        retractedBlockId: candidate['retractedBlockId'],
-        reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
-        replacement,
-      });
+      expandNormalizedBlockMutation(
+        {
+          type: 'replace',
+          retractedBlockId: candidate['retractedBlockId'],
+          reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
+          replacement,
+        },
+        mutations,
+      );
     }
   }
 
@@ -704,15 +1094,36 @@ export function sanitizeAiMutations(
     });
   }
 
-  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+  const coalesced: SanitizedBlockMutation[] = [];
+  const seenInsertKeys = new Map<string, string>();
+  for (const entry of entries) {
     if (entry.lines && entry.mutation.type === 'insert') {
       entry.mutation.block = {
         ...entry.mutation.block,
         contentMd: entry.lines.join('\n'),
       };
     }
-    return entry.mutation;
-  });
+    const mut = entry.mutation;
+    if (
+      mut.type === 'insert' &&
+      mut.block.type !== 'divider' &&
+      mut.block.type !== 'audio_bookmark' &&
+      mut.block.contentMd.trim().length > 0
+    ) {
+      const normKey = `${mut.block.type}::${mut.block.contentMd.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' ').trim()}`;
+      const existingId = seenInsertKeys.get(normKey);
+      const isReferenced =
+        referencedIds.has(mut.block.id) || (insertIdCounts.get(mut.block.id) ?? 0) > 1;
+      if (existingId && !isReferenced) {
+        absorbedBlockIdMap[mut.block.id] = existingId;
+        continue;
+      }
+      if (!existingId) {
+        seenInsertKeys.set(normKey, mut.block.id);
+      }
+    }
+    coalesced.push(mut);
+  }
 
   return {
     mutations: coalesced,

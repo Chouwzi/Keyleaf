@@ -1063,8 +1063,10 @@ export class NotebookStore {
             break;
           }
           const idx = current.findIndex((b) => b.id === delta.retractedBlockId);
-          if (idx >= 0) current.splice(idx, 1, delta.replacement);
-          else current.push(delta.replacement);
+          if (idx < 0) {
+            break;
+          }
+          current.splice(idx, 1, delta.replacement);
           if (delta.replacement.status === 'user_locked') lockedIds.add(delta.replacement.id);
           applied.push(delta);
           break;

@@ -78,11 +78,11 @@ export function HomeAskPill({
           aria-controls={scopeMenuOpen ? scopePopoverId : undefined}
           aria-label={t('courseAsk.scopePickerAria')}
           onClick={() => setScopeMenuOpen((prev) => !prev)}
-          className="kl-focus-ring -my-0.5 inline-flex min-h-[44px] max-w-[96px] shrink-0 cursor-pointer items-center bg-transparent p-0 sm:max-w-[148px]"
+          className="kl-hit-target-btn group -my-0.5 inline-flex min-h-[44px] max-w-[96px] shrink-0 cursor-pointer items-center border-0 bg-transparent p-0 sm:max-w-[148px]"
           style={{ touchAction: 'manipulation' }}
         >
           <span
-            className="inline-flex h-[34px] max-w-full items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-[34px] max-w-full items-center gap-1.5 rounded-full px-2.5 text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
             style={{
               backgroundColor: 'var(--bg-subtle)',
               color: 'var(--text-primary)',
@@ -132,11 +132,11 @@ export function HomeAskPill({
             data-testid="home-ask-reopen-chip"
             aria-label={t('courseAsk.reopenThread', { count: existingTurnCount })}
             onClick={onReopenInspector}
-            className="kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+            className="kl-hit-target-btn group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
             style={{ touchAction: 'manipulation' }}
           >
             <span
-              className="inline-flex h-[32px] items-center gap-1 rounded-full px-2 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)] sm:px-2.5"
+              className="inline-flex h-[32px] items-center gap-1 rounded-full px-2 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)] sm:px-2.5"
               style={{
                 backgroundColor: 'var(--accent-soft)',
                 color: 'var(--accent-text)',
