@@ -26,6 +26,7 @@ import {
   type AudioStatusPayload,
   type CaptureSourceKind,
   type Course,
+  type CourseQaCitation,
   type EndpointConfigPatch,
   type ExportMode,
   type ExportResultPayload,
@@ -67,6 +68,7 @@ import {
 } from '../ui-primitives';
 import { AudioPlayerBar } from './AudioPlayerBar';
 import { ConfirmDialogs, type ConfirmDialogKind } from './ConfirmDialogs';
+import { CourseAskSheet } from './CourseAskSheet';
 import { CourseDetailView } from './CourseDetailView';
 import { CourseDialog } from './CourseDialog';
 import { CourseSidebar } from './CourseSidebar';
@@ -378,6 +380,7 @@ function WorkspaceShellInner() {
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
   const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
   const [studioExternalTab, setStudioExternalTab] = useState<StudioInspectorView | null>(null);
+  const [courseAskCourseId, setCourseAskCourseId] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogKind>(null);
   const [batteryDismissed, setBatteryDismissed] = useState(false);
   const [dismissedInterruptedIds, setDismissedInterruptedIds] = useState<ReadonlySet<string>>(
@@ -785,6 +788,13 @@ function WorkspaceShellInner() {
       setActiveView(doc.state.courses.length > 0 ? 'home' : 'lecture');
     }
   }, [activeView, doc.hydrated, viewedCourse, doc.state.courses.length]);
+
+  // Close Course Ask AI sheet whenever leaving CourseDetailView or switching courses
+  useEffect(() => {
+    if (courseAskCourseId !== null && (activeView !== 'course' || viewedCourse?.id !== courseAskCourseId)) {
+      setCourseAskCourseId(null);
+    }
+  }, [activeView, courseAskCourseId, viewedCourse?.id]);
 
   // Keep URL view params aligned with active workspace view so browser F5 stays on Home / Course / Lecture
   useEffect(() => {
@@ -1725,6 +1735,8 @@ function WorkspaceShellInner() {
   const handleDeleteCourse = useCallback(
     (courseId: string) => {
       clearAnchorsForCourse(courseId, doc.state.activeCourseId, doc.state.lectures);
+      runtime.courseQa?.clearCourseQa(courseId);
+      setCourseAskCourseId((curr) => (curr === courseId ? null : curr));
       const lectureIds = doc.state.lectures.filter((lecture) => lecture.courseId === courseId).map(({ id }) => id);
       void doc.deleteCourse(courseId).then((reply) => {
         if (reply.ok) {
@@ -1735,7 +1747,7 @@ function WorkspaceShellInner() {
         }
       });
     },
-    [clearAnchorsForCourse, doc],
+    [clearAnchorsForCourse, doc, runtime],
   );
 
   const handleCreateBlankNote = useCallback(
@@ -1867,47 +1879,17 @@ function WorkspaceShellInner() {
 
   const handleAskAiForCourse = useCallback(
     (courseId: string) => {
-      if (!supportsLectureQa) {
+      if (!supportsLectureQa || !runtime.courseQa) {
         pushToast({
           kind: 'info',
-          title: 'Session questions unavailable',
-          description: 'Ask AI is not available in this view right now.',
+          title: t('courseAsk.unavailableTitle'),
+          description: t('courseAsk.unavailableDesc'),
         });
         return;
       }
-      const docSnap = runtime.read().document;
-      const latest = findLatestLectureForCourse(docSnap.lectures, courseId);
-      if (!latest) {
-        void doc.selectCourse(courseId);
-        setActiveView('lecture');
-        pushToast({
-          kind: 'info',
-          title: 'No lectures in this course yet',
-          description: 'Record a lecture or create a note first to ask AI.',
-        });
-        return;
-      }
-      void doc.selectLecture(latest.id);
-      handleChangeEditorMode('live');
-      setActiveView('lecture');
-      if (isWide) {
-        handleManualToggleStudioRail(true);
-        setStudioExternalTab('ask');
-      } else {
-        openMobileAskSheet();
-      }
+      setCourseAskCourseId(courseId);
     },
-    [
-      doc,
-      handleChangeEditorMode,
-      handleManualToggleStudioRail,
-      isWide,
-      openMobileAskSheet,
-      pushToast,
-      runtime,
-      setActiveView,
-      supportsLectureQa,
-    ],
+    [pushToast, runtime.courseQa, supportsLectureQa, t],
   );
 
   const handleOpenExportForCourse = useCallback(
@@ -2036,6 +2018,38 @@ function WorkspaceShellInner() {
       doc.state.activeLectureId,
       handleSelectHeading,
       mobileAskSheetOpen,
+      seekFromWorkspace,
+    ],
+  );
+
+  const handleSelectCourseCitation = useCallback(
+    (citation: CourseQaCitation) => {
+      setCourseAskCourseId(null);
+      handleSelectLecture(citation.lectureId);
+      if (citation.blockId) {
+        handleSelectHeading(citation.blockId);
+      }
+      if (
+        typeof citation.audioStartMs === 'number' &&
+        capture.state.captureState === 'IDLE'
+      ) {
+        const targetLecture = runtime
+          .read()
+          .document.lectures.find((lecture) => lecture.id === citation.lectureId);
+        const hasPlayableAudio = Boolean(
+          targetLecture &&
+            (targetLecture.durationMs > 0 || targetLecture.audioPath.trim().length > 0),
+        );
+        if (hasPlayableAudio) {
+          void seekFromWorkspace(citation.lectureId, citation.audioStartMs);
+        }
+      }
+    },
+    [
+      capture.state.captureState,
+      handleSelectHeading,
+      handleSelectLecture,
+      runtime,
       seekFromWorkspace,
     ],
   );
@@ -2426,6 +2440,7 @@ function WorkspaceShellInner() {
                 blocks={doc.state.blocks}
                 expanded={expanded}
                 onExpandedChange={onExpandedChange}
+                onJumpToBlock={extra.onSelectHeading ?? handleSelectHeading}
               />
             )
           : undefined
@@ -3331,6 +3346,19 @@ function WorkspaceShellInner() {
         </>
       )}
       </div>
+
+      {viewedCourse && runtime.courseQa ? (
+        <CourseAskSheet
+          open={activeView === 'course' && courseAskCourseId === viewedCourse.id}
+          isCompact={isCompact}
+          theme={vault.state.theme}
+          course={viewedCourse}
+          lectureCount={doc.state.lectures.filter((l) => l.courseId === viewedCourse.id).length}
+          courseQa={runtime.courseQa}
+          onClose={() => setCourseAskCourseId(null)}
+          onSelectCitation={handleSelectCourseCitation}
+        />
+      ) : null}
 
       <MobileStudioRailSheet
         open={studioRailSheetOpen && isCompact && activeView === 'lecture'}

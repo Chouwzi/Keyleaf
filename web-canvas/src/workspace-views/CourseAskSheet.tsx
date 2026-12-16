@@ -1,0 +1,560 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
+import type {
+  AppTheme,
+  Course,
+  CourseQaBridge,
+  CourseQaCitation,
+  CourseQaStreamState,
+  CourseQaTurn,
+} from '../bridge-client';
+import { useI18n } from '../i18n';
+import { CustomButton, CustomInput, Icon } from '../ui-primitives';
+import { getFocusableElements, trapTabKey, useFocusRestore } from '../ui-primitives/focusTrap';
+import { FormattedAnswerBody } from './LectureAssistantPanel';
+import { sanitizePlainError } from './plainErrors';
+
+export interface CourseAskSheetProps {
+  open: boolean;
+  isCompact: boolean;
+  theme: AppTheme;
+  course: Course;
+  lectureCount: number;
+  courseQa: CourseQaBridge;
+  onClose: () => void;
+  onSelectCitation: (citation: CourseQaCitation) => void;
+}
+
+const DISMISS_SWIPE_THRESHOLD_PX = 76;
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+/**
+ * Apple HIG Course-Wide Ask AI sheet rendered directly over CourseDetailView.
+ * Desktop (>=960px): right-side floating opaque sheet safely below the top header (<=600px).
+ * Mobile (<960px): keyboard-aware Apple bottom sheet with grabber and swipe-down dismiss.
+ */
+export function CourseAskSheet({
+  open,
+  isCompact,
+  theme,
+  course,
+  lectureCount,
+  courseQa,
+  onClose,
+  onSelectCitation,
+}: CourseAskSheetProps) {
+  const { t } = useI18n();
+  const titleId = useId();
+  const inputId = useId();
+  const scopeId = useId();
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<{ pointerId: number; startY: number; offsetY: number } | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const [turns, setTurns] = useState<readonly CourseQaTurn[]>(() =>
+    courseQa.getCourseQaTurns(course.id),
+  );
+  const [questionInput, setQuestionInput] = useState('');
+  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const [streamState, setStreamState] = useState<CourseQaStreamState | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
+
+  const requestSeqRef = useRef(0);
+  const activeCourseIdRef = useRef(course.id);
+  activeCourseIdRef.current = course.id;
+
+  useFocusRestore(open);
+
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setTurns(courseQa.getCourseQaTurns(course.id));
+    setPendingQuestion(null);
+    setStreamState(null);
+    setErrorText(null);
+    setQuestionInput('');
+  }, [course.id, courseQa]);
+
+  useEffect(() => {
+    if (!open || !courseQa.subscribeCourseQaStream) return;
+    return courseQa.subscribeCourseQaStream((next) => {
+      if (!next || next.courseId !== activeCourseIdRef.current) {
+        setStreamState(null);
+      } else {
+        setStreamState(next);
+      }
+    });
+  }, [courseQa, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const panel = panelRef.current;
+    if (panel) {
+      panel.style.transform = '';
+      panel.style.transition = '';
+    }
+    const raf =
+      typeof requestAnimationFrame === 'function'
+        ? requestAnimationFrame(() => {
+            if (inputRef.current) {
+              inputRef.current.focus();
+            } else if (panel) {
+              (getFocusableElements(panel)[0] ?? panel).focus();
+            }
+          })
+        : null;
+    if (raf === null) {
+      inputRef.current?.focus();
+    }
+    return () => {
+      if (raf !== null) cancelAnimationFrame(raf);
+    };
+  }, [open, course.id]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const isTopmostModal = () => {
+      if (!panelRef.current) return false;
+      const modals = document.querySelectorAll(
+        '[role="alertdialog"], [role="dialog"][aria-modal="true"]',
+      );
+      return modals.length === 0 || modals[modals.length - 1] === panelRef.current;
+    };
+
+    const handleCaptureKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
+      if (event.key === 'Escape') {
+        if (document.querySelector('[data-vn-floating="true"], [role="listbox"]')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+
+    const handleBubbleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostModal()) return;
+      if (event.key === 'Tab' && panelRef.current) {
+        trapTabKey(event, panelRef.current);
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+    };
+
+    window.addEventListener('keydown', handleCaptureKeyDown, true);
+    window.addEventListener('keydown', handleBubbleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleCaptureKeyDown, true);
+      window.removeEventListener('keydown', handleBubbleKeyDown);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !scrollRef.current) return;
+    scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+  }, [open, turns.length, pendingQuestion, streamState?.text]);
+
+  const submitQuestion = useCallback(
+    async (raw: string) => {
+      const trimmed = raw.trim();
+      if (!trimmed || pendingQuestion !== null) return;
+      const targetCourseId = course.id;
+      const reqSeq = ++requestSeqRef.current;
+
+      setErrorText(null);
+      setPendingQuestion(trimmed);
+      setQuestionInput('');
+
+      try {
+        const result = await courseQa.askCourseQuestion(targetCourseId, trimmed);
+        if (requestSeqRef.current !== reqSeq || activeCourseIdRef.current !== targetCourseId) {
+          return;
+        }
+        setTurns(result.turns);
+      } catch (err) {
+        if (requestSeqRef.current !== reqSeq || activeCourseIdRef.current !== targetCourseId) {
+          return;
+        }
+        const fallback = t('courseAsk.errorFallback');
+        const rawMessage = err instanceof Error ? err.message : fallback;
+        setErrorText(sanitizePlainError(rawMessage, fallback));
+        setQuestionInput(trimmed);
+      } finally {
+        if (requestSeqRef.current === reqSeq && activeCourseIdRef.current === targetCourseId) {
+          setPendingQuestion(null);
+          setStreamState(null);
+        }
+      }
+    },
+    [course.id, courseQa, pendingQuestion, t],
+  );
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    void submitQuestion(questionInput);
+  };
+
+  const handleClearChat = () => {
+    requestSeqRef.current += 1;
+    courseQa.clearCourseQa(course.id);
+    setTurns([]);
+    setPendingQuestion(null);
+    setStreamState(null);
+    setErrorText(null);
+    inputRef.current?.focus();
+  };
+
+  const handleHeaderPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isCompact) return;
+    if ((event.target as Element | null)?.closest('button')) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    dragStateRef.current = { pointerId: event.pointerId, startY: event.clientY, offsetY: 0 };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic capture failures
+    }
+  };
+
+  const handleHeaderPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    const panel = panelRef.current;
+    if (!drag || !panel || event.pointerId !== drag.pointerId) return;
+    const dy = Math.max(0, event.clientY - drag.startY);
+    drag.offsetY = dy;
+    panel.style.transition = 'none';
+    panel.style.transform = `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+  };
+
+  const finishHeaderDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragStateRef.current;
+    const panel = panelRef.current;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    dragStateRef.current = null;
+    if (drag.offsetY >= DISMISS_SWIPE_THRESHOLD_PX) {
+      if (panel) {
+        panel.style.transform = '';
+        panel.style.transition = '';
+      }
+      onCloseRef.current();
+      return;
+    }
+    if (panel) {
+      panel.style.transition = prefersReducedMotion()
+        ? 'none'
+        : 'transform 260ms var(--ease-apple-spring)';
+      panel.style.transform = 'translate3d(0, 0, 0)';
+    }
+  };
+
+  if (!open || typeof document === 'undefined') return null;
+
+  const scopeBadgeLabel =
+    lectureCount === 1
+      ? t('courseAsk.lectureCountOne')
+      : t('courseAsk.lectureCount', { count: lectureCount });
+  const messageCountLabel =
+    turns.length === 1
+      ? t('courseAsk.messageCountOne')
+      : t('courseAsk.messageCount', { count: turns.length });
+
+  return createPortal(
+    <div
+      role="presentation"
+      className={
+        isCompact
+          ? 'fixed inset-0 flex items-end justify-center'
+          : 'fixed inset-0 top-[52px] flex items-center justify-end p-5'
+      }
+      style={{
+        zIndex: 'var(--z-modal)',
+        backgroundColor: 'var(--scrim)',
+        WebkitBackdropFilter: 'blur(4px)',
+        backdropFilter: 'blur(4px)',
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('courseAsk.dialogLabel', { course: course.title })}
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        data-testid="course-ask-sheet"
+        data-sheet-layout={isCompact ? 'mobile' : 'desktop'}
+        className={
+          isCompact
+            ? 'kl-modal-enter flex w-full max-w-[560px] flex-col overflow-hidden rounded-t-[20px] outline-none'
+            : 'kl-modal-enter flex w-[min(440px,calc(100vw-40px))] flex-col overflow-hidden rounded-[20px] outline-none'
+        }
+        style={{
+          minHeight: isCompact
+            ? 'min(360px, 62dvh)'
+            : 'min(360px, calc(var(--vn-viewport-height, 100dvh) - 120px))',
+          maxHeight: isCompact
+            ? 'calc(var(--vn-viewport-height, 100dvh) - 24px)'
+            : 'min(600px, calc(var(--vn-viewport-height, 100dvh) - 120px))',
+          backgroundColor: 'var(--bg-elevated)',
+          color: 'var(--text-primary)',
+          border: '1px solid var(--border-hairline)',
+          borderBottom: isCompact ? 0 : '1px solid var(--border-hairline)',
+          boxShadow: 'var(--shadow-settings)',
+        }}
+      >
+        {/* Header */}
+        <div
+          className={
+            isCompact
+              ? 'flex shrink-0 touch-none flex-col items-center pt-2'
+              : 'flex shrink-0 flex-col'
+          }
+          style={{ borderBottom: '1px solid var(--border-hairline)' }}
+          onPointerDown={handleHeaderPointerDown}
+          onPointerMove={handleHeaderPointerMove}
+          onPointerUp={finishHeaderDrag}
+          onPointerCancel={finishHeaderDrag}
+        >
+          {isCompact ? (
+            <span
+              aria-hidden="true"
+              className="mb-1 h-1 w-9 rounded-full"
+              style={{ backgroundColor: 'var(--border-strong)' }}
+            />
+          ) : null}
+
+          <div className="flex w-full items-center justify-between gap-2 px-4 py-2.5">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className="size-2.5 shrink-0 rounded-full"
+                style={{ backgroundColor: course.colorHex }}
+              />
+              <Icon
+                name="sparkles"
+                size={14}
+                className="shrink-0"
+                style={{ color: 'var(--accent-text)' }}
+              />
+              <h2
+                id={titleId}
+                className="m-0 min-w-0 truncate text-[14.5px] font-semibold tracking-[-0.01em]"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {course.title}
+              </h2>
+              <span
+                data-testid="course-ask-scope"
+                className="shrink-0 rounded-full px-2 py-0.5 text-[11.5px] font-medium tabular-nums"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                {scopeBadgeLabel}
+              </span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              {turns.length > 0 ? (
+                <CustomButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={pendingQuestion !== null}
+                  onClick={handleClearChat}
+                >
+                  {t('courseAsk.clearChat')}
+                </CustomButton>
+              ) : null}
+              <CustomButton
+                variant="icon"
+                visualSize="sm"
+                aria-label={t('common.close')}
+                onClick={onClose}
+              >
+                <Icon name="x" size={16} />
+              </CustomButton>
+            </div>
+          </div>
+        </div>
+
+        {/* Scrollable Message Thread (clean & balanced when empty, 0 hardcoded starter chips) */}
+        <div
+          ref={scrollRef}
+          data-testid="course-ask-messages-pane"
+          className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-240px))] flex-1 flex-col gap-3 overflow-y-auto px-4 py-3"
+        >
+          {turns.length > 0 ? (
+            <span
+              className="text-[12px] font-medium tabular-nums"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {messageCountLabel}
+            </span>
+          ) : null}
+
+          {turns.map((turn) =>
+            turn.role === 'user' ? (
+              <div
+                key={turn.id}
+                className="ml-6 rounded-xl px-3.5 py-2.5"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
+                  {turn.contentMd}
+                </p>
+              </div>
+            ) : (
+              <div
+                key={turn.id}
+                className="rounded-xl px-3.5 py-3"
+                style={{
+                  backgroundColor: 'var(--bg-rail)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <FormattedAnswerBody
+                  answerMd={turn.contentMd}
+                  scopePrefix={`${scopeId}_${turn.id}`}
+                  theme={theme}
+                />
+                {turn.citations && turn.citations.length > 0 ? (
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    {turn.citations.map((cit) => (
+                      <CustomButton
+                        key={cit.key}
+                        variant="secondary"
+                        size="sm"
+                        data-testid="course-ask-citation"
+                        onClick={() => onSelectCitation(cit)}
+                      >
+                        <Icon name="arrow-right" size={13} />
+                        <span className="font-mono text-[12px] tabular-nums">{cit.label}</span>
+                      </CustomButton>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            ),
+          )}
+
+          {pendingQuestion ? (
+            <>
+              <div
+                className="ml-6 rounded-xl px-3.5 py-2.5"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--text-primary)',
+                  border: '1px solid var(--border-hairline)',
+                }}
+              >
+                <p data-lecture-content="true" className="m-0 text-[13.5px] leading-[1.48]">
+                  {pendingQuestion}
+                </p>
+              </div>
+              {streamState?.phase === 'content' && streamState.text.trim().length > 0 ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl px-3.5 py-3"
+                  style={{
+                    backgroundColor: 'var(--bg-rail)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <FormattedAnswerBody
+                    answerMd={streamState.text}
+                    scopePrefix={`${scopeId}_stream`}
+                    theme={theme}
+                  />
+                </div>
+              ) : (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl px-3.5 py-2.5 text-[13px] font-medium"
+                  style={{
+                    backgroundColor: 'var(--bg-rail)',
+                    color: 'var(--text-secondary)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  {t('courseAsk.thinking')}
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
+
+        {errorText ? (
+          <p
+            role="alert"
+            className="m-0 px-4 pb-1 text-[12.5px] font-medium leading-[1.4]"
+            style={{ color: 'var(--danger-text)' }}
+          >
+            {errorText}
+          </p>
+        ) : null}
+
+        {/* Composer */}
+        <form
+          onSubmit={handleSubmit}
+          className={
+            isCompact
+              ? 'flex shrink-0 items-stretch gap-1.5 px-4 pt-3 pb-[max(12px,env(safe-area-inset-bottom))]'
+              : 'flex shrink-0 items-stretch gap-1.5 px-4 py-3'
+          }
+          style={{ borderTop: '1px solid var(--border-hairline)' }}
+        >
+          <div className="min-w-0 flex-1">
+            <CustomInput
+              ref={inputRef}
+              id={inputId}
+              label={t('courseAsk.dialogLabel', { course: course.title })}
+              hideLabelVisually
+              placeholder={t('courseAsk.placeholder', { course: course.title })}
+              className="px-2.5 text-[16px] lg:text-[13.5px]"
+              value={questionInput}
+              disabled={pendingQuestion !== null}
+              onChange={(event) => setQuestionInput(event.target.value)}
+            />
+          </div>
+          <CustomButton
+            type="submit"
+            variant="primary"
+            size="sm"
+            loading={pendingQuestion !== null}
+            disabled={pendingQuestion !== null || questionInput.trim().length === 0}
+            aria-label={t('lectureAssistantPanel.sendQuestion')}
+            className="aspect-square min-h-[44px] min-w-[44px] self-stretch !rounded-[9px] !px-0"
+          >
+            <Icon name="arrow-up" size={18} strokeWidth={2} />
+          </CustomButton>
+        </form>
+      </div>
+    </div>,
+    document.body,
+  );
+}

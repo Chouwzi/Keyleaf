@@ -2,15 +2,18 @@ import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
-import { CustomButton, Icon } from '../ui-primitives';
+import { useI18n } from '../i18n';
+import { setPrivateNote } from '../shared/notePrivacy';
+import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { EditorEditableContext } from './extensions/useEditorEditable';
 import { EditorPlaybackContext } from './extensions/useEditorPlayback';
 import { EditorThemeContext } from './extensions/useEditorTheme';
+import { PrivateBlockIds } from './privateBlockIds';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -335,6 +338,9 @@ export function LivingEditor({
 }: LivingEditorProps) {
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+  const privateBlockIds = useContext(PrivateBlockIds);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
   const peekTrackRef = useRef<HTMLDivElement | null>(null);
   const diffEngineRef = useRef<DiffEngine | null>(null);
@@ -343,6 +349,7 @@ export function LivingEditor({
     blockId: string;
     audioStartMs: number;
     topPx: number;
+    kind: string;
   } | null>(null);
   const [activePlaybackIdsKey, setActivePlaybackIdsKey] = useState('');
   const activePlaybackIdsKeyRef = useRef('');
@@ -737,7 +744,7 @@ export function LivingEditor({
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Element | null;
       if (!target) return;
-      if (target.closest('[data-testid="block-inline-replay-pill"]')) return;
+      if (target.closest('[data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]')) return;
       if (!peekTrackRef.current?.contains(target)) {
         setSelectedReadBlock(null);
       }
@@ -767,16 +774,17 @@ export function LivingEditor({
       if (!target) return;
       if (
         target.closest(
-          'a, button, input, textarea, [role="button"], [role="checkbox"], [data-testid="block-inline-replay-pill"]',
+          'a, button, input, textarea, [role="button"], [role="checkbox"], [data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]',
         )
       ) {
         return;
       }
       const blockEl = target.closest<HTMLElement>('.vn-block[data-block-id][data-audio-start-ms]');
-      if (!blockEl || blockEl.getAttribute('data-block-kind') === 'audio-bookmark') {
+      if (!blockEl) {
         setSelectedReadBlock(null);
         return;
       }
+      const blockKind = blockEl.getAttribute('data-block-kind') ?? 'paragraph';
       const blockId = blockEl.getAttribute('data-block-id');
       const rawStart = Number(blockEl.getAttribute('data-audio-start-ms'));
       if (!blockId || !Number.isFinite(rawStart) || rawStart < 0) {
@@ -789,7 +797,7 @@ export function LivingEditor({
       setSelectedReadBlock((prev) =>
         prev?.blockId === blockId
           ? null
-          : { blockId, audioStartMs: Math.round(rawStart), topPx },
+          : { blockId, audioStartMs: Math.round(rawStart), topPx, kind: blockKind },
       );
     };
 
@@ -1893,29 +1901,84 @@ export function LivingEditor({
                 </EditorPlaybackContext.Provider>
               </EditorThemeContext.Provider>
             </EditorEditableContext.Provider>
-            {mode !== 'edit' && selectedReadBlock ? (
-              <button
-                type="button"
-                data-testid="block-inline-replay-pill"
-                aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
-                className="absolute right-1.5 z-20 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-start justify-end border-0 bg-transparent p-0 focus-visible:outline-none"
-                style={{ top: `${selectedReadBlock.topPx}px` }}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (lectureId) {
-                    onSeekAudio(lectureId, selectedReadBlock.audioStartMs);
-                  }
-                }}
-              >
-                <span
-                  className="inline-flex h-[28px] items-center gap-1.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 font-mono text-[12px] font-medium tabular-nums shadow-[var(--shadow-popover)] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
-                  style={{ color: 'var(--accent-text)' }}
+            {mode !== 'edit' && selectedReadBlock ? (() => {
+              const isSelectedPrivate = privateBlockIds.has(selectedReadBlock.blockId);
+              const showReplayAction = selectedReadBlock.kind !== 'audio-bookmark';
+              return (
+                <div
+                  role="toolbar"
+                  aria-label={t('notePrivacy.blockActions')}
+                  data-testid="block-inline-action-pill"
+                  className="absolute right-1.5 z-20 inline-flex items-center"
+                  style={{ top: `${selectedReadBlock.topPx}px` }}
                 >
-                  <Icon name="play" size={11} />
-                  <span>{formatTimestampMs(selectedReadBlock.audioStartMs)}</span>
-                </span>
-              </button>
-            ) : null}
+                  <div className="inline-flex items-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-1 shadow-[var(--shadow-popover)]">
+                    {showReplayAction ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="block-inline-replay-pill"
+                          aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
+                          className="inline-flex min-h-[44px] min-w-[44px] -my-2 cursor-pointer items-center justify-center border-0 bg-transparent px-0.5 focus-visible:outline-none"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (lectureId) {
+                              onSeekAudio(lectureId, selectedReadBlock.audioStartMs);
+                            }
+                          }}
+                        >
+                          <span
+                            className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-2 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            <Icon name="play" size={11} />
+                            <span>{formatTimestampMs(selectedReadBlock.audioStartMs)}</span>
+                          </span>
+                        </button>
+                        <span
+                          aria-hidden="true"
+                          className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
+                        />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="block-inline-privacy-toggle"
+                      aria-pressed={isSelectedPrivate}
+                      aria-label={
+                        isSelectedPrivate ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')
+                      }
+                      className="inline-flex min-h-[44px] min-w-[44px] -my-2 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!lectureId) return;
+                        void setPrivateNote(
+                          lectureId,
+                          selectedReadBlock.blockId,
+                          !isSelectedPrivate,
+                        ).catch(() => {
+                          pushToast({ kind: 'error', title: t('notePrivacy.saveError') });
+                        });
+                      }}
+                    >
+                      <span
+                        className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                        style={
+                          isSelectedPrivate
+                            ? {
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-text)',
+                              }
+                            : { color: 'var(--text-secondary)' }
+                        }
+                      >
+                        <Icon name="lock" size={13} />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : null}
           </div>
         </div>
       </div>

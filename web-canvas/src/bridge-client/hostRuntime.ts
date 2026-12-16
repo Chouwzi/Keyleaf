@@ -11,6 +11,7 @@ import {
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CourseQaBridge } from './courseQaTypes';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -78,6 +79,7 @@ export interface HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly courseQa?: CourseQaBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -121,6 +123,7 @@ export class DefaultHostRuntime implements HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly courseQa?: CourseQaBridge;
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -148,6 +151,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.hasCloudAuth) {
       this.hasCloudAuth = link.hasCloudAuth.bind(link);
+    }
+    if (link.courseQa) {
+      this.courseQa = link.courseQa;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;

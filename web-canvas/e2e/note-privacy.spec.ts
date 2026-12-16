@@ -1,7 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test, type FrameLocator, type Page } from '@playwright/test';
 
-async function openPrivacyTool(root: Page | FrameLocator): Promise<void> {
+async function openPrivacyTool(
+  root: Page | FrameLocator,
+  tab: 'private' | 'browse' = 'browse',
+): Promise<void> {
   await root
     .locator('[data-testid="studio-document-tools"], [data-testid="mobile-open-studio-rail"]')
     .first()
@@ -14,11 +17,14 @@ async function openPrivacyTool(root: Page | FrameLocator): Promise<void> {
       await tools.waitFor({ state: 'visible' });
     }
   }
-  await root.locator('[data-private-note-controls] button[aria-expanded]').click();
+  await root.locator('[data-private-note-controls] > button[aria-expanded]').click();
+  if (tab === 'browse') {
+    await root.locator('[data-testid="privacy-manager-tabs"] button[role="radio"]', { hasText: 'Browse' }).click();
+  }
 }
 
 async function closePrivacyToolAndSheet(root: Page | FrameLocator): Promise<void> {
-  const privacyTrigger = root.locator('[data-private-note-controls] button[aria-expanded]');
+  const privacyTrigger = root.locator('[data-private-note-controls] > button[aria-expanded]');
   if ((await privacyTrigger.getAttribute('aria-expanded').catch(() => null)) === 'true') {
     await privacyTrigger.click();
   }
@@ -178,7 +184,7 @@ test('persists private notes and filters clipboard, files and sharing without ch
   checkFiltered(await clipboard());
   await expect(privateNote).toContainText('Personal budget limit');
   await expect(page.locator('[data-block-id="contacts"]')).toContainText('name@example.com');
-  await openPrivacyTool(page);
+  await openPrivacyTool(page, 'private');
   await page.getByRole('button', { name: 'Make public, note 1' }).click();
   await page.getByRole('button', { name: 'Make public, note 4' }).click();
   await closePrivacyToolAndSheet(page);
@@ -272,7 +278,7 @@ test('reverses masking and keeps blocked export and share choices out of keyboar
     await openRailBtn.click();
     await page.getByTestId('studio-document-tools').waitFor({ state: 'visible' });
   }
-  const disclosure = page.locator('[data-private-note-controls] button[aria-expanded]');
+  const disclosure = page.locator('[data-private-note-controls] > button[aria-expanded]');
   const chevron = disclosure.locator('svg').last();
   await expect(chevron).toBeVisible();
   await expect(disclosure).toHaveAttribute('aria-expanded', 'false');
@@ -382,4 +388,33 @@ test('hides private headings and snippets from the outline, quick matches and fu
   await results.getByRole('textbox', { name: 'Search Keyleaf' }).fill('budget');
   await expect(results).toContainText('Budget ratio');
   await expect(results).not.toContainText(/Personal budget limit|Inactive budget remains private/);
+});
+
+test('supports 1-tap direct-manipulation canvas locking and scoped Private (N) manager with Make all public', async ({
+  page,
+}) => {
+  await page.goto('/?live=1');
+  const firstBlock = page.locator('[data-block-id="hidden"]');
+  await expect(firstBlock).toBeVisible();
+
+  // Direct manipulation on canvas: tap note block -> 1-tap Lock button inside contextual action pill
+  await firstBlock.click();
+  const lockBtn = page.getByTestId('block-inline-privacy-toggle');
+  await expect(lockBtn).toBeVisible();
+  await expect(lockBtn).toHaveAttribute('aria-pressed', 'false');
+  await lockBtn.click();
+  await expect(firstBlock).toHaveAttribute('data-private-note', '');
+  await expect(lockBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // Open Private Notes popover -> defaults to Private (1) tab showing ONLY private items
+  await openPrivacyTool(page, 'private');
+  const privateTab = page.getByTestId('privacy-tab-private');
+  await expect(privateTab).toBeVisible();
+  await expect(privateTab).toContainText('Private note 1');
+  await expect(privateTab).not.toContainText('Keep the agenda');
+
+  // Make all public unlocks cleanly in one action
+  await page.getByTestId('privacy-make-all-public').click();
+  await expect(firstBlock).not.toHaveAttribute('data-private-note', '');
+  await expect(privateTab).toContainText('No private notes yet');
 });

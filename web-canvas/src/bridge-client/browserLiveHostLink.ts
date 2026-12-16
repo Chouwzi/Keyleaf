@@ -52,7 +52,16 @@ import {
   PcStorageNotebookPersistence,
   type PcNotebookStore,
 } from './live-browser/pcStorage';
-import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
+import type { CourseQaBridge, CourseQaResult, CourseQaTurn } from './courseQaTypes';
+import {
+  buildCoursePromptContext,
+  buildEmptyCourseQaResult,
+  buildHostedCourseRequestPayload,
+  extractCourseAnswerCitations,
+  runLiveCourseQaTurn,
+  subscribeCourseQaStream,
+} from './live-browser/pcCourseQa';
+import { cleanTutorAnswer, runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
 import {
   classifyPipelineError,
   type ClassifiedPipelineError,
@@ -227,6 +236,8 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly sessionController: LiveSessionController;
   private readonly listeners = new Set<(frame: HostToWebFrame) => void>();
   private readonly qaUndoSnapshots = new Map<string, NoteBlock[]>();
+  private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
+  readonly courseQa: CourseQaBridge;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -266,6 +277,16 @@ export class BrowserLiveHostLink implements HostLink {
     const preferMeet = Boolean(this.win?.location?.search?.includes('meet=1'));
     this.activeSourceId =
       preferMeet && supportsMeeting ? MEETING_CAPTURE_SOURCE.id : MIC_CAPTURE_SOURCE.id;
+
+    this.courseQa = {
+      getCourseQaTurns: (courseId: string) => [...(this.courseQaTurns.get(courseId) ?? [])],
+      clearCourseQa: (courseId: string) => {
+        this.courseQaTurns.delete(courseId);
+      },
+      subscribeCourseQaStream,
+      askCourseQuestion: (courseId: string, question: string) =>
+        this.askCourseQuestion(courseId, question),
+    };
 
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.serviceModeStorage = options.serviceModeStorage;
@@ -563,6 +584,7 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteCourse': {
         const courseId = frame.payload.courseId;
+        this.courseQaTurns.delete(courseId);
         const deletedLectureIds = this.store.deleteCourse(courseId);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
@@ -1037,6 +1059,82 @@ export class BrowserLiveHostLink implements HostLink {
       });
     }
   };
+
+  private async askCourseQuestion(courseId: string, question: string): Promise<CourseQaResult> {
+    const trimmed = question.trim();
+    const priorTurns = this.courseQaTurns.get(courseId) ?? [];
+    if (!trimmed) {
+      return { turns: priorTurns };
+    }
+
+    if (this.isHostedModeActive() && this.hostedBridge) {
+      const context = buildCoursePromptContext({
+        store: this.store,
+        courseId,
+        question: trimmed,
+      });
+      if (!context || context.lectures.length === 0) {
+        const emptyResult = buildEmptyCourseQaResult({
+          courseId,
+          priorTurns,
+          question: trimmed,
+          nowMs: this.clock(),
+        });
+        this.courseQaTurns.set(courseId, [...emptyResult.turns]);
+        return emptyResult;
+      }
+
+      const hostedPayload = buildHostedCourseRequestPayload(context, trimmed);
+      const askRes = await this.hostedBridge.askQuestion({
+        lectureId: hostedPayload.anchorLectureId,
+        question: hostedPayload.scopedQuestion,
+        settings: this.store.getInternalSettings(),
+        preferences: this.store.getPreferences(),
+        courseGlossary: context.course.glossaryHint ?? '',
+        recentTranscripts: [],
+        existingBlocks: hostedPayload.syntheticBlocks,
+        nextRevision: this.store.getRevision() + 1,
+      });
+      this.syncHostedFallbackModel('deep', askRes.fallbackModelUsed);
+
+      const cleaned = cleanTutorAnswer(askRes.answerMd);
+      const { displayAnswerMd, citations } = extractCourseAnswerCitations(
+        cleaned,
+        context.refToLecture,
+      );
+      const now = this.clock();
+      const userTurn: CourseQaTurn = {
+        id: `cqa_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        courseId,
+        role: 'user',
+        contentMd: trimmed,
+        createdAt: now,
+      };
+      const assistantTurn: CourseQaTurn = {
+        id: `cqa_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
+        courseId,
+        role: 'assistant',
+        contentMd: displayAnswerMd || 'No answer returned.',
+        createdAt: now + 1,
+        citations,
+        lecturesUsed: context.lectures.length,
+      };
+      const nextTurns = [...priorTurns, userTurn, assistantTurn];
+      this.courseQaTurns.set(courseId, nextTurns);
+      return { turns: nextTurns };
+    }
+
+    const result = await runLiveCourseQaTurn({
+      store: this.store,
+      aiClient: this.aiClient,
+      courseId,
+      question: trimmed,
+      priorTurns,
+      clock: this.clock,
+    });
+    this.courseQaTurns.set(courseId, [...result.turns]);
+    return result;
+  }
 
   // ─── Assistant Workflows (notebook.runAssistant) ───────────────────────────
 

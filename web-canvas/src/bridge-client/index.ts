@@ -1,4 +1,11 @@
 export * from './types';
+export type {
+  CourseQaBridge,
+  CourseQaCitation,
+  CourseQaResult,
+  CourseQaStreamState,
+  CourseQaTurn,
+} from './courseQaTypes';
 export {
   HOST_ERROR_CODES,
   HOST_LINK_DOMAINS,

@@ -16,7 +16,7 @@ interface NativeNotePrivacy {
 }
 
 let nativeWrite = Promise.resolve();
-let pendingNativeMark: { lectureId: string; blockId: string } | undefined;
+let pendingNativeMark: { lectureId: string; blockIds: ReadonlySet<string> } | undefined;
 
 function getNativeNotePrivacy(): NativeNotePrivacy | undefined {
   if (typeof window === 'undefined') return undefined;
@@ -51,12 +51,14 @@ export function readPrivateNoteSnapshot(lectureId: string | null | undefined): s
   const stored = readStoredPrivateNoteSnapshot(lectureId);
   if (!lectureId) return stored;
   const pending = pendingLineage.get(lectureId);
-  const marking = pendingNativeMark?.lectureId === lectureId ? pendingNativeMark.blockId : undefined;
-  if (!pending && !marking) return stored;
+  const markingIds = pendingNativeMark?.lectureId === lectureId ? pendingNativeMark.blockIds : undefined;
+  if (!pending && !markingIds?.size) return stored;
   const settings = parsePrivateNoteSettings(stored);
-  if (marking) {
-    settings.marked.add(marking);
-    settings.publicIds.delete(marking);
+  if (markingIds) {
+    for (const id of markingIds) {
+      settings.marked.add(id);
+      settings.publicIds.delete(id);
+    }
   }
   applyLineage(settings, pending);
   return serializePrivateNoteIds(settings.marked, settings.publicIds);
@@ -99,40 +101,54 @@ export function parsePrivateNoteSettings(raw: string | null) {
   return { marked, publicIds };
 }
 
-function togglePrivateNote(lectureId: string, blockId: string, privateNote: boolean) {
+function applyPrivateNoteBatch(
+  lectureId: string,
+  blockIds: readonly string[],
+  privateNote: boolean,
+): PrivacySettings {
   const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
-  if (privateNote) {
-    marked.add(blockId);
-    publicIds.delete(blockId);
-  } else {
-    marked.delete(blockId);
-    publicIds.add(blockId);
+  for (const blockId of blockIds) {
+    if (privateNote) {
+      marked.add(blockId);
+      publicIds.delete(blockId);
+    } else {
+      marked.delete(blockId);
+      publicIds.add(blockId);
+    }
   }
   return { marked, publicIds };
 }
 
-export async function setPrivateNote(lectureId: string, blockId: string, privateNote: boolean): Promise<void> {
+export async function setPrivateNotesBatch(
+  lectureId: string,
+  blockIds: readonly string[],
+  privateNote: boolean,
+): Promise<void> {
+  const uniqueIds = [...new Set(blockIds.filter((id) => id.length > 0))];
+  if (uniqueIds.length === 0) return;
+
   const native = getNativeNotePrivacy();
   if (!native) {
-    const { marked, publicIds } = togglePrivateNote(lectureId, blockId, privateNote);
+    const { marked, publicIds } = applyPrivateNoteBatch(lectureId, uniqueIds, privateNote);
     writePrivateNoteIds(lectureId, marked, publicIds);
     return;
   }
+
   await enqueueNativeWrite(async () => {
     const pending = pendingLineage.get(lectureId);
     if (privateNote) {
-      pendingNativeMark = { lectureId, blockId };
+      pendingNativeMark = { lectureId, blockIds: new Set(uniqueIds) };
       notifyPrivacyChanged();
     }
     try {
-      const settings = togglePrivateNote(lectureId, blockId, privateNote);
+      const settings = applyPrivateNoteBatch(lectureId, uniqueIds, privateNote);
       const snapshot = serializePrivateNoteIds(settings.marked, settings.publicIds);
       if (!await native.save(lectureId, snapshot)) throw new Error('Could not save the privacy setting');
 
       const latest = pendingLineage.get(lectureId);
       if (!privateNote && latest && latest !== pending) {
         // Replacements created during the save still inherit the original privacy choice.
-        const inherited = togglePrivateNote(lectureId, blockId, false).marked;
+        const inherited = applyPrivateNoteBatch(lectureId, uniqueIds, false).marked;
         pendingLineage.set(lectureId, { ...latest, inherited });
       }
       native.snapshots.set(lectureId, snapshot);
@@ -142,6 +158,14 @@ export async function setPrivateNote(lectureId: string, blockId: string, private
       notifyPrivacyChanged();
     }
   });
+}
+
+export async function setPrivateNote(
+  lectureId: string,
+  blockId: string,
+  privateNote: boolean,
+): Promise<void> {
+  await setPrivateNotesBatch(lectureId, [blockId], privateNote);
 }
 
 function serializePrivateNoteIds(marked: ReadonlySet<string>, publicIds: ReadonlySet<string>): string {

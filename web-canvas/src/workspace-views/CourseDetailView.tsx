@@ -527,7 +527,7 @@ export function CourseDetailView({
               </div>
             </div>
 
-            <div className={isCompact ? 'flex items-center gap-2' : 'flex flex-wrap items-center gap-2'}>
+            <div className="flex flex-wrap items-center gap-2">
               <CustomButton
                 variant="primary"
                 visualSize="md"
@@ -551,14 +551,16 @@ export function CourseDetailView({
                 </CustomButton>
               ) : null}
 
-              {!isCompact && supportsLectureQa && courseLectures.length > 0 ? (
+              {supportsLectureQa && courseLectures.length > 0 ? (
                 <CustomButton
                   variant="secondary"
                   visualSize="md"
-                  pillClassName="h-[38px] rounded-[9px]"
+                  data-testid="course-ask-ai-button"
+                  pillClassName={isCompact ? undefined : 'h-[38px] rounded-[9px]'}
                   onClick={() => onAskAiForCourse(course.id)}
                 >
-                  <span>Ask AI ({courseCode})</span>
+                  <Icon name="sparkles" size={14} />
+                  <span>{isCompact ? t('courseAsk.buttonShort') : `Ask AI (${courseCode})`}</span>
                 </CustomButton>
               ) : null}
 

@@ -316,7 +316,7 @@ function QaListTree({ tree, depth = 0 }: { tree: ParsedListTree; depth?: number 
   );
 }
 
-function FormattedAnswerBody({
+export function FormattedAnswerBody({
   answerMd,
   scopePrefix,
   theme,

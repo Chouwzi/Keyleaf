@@ -1,4 +1,5 @@
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CourseQaBridge } from './courseQaTypes';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import {
   DEFAULT_STUDIO_PREFERENCES,
@@ -478,6 +479,7 @@ export interface HostLink {
     serviceMode?: AiServiceMode,
   ): Promise<EndpointHealthResult>;
   hasCloudAuth?(): boolean;
+  readonly courseQa?: CourseQaBridge;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────
