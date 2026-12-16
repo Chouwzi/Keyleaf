@@ -774,15 +774,14 @@ export class BrowserVideoFrameSampler {
     };
   }
 
-  private acquireNavigatorLock(): void {
+  private async acquireNavigatorLock(): Promise<void> {
     if (typeof navigator === 'undefined') return;
     const locks = (navigator as unknown as { locks?: NavigatorLocksLike }).locks;
     if (!locks || typeof locks.request !== 'function') return;
 
     const lockName = `keyleaf-meeting-capture-${this.lectureId}`;
-    let pending: Promise<unknown>;
     try {
-      pending = locks.request(lockName, { ifAvailable: true }, async () => {
+      await locks.request(lockName, { ifAvailable: true }, async () => {
         if (this.stopped) return;
         this.lockHeld = true;
         await new Promise<void>((resolve) => {
@@ -792,11 +791,7 @@ export class BrowserVideoFrameSampler {
       });
     } catch {
       this.lockHeld = false;
-      return;
     }
-    void Promise.resolve(pending).catch(() => {
-      this.lockHeld = false;
-    });
   }
 
   private triggerSurfacePrivacyPurge(
@@ -1131,7 +1126,7 @@ export class BrowserVideoFrameSampler {
     if (this.started || this.stopped) return;
     this.started = true;
 
-    this.acquireNavigatorLock();
+    void this.acquireNavigatorLock();
 
     if (typeof this.track.addEventListener === 'function') {
       this.track.addEventListener('mute', this.handleTrackMute);
