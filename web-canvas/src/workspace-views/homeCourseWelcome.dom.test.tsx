@@ -340,7 +340,7 @@ describe('HomeView (PC & Mobile)', () => {
     expect(onOpenCourseDetail).toHaveBeenCalledWith('course_15');
   });
 
-  it('renders mobile minimalist feed and floating 2-button dock with >=44px controls', () => {
+  it('renders mobile Apple library feed with inline 2-button action row, visible Courses list, and zero floating bottom dock', () => {
     const onStartNewLecture = vi.fn();
 
     const el = mount(
@@ -365,19 +365,29 @@ describe('HomeView (PC & Mobile)', () => {
       />,
     );
 
-    const dock = el.querySelector('nav[aria-label="Home quick actions"]');
-    expect(dock).not.toBeNull();
-    const dockButtons = Array.from(dock!.querySelectorAll('button'));
-    expect(dockButtons).toHaveLength(2);
-    expect(dockButtons[0]?.textContent).toContain('Import');
-    expect(dockButtons[1]?.textContent).toContain('New Lecture');
+    // Zero morphing bottom dock on Home
+    expect(el.querySelector('nav[aria-label="Home quick actions"]')).toBeNull();
 
-    for (const btn of dockButtons) {
-      expect(btn.className).toContain('min-h-[44px]');
-    }
+    // Visible inset-grouped Courses list on mobile
+    const mobileCourses = el.querySelector('[data-testid="home-mobile-courses"]');
+    expect(mobileCourses).not.toBeNull();
+    expect(mobileCourses?.textContent).toContain('Data Structures & Algorithms');
+    expect(mobileCourses?.textContent).toContain('Operating Systems');
+
+    // Inline 2-button primary action row with >=44px controls
+    const newLectureBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('New Lecture'),
+    ) as HTMLButtonElement;
+    const importBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Import Audio'),
+    ) as HTMLButtonElement;
+    expect(newLectureBtn).toBeDefined();
+    expect(importBtn).toBeDefined();
+    expect(newLectureBtn.className).toContain('min-h-[44px]');
+    expect(importBtn.className).toContain('min-h-[44px]');
 
     act(() => {
-      dockButtons[1]!.click();
+      newLectureBtn.click();
     });
     expect(onStartNewLecture).toHaveBeenCalledWith('course_os');
   });
@@ -552,10 +562,11 @@ describe('CourseDetailView (PC & Mobile)', () => {
     expect(onDeleteCourse).toHaveBeenCalledWith(SAMPLE_COURSES[0]);
   });
 
-  it('renders mobile contextual bar, 3-stat overview card, export trigger, and bottom dock', () => {
+  it('renders mobile borderless Apple Notes header, inline actions, overflow export/settings menu, and zero bottom dock', () => {
     const onBackHome = vi.fn();
     const onStartNewLecture = vi.fn();
     const onOpenExportForCourse = vi.fn();
+    const onImportAudioFile = vi.fn();
 
     const el = mount(
       <CourseDetailView
@@ -568,6 +579,7 @@ describe('CourseDetailView (PC & Mobile)', () => {
         onBackHome={onBackHome}
         onSelectLecture={vi.fn()}
         onStartNewLecture={onStartNewLecture}
+        onImportAudioFile={onImportAudioFile}
         onAskAiForCourse={vi.fn()}
         onEditCourse={vi.fn()}
         onDeleteCourse={vi.fn()}
@@ -579,34 +591,53 @@ describe('CourseDetailView (PC & Mobile)', () => {
       />,
     );
 
-    const statsGrid = el.querySelector('[data-testid="course-stats-grid"]');
-    expect(statsGrid).not.toBeNull();
-    expect(statsGrid?.textContent).toContain('Lectures');
-    expect(statsGrid?.textContent).toContain('Recorded');
-    expect(statsGrid?.textContent).toContain('With Audio');
+    // Zero 3-box stat card grid and zero morphing bottom dock
+    expect(el.querySelector('[data-testid="course-stats-grid"]')).toBeNull();
+    expect(el.querySelector('nav[aria-label="Course quick navigation"]')).toBeNull();
 
-    const exportBtn = Array.from(el.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Export',
+    const statsSummary = el.querySelector('[data-testid="course-stats-summary"]');
+    expect(statsSummary).not.toBeNull();
+    expect(statsSummary?.textContent).toContain('2 lectures');
+
+    // Back Home button in top header
+    const backHomeBtn = el.querySelector('button[aria-label="Back to Home"]') as HTMLButtonElement;
+    expect(backHomeBtn).not.toBeNull();
+    act(() => {
+      backHomeBtn.click();
+    });
+    expect(onBackHome).toHaveBeenCalledTimes(1);
+
+    // Inline + New Lecture button bound to course_dsa
+    const newLectureBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('New Lecture'),
     ) as HTMLButtonElement;
+    expect(newLectureBtn).toBeDefined();
+    act(() => {
+      newLectureBtn.click();
+    });
+    expect(onStartNewLecture).toHaveBeenCalledWith('course_dsa');
+
+    // Export lives inside the Course actions overflow popover on mobile
+    const menuBtn = el.querySelector(
+      'button[aria-label="Course actions for Data Structures & Algorithms"]',
+    ) as HTMLButtonElement;
+    expect(menuBtn).not.toBeNull();
+    act(() => {
+      menuBtn.click();
+    });
+    const exportBtn = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Export Course',
+    ) as HTMLButtonElement;
+    expect(exportBtn).toBeDefined();
+    expect(
+      Array.from(document.querySelectorAll('button')).some(
+        (b) => b.textContent?.trim() === 'Settings',
+      ),
+    ).toBe(true);
     act(() => {
       exportBtn.click();
     });
     expect(onOpenExportForCourse).toHaveBeenCalledWith('course_dsa');
-
-    const dock = el.querySelector('nav[aria-label="Course quick navigation"]');
-    expect(dock).not.toBeNull();
-    const homeDockBtn = Array.from(dock!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Home'),
-    ) as HTMLButtonElement;
-    const recordDockBtn = Array.from(dock!.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Record'),
-    ) as HTMLButtonElement;
-    act(() => {
-      homeDockBtn.click();
-      recordDockBtn.click();
-    });
-    expect(onBackHome).toHaveBeenCalledTimes(1);
-    expect(onStartNewLecture).toHaveBeenCalledWith('course_dsa');
   });
 });
 

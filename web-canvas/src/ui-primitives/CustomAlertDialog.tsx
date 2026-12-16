@@ -78,6 +78,8 @@ export function CustomAlertDialog({
       style={{
         zIndex: 'var(--z-modal)',
         backgroundColor: 'var(--scrim)',
+        WebkitBackdropFilter: 'blur(4px)',
+        backdropFilter: 'blur(4px)',
       }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {

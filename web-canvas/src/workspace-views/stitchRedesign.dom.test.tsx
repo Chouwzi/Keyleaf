@@ -541,7 +541,14 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
     });
     expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).toBeNull();
 
-    const menuBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    // Open mobile Studio controls -> All courses & settings drawer -> navigate to Home
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+
+    const menuBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(menuBtn).not.toBeNull();
     act(() => {
       menuBtn.click();
@@ -573,6 +580,7 @@ describe('Keyleaf Stitch Redesign — Full WorkspaceShell Integration', () => {
       '[data-view="course"][data-layout="mobile"]',
     ) as HTMLElement;
     expect(courseView).not.toBeNull();
-    expect(courseView.querySelector('[data-testid="course-stats-grid"]')).not.toBeNull();
+    expect(courseView.querySelector('[data-testid="course-stats-grid"]')).toBeNull();
+    expect(courseView.querySelector('[data-testid="course-stats-summary"]')).not.toBeNull();
   });
 });

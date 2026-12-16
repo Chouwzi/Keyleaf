@@ -102,7 +102,9 @@ export function CourseSidebar({
       const target =
         restoreTarget && restoreTarget.isConnected
           ? restoreTarget
-          : document.querySelector<HTMLElement>('button[aria-label="Show sidebar"]');
+          : document.querySelector<HTMLElement>(
+              'button[aria-label="Show sidebar"], button[aria-label="Studio controls"]',
+            );
       if (target && target.isConnected) {
         target.focus();
       }

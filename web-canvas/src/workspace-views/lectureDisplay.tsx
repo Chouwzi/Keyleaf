@@ -24,8 +24,13 @@ export function renderHighlightedSnippet(snippet: string, query: string): ReactN
     idx % 2 === 1 ? (
       <mark
         key={idx}
-        className="rounded px-0.5"
-        style={{ backgroundColor: 'var(--highlight-bg)', color: 'var(--text-primary)' }}
+        className="rounded-[3px] px-0 py-[0.04em]"
+        style={{
+          backgroundColor: 'var(--highlight-bg)',
+          color: 'var(--text-primary)',
+          WebkitBoxDecorationBreak: 'clone',
+          boxDecorationBreak: 'clone',
+        }}
       >
         {part}
       </mark>

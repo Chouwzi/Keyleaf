@@ -26,6 +26,7 @@ export interface UserProfile {
 export interface WorkspaceUiPreferences {
   exportOptions: LectureExportOptions;
   lastActiveView: WorkspaceView;
+  mobileShowTimestamps: boolean;
 }
 
 export const USER_PROFILE_STORAGE_KEY = 'keyleaf_user_profile_v1';
@@ -44,6 +45,7 @@ export const GUEST_USER_PROFILE: UserProfile = {
 export const DEFAULT_WORKSPACE_UI_PREFERENCES: WorkspaceUiPreferences = {
   exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
   lastActiveView: 'lecture',
+  mobileShowTimestamps: false,
 };
 
 const VALID_PROVIDERS: ReadonlySet<string> = new Set([
@@ -163,6 +165,7 @@ export function readWorkspaceUiPreferences(
     return {
       exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
       lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+      mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
     };
   }
   try {
@@ -171,6 +174,7 @@ export function readWorkspaceUiPreferences(
       return {
         exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
         lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+        mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
       };
     }
     const parsedRaw: unknown = JSON.parse(raw);
@@ -178,6 +182,7 @@ export function readWorkspaceUiPreferences(
       return {
         exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
         lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+        mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
       };
     }
     const parsed = parsedRaw as Partial<WorkspaceUiPreferences>;
@@ -204,11 +209,16 @@ export function readWorkspaceUiPreferences(
     const lastActiveView: WorkspaceView = VALID_VIEWS.has(String(parsed.lastActiveView))
       ? (parsed.lastActiveView as WorkspaceView)
       : DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView;
-    return { exportOptions, lastActiveView };
+    const mobileShowTimestamps =
+      typeof parsed.mobileShowTimestamps === 'boolean'
+        ? parsed.mobileShowTimestamps
+        : DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps;
+    return { exportOptions, lastActiveView, mobileShowTimestamps };
   } catch {
     return {
       exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
       lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+      mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
     };
   }
 }
@@ -319,6 +329,10 @@ export function useWorkspaceUiPreferences(): {
           next.lastActiveView && VALID_VIEWS.has(next.lastActiveView)
             ? next.lastActiveView
             : prev.lastActiveView,
+        mobileShowTimestamps:
+          typeof next.mobileShowTimestamps === 'boolean'
+            ? next.mobileShowTimestamps
+            : prev.mobileShowTimestamps,
       };
       writeWorkspaceUiPreferences(merged);
       return merged;

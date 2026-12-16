@@ -2,14 +2,18 @@ import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
-import { CustomButton, Icon } from '../ui-primitives';
+import { useI18n } from '../i18n';
+import { setPrivateNote } from '../shared/notePrivacy';
+import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { EditorEditableContext } from './extensions/useEditorEditable';
+import { EditorPlaybackContext } from './extensions/useEditorPlayback';
 import { EditorThemeContext } from './extensions/useEditorTheme';
+import { PrivateBlockIds } from './privateBlockIds';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
 import { ScrollAnchorController } from './scroll/scrollAnchor';
 import {
@@ -29,7 +33,8 @@ import {
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import { buildLivingEditorExtensions } from './createLivingEditor';
-import type { LivingEditorProps } from './types';
+import { formatTimestampMs, type LivingEditorProps } from './types';
+import { useMobileTimestampPeek } from './useMobileTimestampPeek';
 import {
   measureSlashMenuNaturalHeight,
   placeSlashMenu,
@@ -311,13 +316,19 @@ export function LivingEditor({
   showJumpToLive,
   theme,
   activePlaybackMs,
+  isPlayingAudio = false,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
   bottomOverlayRef,
+  onEditorReady,
+  hideInlineToolbar = false,
+  showTimestamps = true,
+  enableMobileTimestampPeek = false,
   onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
+  onTogglePlayPause,
   onEditBlock,
   onCreateBlock,
   onDeleteBlock,
@@ -329,9 +340,27 @@ export function LivingEditor({
 }: LivingEditorProps) {
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+  const privateBlockIds = useContext(PrivateBlockIds);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
+  const peekTrackRef = useRef<HTMLDivElement | null>(null);
   const diffEngineRef = useRef<DiffEngine | null>(null);
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const [selectedReadBlock, setSelectedReadBlock] = useState<{
+    blockId: string;
+    audioStartMs: number;
+    topPx: number;
+    kind: string;
+  } | null>(null);
+  const [activePlaybackIdsKey, setActivePlaybackIdsKey] = useState('');
+  const activePlaybackIdsKeyRef = useRef('');
+  const [activatedBookmarkId, setActivatedBookmarkId] = useState<string | null>(null);
+  const activatedBookmarkIdRef = useRef<string | null>(null);
+  const isPlayingAudioRef = useRef(isPlayingAudio);
+  isPlayingAudioRef.current = isPlayingAudio;
+  const onTogglePlayPauseRef = useRef(onTogglePlayPause);
+  onTogglePlayPauseRef.current = onTogglePlayPause;
 
   const [isPinned, setIsPinned] = useState(true);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
@@ -549,6 +578,28 @@ export function LivingEditor({
           onSeekRef.current(lectureIdRef.current, ms);
         }
       },
+      onToggleBookmarkPlayback: (blockId, audioStartMs, isClipPlaying) => {
+        const activeLecture = lectureIdRef.current;
+        if (!activeLecture) return;
+        if (isClipPlaying && onTogglePlayPauseRef.current) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        const activeIds = activePlaybackIdsKeyRef.current
+          ? activePlaybackIdsKeyRef.current.split(',')
+          : [];
+        if (
+          !isPlayingAudioRef.current &&
+          onTogglePlayPauseRef.current &&
+          (activeIds.includes(blockId) || activatedBookmarkIdRef.current === blockId)
+        ) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        activatedBookmarkIdRef.current = blockId;
+        setActivatedBookmarkId(blockId);
+        onSeekRef.current(activeLecture, audioStartMs);
+      },
       getTheme: () => themeRef.current,
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
@@ -700,6 +751,112 @@ export function LivingEditor({
 
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
+
+  useEffect(() => {
+    onEditorReady?.(editor ?? null);
+    return () => {
+      onEditorReady?.(null);
+    };
+  }, [editor, onEditorReady]);
+
+  const lastPeekEndedAtRef = useMobileTimestampPeek({
+    proseRef: proseHostRef,
+    peekTrackRef,
+    enabled: enableMobileTimestampPeek && mode !== 'edit' && !showTimestamps,
+  });
+
+  useEffect(() => {
+    if (mode === 'edit') {
+      setSelectedReadBlock(null);
+    }
+  }, [mode, lectureId]);
+
+  useEffect(() => {
+    const track = peekTrackRef.current;
+    if (!track) return;
+    const prevSelected = track.querySelectorAll<HTMLElement>('[data-read-selected="true"]');
+    for (const el of prevSelected) {
+      if (!selectedReadBlock || el.getAttribute('data-block-id') !== selectedReadBlock.blockId) {
+        el.removeAttribute('data-read-selected');
+      }
+    }
+    if (selectedReadBlock) {
+      const target = Array.from(track.querySelectorAll<HTMLElement>('[data-block-id]')).find(
+        (el) => el.getAttribute('data-block-id') === selectedReadBlock.blockId,
+      );
+      if (target) {
+        target.setAttribute('data-read-selected', 'true');
+      }
+    }
+  }, [selectedReadBlock, blocks]);
+
+  useEffect(() => {
+    if (!selectedReadBlock) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]')) return;
+      if (!peekTrackRef.current?.contains(target)) {
+        setSelectedReadBlock(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedReadBlock(null);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedReadBlock]);
+
+  useEffect(() => {
+    const trackEl = peekTrackRef.current;
+    if (!trackEl || mode === 'edit' || !lectureId) return;
+
+    const handleReadModeBlockClick = (event: MouseEvent) => {
+      if (Date.now() - lastPeekEndedAtRef.current < 260) return;
+      const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      if (
+        target.closest(
+          'a, button, input, textarea, [role="button"], [role="checkbox"], [data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]',
+        )
+      ) {
+        return;
+      }
+      const blockEl = target.closest<HTMLElement>('.vn-block[data-block-id][data-audio-start-ms]');
+      if (!blockEl) {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const blockKind = blockEl.getAttribute('data-block-kind') ?? 'paragraph';
+      const blockId = blockEl.getAttribute('data-block-id');
+      const rawStart = Number(blockEl.getAttribute('data-audio-start-ms'));
+      if (!blockId || !Number.isFinite(rawStart) || rawStart < 0) {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const trackRect = trackEl.getBoundingClientRect();
+      const blockRect = blockEl.getBoundingClientRect();
+      const topPx = Math.max(-24, blockRect.top - trackRect.top - 28);
+      setSelectedReadBlock((prev) =>
+        prev?.blockId === blockId
+          ? null
+          : { blockId, audioStartMs: Math.round(rawStart), topPx, kind: blockKind },
+      );
+    };
+
+    trackEl.addEventListener('click', handleReadModeBlockClick);
+    return () => {
+      trackEl.removeEventListener('click', handleReadModeBlockClick);
+    };
+  }, [lastPeekEndedAtRef, lectureId, mode]);
 
   useEffect(() => {
     slashSelectionRef.current = null;
@@ -1532,12 +1689,18 @@ export function LivingEditor({
   const playbackMsRef = useRef<number | null>(activePlaybackMs);
   playbackMsRef.current = activePlaybackMs;
 
+  useEffect(() => {
+    activatedBookmarkIdRef.current = null;
+    setActivatedBookmarkId(null);
+  }, [lectureId]);
+
   const syncDomHighlights = (playbackMs: number | null) => {
     const host = proseHostRef.current;
     if (!host) return;
     const currentBlocks = blocksRef.current;
     const targetHighlight = highlightedBlockIdRef.current;
     const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
+    const matchedIds: string[] = [];
     for (const el of blockEls) {
       const id = el.getAttribute('data-block-id');
       const block = currentBlocks.find((b) => b.id === id);
@@ -1548,6 +1711,7 @@ export function LivingEditor({
         playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
       if (isPlaybackMatch) {
         el.setAttribute('data-active-playback', 'true');
+        if (id) matchedIds.push(id);
       } else {
         el.removeAttribute('data-active-playback');
       }
@@ -1557,6 +1721,23 @@ export function LivingEditor({
       } else {
         el.removeAttribute('data-search-highlight');
       }
+    }
+    const nextKey = matchedIds.join(',');
+    if (nextKey !== activePlaybackIdsKeyRef.current) {
+      activePlaybackIdsKeyRef.current = nextKey;
+      setActivePlaybackIdsKey(nextKey);
+      if (
+        matchedIds.length > 0 &&
+        activatedBookmarkIdRef.current &&
+        !matchedIds.includes(activatedBookmarkIdRef.current)
+      ) {
+        activatedBookmarkIdRef.current = null;
+        setActivatedBookmarkId(null);
+      }
+    }
+    if (playbackMs === null && activatedBookmarkIdRef.current !== null) {
+      activatedBookmarkIdRef.current = null;
+      setActivatedBookmarkId(null);
     }
   };
 
@@ -1624,6 +1805,15 @@ export function LivingEditor({
       }
     };
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
+
+  const playbackContextValue = useMemo(
+    () => ({
+      isPlaying: isPlayingAudio,
+      activeBlockIds: new Set(activePlaybackIdsKey ? activePlaybackIdsKey.split(',') : []),
+      activatedBookmarkId,
+    }),
+    [activatedBookmarkId, activePlaybackIdsKey, isPlayingAudio],
+  );
 
   const canShowJumpToLive = showJumpToLive ?? mode === 'live';
 
@@ -1748,18 +1938,110 @@ export function LivingEditor({
           >{label}</button>)}
         </div>
       ) : null}
-      {mode === 'edit' ? (
+      {mode === 'edit' && !hideInlineToolbar ? (
         <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
       ) : null}
       <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
-        <div ref={proseHostRef} className="vn-editor-prose">
+        <div
+          ref={proseHostRef}
+          className="vn-editor-prose"
+          data-timestamps={showTimestamps ? 'visible' : 'peek'}
+          data-ts-peeking="idle"
+        >
           {headerSlot}
-          <EditorEditableContext.Provider value={mode === 'edit'}>
-            <EditorThemeContext.Provider value={theme}>
-              <EditorContent editor={editor} />
-            </EditorThemeContext.Provider>
-          </EditorEditableContext.Provider>
+          <div ref={peekTrackRef} className="vn-ts-peek-track relative">
+            <EditorEditableContext.Provider value={mode === 'edit'}>
+              <EditorThemeContext.Provider value={theme}>
+                <EditorPlaybackContext.Provider value={playbackContextValue}>
+                  <EditorContent editor={editor} />
+                </EditorPlaybackContext.Provider>
+              </EditorThemeContext.Provider>
+            </EditorEditableContext.Provider>
+            {mode !== 'edit' && selectedReadBlock ? (() => {
+              const isSelectedPrivate = privateBlockIds.has(selectedReadBlock.blockId);
+              const showReplayAction = selectedReadBlock.kind !== 'audio-bookmark';
+              return (
+                <div
+                  role="toolbar"
+                  aria-label={t('notePrivacy.blockActions')}
+                  data-testid="block-inline-action-pill"
+                  className="absolute right-1.5 z-20 inline-flex items-center"
+                  style={{ top: `${selectedReadBlock.topPx}px` }}
+                >
+                  <div
+                    data-testid="block-inline-action-pill-shell"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
+                  >
+                    {showReplayAction ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="block-inline-replay-pill"
+                          aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
+                          className="group inline-flex h-[44px] min-h-[44px] min-w-[44px] -my-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (lectureId) {
+                              onSeekAudio(lectureId, selectedReadBlock.audioStartMs);
+                            }
+                          }}
+                        >
+                          <span
+                            data-testid="block-inline-replay-visual"
+                            className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-2.5 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            <Icon name="play" size={11} />
+                            <span>{formatTimestampMs(selectedReadBlock.audioStartMs)}</span>
+                          </span>
+                        </button>
+                        <span
+                          aria-hidden="true"
+                          className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
+                        />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="block-inline-privacy-toggle"
+                      aria-pressed={isSelectedPrivate}
+                      aria-label={
+                        isSelectedPrivate ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')
+                      }
+                      className="group inline-flex size-[44px] min-h-[44px] min-w-[44px] -m-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!lectureId) return;
+                        void setPrivateNote(
+                          lectureId,
+                          selectedReadBlock.blockId,
+                          !isSelectedPrivate,
+                        ).catch(() => {
+                          pushToast({ kind: 'error', title: t('notePrivacy.saveError') });
+                        });
+                      }}
+                    >
+                      <span
+                        data-testid="block-inline-privacy-visual"
+                        className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                        style={
+                          isSelectedPrivate
+                            ? {
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-text)',
+                              }
+                            : { color: 'var(--text-secondary)' }
+                        }
+                      >
+                        <Icon name="lock" size={13} />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : null}
+          </div>
         </div>
       </div>
 

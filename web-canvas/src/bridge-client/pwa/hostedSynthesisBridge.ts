@@ -1,3 +1,5 @@
+import { sanitizeSuggestedQuestions } from '../../shared/askSuggestionsStore';
+import { normalizeOpContentToAtomicBlocks } from '../../shared/markdownBlockNormalizer';
 import type {
   BlockDelta,
   BlockType,
@@ -50,10 +52,11 @@ export interface HostedChunkSynthesisInput {
   startMs: number;
   endMs: number;
   settings: Pick<AppSettings, 'liveModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   transcriptHint?: string;
   existingBlocks: readonly NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   nextRevision: number;
   enableVisualCues?: boolean;
   stream?: boolean;
@@ -76,10 +79,11 @@ export interface HostedVisualGroundingInput extends CloudVisualGroundingRequest 
 export interface HostedPolishInput {
   lectureId: string;
   settings: Pick<AppSettings, 'consolidatorModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   fullTranscript?: string;
   existingBlocks: readonly NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   nextRevision: number;
   signal?: AbortSignal;
 }
@@ -89,16 +93,18 @@ export interface HostedPolishOutput {
   model: string;
   skippedLockedBlockIds: string[];
   fallbackModelUsed: string | null;
+  suggestedQuestions?: string[];
 }
 
 export interface HostedAskInput {
   lectureId: string;
   question: string;
   settings: Pick<AppSettings, 'consolidatorModel'>;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
   recentTranscripts?: readonly string[];
   existingBlocks: readonly NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   nextRevision: number;
   signal?: AbortSignal;
 }
@@ -114,9 +120,10 @@ export interface HostedAskOutput {
 
 export function convertBlocksToCloudContext(
   blocks: readonly NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
 ): CloudSynthesisContextBlock[] {
   return blocks
-    .filter((b) => b.status !== 'retracted')
+    .filter((b) => b.status !== 'retracted' && !protectedBlockIds?.has(b.id))
     .map((b) => ({
       id: b.id,
       sortKey: b.sortKey,
@@ -175,12 +182,23 @@ function materializeNoteBlock(
     safeStatus = 'stable';
   }
 
+  const modelTimestampUnset =
+    !existing &&
+    options.defaultAudioStartMs > 0 &&
+    payload.audioStartMs === 0 &&
+    payload.audioEndMs === 0;
   const audioStartMs =
-    typeof payload.audioStartMs === 'number' && Number.isFinite(payload.audioStartMs) && payload.audioStartMs >= 0
+    !modelTimestampUnset &&
+    typeof payload.audioStartMs === 'number' &&
+    Number.isFinite(payload.audioStartMs) &&
+    payload.audioStartMs >= 0
       ? payload.audioStartMs
       : existing?.audioStartMs ?? options.defaultAudioStartMs;
   const audioEndMs =
-    typeof payload.audioEndMs === 'number' && Number.isFinite(payload.audioEndMs) && payload.audioEndMs >= audioStartMs
+    !modelTimestampUnset &&
+    typeof payload.audioEndMs === 'number' &&
+    Number.isFinite(payload.audioEndMs) &&
+    payload.audioEndMs >= audioStartMs
       ? payload.audioEndMs
       : Math.max(audioStartMs, existing?.audioEndMs ?? options.defaultAudioEndMs);
 
@@ -222,6 +240,7 @@ export function convertCloudMutationsToBlockDeltas(
   mutations: readonly CloudSanitizedBlockMutation[] | null | undefined,
   options: {
     existingBlocks: readonly NoteBlock[];
+    protectedBlockIds?: ReadonlySet<string>;
     nextRevision: number;
     nowMs: number;
     defaultAudioStartMs?: number;
@@ -233,11 +252,11 @@ export function convertCloudMutationsToBlockDeltas(
   }
 
   const existingById = new Map<string, NoteBlock>();
-  const lockedIds = new Set<string>();
+  const blockedIds = new Set<string>(options.protectedBlockIds ?? []);
   for (const block of options.existingBlocks) {
     existingById.set(block.id, block);
     if (block.status === 'user_locked' || isScreenCaptureBlock(block)) {
-      lockedIds.add(block.id);
+      blockedIds.add(block.id);
     }
   }
 
@@ -248,6 +267,38 @@ export function convertCloudMutationsToBlockDeltas(
     defaultAudioEndMs: options.defaultAudioEndMs ?? options.defaultAudioStartMs ?? 0,
   };
 
+  const expandNormalized = (baseBlock: NoteBlock): NoteBlock[] => {
+    const normalized = normalizeOpContentToAtomicBlocks({
+      type: baseBlock.type,
+      contentMd: baseBlock.contentMd,
+      codeLang: baseBlock.codeLang,
+      calloutKind: baseBlock.calloutKind,
+    });
+    if (normalized.length === 0) return [];
+    return normalized.map((part, idx) => ({
+      ...baseBlock,
+      id: idx === 0 ? baseBlock.id : `${baseBlock.id}_p${idx}`,
+      sortKey: idx === 0 ? baseBlock.sortKey : '',
+      type: part.type,
+      contentMd: part.contentMd,
+      codeLang: part.codeLang,
+      calloutKind: part.calloutKind,
+    }));
+  };
+
+  const pushOverflowInserts = (deltas: BlockDelta[], expanded: readonly NoteBlock[]): void => {
+    let prevId = expanded[0]!.id;
+    for (let i = 1; i < expanded.length; i += 1) {
+      const part = expanded[i]!;
+      deltas.push({
+        type: 'insert',
+        afterBlockId: prevId,
+        block: part,
+      });
+      prevId = part.id;
+    }
+  };
+
   const deltas: BlockDelta[] = [];
   for (const mutation of mutations) {
     if (!mutation || typeof mutation !== 'object') continue;
@@ -256,40 +307,47 @@ export function convertCloudMutationsToBlockDeltas(
         if (
           !mutation.block ||
           !mutation.block.id ||
-          lockedIds.has(mutation.block.id) ||
+          blockedIds.has(mutation.block.id) ||
           isScreenCaptureBlock(mutation.block)
         ) {
           break;
         }
         const block = materializeNoteBlock(lectureId, mutation.block, undefined, defaults);
         if (!block) break;
+        const expanded = expandNormalized(block);
+        if (expanded.length === 0) break;
         deltas.push({
           type: 'insert',
           afterBlockId: typeof mutation.afterBlockId === 'string' ? mutation.afterBlockId : null,
-          block,
+          block: expanded[0]!,
         });
+        pushOverflowInserts(deltas, expanded);
         break;
       }
       case 'update': {
         if (
           !mutation.block ||
           !mutation.block.id ||
-          lockedIds.has(mutation.block.id) ||
+          blockedIds.has(mutation.block.id) ||
           isScreenCaptureBlock(mutation.block)
         ) {
           break;
         }
         const existing = existingById.get(mutation.block.id);
+        if (!existing || existing.status === 'retracted') break;
         const block = materializeNoteBlock(lectureId, mutation.block, existing, defaults);
         if (!block) break;
+        const expanded = expandNormalized(block);
+        if (expanded.length === 0) break;
         deltas.push({
           type: 'update',
-          block,
+          block: expanded[0]!,
         });
+        pushOverflowInserts(deltas, expanded);
         break;
       }
       case 'retract': {
-        if (typeof mutation.blockId !== 'string' || !mutation.blockId || lockedIds.has(mutation.blockId)) break;
+        if (typeof mutation.blockId !== 'string' || !mutation.blockId || blockedIds.has(mutation.blockId)) break;
         deltas.push({
           type: 'retract',
           blockId: mutation.blockId,
@@ -302,13 +360,14 @@ export function convertCloudMutationsToBlockDeltas(
           !mutation.retractedBlockId ||
           !mutation.replacement ||
           !mutation.replacement.id ||
-          lockedIds.has(mutation.retractedBlockId) ||
-          lockedIds.has(mutation.replacement.id) ||
+          blockedIds.has(mutation.retractedBlockId) ||
+          blockedIds.has(mutation.replacement.id) ||
           isScreenCaptureBlock(mutation.replacement)
         ) {
           break;
         }
         const existing = existingById.get(mutation.retractedBlockId);
+        if (!existing || existing.status === 'retracted') break;
         const replacement = materializeNoteBlock(
           lectureId,
           mutation.replacement,
@@ -316,11 +375,14 @@ export function convertCloudMutationsToBlockDeltas(
           defaults,
         );
         if (!replacement) break;
+        const expanded = expandNormalized(replacement);
+        if (expanded.length === 0) break;
         deltas.push({
           type: 'replace',
           retractedBlockId: mutation.retractedBlockId,
-          replacement,
+          replacement: expanded[0]!,
         });
+        pushOverflowInserts(deltas, expanded);
         break;
       }
     }
@@ -413,7 +475,7 @@ export class HostedSynthesisBridge {
         transcriptHint: input.transcriptHint,
         courseGlossary: input.courseGlossary,
         preferences: input.preferences,
-        existingBlocks: convertBlocksToCloudContext(input.existingBlocks),
+        existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
         ...(input.enableVisualCues === true ? { enableVisualCues: true } : {}),
         ...(input.stream === true ? { stream: true } : {}),
       },
@@ -422,6 +484,7 @@ export class HostedSynthesisBridge {
 
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
+      protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
       defaultAudioStartMs: input.startMs,
@@ -470,16 +533,19 @@ export class HostedSynthesisBridge {
         fullTranscript: input.fullTranscript,
         courseGlossary: input.courseGlossary,
         preferences: input.preferences,
-        existingBlocks: convertBlocksToCloudContext(input.existingBlocks),
+        existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
       },
       input.signal,
     );
 
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
+      protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
     });
+
+    const suggestedQuestions = sanitizeSuggestedQuestions(result.suggestedQuestions);
 
     return {
       deltas,
@@ -488,6 +554,7 @@ export class HostedSynthesisBridge {
         ? result.skippedLockedBlockIds
         : [],
       fallbackModelUsed,
+      ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
     };
   }
 
@@ -507,13 +574,14 @@ export class HostedSynthesisBridge {
         fullTranscript,
         courseGlossary: input.courseGlossary,
         preferences: input.preferences,
-        existingBlocks: convertBlocksToCloudContext(input.existingBlocks),
+        existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
       },
       input.signal,
     );
 
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
+      protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
     });

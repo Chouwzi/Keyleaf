@@ -561,7 +561,7 @@ export interface CloudSynthesisRequest {
   fullTranscript?: string;
   question?: string;
   courseGlossary?: string;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   existingBlocks: readonly CloudSynthesisContextBlock[];
   /** Opt-in Stage 1A visual cues piggyback (Meeting Mode with active screen tap only). */
   enableVisualCues?: boolean;
@@ -610,6 +610,7 @@ export interface CloudSynthesisResult {
   mutations: CloudSanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
   visualCues?: VisualCue[];
+  suggestedQuestions?: string[];
 }
 
 export type CloudVisualGroundingMode = VisualGroundingMode;

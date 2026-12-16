@@ -108,22 +108,44 @@ export async function makeLectureVisual(file: File, collection: string, atMs: nu
   };
 }
 
+export class VisualServiceUnavailableError extends Error {
+  readonly code = 'UNAVAILABLE' as const;
+
+  constructor(message = 'Automatic slide reading is unavailable right now.') {
+    super(message);
+    this.name = 'VisualServiceUnavailableError';
+  }
+}
+
 export async function analyzeLectureVisual(visual: LectureVisualFile, task: VisualTask, page: number, signal: AbortSignal): Promise<FileSummary> {
-  const response = await fetch(FILE_SUMMARY_PATH, {
-    method: 'POST', signal, credentials: 'same-origin', redirect: 'error',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'X-Keyleaf-File-Extension': visual.extension,
-      'X-Keyleaf-Visual-Task': task,
-      ...(visual.kind === 'pdf' && task !== 'vocabulary' ? { 'X-Keyleaf-Slide-Page': String(page) } : {}),
-    },
-    body: visual.bytes,
-  });
+  let response: Response;
+  try {
+    response = await fetch(FILE_SUMMARY_PATH, {
+      method: 'POST', signal, credentials: 'same-origin', redirect: 'error',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Keyleaf-File-Extension': visual.extension,
+        'X-Keyleaf-Visual-Task': task,
+        ...(visual.kind === 'pdf' && task !== 'vocabulary' ? { 'X-Keyleaf-Slide-Page': String(page) } : {}),
+      },
+      body: visual.bytes,
+    });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new VisualServiceUnavailableError();
+  }
   const data: unknown = await response.json().catch(() => null);
-  if (!response.ok && data && typeof data === 'object' && 'error' in data && typeof data.error === 'string') {
-    throw new Error(data.error);
+  const serverError =
+    data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
+      ? data.error
+      : null;
+  if (response.status === 404 || response.status === 405 || response.status === 501 || response.status === 503) {
+    throw new VisualServiceUnavailableError(serverError ?? undefined);
+  }
+  if (!response.ok && serverError) {
+    throw new Error(serverError);
   }
   const result = response.ok ? readVisualResult(data, task) : null;
-  if (!result) throw new Error('The file could not be read. Check the local file service and try again.');
+  if (!result) throw new Error('Could not read this file right now. Please try again.');
   return result;
 }

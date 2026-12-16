@@ -39,11 +39,20 @@ interface ToolProps {
   children: ReactNode;
   active?: boolean;
   disabled?: boolean;
+  tooltipPlacement?: 'top' | 'bottom' | 'left' | 'right';
 }
 
-function Tool({ name, tip, onClick, children, active, disabled }: ToolProps) {
+function Tool({
+  name,
+  tip,
+  onClick,
+  children,
+  active,
+  disabled,
+  tooltipPlacement = 'bottom',
+}: ToolProps) {
   return (
-    <Tooltip content={`${name} — ${tip}`} placement="bottom">
+    <Tooltip content={`${name} - ${tip}`} placement={tooltipPlacement}>
       <CustomButton
         variant="icon"
         aria-label={name}
@@ -176,7 +185,21 @@ function DrawingPad({ onInsert }: { onInsert: (data: string) => void }) {
 
 type Panel = 'size' | 'color' | 'draw' | 'link';
 
-export function ToolbarExtras({ editor }: { editor: Editor }) {
+export interface ToolbarExtrasProps {
+  editor: Editor;
+  popoverPlacement?: 'bottom' | 'top' | 'left' | 'right';
+  popoverOffsetPx?: number;
+  tooltipPlacement?: 'top' | 'bottom' | 'left' | 'right';
+  onPopoverOpenChange?: (open: boolean) => void;
+}
+
+export function ToolbarExtras({
+  editor,
+  popoverPlacement = 'bottom',
+  popoverOffsetPx,
+  tooltipPlacement = 'bottom',
+  onPopoverOpenChange,
+}: ToolbarExtrasProps) {
   const { t } = useI18n();
   const [panel, setPanel] = useState<Panel | null>(null);
   const [sizeInput, setSizeInput] = useState('');
@@ -187,6 +210,16 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
   const linkRef = useRef<HTMLSpanElement>(null);
   const sizeInputRef = useRef<HTMLInputElement>(null);
   const linkInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(panel !== null);
+  }, [onPopoverOpenChange, panel]);
+
+  useEffect(() => {
+    return () => {
+      onPopoverOpenChange?.(false);
+    };
+  }, [onPopoverOpenChange]);
 
   useEffect(() => {
     if (panel === 'size') sizeInputRef.current?.focus();
@@ -225,11 +258,13 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
     close();
   };
 
+  const showPopoverArrow = popoverPlacement === 'bottom' || popoverPlacement === 'top';
+
   return (
     <>
       <span className="vn-edit-toolbar-sep" aria-hidden="true" />
       <span ref={sizeRef}>
-        <Tool name={t('toolbar.fontSize')} tip={t('toolbar.fontSize.tip')} onClick={() => {
+        <Tool name={t('toolbar.fontSize')} tip={t('toolbar.fontSize.tip')} tooltipPlacement={tooltipPlacement} onClick={() => {
           setSizeInput(size?.endsWith('pt') ? size.slice(0, -2) : '');
           toggle('size');
         }}>
@@ -237,7 +272,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
         </Tool>
       </span>
       <span ref={colorRef}>
-        <Tool name={t('toolbar.fontColor')} tip={t('toolbar.fontColor.tip')} onClick={() => toggle('color')}>
+        <Tool name={t('toolbar.fontColor')} tip={t('toolbar.fontColor.tip')} tooltipPlacement={tooltipPlacement} onClick={() => toggle('color')}>
           <span className="text-sm font-semibold"
             style={{ borderBottom: `3px solid ${fontColorToCss(color) ?? 'currentColor'}` }}>
             A
@@ -245,13 +280,13 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
         </Tool>
       </span>
       <span ref={drawRef}>
-        <Tool name={t('toolbar.pencil')} tip={t('toolbar.pencil.tip')} onClick={() => toggle('draw')}>
+        <Tool name={t('toolbar.pencil')} tip={t('toolbar.pencil.tip')} tooltipPlacement={tooltipPlacement} onClick={() => toggle('draw')}>
           <Icon name="pencil" size={16} />
         </Tool>
       </span>
       <span className="vn-edit-toolbar-sep" aria-hidden="true" />
       <span ref={linkRef}>
-        <Tool name={t('toolbar.link')} tip={t('toolbar.link.tip')} active={editor.isActive('link')}
+        <Tool name={t('toolbar.link')} tip={t('toolbar.link.tip')} tooltipPlacement={tooltipPlacement} active={editor.isActive('link')}
           onClick={() => {
             setUrl(String(editor.getAttributes('link').href ?? ''));
             toggle('link');
@@ -259,22 +294,22 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
           <Glyph d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" />
         </Tool>
       </span>
-      <Tool name={t('toolbar.undo')} tip={t('toolbar.undo.tip')} disabled={!editor.can().undo()}
+      <Tool name={t('toolbar.undo')} tip={t('toolbar.undo.tip')} tooltipPlacement={tooltipPlacement} disabled={!editor.can().undo()}
         onClick={() => editor.chain().focus().undo().run()}>
         <Glyph d="M9 7L4 12l5 5M4 12h10a6 6 0 0 1 6 6" />
       </Tool>
-      <Tool name={t('toolbar.redo')} tip={t('toolbar.redo.tip')} disabled={!editor.can().redo()}
+      <Tool name={t('toolbar.redo')} tip={t('toolbar.redo.tip')} tooltipPlacement={tooltipPlacement} disabled={!editor.can().redo()}
         onClick={() => editor.chain().focus().redo().run()}>
         <Glyph d="M15 7l5 5-5 5M20 12H10a6 6 0 0 0-6 6" />
       </Tool>
 
-      <Popover open={panel === 'size'} onClose={close} anchorRef={sizeRef} ariaLabel={t('toolbar.fontSizes')}>
+      <Popover open={panel === 'size'} onClose={close} anchorRef={sizeRef} placement={popoverPlacement} offsetPx={popoverOffsetPx} showArrow={showPopoverArrow} ariaLabel={t('toolbar.fontSizes')}>
         <div className="flex flex-col items-start gap-1">
           <div className="flex items-center gap-2">
             <input
               ref={sizeInputRef}
-              className="vn-link-input"
-              style={{ width: '72px' }}
+              className="vn-link-input min-h-[44px] text-[16px] lg:text-[13.5px]"
+              style={{ width: '78px' }}
               type="text"
               inputMode="decimal"
               aria-label={t('toolbar.fontSizeInput')}
@@ -298,7 +333,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
           ))}
         </div>
       </Popover>
-      <Popover open={panel === 'color'} onClose={close} anchorRef={colorRef} ariaLabel={t('toolbar.fontColors')}>
+      <Popover open={panel === 'color'} onClose={close} anchorRef={colorRef} placement={popoverPlacement} offsetPx={popoverOffsetPx} showArrow={showPopoverArrow} ariaLabel={t('toolbar.fontColors')}>
         <div className="flex items-center gap-2">
           {FONT_COLORS.map((c) => (
             <button key={c} type="button" aria-label={t('toolbar.colorText', { color: t(COLOR_LABEL_KEYS[c]) })} aria-pressed={color === c}
@@ -312,7 +347,7 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
           </CustomButton>
         </div>
       </Popover>
-      <Popover open={panel === 'draw'} onClose={close} anchorRef={drawRef} ariaLabel={t('toolbar.drawingPad')}>
+      <Popover open={panel === 'draw'} onClose={close} anchorRef={drawRef} placement={popoverPlacement} offsetPx={popoverOffsetPx} showArrow={showPopoverArrow} ariaLabel={t('toolbar.drawingPad')}>
         <DrawingPad
           onInsert={(data) => {
             // Insert after the selection so selected text is not replaced.
@@ -321,9 +356,9 @@ export function ToolbarExtras({ editor }: { editor: Editor }) {
           }}
         />
       </Popover>
-      <Popover open={panel === 'link'} onClose={close} anchorRef={linkRef} ariaLabel={t('toolbar.editLink')}>
+      <Popover open={panel === 'link'} onClose={close} anchorRef={linkRef} placement={popoverPlacement} offsetPx={popoverOffsetPx} showArrow={showPopoverArrow} ariaLabel={t('toolbar.editLink')}>
         <div className="flex items-center gap-2">
-          <input ref={linkInputRef} className="vn-link-input" aria-label={t('toolbar.linkAddress')} placeholder="https://" value={url}
+          <input ref={linkInputRef} className="vn-link-input min-h-[44px] text-[16px] lg:text-[13.5px]" aria-label={t('toolbar.linkAddress')} placeholder="https://" value={url}
             onChange={(event) => setUrl(event.target.value)}
             onKeyDown={(event) => event.key === 'Enter' && applyLink()} />
           <CustomButton variant="ghost" size="sm" onClick={applyLink}>{t('toolbar.linkApply')}</CustomButton>

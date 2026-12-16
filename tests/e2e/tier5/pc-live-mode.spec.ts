@@ -437,21 +437,22 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     // Switch DesktopStudioRail to Ask WHILE recording is actively running (In-Session Q&A)
     const studioViewGroup = overviewRail.getByRole('radiogroup', { name: 'Studio view' });
     await studioViewGroup.getByRole('radio', { name: 'Ask' }).click();
-    await expect(overviewRail.getByText('Ask anything about this session')).toBeVisible();
     await expect(
-      overviewRail.getByText('Recording continues uninterrupted while you ask.'),
+      overviewRail.getByPlaceholder('Ask a question about this session...'),
     ).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Explain key points' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Check formulas' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Practice questions' })).toBeVisible();
+    await expect(overviewRail.getByText('Ask anything about this session')).toHaveCount(0);
+    await expect(overviewRail.getByTestId('ask-dynamic-suggestion')).toHaveCount(0);
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
     await assertCustomControlsOnly(page);
     await assertTouchTargets(page);
 
-    // Trigger 1-click starter question during active recording -> renders KaTeX math + citation without pausing
-    await overviewRail.getByRole('button', { name: 'Check formulas' }).click();
+    // Submit question during active recording -> renders KaTeX math + citation without pausing
+    await overviewRail
+      .getByPlaceholder('Ask a question about this session...')
+      .fill('Check formulas');
+    await overviewRail.getByRole('button', { name: 'Send question' }).click();
     await expect(overviewRail.locator('.katex').first()).toBeVisible({ timeout: 10_000 });
     await expect(overviewRail.locator('.katex-error')).toHaveCount(0);
     await expect(overviewRail.getByRole('button', { name: /Jump to 00:00/i })).toBeVisible();

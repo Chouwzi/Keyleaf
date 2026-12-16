@@ -12,6 +12,7 @@ import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { SmartCaptureStatusSnapshot } from '../shared/screenCapturePayload';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
@@ -35,10 +36,12 @@ import {
   type IntentOp,
   type IntentPayloadForOp,
   type IntentReply,
+  type NoteSummaryStyle,
   type PermissionKind,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
   type RunAssistantPayload,
+  type SecretPersistenceBridge,
   type StudioPreferencesPatch,
   type TelemetryKind,
   type VaultProjection,
@@ -92,6 +95,9 @@ export interface HostRuntime {
     serviceMode?: AiServiceMode,
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
+  readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly secretPersistence?: SecretPersistenceBridge;
+  readonly courseQa?: CourseQaBridge;
   readonly getCloudBaseUrl?: () => string | null;
   readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
   readonly notifyCloudAuthChanged?: (
@@ -144,6 +150,9 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly probePersonalModels?: HostRuntime['probePersonalModels'];
   readonly testEndpointForMode?: HostRuntime['testEndpointForMode'];
   readonly hasCloudAuth?: HostRuntime['hasCloudAuth'];
+  readonly setCaptureStyleOverride?: HostRuntime['setCaptureStyleOverride'];
+  readonly secretPersistence?: HostRuntime['secretPersistence'];
+  readonly courseQa?: HostRuntime['courseQa'];
   readonly getCloudBaseUrl?: HostRuntime['getCloudBaseUrl'];
   readonly setCloudBaseUrl?: HostRuntime['setCloudBaseUrl'];
   readonly notifyCloudAuthChanged?: HostRuntime['notifyCloudAuthChanged'];
@@ -183,6 +192,15 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.hasCloudAuth) {
       this.hasCloudAuth = link.hasCloudAuth.bind(link);
+    }
+    if (link.setCaptureStyleOverride) {
+      this.setCaptureStyleOverride = link.setCaptureStyleOverride.bind(link);
+    }
+    if (link.secretPersistence) {
+      this.secretPersistence = link.secretPersistence;
+    }
+    if (link.courseQa) {
+      this.courseQa = link.courseQa;
     }
     if (link.getCloudBaseUrl) {
       this.getCloudBaseUrl = link.getCloudBaseUrl.bind(link);

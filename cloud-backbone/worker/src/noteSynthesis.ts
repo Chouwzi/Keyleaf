@@ -15,6 +15,7 @@ import {
   VALID_CAPTURE_PACES,
   VALID_FINAL_REVIEW_DEPTHS,
   VALID_MODEL_PROVIDERS,
+  VALID_NOTE_LANGUAGES,
   VALID_SUMMARY_STYLES,
   VALID_SYNTHESIS_ACTIONS,
   VALID_VISUAL_ARTIFACT_TYPES,
@@ -29,6 +30,7 @@ import {
   type BlockType,
   type Box2dTuple,
   type CalloutKind,
+  type NoteLanguage,
   type StudioPreferences,
   type SynthesisCacheStatus,
   type SynthesisVisualCue,
@@ -166,6 +168,7 @@ export interface SynthesisResult {
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
   visualCues?: SynthesisVisualCue[];
+  suggestedQuestions?: string[];
   usage?: SynthesisUsageMeta;
 }
 
@@ -464,14 +467,156 @@ const VISUAL_GROUNDING_RESPONSE_SCHEMA = {
   ],
 };
 
+/**
+ * Inspects standard PCM16 RIFF/WAVE audio payloads and returns `false` when the
+ * audio contains only digital silence or low ambient hiss (preventing silent-audio
+ * LLM hallucinations and wasted upstream quota). Minimal non-PCM test headers
+ * without valid fmt/data metadata pass through untouched.
+ */
+export function hasAudiblePcm16WaveSpeech(bytes: Uint8Array): boolean {
+  if (!hasRiffWaveHeader(bytes)) return true;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataStart = -1;
+  let dataLength = 0;
+
+  while (offset + 8 <= bytes.byteLength) {
+    const id =
+      String.fromCharCode(
+        bytes[offset]!,
+        bytes[offset + 1]!,
+        bytes[offset + 2]!,
+        bytes[offset + 3]!,
+      );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadStart = offset + 8;
+    if (id === 'fmt ' && chunkSize >= 16 && payloadStart + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(payloadStart, true);
+      numChannels = view.getUint16(payloadStart + 2, true);
+      sampleRate = view.getUint32(payloadStart + 4, true);
+      bitsPerSample = view.getUint16(payloadStart + 14, true);
+    } else if (id === 'data') {
+      dataStart = payloadStart;
+      dataLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - payloadStart));
+      break;
+    }
+    const nextOffset = payloadStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  // Only evaluate real PCM16 WAV payloads; pass synthetic minimal fixtures cleanly.
+  if (
+    audioFormat !== 1 ||
+    bitsPerSample !== 16 ||
+    numChannels < 1 ||
+    sampleRate < 8000 ||
+    dataStart < 0
+  ) {
+    return true;
+  }
+
+  const totalSamples = Math.floor(dataLength / 2);
+  if (totalSamples === 0) return false;
+  if (totalSamples < 3200) return true;
+
+  let peak = 0;
+  let sumSq = 0;
+  let activeFrames = 0;
+  const frameSize = 512;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+    if (v > peak) peak = v;
+    sumSq += v * v;
+  }
+  const overallRms = Math.sqrt(sumSq / totalSamples);
+  if (overallRms < 0.0025 || peak < 0.006) return false;
+
+  for (let start = 0; start + 256 <= totalSamples; start += frameSize) {
+    const end = Math.min(totalSamples, start + frameSize);
+    let fSumSq = 0;
+    let fPeak = 0;
+    for (let i = start; i < end; i += 1) {
+      const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+      if (v > fPeak) fPeak = v;
+      fSumSq += v * v;
+    }
+    const fRms = Math.sqrt(fSumSq / (end - start));
+    if (fRms >= 0.0035 && fPeak >= 0.008) {
+      activeFrames += 1;
+    }
+  }
+  const totalFrames = Math.max(1, Math.floor(totalSamples / frameSize));
+  const minFrames = totalFrames <= 4 ? 2 : 4;
+  return activeFrames >= minFrames;
+}
+
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
-const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:[ \t]+|$)/;
 const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
 const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
 const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const WORKER_ADMONITION_TAGS = new Set([
+  'NOTE',
+  'TIP',
+  'IMPORTANT',
+  'WARNING',
+  'CAUTION',
+  'DEFINITION',
+  'EXAM_TIP',
+  'EXAM-TIP',
+  'EXAM TIP',
+  'EXAMTIP',
+]);
+const WORKER_BRACE_TAGS = new Set(['exam_tip', 'definition', 'warning', 'note']);
 const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
+
+function workerParseAtxHeadingLine(line: string): { level: number; rawTitle: string } | null {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let hashes = 0;
+  while (i + hashes < line.length && hashes < 6 && line[i + hashes] === '#') hashes += 1;
+  if (hashes === 0) return null;
+  const sep = line[i + hashes];
+  if (sep !== ' ' && sep !== '\t') return null;
+  const rawTitle = line.slice(i + hashes + 1).trim();
+  return rawTitle ? { level: hashes, rawTitle } : null;
+}
+
+function workerParseAdmonitionLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('>')) return null;
+  const afterGt = trimmed.slice(1).trimStart();
+  if (!afterGt.startsWith('[!')) return null;
+  const closeIdx = afterGt.indexOf(']');
+  if (closeIdx <= 2) return null;
+  const tag = afterGt.slice(2, closeIdx).trim().toUpperCase();
+  const normalizedTag = tag.replaceAll(/[\s-]+/g, '_');
+  if (!WORKER_ADMONITION_TAGS.has(tag) && normalizedTag !== 'EXAM_TIP') return null;
+  return { tag: normalizedTag, remainder: afterGt.slice(closeIdx + 1).trim() };
+}
+
+function workerParseBraceCalloutLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+  const closeIdx = trimmed.indexOf('}');
+  if (closeIdx <= 1 || closeIdx >= 20) return null;
+  const key = trimmed.slice(1, closeIdx).trim().toLowerCase();
+  if (!WORKER_BRACE_TAGS.has(key)) return null;
+  let rest = trimmed.slice(closeIdx + 1).trimStart();
+  if (rest.startsWith(':')) rest = rest.slice(1).trimStart();
+  return { tag: key, remainder: rest };
+}
+
+function workerIsAdmonitionOrBraceLine(line: string): boolean {
+  return workerParseAdmonitionLine(line) !== null || workerParseBraceCalloutLine(line) !== null;
+}
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
@@ -557,12 +702,34 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
 
 function resolveSynthesisActionNote(action: SynthesisAction): string {
   if (action === 'polish' || action === 'rebuild') {
-    return 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.';
+    return 'Reorganization & Idempotency: merge adjacent fragmented numbered blocks, deduplicate repeated content, and insert missing h2/h3 section headings. Never insert rewrites without retracting superseded originals; if existingBlocks are already clean and non-redundant, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).';
   }
   if (action === 'ask') {
     return 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.';
   }
-  return '';
+  return 'Delta & No Dupes: emit ONLY new facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
+}
+
+const WORKER_LANGUAGE_LABELS: Record<Exclude<NoteLanguage, 'auto'>, string> = {
+  vi: 'Vietnamese',
+  en: 'English',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  fr: 'French',
+  de: 'German',
+  es: 'Spanish',
+  pt: 'Portuguese',
+  th: 'Thai',
+  id: 'Indonesian',
+};
+
+function buildWorkerLanguageDirective(noteLanguage: NoteLanguage | undefined): string {
+  if (!noteLanguage || noteLanguage === 'auto') {
+    return 'Language: Write notes in the speaker primary language. Keep technical terms, code symbols, equations, proper nouns, and bilingual English domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never transliterate or awkwardly translate established technical terms.';
+  }
+  const targetName = WORKER_LANGUAGE_LABELS[noteLanguage];
+  return `Language: Write explanatory prose, headings, and bullet summaries in ${targetName} regardless of spoken language. Preserve technical terms, code identifiers, formulas, proper nouns, and established domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never force-translate standard technical terms.`;
 }
 
 function buildSystemInstruction(
@@ -575,6 +742,11 @@ function buildSystemInstruction(
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
   const glossary = sanitizePromptSegment(courseGlossary, 1000);
+  const languageDirective = buildWorkerLanguageDirective(preferences?.noteLanguage);
+  const silenceGuard =
+    action === 'chunk_synthesis'
+      ? 'Silence / noise guard: NEVER invent, guess, or recall lecture topics from prior training when the audio is silent, near-silent, static, clicks, or unintelligible noise. If no clear human speech is audible, return verbatimTranscript:"" and mutations:[].'
+      : '';
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
@@ -587,20 +759,29 @@ function buildSystemInstruction(
       ? 'VISUAL_CUES: Emit optional "visualCues" array ONLY when speech references a specific on-screen exercise, question, quiz, diagram, code, math derivation, table, slide, or solved step (exclude rhetorical filler like "right?", "ok?", "can you see my screen?"). Each item: {intent:"question_exercise"|"visual_deixis"|"reference_artifact"|"state_milestone", targetRef, temporalHint:"past"|"now"|"upcoming", anchorBlockAlias, utteranceOffsetMs, confidence}. Omit or return [] when none.'
       : '';
 
+  const expectedKeyNames = ['verbatimTranscript', 'answerMd', 'citations', 'mutations'];
+  if (action === 'polish' || action === 'rebuild') {
+    expectedKeyNames.push('suggestedQuestions');
+  }
+  if (visualCuesNote) {
+    expectedKeyNames.push('visualCues');
+  }
+  const expectedKeys = `Return strict JSON with keys: ${expectedKeyNames.join(', ')}.`;
+
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
     `Style: ${style}.`,
+    languageDirective,
+    silenceGuard,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
     UNTRUSTED_SYNTHESIS_DATA_BOUNDARY,
-    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
+    'Headings & Atomic Blocks: start with h1/h2 when outline is empty and clear speech is heard; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks).',
     'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
     actionNote,
     visualCuesNote,
     lockedNote,
-    visualCuesNote
-      ? 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations, visualCues.'
-      : 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
+    expectedKeys,
   ];
   return lines.filter((line) => line.length > 0).join('\n');
 }
@@ -668,8 +849,10 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
       }
     }
   } else if (isHeadingBlockType(type)) {
-    contentMd = stripHeadingPrefix(contentMd);
-    if (contentMd.length === 0) {
+    if (!LINE_BREAK_RE.test(contentMd)) {
+      contentMd = stripHeadingPrefix(contentMd);
+    }
+    if (stripHeadingPrefix(contentMd).length === 0) {
       return null;
     }
   }
@@ -716,6 +899,386 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
   };
 }
 
+function workerMapAdmonitionKind(rawKind: string, bodyHint: string): CalloutKind {
+  const upper = rawKind.trim().toUpperCase().replaceAll(/[\s-]+/g, '_');
+  if (upper === 'EXAM_TIP' || upper === 'TIP') return 'exam_tip';
+  if (upper === 'IMPORTANT') {
+    return /exam\s*tip|trắc\s*nghiệm|đề\s*thi/i.test(bodyHint) ? 'exam_tip' : 'warning';
+  }
+  if (upper === 'WARNING' || upper === 'CAUTION') return 'warning';
+  if (upper === 'DEFINITION') return 'definition';
+  return 'note';
+}
+
+function workerIsDelimiterCell(part: string): boolean {
+  const cell = part.trim();
+  if (cell.length < 3) return false;
+  let start = 0;
+  let end = cell.length;
+  if (cell[start] === ':') start += 1;
+  if (end > start && cell[end - 1] === ':') end -= 1;
+  if (end - start < 3) return false;
+  for (let i = start; i < end; i += 1) {
+    if (cell[i] !== '-') return false;
+  }
+  return true;
+}
+
+function workerIsTableDelimiterLine(line: string): boolean {
+  let trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('-')) return false;
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const parts = trimmed.split('|');
+  return parts.length >= 2 && parts.every(workerIsDelimiterCell);
+}
+
+function workerHasUnescapedPipe(line: string): boolean {
+  let inCode = false;
+  let inMath = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (!inCode && ch === '$') {
+      inMath = !inMath;
+      continue;
+    }
+    if (!inCode && !inMath && ch === '|') return true;
+  }
+  return false;
+}
+
+function workerStripBlockquotePrefix(line: string): string {
+  const trimmedStart = line.trimStart();
+  if (!trimmedStart.startsWith('>')) return line;
+  const after = trimmedStart.slice(1);
+  return after.startsWith(' ') ? after.slice(1) : after;
+}
+
+function workerParseFirstCalloutHeader(
+  rawLine: string,
+  rawMd: string,
+): { kind: CalloutKind; remainder: string | null } | null {
+  const adm = workerParseAdmonitionLine(rawLine);
+  if (adm) {
+    return {
+      kind: workerMapAdmonitionKind(adm.tag, `${adm.remainder} ${rawMd}`),
+      remainder: adm.remainder && !/^exam\s*tip$/i.test(adm.remainder) ? adm.remainder : null,
+    };
+  }
+  const brace = workerParseBraceCalloutLine(rawLine);
+  if (brace) {
+    return {
+      kind: workerMapAdmonitionKind(brace.tag, rawMd),
+      remainder: brace.remainder || null,
+    };
+  }
+  return null;
+}
+
+function workerCleanCalloutContent(
+  rawMd: string,
+  fallbackKind: CalloutKind | null,
+): { calloutKind: CalloutKind; contentMd: string } {
+  const lines = rawMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  let kind: CalloutKind = fallbackKind ?? 'note';
+  const cleaned: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const header = i === 0 ? workerParseFirstCalloutHeader(rawLine, rawMd) : null;
+    if (header) {
+      kind = header.kind;
+      if (header.remainder) cleaned.push(header.remainder);
+      continue;
+    }
+    cleaned.push(workerStripBlockquotePrefix(rawLine));
+  }
+
+  return { calloutKind: kind, contentMd: cleaned.join('\n').trim() };
+}
+
+function workerCleanHeadingLine(raw: string): string {
+  let text = raw.trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+  while (text.endsWith('#')) {
+    const prev = text.slice(0, -1);
+    if (prev.length === 0 || prev.endsWith(' ') || prev.endsWith('\t') || prev.endsWith('#')) {
+      text = prev.trimEnd();
+    } else {
+      break;
+    }
+  }
+  if (text.startsWith('**') && text.endsWith('**') && text.length > 4) {
+    const inner = text.slice(2, -2);
+    if (!inner.includes('**')) text = inner.trim();
+  }
+  return text;
+}
+
+const WORKER_STRUCTURED_LINE_RE =
+  /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S|#{1,6}[ \t]+\S|>[ \t]*\[!|\{(?:exam_tip|definition|warning|note)\})/i;
+
+type WorkerAtomicPart = {
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+};
+
+function workerStartsTableAt(lines: readonly string[], idx: number): boolean {
+  return (
+    idx + 1 < lines.length &&
+    workerHasUnescapedPipe(lines[idx]!) &&
+    workerIsTableDelimiterLine(lines[idx + 1]!)
+  );
+}
+
+function workerHasEmbeddedStructure(md: string): boolean {
+  const lines = md.split(LINE_BREAK_RE);
+  let headingCount = 0;
+  let hasSubheadingH3Plus = false;
+  let hasListOrBlank = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (workerIsAdmonitionOrBraceLine(line) || workerStartsTableAt(lines, i)) {
+      return true;
+    }
+    const hMatch = workerParseAtxHeadingLine(line);
+    if (hMatch) {
+      headingCount += 1;
+      if (hMatch.level >= 3) hasSubheadingH3Plus = true;
+    } else if (!line.trim() || /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S)/.test(line)) {
+      hasListOrBlank = true;
+    }
+  }
+  return headingCount >= 2 || (headingCount >= 1 && (hasSubheadingH3Plus || hasListOrBlank));
+}
+
+function workerHeadingTypeForLevel(level: number): BlockType {
+  if (level === 1) return 'h1';
+  if (level === 2) return 'h2';
+  return 'h3';
+}
+
+function workerConsumeAdmonitionAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } {
+  const calloutLines = [lines[startIdx]!];
+  let j = startIdx + 1;
+  while (j < lines.length && lines[j]!.trimStart().startsWith('>')) {
+    calloutLines.push(lines[j]!);
+    j += 1;
+  }
+  const cleaned = workerCleanCalloutContent(calloutLines.join('\n'), null);
+  return {
+    part: cleaned.contentMd
+      ? { type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }
+      : null,
+    nextIdx: j,
+  };
+}
+
+function workerConsumeTableAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart; nextIdx: number } {
+  const tableLines = [lines[startIdx]!.trim(), lines[startIdx + 1]!.trim()];
+  let j = startIdx + 2;
+  while (j < lines.length && lines[j]!.trim().length > 0 && workerHasUnescapedPipe(lines[j]!)) {
+    tableLines.push(lines[j]!.trim());
+    j += 1;
+  }
+  return {
+    part: { type: 'paragraph', contentMd: tableLines.join('\n'), codeLang: null, calloutKind: null },
+    nextIdx: j,
+  };
+}
+
+function workerSplitHeadingParts(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const firstIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstIdx < 0) return [];
+  const restLines = lines.slice(firstIdx + 1).filter((l) => l.trim().length > 0);
+  const hasStructuredBody =
+    restLines.some((l) => WORKER_STRUCTURED_LINE_RE.test(l)) ||
+    restLines.some((_, idx) => workerStartsTableAt(restLines, idx));
+  if (!hasStructuredBody) {
+    const collapsed = stripHeadingPrefix(rawContentMd);
+    return collapsed ? [{ type, contentMd: collapsed, codeLang: null, calloutKind: null }] : [];
+  }
+  const title = workerCleanHeadingLine(lines[firstIdx]!);
+  const out: WorkerAtomicPart[] = [];
+  if (title) out.push({ type, contentMd: title, codeLang: null, calloutKind: null });
+  const rest = lines.slice(firstIdx + 1).join('\n').trim();
+  if (rest) out.push(...workerSplitToAtomicParts('paragraph', rest, null, null));
+  return out;
+}
+
+function workerAdvanceFenceState(
+  trimmed: string,
+  state: { inFence: string | null; inMath: boolean },
+): boolean {
+  const isFenceBoundary = trimmed === '$$' || trimmed.startsWith('```') || trimmed.startsWith('~~~');
+  if (!state.inFence && !state.inMath && !isFenceBoundary) return false;
+  if (state.inFence && trimmed.startsWith(state.inFence)) state.inFence = null;
+  else if (!state.inFence && trimmed === '$$') state.inMath = !state.inMath;
+  else if (!state.inFence && !state.inMath && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
+    state.inFence = trimmed.slice(0, 3);
+  }
+  return true;
+}
+
+function workerTryConsumeEmbeddedPart(
+  lines: readonly string[],
+  idx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } | null {
+  const line = lines[idx]!;
+  const headingMatch = workerParseAtxHeadingLine(line);
+  if (headingMatch) {
+    const title = workerCleanHeadingLine(headingMatch.rawTitle);
+    return {
+      part: title
+        ? { type: workerHeadingTypeForLevel(headingMatch.level), contentMd: title, codeLang: null, calloutKind: null }
+        : null,
+      nextIdx: idx + 1,
+    };
+  }
+  if (workerIsAdmonitionOrBraceLine(line)) {
+    return workerConsumeAdmonitionAt(lines, idx);
+  }
+  if (workerStartsTableAt(lines, idx)) {
+    return workerConsumeTableAt(lines, idx);
+  }
+  return null;
+}
+
+function workerSplitBodyLines(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const out: WorkerAtomicPart[] = [];
+  let buf: string[] = [];
+  const fenceState = { inFence: null as string | null, inMath: false };
+
+  const flushBuf = () => {
+    const joined = buf.join('\n').trim();
+    buf = [];
+    if (joined) out.push({ type, contentMd: joined, codeLang: null, calloutKind: null });
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (workerAdvanceFenceState(line.trim(), fenceState)) {
+      buf.push(line);
+      i += 1;
+      continue;
+    }
+    const consumed = workerTryConsumeEmbeddedPart(lines, i);
+    if (consumed) {
+      flushBuf();
+      if (consumed.part) out.push(consumed.part);
+      i = consumed.nextIdx;
+      continue;
+    }
+    buf.push(line);
+    i += 1;
+  }
+  flushBuf();
+  return out;
+}
+
+function workerSplitToAtomicParts(
+  type: BlockType,
+  rawContentMd: string,
+  codeLang: string | null,
+  calloutKind: CalloutKind | null,
+): WorkerAtomicPart[] {
+  if (type === 'code' || type === 'math' || type === 'divider' || type === 'audio_bookmark') {
+    return [{ type, contentMd: rawContentMd, codeLang, calloutKind }];
+  }
+  if (isHeadingBlockType(type)) {
+    return workerSplitHeadingParts(type, rawContentMd);
+  }
+  if (type === 'callout') {
+    const cleaned = workerCleanCalloutContent(rawContentMd, calloutKind);
+    return cleaned.contentMd
+      ? [{ type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }]
+      : [];
+  }
+  if (!workerHasEmbeddedStructure(rawContentMd)) {
+    return [{ type, contentMd: rawContentMd, codeLang: null, calloutKind: null }];
+  }
+  return workerSplitBodyLines(type, rawContentMd);
+}
+
+function expandNormalizedBlockMutation(
+  mutation: SanitizedBlockMutation,
+  out: SanitizedBlockMutation[],
+): void {
+  if (mutation.type === 'retract') {
+    out.push(mutation);
+    return;
+  }
+  const sourceBlock = mutation.type === 'replace' ? mutation.replacement : mutation.block;
+  const parts = workerSplitToAtomicParts(
+    sourceBlock.type,
+    sourceBlock.contentMd,
+    sourceBlock.codeLang,
+    sourceBlock.calloutKind,
+  );
+  if (parts.length === 0) return;
+
+  const first = parts[0]!;
+  const primaryBlock: SanitizedBlockPayload = {
+    ...sourceBlock,
+    type: first.type,
+    contentMd: first.contentMd,
+    codeLang: first.codeLang,
+    calloutKind: first.calloutKind,
+  };
+
+  if (mutation.type === 'insert') {
+    out.push({ type: 'insert', afterBlockId: mutation.afterBlockId, block: primaryBlock });
+  } else if (mutation.type === 'update') {
+    out.push({ type: 'update', block: primaryBlock });
+  } else {
+    out.push({
+      type: 'replace',
+      retractedBlockId: mutation.retractedBlockId,
+      reason: mutation.reason,
+      replacement: primaryBlock,
+    });
+  }
+
+  let prevId = primaryBlock.id;
+  for (let p = 1; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    const childId = `${primaryBlock.id}_p${p}`;
+    out.push({
+      type: 'insert',
+      afterBlockId: prevId,
+      block: {
+        ...primaryBlock,
+        id: childId,
+        sortKey: undefined,
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: part.codeLang,
+        calloutKind: part.calloutKind,
+      },
+    });
+    prevId = childId;
+  }
+}
+
 /**
  * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
  * from AI updates, retractions, replacements, or colliding inserts.
@@ -758,7 +1321,7 @@ export function sanitizeAiMutations(
       const afterBlockId = isValidEntityId(candidate['afterBlockId'])
         ? candidate['afterBlockId']
         : null;
-      mutations.push({ type: 'insert', afterBlockId, block });
+      expandNormalizedBlockMutation({ type: 'insert', afterBlockId, block }, mutations);
     } else if (kind === 'update') {
       const block = sanitizeBlockPayload(candidate['block']);
       if (!block) continue;
@@ -769,7 +1332,7 @@ export function sanitizeAiMutations(
       if (isScreenCaptureBlock(block)) {
         continue;
       }
-      mutations.push({ type: 'update', block });
+      expandNormalizedBlockMutation({ type: 'update', block }, mutations);
     } else if (kind === 'retract') {
       if (!isValidEntityId(candidate['blockId'])) continue;
       if (lockedBlockIds.has(candidate['blockId'])) {
@@ -797,12 +1360,15 @@ export function sanitizeAiMutations(
       if (isScreenCaptureBlock(replacement)) {
         continue;
       }
-      mutations.push({
-        type: 'replace',
-        retractedBlockId: candidate['retractedBlockId'],
-        reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
-        replacement,
-      });
+      expandNormalizedBlockMutation(
+        {
+          type: 'replace',
+          retractedBlockId: candidate['retractedBlockId'],
+          reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
+          replacement,
+        },
+        mutations,
+      );
     }
   }
 
@@ -888,21 +1454,77 @@ export function sanitizeAiMutations(
     });
   }
 
-  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+  const coalesced: SanitizedBlockMutation[] = [];
+  const seenInsertKeys = new Map<string, string>();
+  for (const entry of entries) {
     if (entry.lines && entry.mutation.type === 'insert') {
       entry.mutation.block = {
         ...entry.mutation.block,
         contentMd: entry.lines.join('\n'),
       };
     }
-    return entry.mutation;
-  });
+    const mut = entry.mutation;
+    if (
+      mut.type === 'insert' &&
+      mut.block.type !== 'divider' &&
+      mut.block.type !== 'audio_bookmark' &&
+      mut.block.contentMd.trim().length > 0
+    ) {
+      const normKey = `${mut.block.type}::${mut.block.contentMd.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' ').trim()}`;
+      const existingId = seenInsertKeys.get(normKey);
+      const isReferenced =
+        referencedIds.has(mut.block.id) || (insertIdCounts.get(mut.block.id) ?? 0) > 1;
+      if (existingId && !isReferenced) {
+        absorbedBlockIdMap[mut.block.id] = existingId;
+        continue;
+      }
+      if (!existingId) {
+        seenInsertKeys.set(normKey, mut.block.id);
+      }
+    }
+    coalesced.push(mut);
+  }
 
   return {
     mutations: coalesced,
     skippedLockedBlockIds: [...skippedLocked],
     absorbedBlockIdMap,
   };
+}
+
+const SUGGESTION_QUOTE_CHARS = new Set(['"', "'", '“', '”', '‘', '’']);
+const SUGGESTION_EMOJI_RE = /(?:\p{Extended_Pictographic}|\u200d|\ufe0f)/gu;
+
+function stripSurroundingSuggestionQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && SUGGESTION_QUOTE_CHARS.has(value[start]!)) start += 1;
+  while (end > start && SUGGESTION_QUOTE_CHARS.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
+
+function sanitizeSuggestedQuestions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const base = item
+      .replace(SUGGESTION_EMOJI_RE, '')
+      .replace(/[*_`~#]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(?:[-*•–—]|\d+[.)])\s+/, '')
+      .trim();
+    const cleaned = stripSurroundingSuggestionQuotes(base).trim();
+    if (cleaned.length < 6 || cleaned.length > 120) continue;
+    const key = cleaned.normalize('NFC').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 2) break;
+  }
+  return out;
 }
 
 function sanitizeCitations(
@@ -1100,6 +1722,12 @@ function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefin
   if (
     p['summaryStyle'] !== undefined &&
     (typeof p['summaryStyle'] !== 'string' || !VALID_SUMMARY_STYLES.has(p['summaryStyle']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  if (
+    p['noteLanguage'] !== undefined &&
+    (typeof p['noteLanguage'] !== 'string' || !VALID_NOTE_LANGUAGES.has(p['noteLanguage']))
   ) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
@@ -1850,6 +2478,10 @@ export class NoteSynthesisModule {
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
     const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
     const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
+    const suggestedQuestions =
+      params.input.action === 'polish' || params.input.action === 'rebuild'
+        ? sanitizeSuggestedQuestions(parsed['suggestedQuestions'] ?? parsed['suggested_questions'])
+        : [];
     const cachedInputTokens = Math.min(params.inputTokens, safeNonNegInt(params.cachedInputTokens));
     const thoughtTokens = safeNonNegInt(params.thoughtTokens);
     const computedTotal = params.inputTokens + params.outputTokens + thoughtTokens;
@@ -1869,6 +2501,7 @@ export class NoteSynthesisModule {
       citations,
       mutations,
       skippedLockedBlockIds,
+      ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
       usage: {
         inputTokens: params.inputTokens,
         outputTokens: params.outputTokens,
@@ -1904,6 +2537,33 @@ export class NoteSynthesisModule {
       systemInstruction,
       contextPayload,
     } = prep;
+
+    if (
+      input.action === 'chunk_synthesis' &&
+      audioWavBytes &&
+      !audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(audioWavBytes)
+    ) {
+      return {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider,
+        model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes,
+        },
+      };
+    }
 
     let audioDeliveryMode: AudioDeliveryMode = 'text_only';
     let rawModelText = '';
@@ -2130,6 +2790,42 @@ export class NoteSynthesisModule {
   ): Promise<Response> {
     const startedAt = this.clock();
     const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
+
+    if (
+      input.action === 'chunk_synthesis' &&
+      prep.audioWavBytes &&
+      !prep.audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(prep.audioWavBytes)
+    ) {
+      const silentResult: SynthesisResult = {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes: prep.audioBytes,
+        },
+      };
+      if (onComplete) await onComplete(silentResult);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: silentResult.model, provider: silentResult.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(silentResult), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
 
     if (prep.provider !== 'gemini') {
       const result = await this.synthesize(input);

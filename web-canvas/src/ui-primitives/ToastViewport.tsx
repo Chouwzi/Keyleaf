@@ -64,7 +64,7 @@ function ToastIconBadge({ toast }: Readonly<{ toast: ToastItem }>) {
     <span
       aria-hidden="true"
       data-toast-icon={iconKind}
-      className="mt-0.5 inline-flex size-7 shrink-0 items-center justify-center rounded-[8px]"
+      className="inline-flex size-7 shrink-0 items-center justify-center rounded-[9px]"
       style={style}
     >
       {iconKind === 'recording' ? (
@@ -99,8 +99,8 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
     isCompact === true
       ? 'inset-x-3.5 top-[64px] mx-auto max-w-[362px] gap-2'
       : isCompact === false
-        ? 'bottom-6 right-6 w-full max-w-[356px] gap-2.5'
-        : 'inset-x-3.5 top-[64px] mx-auto max-w-[362px] gap-2 min-[960px]:inset-x-auto min-[960px]:top-auto min-[960px]:bottom-6 min-[960px]:right-6 min-[960px]:mx-0 min-[960px]:w-full min-[960px]:max-w-[356px] min-[960px]:gap-2.5';
+        ? 'bottom-6 left-6 w-full max-w-[356px] gap-2.5'
+        : 'inset-x-3.5 top-[64px] mx-auto max-w-[362px] gap-2 min-[960px]:inset-x-auto min-[960px]:top-auto min-[960px]:bottom-6 min-[960px]:left-6 min-[960px]:mx-0 min-[960px]:w-full min-[960px]:max-w-[356px] min-[960px]:gap-2.5';
 
   return (
     <div
@@ -116,6 +116,7 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
       {toasts.map((toast) => {
         const isAssertive = toast.kind === 'warning' || toast.kind === 'error';
         const kindStyle = KIND_STYLES[toast.kind];
+        const hasDescription = Boolean(toast.description && toast.description.trim().length > 0);
 
         const handleBlur = (event: FocusEvent<HTMLDivElement>) => {
           if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
@@ -131,23 +132,19 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
             aria-atomic="true"
             data-toast-kind={toast.kind}
             data-toast-id={toast.id}
+            data-toast-layout={hasDescription ? 'multiline' : 'singleline'}
             onMouseEnter={() => pauseToast(toast.id)}
             onMouseLeave={() => resumeToast(toast.id)}
             onFocus={() => pauseToast(toast.id)}
             onBlur={handleBlur}
             className={cn(
-              'kl-toast-enter pointer-events-auto flex items-start rounded-[12px]',
-              isCompact ? 'gap-2.5 p-3' : 'gap-3 px-3.5 py-[13px]',
+              'kl-toast-enter pointer-events-auto flex min-h-[48px] items-center rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-elevated)] shadow-[var(--shadow-popover)]',
+              isCompact ? 'gap-2.5 py-2 pl-3 pr-1.5' : 'gap-3 py-2.5 pl-3 pr-2',
             )}
-            style={{
-              backgroundColor: 'var(--bg-card)',
-              border: '1px solid var(--border-hairline)',
-              boxShadow: 'var(--shadow-toast)',
-            }}
           >
             <ToastIconBadge toast={toast} />
 
-            <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 flex-1 flex-col justify-center gap-0.5">
               <div
                 className={cn(
                   'font-semibold leading-[1.3] tracking-[-0.005em]',
@@ -157,10 +154,10 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
               >
                 {toast.title}
               </div>
-              {toast.description ? (
+              {hasDescription ? (
                 <div
                   className={cn(
-                    'mt-0.5 leading-[1.4]',
+                    'leading-[1.38]',
                     isCompact ? 'text-[12px]' : 'text-[12.5px]',
                   )}
                   style={{ color: 'var(--text-secondary)' }}
@@ -178,7 +175,7 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
                     toast.action?.onClick();
                     dismissToast(toast.id);
                   }}
-                  className="-my-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 transition-opacity duration-150 ease-out hover:opacity-85"
+                  className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 transition-opacity duration-150 ease-out hover:opacity-85"
                 >
                   <span
                     className={cn(
@@ -201,7 +198,7 @@ export function ToastViewport({ isCompact, className }: ToastViewportProps) {
                 type="button"
                 aria-label="Dismiss notification"
                 onClick={() => dismissToast(toast.id)}
-                className="group -my-2 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 transition-colors duration-150 ease-out"
+                className="group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0 transition-colors duration-150 ease-out"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 <span

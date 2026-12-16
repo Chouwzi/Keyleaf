@@ -18,11 +18,25 @@ export type BlockStatus = 'draft' | 'stable' | 'retracted' | 'user_locked';
 export type CalloutKind = 'definition' | 'warning' | 'exam_tip' | 'note';
 
 export type NoteSummaryStyle = 'auto' | 'study' | 'meeting' | 'concise' | 'custom';
+export type NoteLanguage =
+  | 'auto'
+  | 'vi'
+  | 'en'
+  | 'ja'
+  | 'ko'
+  | 'zh'
+  | 'fr'
+  | 'de'
+  | 'es'
+  | 'pt'
+  | 'th'
+  | 'id';
 export type FinalReviewDepth = 'thorough' | 'standard' | 'off';
 export type CapturePace = 'balanced' | 'fast';
 
 export interface StudioPreferences {
   summaryStyle: NoteSummaryStyle;
+  noteLanguage?: NoteLanguage;
   customSummaryPrompt: string;
   finalReviewDepth: FinalReviewDepth;
   capturePace: CapturePace;
@@ -83,6 +97,21 @@ export const VALID_SUMMARY_STYLES: ReadonlySet<string> = new Set<NoteSummaryStyl
   'meeting',
   'concise',
   'custom',
+]);
+
+export const VALID_NOTE_LANGUAGES: ReadonlySet<string> = new Set<NoteLanguage>([
+  'auto',
+  'vi',
+  'en',
+  'ja',
+  'ko',
+  'zh',
+  'fr',
+  'de',
+  'es',
+  'pt',
+  'th',
+  'id',
 ]);
 
 export const VALID_FINAL_REVIEW_DEPTHS: ReadonlySet<string> = new Set<FinalReviewDepth>([

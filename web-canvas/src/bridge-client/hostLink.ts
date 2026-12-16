@@ -1,4 +1,5 @@
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
+import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
 import {
@@ -456,6 +457,13 @@ export type HostLinkFrame = IntentRequest | HostToWebFrame;
 
 // ─── HostLink Transport Interface ────────────────────────────────────────────
 
+export interface SecretPersistenceBridge {
+  readonly supported: boolean;
+  getRememberKeys(): boolean;
+  setRememberKeys(remember: boolean): Promise<boolean>;
+  isHydrated(): boolean;
+}
+
 export interface HostLink {
   send(frame: IntentRequest): void;
   subscribe(listener: (frame: HostToWebFrame) => void): () => void;
@@ -479,6 +487,9 @@ export interface HostLink {
     serviceMode?: AiServiceMode,
   ): Promise<EndpointHealthResult>;
   hasCloudAuth?(): boolean;
+  setCaptureStyleOverride?(style: NoteSummaryStyle | null): void;
+  readonly secretPersistence?: SecretPersistenceBridge;
+  readonly courseQa?: CourseQaBridge;
   getCloudBaseUrl?(): string | null;
   setCloudBaseUrl?(nextUrl: string | null): void;
   notifyCloudAuthChanged?(authenticated: boolean, userId?: string | null): void | Promise<void>;

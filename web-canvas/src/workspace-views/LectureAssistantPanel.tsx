@@ -1,4 +1,4 @@
-import { useI18n, type TranslationKey } from '../i18n';
+import { useI18n } from '../i18n';
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { getQaStreamState, subscribeQaStream, type QaStreamState } from '../bridge-client';
 import type { QaCitation, QaTurn } from '../bridge-client/transport';
@@ -6,6 +6,7 @@ import type { AppTheme, Lecture, NoteBlock } from '../bridge-client/types';
 import { renderKatexSafe, RichInlineText } from '../living-editor';
 import { renderChartSpecToSvg } from '../living-editor/visual/chartRenderer';
 import { sanitizeSvg } from '../living-editor/visual/svgSanitizer';
+import { useAskSuggestions } from '../shared/askSuggestionsStore';
 import {
   buildMeetingDigest,
   extractVisualTitle,
@@ -30,36 +31,6 @@ import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
 import { usePrivateNotes } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 
-const STARTER_QUESTIONS: ReadonlyArray<{ label: TranslationKey; questionValue: TranslationKey }> = [
-  {
-    label: 'lectureAssistantPanel.explainKeyPoints',
-    questionValue: 'lectureAssistantPanel.explainTheKeyPoints',
-  },
-  {
-    label: 'lectureAssistantPanel.checkFormulas',
-    questionValue: 'lectureAssistantPanel.listAndExplainThe',
-  },
-  {
-    label: 'lectureAssistantPanel.practiceQuestions',
-    questionValue: 'lectureAssistantPanel.create3ShortPractice',
-  },
-  {
-    label: 'lectureAssistantPanel.createVisualSummary',
-    questionValue:
-      'starter.visualPrompt',
-  },
-  {
-    label: 'starter.translate',
-    questionValue:
-      'starter.translatePrompt',
-  },
-  {
-    label: 'starter.concise',
-    questionValue:
-      'starter.concisePrompt',
-  },
-];
-
 export interface LectureAssistantPanelProps {
   lectureId: string;
   isCapturing: boolean;
@@ -79,6 +50,7 @@ export interface LectureAssistantPanelProps {
   lecture?: Lecture | null;
   /** Notes of the open session, used by the meeting copies. */
   blocks?: readonly NoteBlock[];
+  autoFocusInput?: boolean;
   className?: string;
 }
 
@@ -344,7 +316,7 @@ function QaListTree({ tree, depth = 0 }: { tree: ParsedListTree; depth?: number 
   );
 }
 
-function FormattedAnswerBody({
+export function FormattedAnswerBody({
   answerMd,
   scopePrefix,
   theme,
@@ -610,7 +582,7 @@ function MeetingQuickCopies({
             disabled={privacyUnavailable}
             aria-label={
               copiedKind === copy.kind
-                ? `${copy.label} — ${t('meetingCopies.copied')}`
+                ? `${copy.label} - ${t('meetingCopies.copied')}`
                 : copy.label
             }
             onClick={() => handleCopy(copy.kind, copy.build)}
@@ -629,7 +601,6 @@ function MeetingQuickCopies({
 
 export function LectureAssistantPanel({
   lectureId,
-  isCapturing,
   turns,
   onAskQuestion,
   onUndoEdit,
@@ -643,12 +614,15 @@ export function LectureAssistantPanel({
   studyRecapEnabled = false,
   onBuildStudyRecap,
   studyRecapBuilding = false,
+  autoFocusInput = false,
   className,
 }: LectureAssistantPanelProps) {
   const { t } = useI18n();
   const inputId = useId();
   const panelScopeId = useId();
   const theme = useDocumentTheme();
+  const dynamicSuggestions = useAskSuggestions(lectureId);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastConsumedQueuedIdRef = useRef<number | null>(null);
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -666,6 +640,14 @@ export function LectureAssistantPanel({
     setPendingQuestion(null);
     setQuestionInput('');
   }, [lectureId]);
+
+  useEffect(() => {
+    if (!autoFocusInput) return;
+    const timer = setTimeout(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [autoFocusInput, lectureId]);
 
   useEffect(() => {
     const current = getQaStreamState();
@@ -754,43 +736,40 @@ export function LectureAssistantPanel({
         </div>
       ) : null}
 
-      <div ref={scrollRef} className="kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
+      <div
+        ref={scrollRef}
+        data-testid="ask-messages-pane"
+        className="kl-scroll-subtle flex min-h-[min(180px,calc(var(--vn-viewport-height,100dvh)-220px))] flex-1 flex-col gap-3 overflow-y-auto pr-1"
+      >
         {!hasMessages ? (
-          <div className="flex flex-col gap-3 py-1">
-            <div>
-              <h3
-                className="m-0 text-[14px] font-semibold leading-[1.35]"
-                style={{ color: 'var(--text-primary)' }}
+          dynamicSuggestions.length > 0 ? (
+            <div className="flex flex-col gap-1.5 py-1">
+              <span
+                className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+                style={{ color: 'var(--text-muted)' }}
               >
-                {t('lectureAssistantPanel.askAnythingAboutThis')}
-              </h3>
-              <p
-                className="m-0 mt-1 text-[13px] leading-[1.48]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                {isCapturing
-                  ? 'Recording continues uninterrupted while you ask.'
-                  : t('lectureAssistantPanel.askQuestionsTranslateRewrite')}
-              </p>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              {STARTER_QUESTIONS.map((starter) => (
-                <CustomButton
-                  key={starter.label}
-                  variant="secondary"
-                  visualSize="sm"
-                  className="-my-0.5 w-full"
-                  pillClassName="w-full justify-start text-left"
+                {t('lectureAssistantPanel.suggested')}
+              </span>
+              {dynamicSuggestions.map((question) => (
+                <button
+                  key={question}
+                  type="button"
+                  data-testid="ask-dynamic-suggestion"
                   onClick={() => {
-                    void submitQuestion(t(starter.questionValue));
+                    void submitQuestion(question);
+                  }}
+                  className="flex min-h-[44px] w-full cursor-pointer items-center rounded-[10px] px-3 py-2 text-left text-[13px] font-medium leading-[1.38] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-hairline)',
+                    color: 'var(--text-primary)',
                   }}
                 >
-                  <span>{t(starter.label)}</span>
-                </CustomButton>
+                  <span>{question}</span>
+                </button>
               ))}
             </div>
-          </div>
+          ) : null
         ) : (
           <>
             {visibleTurns.map((turn) =>
@@ -944,12 +923,12 @@ export function LectureAssistantPanel({
 
       <form
         onSubmit={handleFormSubmit}
-        className="mt-3 flex items-end gap-1 pt-3"
+        className="mt-3 flex items-stretch gap-1.5 pt-3"
         style={{ borderTop: '1px solid var(--border-hairline)' }}
       >
         {studyRecapEnabled && lecture?.status === 'COMPLETED' && onBuildStudyRecap ? (
           <>
-            <span ref={actionsRef} className="inline-flex shrink-0">
+            <span ref={actionsRef} className="inline-flex shrink-0 items-center">
               <button
                 type="button"
                 aria-label={t('assistantActions.open')}
@@ -992,11 +971,12 @@ export function LectureAssistantPanel({
         ) : null}
         <div className="min-w-0 flex-1">
           <CustomInput
+            ref={inputRef}
             id={inputId}
             label={t('lectureAssistantPanel.askAQuestion')}
             hideLabelVisually
             placeholder={t('lectureAssistantPanel.askAQuestionAbout')}
-            className="px-2 text-[11.5px]"
+            className="px-2.5 text-[16px] lg:text-[13.5px]"
             value={questionInput}
             disabled={pendingQuestion !== null}
             onChange={(event) => setQuestionInput(event.target.value)}
@@ -1005,13 +985,13 @@ export function LectureAssistantPanel({
         <CustomButton
           type="submit"
           variant="primary"
-          visualSize="sm"
-          pillClassName="px-2.5 text-[12px]"
+          size="sm"
           loading={pendingQuestion !== null}
           disabled={pendingQuestion !== null || questionInput.trim().length === 0}
           aria-label={t('lectureAssistantPanel.sendQuestion')}
+          className="aspect-square min-h-[44px] min-w-[44px] self-stretch !rounded-[9px] !px-0"
         >
-          <span>{t('lectureAssistantPanel.send')}</span>
+          <Icon name="arrow-up" size={18} strokeWidth={2} />
         </CustomButton>
       </form>
     </div>

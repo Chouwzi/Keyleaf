@@ -35,7 +35,30 @@ function attachmentCounts(page: Page): Promise<number[]> {
   }));
 }
 
-test('aligns the attachment panel with the notes and keeps keyboard focus clear of the progress bar', async ({ page }, info) => {
+async function ensureStudioToolsVisible(page: Page): Promise<void> {
+  await page
+    .locator('[data-testid="studio-document-tools"], [data-testid="mobile-open-studio-rail"]')
+    .first()
+    .waitFor({ state: 'visible' });
+  const openRailBtn = page.getByTestId('mobile-open-studio-rail');
+  if (await openRailBtn.isVisible().catch(() => false)) {
+    const tools = page.getByTestId('studio-document-tools');
+    if (!(await tools.isVisible().catch(() => false))) {
+      await openRailBtn.click();
+      await tools.waitFor({ state: 'visible' });
+    }
+  }
+}
+
+async function ensureSlidesExpanded(page: Page): Promise<void> {
+  await ensureStudioToolsVisible(page);
+  const trigger = page.getByRole('button', { name: /^Slides & Images/ });
+  if ((await trigger.getAttribute('aria-expanded')) !== 'true') {
+    await trigger.click();
+  }
+}
+
+test('places the attachment tool inside Studio Rail document tools cleanly with zero canvas stacking and reduced-motion chevron', async ({ page }, info) => {
   if (info.project.name === 'tablet-landscape') await page.setViewportSize({ width: 1280, height: 500 });
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.addInitScript(() => {
@@ -53,62 +76,24 @@ test('aligns the attachment panel with the notes and keeps keyboard focus clear 
     }));
   });
   await page.goto('/?live=1');
-  const panel = page.getByRole('region', { name: 'Slide and image attachments' });
-  const scroll = page.locator('.vn-canvas-scroll');
-  await expect(panel).toHaveCSS('scrollbar-gutter', 'stable both-edges');
-  await expect(scroll).toHaveCSS('scrollbar-gutter', 'stable both-edges');
-  const summary = panel.locator('summary');
-  const chevron = summary.locator('svg');
+  await expect(page.locator('main#main-content [aria-label="Slide and image attachments"]')).toHaveCount(0);
+  await ensureStudioToolsVisible(page);
+
+  const tools = page.getByTestId('studio-document-tools');
+  const panel = tools.getByRole('region', { name: 'Slide and image attachments' });
+  const trigger = panel.getByRole('button', { name: /^Slides & Images/ });
+  const chevron = trigger.locator('svg').last();
+  await expect(trigger).toBeVisible();
   await expect(chevron).toBeVisible();
   expect(await chevron.evaluate((icon) => parseFloat(getComputedStyle(icon).transitionDuration))).toBeLessThanOrEqual(0.01);
-  await summary.focus();
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Shift+Tab');
-  await expect(summary).toBeFocused();
 
-  const measure = () => summary.evaluate((element) => {
-    const card = element.closest('details')!;
-    const notes = document.querySelector('.vn-editor-prose')!;
-    const progress = document.querySelector('.kl-read-progress--top');
-    const cardRect = card.getBoundingClientRect();
-    const panelRect = card.closest('section')!.getBoundingClientRect();
-    const notesRect = notes.getBoundingClientRect();
-    const notesStyle = getComputedStyle(notes);
-    const focus = getComputedStyle(element);
-    const focusExtent = parseFloat(focus.outlineWidth) + parseFloat(focus.outlineOffset);
-    const probe = document.createElement('span');
-    probe.style.color = 'var(--border-hairline)';
-    card.append(probe);
-    const expectedBorder = getComputedStyle(probe).color;
-    probe.remove();
-
-    return {
-      top: cardRect.top,
-      gapAboveFocus: cardRect.top - focusExtent - (progress?.getBoundingClientRect().bottom ?? 0),
-      focusRoom: cardRect.top - panelRect.top - focusExtent,
-      outlineWidth: parseFloat(focus.outlineWidth),
-      leftShift: Math.abs(cardRect.left - (notesRect.left + parseFloat(notesStyle.paddingLeft))),
-      rightShift: Math.abs(cardRect.right - (notesRect.right - parseFloat(notesStyle.paddingRight))),
-      border: getComputedStyle(card).borderTopColor,
-      expectedBorder,
-    };
-  });
-  const initial = await measure();
-  expect(initial.outlineWidth).toBeGreaterThanOrEqual(2);
-  expect(initial.gapAboveFocus).toBeGreaterThanOrEqual(6);
-  expect(initial.focusRoom).toBeGreaterThanOrEqual(0);
-  expect(initial.leftShift).toBeLessThanOrEqual(2);
-  expect(initial.rightShift).toBeLessThanOrEqual(2);
-  expect(initial.border).toBe(initial.expectedBorder);
-
-  await scroll.evaluate((container) => { container.scrollTop = 140; });
-  await expect.poll(() => scroll.evaluate((container) => container.scrollTop)).toBeGreaterThan(0);
-  expect((await measure()).top).toBe(initial.top);
-
+  await trigger.focus();
+  await expect(trigger).toBeFocused();
   await page.keyboard.press('Space');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
   await expect(panel.getByRole('button', { name: 'Add Slide PDF' })).toBeVisible();
-  await expect(chevron).toHaveCSS('rotate', '180deg');
   await page.keyboard.press('Enter');
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await expect(panel.getByRole('button', { name: 'Add Slide PDF' })).toBeHidden();
 });
 
@@ -130,7 +115,8 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
     await route.fulfill({ json: { overview: 'Graph theory', points: ['Dijkstra', 'Đồ thị', 'shortest path'] } });
   });
   await page.goto('/?live=1');
-  await page.getByText('Slides & Images', { exact: true }).click();
+  await ensureStudioToolsVisible(page);
+  await page.getByRole('button', { name: /^Slides & Images/ }).click();
   await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
   try {
     await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
@@ -154,7 +140,8 @@ test('stages PDF slides, saves vocabulary, and expands the saved deck after relo
   await expect(reOpened.getByRole('status')).toHaveCount(0);
   await reOpened.getByRole('button', { name: 'Close', exact: true }).click();
   await page.reload();
-  await page.getByText(/^Slides & Images/).click();
+  await ensureStudioToolsVisible(page);
+  await page.getByRole('button', { name: /^Slides & Images/ }).click();
   await expect(page.getByText('Next recording', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
   const dialog = page.getByRole('dialog', { name: 'deck.pdf' });
@@ -235,7 +222,8 @@ test('pins slide changes and captures a screen image while recording, then creat
   await page.getByRole('main').getByRole('button', { name: 'New Course', exact: true }).click();
   await page.getByRole('textbox', { name: 'Course Name' }).fill('Visual recordings');
   await page.getByRole('button', { name: 'Create Course', exact: true }).click();
-  await page.getByText('Slides & Images', { exact: true }).click();
+  await ensureStudioToolsVisible(page);
+  await page.getByRole('button', { name: /^Slides & Images/ }).click();
   await page.getByLabel('Choose a slide PDF').setInputFiles({ name: 'deck.pdf', mimeType: 'application/pdf', buffer: twoPagePdf() });
   await page.getByRole('button', { name: 'Add Vocabulary' }).click();
   await expect(page.getByText('Slide vocabulary added to this course.')).toBeVisible();
@@ -257,16 +245,20 @@ test('pins slide changes and captures a screen image while recording, then creat
   await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
   await deck.getByRole('button', { name: 'Add Vocabulary' }).click();
   await expect(deck.getByRole('status')).toHaveText('No new vocabulary was found.');
+  const rail = page.getByRole('complementary', { name: 'Lecture overview' });
   await deck.getByRole('button', { name: 'Close', exact: true }).click();
+  await ensureSlidesExpanded(page);
   await expect(page.getByRole('button', { name: /deck\.pdf.*Slide 2/ })).toBeVisible();
-  await page.getByRole('button', { name: 'Pause', exact: true }).filter({ visible: true }).first().click();
-  await expect(page.getByRole('button', { name: 'Resume', exact: true }).filter({ visible: true }).first()).toBeVisible();
+  await rail.getByRole('button', { name: 'Pause', exact: true }).click();
+  await expect(rail.getByRole('button', { name: 'Resume', exact: true })).toBeVisible();
+  await ensureSlidesExpanded(page);
   await expect(page.getByRole('button', { name: 'Take or Add Photo' })).toBeVisible();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
   await deck.getByRole('button', { name: 'Next slide' }).click();
   await expect(deck.getByRole('status')).toContainText('Slide 2 marked at');
   await deck.getByRole('button', { name: 'Close', exact: true }).click();
-  await page.getByRole('button', { name: 'Resume', exact: true }).filter({ visible: true }).first().click();
+  await rail.getByRole('button', { name: 'Resume', exact: true }).click();
+  await ensureSlidesExpanded(page);
   await page.getByRole('button', { name: 'Capture Screen' }).click();
   await expect(page.getByRole('button', { name: 'Screen capture.jpg', exact: true })).toBeVisible();
   expect(await page.evaluate(() => sessionStorage.getItem('screen-stopped'))).toBe('yes');
