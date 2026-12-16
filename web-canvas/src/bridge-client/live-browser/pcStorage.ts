@@ -244,6 +244,27 @@ function writeSessionSecrets(
   }
 }
 
+export function scrubSessionSecrets(secretStorage?: Storage | null): void {
+  const target =
+    secretStorage !== undefined ? secretStorage : resolveSafeBrowserStorage('sessionStorage');
+  if (!target) return;
+  try {
+    target.removeItem(PC_SECRETS_SESSION_KEY);
+    target.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+export function persistSessionSecretsFallback(
+  secrets: NotebookStoredSecrets,
+  secretStorage?: Storage | null,
+): void {
+  const target =
+    secretStorage !== undefined ? secretStorage : resolveSafeBrowserStorage('sessionStorage');
+  writeSessionSecrets(target, secrets);
+}
+
 function readLegacyStudioPreferences(storage: Storage | null): Partial<StudioPreferences> | null {
   if (!storage) return null;
   try {
@@ -358,6 +379,12 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
               sessionSecrets.cfAccessClientSecret !== undefined
                 ? sessionSecrets.cfAccessClientSecret
                 : legacyCfSecret || defaultCfSecret;
+            const secretsFromFallbackDefault =
+              sessionSecrets.apiKey === undefined &&
+              sessionSecrets.cfAccessClientSecret === undefined &&
+              legacyApiKey.length === 0 &&
+              legacyCfSecret.length === 0 &&
+              (resolvedApiKey.length > 0 || resolvedCfSecret.length > 0);
 
             const needsSaveSecrets =
               migratedSecrets ||
@@ -422,6 +449,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                 apiKey: resolvedApiKey,
                 cfAccessClientSecret: resolvedCfSecret,
               },
+              secretsFromFallbackDefault,
               needsSaveSnapshot:
                 migratedNotebookKey || needsSchemaMigration || hasLegacyLocalSecrets,
               needsSaveSecrets,
@@ -462,6 +490,10 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
               ? ''
               : defaults.secrets.cfAccessClientSecret,
       },
+      secretsFromFallbackDefault:
+        sessionSecrets.apiKey === undefined &&
+        sessionSecrets.cfAccessClientSecret === undefined &&
+        (defaults.secrets.apiKey.length > 0 || defaults.secrets.cfAccessClientSecret.length > 0),
       needsSaveSecrets: migratedSecrets,
     };
   }

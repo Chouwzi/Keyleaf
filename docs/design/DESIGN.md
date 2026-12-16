@@ -32,7 +32,9 @@ Every surface follows a strict flat hierarchy: crisp `1px` hairline borders, tac
 | :--- | :--- | :--- | :--- |
 | `--text-primary` | `#0f172a` | `#f1f5f9` | Primary lecture prose, headings, active labels |
 | `--text-secondary` | `#475569` | `#94a3b8` | Margin timestamps, metadata, secondary labels, icons |
-| `--text-muted` | `#64748b` | `#848d9e` | Input placeholders and subtle strikethrough indicators |
+| `--text-muted` | `#526074` | `#909aad` | Input placeholders, secondary counters, and subtle strikethrough indicators |
+| `--glass-bg-regular` / `--glass-bg-opaque` | `rgba(255, 255, 255, 0.80)` / `#ffffff` | `rgba(18, 22, 31, 0.82)` / `#161920` | Floating Liquid Glass functional layer (`backdrop-filter: blur(24px) saturate(1.4)`) and opaque accessibility fallback |
+| `--glass-border` / `--glass-icon-ink` | `rgba(15, 23, 42, 0.09)` / `#334155` | `rgba(241, 245, 249, 0.12)` / `#cbd5e1` | Hairline glass rim and monochrome icon ink on floating capsules |
 
 ### Accent & Functional States
 
@@ -43,15 +45,15 @@ Every surface follows a strict flat hierarchy: crisp `1px` hairline borders, tac
 | `--accent-soft` | `#eff6ff` | `#172554` | Active tab background, active playback/search block wash |
 | `--record-dot` | `#dc2626` | `#f87171` | Live microphone recording status dot |
 | `--danger` / `--danger-text` | `#dc2626` / `#b91c1c` | `#dc2626` / `#fca5a5` | Destructive buttons and delete actions |
-| `--warning-bg` / `--warning-border` / `--warning-text` | `#fef3c7` / `#d97706` / `#92400e` | `#2a2110` / `#f59e0b` / `#fde68a` | Warning callouts, silenced mic alerts, permission banners |
+| `--warning-bg` / `--warning-border` / `--warning-surface-border` / `--warning-text` | `#fef9eb` / `#d97706` / `rgba(217, 119, 6, 0.28)` / `#92400e` | `#2a2110` / `#f59e0b` / `rgba(245, 158, 11, 0.28)` / `#fde68a` | Warning callouts, silenced mic alerts, permission banners (uniform `1px` surface outline; zero thick left-edge stripes) |
 | `--success` / `--success-text` | `#10b981` / `#047857` | `#10b981` / `#34d399` | Saved/ready indicator dot and verified connection text |
 
 ### Callouts, Semantic Highlights & Data Visualization
 
-- **Callouts:**
-  - Definition: `--callout-def-bg` `#f8fafc` (dark `#121a29`) / `--callout-def-border` `#2563eb` (dark `#60a5fa`)
-  - Exam Tip: `--callout-tip-bg` `#f0fdf4` (dark `#0f221b`) / `--callout-tip-border` `#059669` (dark `#34d399`)
-  - Note: `--callout-note-bg` `#f1f5f9` (dark `#1d222d`) / `--callout-note-border` `#475569` (dark `#94a3b8`)
+- **Callouts (Uniform `1px` Hairline Surface Borders, `12px` Radius, Leading Semantic Icon):**
+  - Definition: `--callout-def-bg` `#f8fafc` (dark `#121a29`) / `--callout-def-surface-border` `rgba(37, 99, 235, 0.22)` (dark `rgba(96, 165, 250, 0.24)`)
+  - Exam Tip: `--callout-tip-bg` `#f0fdf4` (dark `#0f221b`) / `--callout-tip-surface-border` `rgba(5, 150, 105, 0.24)` (dark `rgba(52, 211, 153, 0.24)`)
+  - Note: `--callout-note-bg` `#f1f5f9` (dark `#1d222d`) / `--callout-note-surface-border` `var(--border-hairline)`
 - **Search & Inline Highlights:**
   - Search match wash: `--highlight-bg` `#dbeafe` (dark `#1e3a8a`)
   - Semantic swatches: Amber (`#fef3c7`/`#d97706`; dark `rgba(245, 158, 11, 0.22)`/`#fbbf24`), Blue (`#dbeafe`/`#2563eb`; dark `rgba(59, 130, 246, 0.24)`/`#60a5fa`), Green (`#dcfce7`/`#059669`; dark `rgba(16, 185, 129, 0.22)`/`#34d399`), Rose (`#ffe4e6`/`#e11d48`; dark `rgba(244, 63, 94, 0.24)`/`#fb7185`), Purple (`#f3e8ff`/`#7c3aed`; dark `rgba(168, 85, 247, 0.24)`/`#c084fc`).
@@ -96,5 +98,6 @@ Every surface follows a strict flat hierarchy: crisp `1px` hairline borders, tac
 
 - **Layering (`z-index` tokens):** `--z-canvas: 0`, `--z-sticky: 10`, `--z-chrome: 20`, `--z-drawer: 30`, `--z-popover: 40`, `--z-modal: 50`.
 - **Touch & Interaction:** Every interactive button, chip, tab, and slider maintains at least `44x44px` hit target (`touch-action: manipulation`), `2px solid var(--accent-text)` `:focus-visible` outline (`2px` offset), and custom primitives from `web-canvas/src/ui-primitives/` (never native `<select>`, `<input type="checkbox">`, `<input type="range">`, or `window.alert/confirm/prompt`).
-- **Margin Timestamp Chip (`.vn-ts-chip`):** Always-visible `44x44px` right-margin `[mm:ss]` monospace button on every block for one-tap audio jump with zero hover-only dependency.
+- **Margin Timestamp Chip (`.vn-ts-chip`):** Visible by default on desktop (`>= 960px`) as a `44x44px` right-margin `[mm:ss]` monospace button for one-tap audio jump. On compact mobile (`< 960px`), hidden by default (`data-timestamps="peek"`) to reclaim full prose width, revealed 1:1 on right-edge swipe-left peek via single-layer GPU transform (`.vn-ts-peek-track`) and toggleable persistently via `"Show timestamps"` in Studio Controls, alongside Read Mode tap-to-reveal inline replay micro-pills and 1-tap session playback.
+- **Floating Functional Layer (`liquid-glass.md`):** Liquid Glass (`.kl-glass-surface`) is reserved strictly for floating controls (`RecorderPill`, right-edge `Thanh edit PC` vertical dock, `DesktopAskPopover`, `MobileEditDock`, floating horizontal `AudioPlayerBar` pills, `ToastViewport`, and mobile glass navigation headers) with opaque fallbacks under `prefers-reduced-transparency` and `prefers-contrast: more`.
 - **Copy Hygiene:** Plain, calm user-facing language with zero emojis and zero banned engineering terms (verified mechanically against `contracts/lexicon/ux-rules.json`).

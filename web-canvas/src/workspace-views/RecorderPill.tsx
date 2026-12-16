@@ -1,7 +1,12 @@
-import { useState, type ReactNode, type Ref } from 'react';
+import { useEffect, useState, type ReactNode, type Ref } from 'react';
+import {
+  useOptionalHostRuntime,
+  type CaptureTelemetryPayload,
+} from '../bridge-client';
 import type { AudioStatusPayload } from '../bridge-client/types';
 import { useI18n, type TranslationKey } from '../i18n';
 import { FluidDropletOrb, Tooltip } from '../ui-primitives';
+import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 
 export type RecorderPillProps = Readonly<{
   audioStatus: AudioStatusPayload;
@@ -10,11 +15,17 @@ export type RecorderPillProps = Readonly<{
   /** Whether an editable lecture is open (enables the pen). */
   canEdit: boolean;
   isEditing: boolean;
+  canAskAi?: boolean;
+  isAskAiOpen?: boolean;
   onStart: (courseId: string) => void;
   onPause: (lectureId: string) => void;
   onResume: (lectureId: string) => void;
   onRequestStop: (lectureId: string, requiresConfirm: boolean) => void;
   onToggleEdit: () => void;
+  onOpenAskAi?: () => void;
+  askAiButtonRef?: Ref<HTMLButtonElement>;
+  rmsDb?: number;
+  lifted?: boolean;
   shellRef?: Ref<HTMLDivElement>;
   transcriptSlot?: ReactNode;
   quickMarkSlot?: ReactNode;
@@ -81,6 +92,55 @@ const CloseGlyph = () => (
     <path d="m7 7 10 10M17 7 7 17" />
   </Svg>
 );
+const SparklesGlyph = () => (
+  <Svg>
+    <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
+    <path d="M20 3v4" />
+    <path d="M22 5h-4" />
+  </Svg>
+);
+
+/* ---------- Isolated live-telemetry orb (never re-renders parent buttons at 10-30Hz) ---------- */
+
+function RecorderPillOrb({
+  active,
+  fallbackRmsDb,
+  overrideRmsDb,
+  theme,
+}: {
+  active: boolean;
+  fallbackRmsDb: number;
+  overrideRmsDb?: number;
+  theme: 'light' | 'dark';
+}) {
+  const runtime = useOptionalHostRuntime();
+  const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
+    runtime?.getLatestTelemetry('capture') ?? null,
+  );
+
+  useEffect(() => {
+    if (!runtime) return;
+    setCaptureTel(runtime.getLatestTelemetry('capture'));
+    return runtime.observeTelemetryKind('capture', (payload) => {
+      setCaptureTel(payload);
+    });
+  }, [runtime]);
+
+  const liveRmsDb = overrideRmsDb ?? captureTel?.rmsDb ?? fallbackRmsDb ?? -54;
+
+  return (
+    <span
+      className="kl-pill-orb"
+      aria-hidden="true"
+      data-audio-active={active ? 'true' : 'false'}
+      data-rms-db={String(Math.round(liveRmsDb))}
+    >
+      <FluidDropletOrb size="sm" theme={theme} showRipples={false} bare active={active}>
+        <FluidSoundVisualizer active={active} rmsDb={liveRmsDb} theme={theme} variant="pill" />
+      </FluidDropletOrb>
+    </span>
+  );
+}
 
 /* ---------- Button with accessible Tooltip ---------- */
 
@@ -93,6 +153,8 @@ type PillBtnProps = Readonly<{
   /** Renders the oversized droplet-orb button (record) instead of a plain icon button. */
   orb?: boolean;
   placement: 'top' | 'left';
+  testId?: string;
+  buttonRef?: Ref<HTMLButtonElement>;
   children: ReactNode;
 }>;
 
@@ -104,12 +166,16 @@ function PillBtn({
   tone = 'default',
   orb = false,
   placement,
+  testId,
+  buttonRef,
   children,
 }: PillBtnProps) {
   return (
     <Tooltip content={label} placement={placement}>
       <button
+        ref={buttonRef}
         type="button"
+        data-testid={testId}
         aria-label={label}
         aria-pressed={pressed}
         disabled={disabled}
@@ -128,11 +194,17 @@ export function RecorderPill({
   courseId,
   canEdit,
   isEditing,
+  canAskAi = false,
+  isAskAiOpen = false,
   onStart,
   onPause,
   onResume,
   onRequestStop,
   onToggleEdit,
+  onOpenAskAi,
+  askAiButtonRef,
+  rmsDb,
+  lifted = false,
   shellRef,
   transcriptSlot,
   quickMarkSlot,
@@ -156,6 +228,7 @@ export function RecorderPill({
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isPaused = audioStatus.captureState === 'PAUSED';
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const liveActive = isRecording && !audioStatus.isSilenced;
   const label = (key: TranslationKey) => t(key);
 
   const pill = (
@@ -196,6 +269,7 @@ export function RecorderPill({
               {isPaused ? <PlayGlyph /> : <PauseGlyph />}
             </PillBtn>
             <PillBtn
+              testId="recorder-pill-orb"
               label={label('recorderPill.record')}
               tone="accent"
               orb
@@ -203,16 +277,12 @@ export function RecorderPill({
               disabled={isCapturing || courseId === null}
               onClick={() => courseId && onStart(courseId)}
             >
-              <span className="kl-pill-orb" aria-hidden="true">
-                <FluidDropletOrb
-                  size="sm"
-                  theme={theme}
-                  showRipples={false}
-                  bare
-                  active={isRecording}
-                  audioLevel={isRecording ? 0.5 : 0}
-                />
-              </span>
+              <RecorderPillOrb
+                active={liveActive}
+                fallbackRmsDb={audioStatus.rmsDb}
+                overrideRmsDb={rmsDb}
+                theme={theme}
+              />
             </PillBtn>
             <PillBtn
               label={label('recorderPill.end')}
@@ -224,11 +294,25 @@ export function RecorderPill({
               <StopGlyph />
             </PillBtn>
             <span className="kl-pill-sep" aria-hidden="true" />
+            {onOpenAskAi ? (
+              <PillBtn
+                testId="recorder-pill-ask-ai"
+                buttonRef={askAiButtonRef}
+                label={label('recorderPill.askAi')}
+                pressed={isAskAiOpen}
+                tone={isAskAiOpen ? 'accent' : 'default'}
+                placement={tipPlacement}
+                disabled={!canAskAi}
+                onClick={onOpenAskAi}
+              >
+                <SparklesGlyph />
+              </PillBtn>
+            ) : null}
             <PillBtn
               label={label(isEditing ? 'recorderPill.closeTools' : 'recorderPill.openTools')}
               pressed={isEditing}
               placement={tipPlacement}
-              disabled={!canEdit || isCapturing}
+              disabled={!canEdit}
               onClick={onToggleEdit}
             >
               <PenGlyph />
@@ -240,7 +324,11 @@ export function RecorderPill({
 
   if (vertical) return pill;
   return (
-    <div ref={shellRef} className="kl-pill-shell pointer-events-none">
+    <div
+      ref={shellRef}
+      data-lifted={lifted ? 'true' : 'false'}
+      className="kl-pill-shell kl-mobile-pill-lift pointer-events-none"
+    >
       {(transcriptSlot || quickMarkSlot) ? (
         <div className="mx-auto flex w-full max-w-[420px] items-center gap-2">
           {transcriptSlot ? (

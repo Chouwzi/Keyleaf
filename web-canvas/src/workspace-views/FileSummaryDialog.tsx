@@ -24,8 +24,8 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   uploading: 'Uploading to Keyleaf',
   preparing: 'Preparing file',
   extracting: 'Extracting audio',
-  summarizing: 'Gemini is summarizing',
-  switchingModel: 'Trying another Gemini model',
+  summarizing: 'Summarizing notes',
+  switchingModel: 'Trying another AI model',
   saving: 'Saving notes',
 };
 
@@ -89,7 +89,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
     <CustomDialog
       open
       title="Import File & Video"
-      description={'Add a Vietnamese summary to ' + lecture.title + '.'}
+      description={'Add a structured summary to ' + lecture.title + '.'}
       onClose={close}
       footer={
         <>
@@ -125,7 +125,7 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
         </CustomButton>
         <p className="m-0 text-sm text-[var(--text-secondary)]">
           Up to 10 files. Word can be up to 200 MB, PDF and audio up to 50 MB, and video up to 2 GB per file.
-          Keyleaf extracts video audio on this computer and sends only the audio to Gemini.
+          Keyleaf extracts video audio on this computer and sends only the audio to Keyleaf AI.
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">{selectionError}</p> : null}
         {files.length ? (
@@ -146,12 +146,27 @@ export function FileSummaryDialog({ importLectureFile, lecture, onClose }: FileS
                     {percent !== null ? ' · ' + percent + '%' : null}
                   </span>
                   {stage ? (
-                    <progress
-                      className="h-1.5 w-full accent-[var(--accent)]"
+                    <div
+                      role="progressbar"
                       aria-label={stage + ': ' + item.file.name}
-                      max={100}
-                      value={percent ?? undefined}
-                    />
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={percent ?? undefined}
+                      className="h-1.5 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                    >
+                      <div
+                        className={percent === null ? 'vn-refine-bar h-full w-full rounded-full' : 'h-full w-full rounded-full'}
+                        style={{
+                          backgroundColor: 'var(--accent)',
+                          transformOrigin: 'left center',
+                          transform:
+                            percent === null
+                              ? undefined
+                              : `scaleX(${Math.max(0, Math.min(100, percent)) / 100})`,
+                        }}
+                      />
+                    </div>
                   ) : null}
                 </li>
               );

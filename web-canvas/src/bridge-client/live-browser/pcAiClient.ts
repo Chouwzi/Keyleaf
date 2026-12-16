@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { isBlockedMetadataHost, isLoopbackHost } from '../pwa/cloudSyncClient';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
+import { hasAudibleSpeechInWav } from './pcAudioDsp';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 import { resolveThinkingEffort, withThinkingEffort } from './pcThinkingOptions';
 
@@ -218,6 +219,27 @@ function isGoogleOpenAiUrl(targetUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isGemini3FlashLiteModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  return /^gemini-3(?:\.\d+)?-flash-lite\b/.test(normalized);
+}
+
+function defaultAutoReasoningPayload(model: string, withReasoning: boolean): Record<string, unknown> {
+  if (!withReasoning) return {};
+  if (isGemini3FlashLiteModel(model)) {
+    return {
+      extra_body: {
+        google: {
+          thinking_config: {
+            thinking_level: 'minimal',
+          },
+        },
+      },
+    };
+  }
+  return { reasoning_effort: 'low' };
 }
 
 function reasoningCacheKey(targetUrl: string, model: string, effort = 'auto-low'): string {
@@ -1688,7 +1710,7 @@ export class PcAiClient implements PcAiClientLike {
         model,
         (_withFormat, withReasoning) => ({
           model,
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(model, withReasoning),
           messages: [{ role: 'user', content: 'Reply with only the word OK' }],
         }),
         { useResponseFormat: false, timeouts: this.timeouts.health },
@@ -1727,6 +1749,12 @@ export class PcAiClient implements PcAiClientLike {
     if (isEmptyOrHeaderOnlyWav(wavBytes)) {
       throw new Error('Recorded audio clip was empty.');
     }
+    if (!hasAudibleSpeechInWav(wavBytes)) {
+      return {
+        rawContent: '{"verbatim_heard":"","no_lecture_content":true,"ops":[]}',
+        latencyMs: 0,
+      };
+    }
     const b64 = uint8ToBase64(wavBytes);
 
     return this.executeStreamingWithFallback(
@@ -1734,10 +1762,10 @@ export class PcAiClient implements PcAiClientLike {
       settings,
       (withFormat, withStream, withReasoning) => ({
         model,
-        temperature: 0.2,
+        temperature: 0.1,
         ...(withStream ? { stream: true } : {}),
         ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-        ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+        ...defaultAutoReasoningPayload(model, withReasoning),
         messages: [
           { role: 'system', content: systemPrompt },
           {
@@ -1788,10 +1816,10 @@ export class PcAiClient implements PcAiClientLike {
         settings,
         (withFormat, withStream, withReasoning) => ({
           model: chosenModel,
-          temperature: 0.2,
+          temperature: 0.1,
           ...(withStream ? { stream: true } : {}),
           ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(chosenModel, withReasoning),
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: draftsJson },
@@ -1862,7 +1890,7 @@ export class PcAiClient implements PcAiClientLike {
           model,
           temperature: 0.25,
           ...(withStream ? { stream: true } : {}),
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(model, withReasoning),
           messages: messages.map((m) => ({ role: m.role, content: m.content })),
         }),
         {

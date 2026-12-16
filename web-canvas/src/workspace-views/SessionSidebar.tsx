@@ -5,16 +5,20 @@ import { CustomButton, Icon, Popover } from '../ui-primitives';
 import { formatLectureShortMeta } from './lectureDisplay';
 
 const SIDEBAR_WIDTH = 288;
-const EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
-const SLIDE_MS = 200;
+const EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+const SLIDE_MS = 280;
 
 export type SessionSidebarProps = Readonly<{
   open: boolean;
   course: Course | null;
+  courses?: readonly Course[];
   lectures: readonly Lecture[];
   activeLectureId: string | null;
   starredLectureIds?: ReadonlySet<string>;
   onToggle: () => void;
+  onOpenHome?: () => void;
+  onOpenCourseDetail?: (courseId: string) => void;
+  onSelectCourse?: (courseId: string) => void;
   onSelectLecture: (lectureId: string) => void;
   onRenameLecture: (lectureId: string, title: string) => void;
   onDeleteLecture: (lecture: Lecture) => void;
@@ -29,10 +33,14 @@ export type SessionSidebarProps = Readonly<{
 export function SessionSidebar({
   open,
   course,
+  courses = [],
   lectures,
   activeLectureId,
   starredLectureIds,
   onToggle,
+  onOpenHome,
+  onOpenCourseDetail,
+  onSelectCourse,
   onSelectLecture,
   onRenameLecture,
   onDeleteLecture,
@@ -40,6 +48,7 @@ export function SessionSidebar({
 }: SessionSidebarProps) {
   const { t } = useI18n();
   const [menuLectureId, setMenuLectureId] = useState<string | null>(null);
+  const [otherCoursesOpen, setOtherCoursesOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [selectMode, setSelectMode] = useState(false);
@@ -112,6 +121,18 @@ export function SessionSidebar({
     }
   };
 
+  const otherCourses = useMemo(
+    () => courses.filter((c) => c.id !== course?.id),
+    [courses, course?.id],
+  );
+  const lectureCountByCourse = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const l of lectures) {
+      counts.set(l.courseId, (counts.get(l.courseId) ?? 0) + 1);
+    }
+    return counts;
+  }, [lectures]);
+
   const allSelected = deletable.length > 0 && deletable.every((l) => selectedIds.has(l.id));
 
   return (
@@ -122,7 +143,8 @@ export function SessionSidebar({
         className="relative h-full shrink-0"
         style={{
           width: open ? SIDEBAR_WIDTH : 0,
-          overflow: 'hidden',
+          overflow: 'visible',
+          zIndex: 'var(--z-sticky)',
         }}
         aria-hidden={!open}
         ref={wrapperRef}
@@ -139,9 +161,13 @@ export function SessionSidebar({
             backgroundColor: 'var(--bg-rail)',
             border: '1px solid var(--border-hairline)',
             boxShadow: 'var(--shadow-float)',
-            transform: open ? 'translateX(0)' : `translateX(-${SIDEBAR_WIDTH}px)`,
+            transform: open ? 'translate3d(0, 0, 0)' : `translate3d(-${SIDEBAR_WIDTH}px, 0, 0)`,
             opacity: open ? 1 : 0,
-            transition: `transform ${SLIDE_MS}ms ${EASE}, opacity ${SLIDE_MS}ms ${EASE}`,
+            visibility: open ? 'visible' : 'hidden',
+            pointerEvents: open ? 'auto' : 'none',
+            transition: open
+              ? `transform ${SLIDE_MS}ms ${EASE}, opacity 220ms ease`
+              : `transform ${SLIDE_MS}ms ${EASE}, opacity 200ms ease, visibility 0s linear ${SLIDE_MS}ms`,
             willChange: 'transform, opacity',
           }}
         >
@@ -163,21 +189,51 @@ export function SessionSidebar({
               </>
             ) : (
               <>
-                <span className="flex min-w-0 items-center gap-2">
-                  {course ? (
-                    <span
-                      aria-hidden="true"
-                      className="size-2.5 shrink-0 rounded-full"
-                      style={{ backgroundColor: course.colorHex }}
-                    />
-                  ) : null}
-                  <span
-                    className="truncate text-[14px] font-semibold"
-                    style={{ color: 'var(--text-primary)' }}
+                {course && onOpenCourseDetail ? (
+                  <button
+                    type="button"
+                    data-testid="sidebar-course-link"
+                    aria-label={t('nav.openCourse', { course: course.title })}
+                    onClick={() => onOpenCourseDetail(course.id)}
+                    className="flex min-h-[44px] min-w-0 flex-1 cursor-pointer items-center justify-between gap-2 rounded-lg border-0 bg-transparent px-1.5 text-left transition-colors duration-150 hover:bg-[var(--bg-hover)]"
                   >
-                    {course?.title ?? t('sessionSidebar.sessions')}
+                    <span className="flex min-w-0 items-center gap-2">
+                      <span
+                        aria-hidden="true"
+                        className="size-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: course.colorHex }}
+                      />
+                      <span
+                        className="truncate text-[14px] font-semibold"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        {course.title}
+                      </span>
+                    </span>
+                    <Icon
+                      name="chevron-right"
+                      size={14}
+                      className="shrink-0"
+                      style={{ color: 'var(--text-muted)' }}
+                    />
+                  </button>
+                ) : (
+                  <span className="flex min-w-0 items-center gap-2">
+                    {course ? (
+                      <span
+                        aria-hidden="true"
+                        className="size-2.5 shrink-0 rounded-full"
+                        style={{ backgroundColor: course.colorHex }}
+                      />
+                    ) : null}
+                    <span
+                      className="truncate text-[14px] font-semibold"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {course?.title ?? t('sessionSidebar.sessions')}
+                    </span>
                   </span>
-                </span>
+                )}
                 <CustomButton
                   variant="icon"
                   aria-label={t('sessionSidebar.closeSidebar')}
@@ -190,7 +246,22 @@ export function SessionSidebar({
             )}
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2">
+          {onOpenHome && !selectMode ? (
+            <div className="shrink-0 px-2 pt-2">
+              <button
+                type="button"
+                data-testid="sidebar-home-link"
+                onClick={onOpenHome}
+                className="flex min-h-[44px] w-full cursor-pointer items-center gap-2.5 rounded-xl border-0 bg-transparent px-2.5 text-left text-[13.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-secondary)' }}
+              >
+                <Icon name="home" size={15} />
+                <span>{t('topCourseStrip.home')}</span>
+              </button>
+            </div>
+          ) : null}
+
+          <div className="kl-scroll-subtle flex-1 overflow-y-auto p-2">
             {courseLectures.length === 0 ? (
               <p
                 className="m-0 px-3 py-6 text-center text-[13px]"
@@ -210,19 +281,17 @@ export function SessionSidebar({
                     <li
                       key={lecture.id}
                       className={[
-                        'group flex min-h-[48px] origin-left items-center gap-1 rounded-xl pl-2.5 pr-1',
-                        'transition-[transform,background-color] duration-200 ease-out',
-                        'hover:scale-[1.025] hover:bg-[var(--bg-hover)]',
-                        'motion-reduce:transition-none motion-reduce:hover:scale-100',
+                        'group flex min-h-[48px] items-center gap-1 rounded-xl pl-2.5 pr-1',
+                        'transition-colors duration-150 hover:bg-[var(--bg-hover)]',
                       ].join(' ')}
                       style={{
                         backgroundColor: isChecked
                           ? 'var(--accent-soft)'
                           : isActive
-                            ? 'var(--bg-subtle)'
+                            ? 'var(--accent-soft)'
                             : undefined,
                         border: isActive
-                          ? '1px solid var(--border-hairline)'
+                          ? '1px solid var(--accent-surface-border)'
                           : '1px solid transparent',
                       }}
                     >
@@ -290,7 +359,7 @@ export function SessionSidebar({
                           <span className="flex min-w-0 items-center gap-1.5">
                             <span
                               className="truncate text-[13.5px] font-medium"
-                              style={{ color: 'var(--text-primary)' }}
+                              style={{ color: isActive ? 'var(--accent-text)' : 'var(--text-primary)' }}
                             >
                               {lecture.title}
                             </span>
@@ -352,6 +421,58 @@ export function SessionSidebar({
               </ul>
             )}
           </div>
+
+          {!selectMode && otherCourses.length > 0 && onSelectCourse ? (
+            <div
+              data-testid="sidebar-other-courses"
+              className="shrink-0 p-2"
+              style={{ borderTop: '1px solid var(--border-hairline)' }}
+            >
+              <button
+                type="button"
+                aria-expanded={otherCoursesOpen}
+                onClick={() => setOtherCoursesOpen((prev) => !prev)}
+                className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-0 bg-transparent px-2 text-[12px] font-semibold uppercase tracking-[0.05em] transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{ color: 'var(--text-muted)' }}
+              >
+                <span>{t('nav.courses')} ({otherCourses.length})</span>
+                <Icon
+                  name="chevron-down"
+                  size={14}
+                  className={`motion-safe:transition-transform motion-safe:duration-150 ${otherCoursesOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+              {otherCoursesOpen ? (
+                <ul className="kl-scroll-subtle m-0 mt-1 flex max-h-[168px] list-none flex-col gap-0.5 overflow-y-auto p-0">
+                  {otherCourses.map((sibling) => (
+                    <li key={sibling.id}>
+                      <button
+                        type="button"
+                        onClick={() => onSelectCourse(sibling.id)}
+                        className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                        style={{ color: 'var(--text-primary)' }}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span
+                            aria-hidden="true"
+                            className="size-2 shrink-0 rounded-full"
+                            style={{ backgroundColor: sibling.colorHex }}
+                          />
+                          <span className="truncate">{sibling.title}</span>
+                        </span>
+                        <span
+                          className="shrink-0 text-[11.5px] tabular-nums"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          {lectureCountByCourse.get(sibling.id) ?? 0}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          ) : null}
 
           {selectMode ? (
             <div

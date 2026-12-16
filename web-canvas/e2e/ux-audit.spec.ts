@@ -212,9 +212,12 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     await auditCurrentSurface(page, false);
     await page.getByRole('button', { name: 'Done editing' }).click();
 
-    // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
+    // Compact (<960px) drawer: verify 1-tap back-to-course + Studio controls -> Show sidebar dialog a11y & Tab trap
     if (width < 960) {
+      await expect(page.getByTestId('mobile-back-to-course')).toBeVisible();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
       const showBtn = page.getByRole('button', { name: 'Show sidebar' });
+      await expect(showBtn).toBeVisible();
       await showBtn.click();
       const drawerDialog = page.getByRole('dialog', { name: 'Keyleaf' });
       await expect(drawerDialog).toBeVisible();
@@ -226,7 +229,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
       expect(focusInside).toBe(true);
       await page.keyboard.press('Escape');
       await expect(drawerDialog).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
+      await expect(page.getByRole('button', { name: 'Studio controls' })).toBeFocused();
     }
 
     // Toggle Dark mode and verify colors change cleanly
@@ -237,9 +240,9 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     expect(darkBg).not.toBe(lightBg);
     await auditCurrentSurface(page, false);
 
-    // Open Settings dialog (via Show sidebar if compact, or directly)
+    // Open Settings dialog (via Studio controls if compact, or directly)
     if (width < 960) {
-      await page.getByRole('button', { name: 'Show sidebar' }).click();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
     }
     await page.getByRole('button', { name: 'Settings' }).first().click();
     await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();
@@ -359,5 +362,121 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     for (const tok of backLight.tokens) {
       expect(tok.ratio, `Restored light token "${tok.text}" (${tok.color}) on ${backLight.cardBg}`).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  test('DesktopStudioRail resize handle never overlaps .vn-canvas-scroll scrollbar while staying draggable', async ({
+    page,
+  }) => {
+    const viewport = page.viewportSize();
+    test.skip((viewport?.width ?? 0) < 960, 'DesktopStudioRail resizer only renders on desktop viewports (>= 960px)');
+
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const canvas = page.locator('.vn-canvas-scroll');
+    const rail = page.locator('aside[aria-label="Lecture overview"]');
+    const resizer = page.locator('[data-testid="studio-rail-resizer"]');
+    await expect(canvas).toBeVisible();
+    await expect(rail).toBeVisible();
+    await expect(resizer).toBeVisible();
+
+    const geometry = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+      const railEl = document.querySelector<HTMLElement>('aside[aria-label="Lecture overview"]')!;
+      const sepEl = document.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]')!;
+      const cRect = scroller.getBoundingClientRect();
+      const rRect = railEl.getBoundingClientRect();
+      const sRect = sepEl.getBoundingClientRect();
+      const midY = Math.round(cRect.top + cRect.height / 2);
+
+      const describeHit = (x: number, y: number) => {
+        const hit = document.elementFromPoint(x, y) as HTMLElement | null;
+        return {
+          isSeparator: Boolean(hit?.closest('[role="separator"]')),
+          isInsideCanvas: Boolean(hit?.closest('.vn-canvas-scroll')),
+          cursor: hit ? getComputedStyle(hit).cursor : null,
+        };
+      };
+
+      return {
+        scrollable: scroller.scrollHeight > scroller.clientHeight,
+        canvasRight: cRect.right,
+        railLeft: rRect.left,
+        railWidth: rRect.width,
+        resizerLeft: sRect.left,
+        resizerWidth: sRect.width,
+        midY,
+        hitScrollbarCenter: describeHit(cRect.right - 5, midY),
+        hitScrollbarEdge: describeHit(cRect.right - 2, midY),
+        hitResizerInner: describeHit(rRect.left + 4, midY),
+      };
+    });
+
+    expect(geometry.scrollable).toBe(true);
+    expect(geometry.resizerLeft).toBeGreaterThanOrEqual(geometry.canvasRight);
+    expect(geometry.resizerWidth).toBeLessThanOrEqual(12);
+
+    // Canvas scrollbar track hits .vn-canvas-scroll, never [role="separator"]
+    expect(geometry.hitScrollbarCenter.isSeparator).toBe(false);
+    expect(geometry.hitScrollbarCenter.isInsideCanvas).toBe(true);
+    expect(geometry.hitScrollbarEdge.isSeparator).toBe(false);
+    expect(geometry.hitScrollbarEdge.isInsideCanvas).toBe(true);
+
+    // Rail left gutter (railLeft + 4) hits the resize handle with col-resize cursor
+    expect(geometry.hitResizerInner.isSeparator).toBe(true);
+    expect(geometry.hitResizerInner.cursor).toBe('col-resize');
+
+    // Pointer down on canvas scrollbar center must NOT initiate rail resize
+    await page.mouse.move(geometry.canvasRight - 5, geometry.midY);
+    await page.mouse.down();
+    const resizingOnScrollbar = await page.evaluate(() => document.documentElement.dataset.railResizing ?? null);
+    await page.mouse.up();
+    expect(resizingOnScrollbar).toBeNull();
+
+    // Dragging the resize handle at railLeft + 4 widens the rail cleanly, and double-click resets it
+    const handleX = geometry.railLeft + 4;
+    await page.mouse.move(handleX, geometry.midY);
+    await page.mouse.down();
+    await page.mouse.move(handleX - 60, geometry.midY, { steps: 6 });
+    await page.mouse.up();
+
+    const widenedWidth = await rail.evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    expect(widenedWidth).toBeGreaterThan(geometry.railWidth + 30);
+
+    const updatedRailBox = await rail.boundingBox();
+    expect(updatedRailBox).not.toBeNull();
+    await page.mouse.dblclick(updatedRailBox!.x + 4, geometry.midY);
+    await expect
+      .poll(async () => Math.round((await rail.boundingBox())?.width ?? 0))
+      .toBeCloseTo(Math.round(geometry.railWidth), -1);
+
+    // CourseDetailView: clicking directly on trailing chevron opens lecture, and ☆ / 🗑 / › share even pitch
+    await page.locator('[data-testid="nav-crumb-course"]').click();
+    await expect(page.locator('[data-view="course"]')).toBeVisible();
+    const firstRow = page.locator('[data-course-lecture]').first();
+    await expect(firstRow).toBeVisible();
+    await firstRow.hover();
+
+    const spacing = await firstRow.evaluate((row) => {
+      const star = row.querySelector<HTMLElement>('button[aria-label*="Star"], button[aria-label*="Remove star"]')!;
+      const del = row.querySelector<HTMLElement>('button[aria-label^="Delete "]')!;
+      const chev = row.querySelector<HTMLElement>('[data-testid="course-lecture-chevron"]')!;
+      const cx = (el: HTMLElement) => {
+        const r = el.getBoundingClientRect();
+        return r.left + r.width / 2;
+      };
+      const cr = chev.getBoundingClientRect();
+      return {
+        gapStarToDelete: cx(del) - cx(star),
+        gapDeleteToChevron: cx(chev) - cx(del),
+        chevronClickX: cr.left + cr.width / 2,
+        chevronClickY: cr.top + cr.height / 2,
+      };
+    });
+    expect(Math.abs(spacing.gapStarToDelete - spacing.gapDeleteToChevron)).toBeLessThanOrEqual(2);
+
+    // Clicking directly at the rendered chevron coordinates opens the lecture canvas
+    await page.mouse.click(spacing.chevronClickX, spacing.chevronClickY);
+    await expect(page.locator('.vn-canvas-scroll')).toBeVisible();
   });
 });

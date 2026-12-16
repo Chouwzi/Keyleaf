@@ -527,7 +527,7 @@ export interface CloudSynthesisRequest {
   fullTranscript?: string;
   question?: string;
   courseGlossary?: string;
-  preferences?: Partial<StudioPreferences>;
+  preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   existingBlocks: readonly CloudSynthesisContextBlock[];
 }
 
@@ -571,6 +571,7 @@ export interface CloudSynthesisResult {
   citations: CloudSynthesisCitation[];
   mutations: CloudSanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  suggestedQuestions?: string[];
 }
 
 const VALID_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CloudSynthesisAction>([

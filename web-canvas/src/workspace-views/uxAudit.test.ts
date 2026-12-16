@@ -125,7 +125,7 @@ describe('UX-1, UX-2, UX-3 static compliance audit across UI source files', () =
     expect(scrollbarsCss).toContain('[data-theme="dark"]');
     expect(scrollbarsCss).toMatch(/\*::-webkit-scrollbar-button[\s\S]*display:\s*none/);
     expect(scrollbarsCss).toMatch(/\*::-webkit-scrollbar-thumb[\s\S]*background-clip:\s*content-box/);
-    expect(scrollbarsCss).toMatch(/@supports\s+not\s+selector\(::-webkit-scrollbar\)[\s\S]*scrollbar-width:\s*thin/);
+    expect(scrollbarsCss).toMatch(/@supports\s+\(-moz-appearance:\s*none\)[\s\S]*scrollbar-width:\s*thin/);
     expect(scrollbarsCss).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)[\s\S]*\.kl-scroll-smooth[\s\S]*scroll-behavior:\s*auto/);
   });
 });

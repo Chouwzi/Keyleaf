@@ -1,3 +1,4 @@
+import { useI18n } from '../i18n';
 import { CustomAlertDialog } from '../ui-primitives';
 
 export type ConfirmDialogKind =
@@ -24,6 +25,7 @@ export function ConfirmDialogs({
   onConfirmDeleteLectures,
   onConfirmDeleteCourse,
 }: ConfirmDialogsProps) {
+  const { t } = useI18n();
   if (!dialog) return null;
 
   if (dialog.type === 'end-lecture') {
@@ -32,10 +34,10 @@ export function ConfirmDialogs({
         open
         onCancel={onCancel}
         onConfirm={() => onConfirmEndLecture(dialog.lectureId)}
-        title="End this lecture?"
-        description="Recording will stop and any remaining notes will finish syncing. You can continue this lecture later."
-        cancelLabel="Keep Recording"
-        confirmLabel="End Lecture"
+        title={t('confirm.endLectureTitle')}
+        description={t('confirm.endLectureDesc')}
+        cancelLabel={t('confirm.keepRecording')}
+        confirmLabel={t('confirm.endLecture')}
         confirmVariant="danger"
       />
     );
@@ -47,10 +49,10 @@ export function ConfirmDialogs({
         open
         onCancel={onCancel}
         onConfirm={() => onConfirmDeleteLecture(dialog.lectureId)}
-        title="Delete this lecture?"
-        description="This permanently removes the notes and saved audio from this tablet."
-        cancelLabel="Cancel"
-        confirmLabel="Delete"
+        title={t('confirm.deleteLectureTitle')}
+        description={t('confirm.deleteLectureDesc')}
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('confirm.delete')}
         confirmVariant="danger"
       />
     );
@@ -63,10 +65,10 @@ export function ConfirmDialogs({
         open
         onCancel={onCancel}
         onConfirm={() => onConfirmDeleteLectures?.(dialog.lectureIds)}
-        title={`Delete ${count} sessions?`}
-        description="This permanently removes their notes and saved audio from this device."
-        cancelLabel="Cancel"
-        confirmLabel={`Delete ${count}`}
+        title={t('confirm.deleteSessionsTitle', { count })}
+        description={t('confirm.deleteSessionsDesc')}
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('confirm.deleteCount', { count })}
         confirmVariant="danger"
       />
     );
@@ -77,10 +79,10 @@ export function ConfirmDialogs({
       open
       onCancel={onCancel}
       onConfirm={() => onConfirmDeleteCourse(dialog.courseId)}
-      title="Delete this course?"
-      description="This permanently removes the course and all its lectures from this tablet."
-      cancelLabel="Cancel"
-      confirmLabel="Delete"
+      title={t('confirm.deleteCourseTitle')}
+      description={t('confirm.deleteCourseDesc')}
+      cancelLabel={t('common.cancel')}
+      confirmLabel={t('confirm.delete')}
       confirmVariant="danger"
     />
   );

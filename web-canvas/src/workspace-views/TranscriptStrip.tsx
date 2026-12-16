@@ -15,6 +15,7 @@ export interface TranscriptStripProps {
   rmsDb?: number;
   theme?: AppTheme;
   variant?: 'bar' | 'pill';
+  showVisualizer?: boolean;
 }
 
 function formatCaptionDisplay(caption: CaptionTelemetryPayload | null): string {
@@ -35,6 +36,7 @@ export function TranscriptStrip({
   rmsDb,
   theme = 'light',
   variant = 'bar',
+  showVisualizer = true,
 }: TranscriptStripProps) {
   const runtime = useOptionalHostRuntime();
   const [captureTel, setCaptureTel] = useState<CaptureTelemetryPayload | null>(() =>
@@ -83,15 +85,21 @@ export function TranscriptStrip({
       <div
         aria-label="Live audio text"
         aria-live="polite"
-        className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full border px-3 backdrop-blur-lg"
+        className="kl-glass-surface flex h-11 min-w-0 flex-1 items-center gap-2 rounded-full px-3"
         style={{
-          backgroundColor: 'var(--bg-dock)',
-          borderColor: 'var(--border-hairline)',
-          boxShadow: 'var(--shadow-float)',
           color: 'var(--text-secondary)',
         }}
       >
-        <FluidSoundVisualizer active={active} rmsDb={liveRmsDb} theme={theme} variant="inline" />
+        {showVisualizer ? (
+          <FluidSoundVisualizer active={active} rmsDb={liveRmsDb} theme={theme} variant="inline" />
+        ) : (
+          <span
+            aria-hidden="true"
+            data-testid="transcript-strip-dot"
+            className={active ? 'kl-rec-pulse size-1.5 shrink-0 rounded-full' : 'size-1.5 shrink-0 rounded-full'}
+            style={{ backgroundColor: active ? 'var(--accent)' : 'var(--text-muted)' }}
+          />
+        )}
         <span
           data-testid="live-transcript-text"
           className="min-w-0 flex-1 truncate text-[12.5px] leading-none"

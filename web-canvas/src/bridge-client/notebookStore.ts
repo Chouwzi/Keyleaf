@@ -103,6 +103,7 @@ export interface NotebookPersistenceDefaults {
 export interface NotebookPersistenceLoadResult {
   snapshot: NotebookPersistedSnapshot;
   secrets: NotebookStoredSecrets;
+  secretsFromFallbackDefault?: boolean;
   needsSaveSnapshot?: boolean;
   needsSaveSecrets?: boolean;
 }
@@ -523,6 +524,8 @@ export class NotebookStore {
   private readonly clock: () => number;
   private state: NotebookPersistedSnapshot;
   private secrets: NotebookStoredSecrets;
+  private secretWriteEpoch = 0;
+  private secretsFromFallbackDefault = false;
   private refinement: RefinementStatus = {
     lectureId: null,
     phase: 'idle',
@@ -561,6 +564,7 @@ export class NotebookStore {
       apiKey: loaded.secrets.apiKey,
       cfAccessClientSecret: loaded.secrets.cfAccessClientSecret,
     };
+    this.secretsFromFallbackDefault = loaded.secretsFromFallbackDefault === true;
 
     if (loaded.needsSaveSecrets) {
       this.persistSecrets();
@@ -657,6 +661,38 @@ export class NotebookStore {
 
   getVaultStatus(): VaultStatus {
     return this.state.vaultStatus;
+  }
+
+  getSecretWriteEpoch(): number {
+    return this.secretWriteEpoch;
+  }
+
+  areSecretsFromFallbackDefault(): boolean {
+    return this.secretsFromFallbackDefault;
+  }
+
+  /**
+   * Hydrates persisted browser vault secrets ONLY if no newer user secret write
+   * occurred since `expectedEpoch` was captured. Does NOT echo cleartext back to
+   * sessionStorage.
+   */
+  hydratePersistedSecrets(secrets: NotebookStoredSecrets, expectedEpoch: number): boolean {
+    if (expectedEpoch !== this.secretWriteEpoch) return false;
+    this.secrets = {
+      apiKey: secrets.apiKey,
+      cfAccessClientSecret: secrets.cfAccessClientSecret,
+    };
+    this.secretsFromFallbackDefault = false;
+    if (this.state.vaultStatus === 'corrupted') {
+      this.state.vaultStatus = 'ok';
+    }
+    return true;
+  }
+
+  markVaultCorruptedIfUnchanged(expectedEpoch: number): boolean {
+    if (expectedEpoch !== this.secretWriteEpoch) return false;
+    this.state.vaultStatus = 'corrupted';
+    return true;
   }
 
   hasApiKey(): boolean {
@@ -975,7 +1011,7 @@ export class NotebookStore {
       lectureId,
       sortKey: nextFractionalSortKey(blocks[blocks.length - 1]?.sortKey ?? null),
       type: 'audio_bookmark',
-      contentMd: 'Saved audio clip (tap timestamp to listen)',
+      contentMd: 'Audio clip',
       codeLang: null,
       calloutKind: null,
       audioStartMs: startMs,
@@ -1061,8 +1097,10 @@ export class NotebookStore {
             break;
           }
           const idx = current.findIndex((b) => b.id === delta.retractedBlockId);
-          if (idx >= 0) current.splice(idx, 1, delta.replacement);
-          else current.push(delta.replacement);
+          if (idx < 0) {
+            break;
+          }
+          current.splice(idx, 1, delta.replacement);
           if (delta.replacement.status === 'user_locked') lockedIds.add(delta.replacement.id);
           applied.push(delta);
           break;
@@ -1221,6 +1259,8 @@ export class NotebookStore {
     }
 
     if (secretsChanged) {
+      this.secretWriteEpoch += 1;
+      this.secretsFromFallbackDefault = false;
       this.persistSecrets();
     }
     this.persistSnapshot();
@@ -1266,6 +1306,8 @@ export class NotebookStore {
   }
 
   resetVault(): void {
+    this.secretWriteEpoch += 1;
+    this.secretsFromFallbackDefault = false;
     this.secrets = { apiKey: '', cfAccessClientSecret: '' };
     this.state.vaultStatus = 'ok';
     this.persistSecrets();

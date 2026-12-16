@@ -8,7 +8,7 @@ import {
   STITCH_BASE_RADIUS,
 } from './dropletKinematics';
 
-export type FluidVisualizerVariant = 'hero' | 'panel' | 'compact' | 'inline';
+export type FluidVisualizerVariant = 'hero' | 'panel' | 'compact' | 'pill' | 'inline';
 
 export type FluidSoundVisualizerProps = Readonly<{
   active: boolean;
@@ -95,6 +95,7 @@ const VARIANT_DIMENSIONS: Record<FluidVisualizerVariant, VariantDimensions> = {
   hero: { boxPx: 136, baseRadius: 28, shadowBlur: 12, shadowOffsetY: 6 },
   panel: { boxPx: 116, baseRadius: 24, shadowBlur: 10, shadowOffsetY: 5 },
   compact: { boxPx: 72, baseRadius: 14, shadowBlur: 7, shadowOffsetY: 4 },
+  pill: { boxPx: 52, baseRadius: 14, shadowBlur: 6, shadowOffsetY: 3 },
   inline: { boxPx: 44, baseRadius: 9, shadowBlur: 3.5, shadowOffsetY: 1.5 },
 };
 

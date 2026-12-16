@@ -33,6 +33,8 @@ export type TopCourseStripProps = Readonly<{
   exportDisabled?: boolean;
   exportResult?: ExportResultPayload | null;
   suppressSearchDropdown?: boolean;
+  studioRailOpen?: boolean;
+  onToggleStudioRail?: () => void;
   onOpenHome?: () => void;
   onOpenCourseDetail?: (courseId: string) => void;
   onOpenGlobalSearch?: (initialQuery?: string) => void;
@@ -66,6 +68,8 @@ export function TopCourseStrip({
   exportDisabled = false,
   exportResult = null,
   suppressSearchDropdown = false,
+  studioRailOpen = false,
+  onToggleStudioRail,
   onOpenHome,
   onOpenCourseDetail,
   onOpenGlobalSearch,
@@ -90,7 +94,10 @@ export function TopCourseStrip({
   const [courseMenuOpen, setCourseMenuOpen] = useState(false);
   const [lectureMenuOpen, setLectureMenuOpen] = useState(false);
   const [courseFilterQuery, setCourseFilterQuery] = useState('');
+  const [searchDropdownDismissed, setSearchDropdownDismissed] = useState(false);
   const searchDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const ignoreNextSearchFocusRef = useRef(false);
   const courseMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const lectureMenuBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -119,6 +126,27 @@ export function TopCourseStrip({
       }
     };
   }, []);
+
+  // Standalone fallback: when TopCourseStrip is mounted without a parent Global Search modal handler,
+  // wire Ctrl+K / Cmd+K (with no modal dialog open) to focus & select the inline Search notes input.
+  useEffect(() => {
+    if (onOpenGlobalSearch || courses.length === 0) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k') return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+        return;
+      }
+      const input = searchInputRef.current;
+      if (!input) return;
+      event.preventDefault();
+      setSearchDropdownDismissed(false);
+      input.focus();
+      input.select();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [courses.length, onOpenGlobalSearch, searchInputRef]);
 
   const activeCourse = useMemo(
     () => courses.find((c) => c.id === activeCourseId) ?? courses[0] ?? null,
@@ -152,6 +180,7 @@ export function TopCourseStrip({
 
   const handleSearchInput = (nextValue: string) => {
     setLocalSearch(nextValue);
+    setSearchDropdownDismissed(false);
     if (searchDebounceRef.current) {
       clearTimeout(searchDebounceRef.current);
       searchDebounceRef.current = null;
@@ -175,6 +204,7 @@ export function TopCourseStrip({
       searchDebounceRef.current = null;
     }
     setLocalSearch('');
+    setSearchDropdownDismissed(false);
     onSearchChange('');
     searchInputRef.current?.focus();
   };
@@ -204,7 +234,7 @@ export function TopCourseStrip({
       }}
     >
       {/* Left: Brand + Clear Home Return + Interactive Breadcrumb Switchers */}
-      <nav aria-label="Workspace breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+      <nav aria-label="Workspace breadcrumb" className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-clip overflow-y-visible">
         <KeyleafLogo size={18} className="shrink-0" />
 
         {onOpenHome && courses.length > 0 ? (
@@ -217,6 +247,7 @@ export function TopCourseStrip({
             <Tooltip content={t('topCourseStrip.backToHome')} placement="bottom">
               <button
                 type="button"
+                data-testid="nav-crumb-home"
                 aria-label="Keyleaf home"
                 onClick={onOpenHome}
                 className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center bg-transparent p-0"
@@ -228,7 +259,7 @@ export function TopCourseStrip({
                     color: 'var(--text-primary)',
                   }}
                 >
-                  <Icon name="arrow-left" size={13} />
+                  <Icon name="home" size={14} />
                   <span>{t('topCourseStrip.home')}</span>
                 </span>
               </button>
@@ -238,61 +269,87 @@ export function TopCourseStrip({
 
         {activeCourse ? (
           <>
-            <span
+            <Icon
+              name="chevron-right"
+              size={13}
               aria-hidden="true"
-              className="shrink-0 px-0.5 text-[13px]"
+              className="shrink-0"
               style={{ color: 'var(--text-muted)' }}
-            >
-              /
-            </span>
+            />
 
-            <Tooltip
-              content="Switch course or view details"
-              placement="bottom"
-              disabled={courseMenuOpen}
-              wrapperClassName="min-w-0 shrink"
-            >
-              <button
-                ref={courseMenuBtnRef}
-                type="button"
-                data-testid="top-course-switcher"
-                aria-label="Switch course"
-                aria-haspopup="dialog"
-                aria-expanded={courseMenuOpen}
-                onClick={() => {
-                  setLectureMenuOpen(false);
-                  setCourseMenuOpen((prev) => !prev);
-                }}
-                className="group inline-flex min-h-[44px] min-w-[44px] max-w-[180px] xl:max-w-[220px] w-full cursor-pointer items-center bg-transparent p-0"
+            <div className="inline-flex min-w-0 shrink items-center">
+              <Tooltip
+                content={t('nav.openCourse', { course: activeCourse.title })}
+                placement="bottom"
+                disabled={courseMenuOpen || lectureMenuOpen}
+                wrapperClassName="min-w-0 shrink"
               >
-                <span
-                  className="inline-flex h-[30px] max-w-full items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
-                  style={
-                    courseMenuOpen
-                      ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
-                      : { color: 'var(--text-secondary)' }
-                  }
+                <button
+                  type="button"
+                  data-testid="nav-crumb-course"
+                  aria-label={t('nav.openCourse', { course: activeCourse.title })}
+                  onClick={() => {
+                    setLectureMenuOpen(false);
+                    setCourseMenuOpen(false);
+                    if (onOpenCourseDetail) {
+                      onOpenCourseDetail(activeCourse.id);
+                    } else {
+                      setCourseMenuOpen((prev) => !prev);
+                    }
+                  }}
+                  className="group relative z-10 inline-flex min-h-[44px] min-w-[44px] max-w-[160px] xl:max-w-[200px] cursor-pointer items-center bg-transparent p-0"
                 >
                   <span
-                    aria-hidden="true"
-                    className="size-[8px] shrink-0 rounded-full"
-                    style={{ backgroundColor: activeCourse.colorHex }}
-                  />
-                  <span className="truncate">{activeCourse.title}</span>
-                  <Icon name="chevron-down" size={13} className="shrink-0 opacity-75" />
-                </span>
-              </button>
-            </Tooltip>
+                    className="inline-flex h-[30px] max-w-full items-center gap-1.5 rounded-[8px] px-2.5 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
+                    style={{ color: 'var(--text-secondary)' }}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="size-[8px] shrink-0 rounded-full"
+                      style={{ backgroundColor: activeCourse.colorHex }}
+                    />
+                    <span className="truncate">{activeCourse.title}</span>
+                  </span>
+                </button>
+              </Tooltip>
+
+              <Tooltip content="Switch course" placement="bottom" disabled={courseMenuOpen}>
+                <button
+                  ref={courseMenuBtnRef}
+                  type="button"
+                  data-testid="top-course-switcher"
+                  aria-label="Switch course"
+                  aria-haspopup="dialog"
+                  aria-expanded={courseMenuOpen}
+                  onClick={() => {
+                    setLectureMenuOpen(false);
+                    setCourseMenuOpen((prev) => !prev);
+                  }}
+                  className="group -ml-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+                >
+                  <span
+                    className="inline-flex h-[30px] w-[28px] items-center justify-center rounded-[8px] transition-colors duration-150 group-hover:bg-[var(--bg-subtle)]"
+                    style={
+                      courseMenuOpen
+                        ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                        : { color: 'var(--text-secondary)' }
+                    }
+                  >
+                    <Icon name="chevron-down" size={13} className="shrink-0" />
+                  </span>
+                </button>
+              </Tooltip>
+            </div>
 
             {activeLecture ? (
               <>
-                <span
+                <Icon
+                  name="chevron-right"
+                  size={13}
                   aria-hidden="true"
-                  className="shrink-0 px-0.5 text-[13px]"
+                  className="shrink-0"
                   style={{ color: 'var(--text-muted)' }}
-                >
-                  /
-                </span>
+                />
 
                 <Tooltip
                   content="Switch lecture in this course"
@@ -351,7 +408,9 @@ export function TopCourseStrip({
               {t('topCourseStrip.searchNotes')}
             </label>
             <div
-              className="kl-focus-ring flex h-[32px] w-[156px] lg:w-[176px] xl:w-[216px] items-center gap-1 rounded-[8px] border border-transparent pr-1.5"
+              ref={searchBoxRef}
+              data-testid="top-search-box"
+              className="kl-focus-ring flex h-[36px] w-[164px] lg:w-[188px] xl:w-[224px] items-center gap-1 rounded-[10px] border border-transparent pr-1.5"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
               }}
@@ -362,7 +421,7 @@ export function TopCourseStrip({
                 type="button"
                 aria-label="Open global search"
                 onClick={() => onOpenGlobalSearch(localSearch)}
-                className="-ml-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
+                className="-my-1 -ml-1 -mr-1.5 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
                 style={{ color: 'var(--text-secondary)' }}
               >
                 <Icon name="search" size={14} />
@@ -379,6 +438,13 @@ export function TopCourseStrip({
             type="text"
             placeholder={t('topCourseStrip.searchPlaceholder')}
             value={localSearch}
+            onFocus={() => {
+              if (ignoreNextSearchFocusRef.current) {
+                ignoreNextSearchFocusRef.current = false;
+                return;
+              }
+              setSearchDropdownDismissed(false);
+            }}
             onChange={(e) => handleSearchInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && onOpenGlobalSearch) {
@@ -386,7 +452,7 @@ export function TopCourseStrip({
                 onOpenGlobalSearch(localSearch);
               }
             }}
-            className="kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-[var(--text-secondary)]"
+            className="kl-input-bare -my-1 h-[44px] min-h-[44px] w-full min-w-0 flex-1 bg-transparent py-[12px] text-[13px] leading-[20px] outline-none placeholder:text-[var(--text-secondary)]"
             style={{ color: 'var(--text-primary)' }}
           />
           {isSearching ? (
@@ -395,7 +461,7 @@ export function TopCourseStrip({
                 variant="icon"
                 visualSize="xs"
                 aria-label={t('topCourseStrip.clearSearch')}
-                className="-mr-2"
+                className="-my-1 -mr-2"
                 onClick={handleClearSearch}
               >
                 <Icon name="x" size={13} />
@@ -467,6 +533,26 @@ export function TopCourseStrip({
             <Icon name="settings" size={16} />
           </CustomButton>
         </Tooltip>
+
+        {onToggleStudioRail ? (
+          <Tooltip content={t('topCourseStrip.toggleStudioPanel')} placement="bottom">
+            <CustomButton
+              variant="icon"
+              visualSize="sm"
+              data-testid="top-studio-rail-toggle"
+              aria-label={t('topCourseStrip.toggleStudioPanel')}
+              aria-pressed={studioRailOpen}
+              onClick={onToggleStudioRail}
+              style={
+                studioRailOpen
+                  ? { color: 'var(--accent-text)' }
+                  : { color: 'var(--text-secondary)' }
+              }
+            >
+              <Icon name="panel-right" size={16} />
+            </CustomButton>
+          </Tooltip>
+        ) : null}
       </div>
 
       {/* Searchable Course Switcher Popover */}
@@ -702,108 +788,116 @@ export function TopCourseStrip({
         </div>
       </Popover>
 
-      {isSearching && !suppressSearchDropdown ? (
-        <div
-          role="region"
-          aria-label="Search results"
-          className="kl-scroll-subtle absolute right-4 top-[54px] w-[368px] max-w-[calc(100vw-32px)] overflow-y-auto rounded-xl p-2.5"
-          style={{
-            maxHeight: 'calc(var(--vn-viewport-height, 100dvh) * 0.68)',
-            zIndex: 'var(--z-popover)',
-            backgroundColor: 'var(--bg-elevated)',
-            border: '1px solid var(--border-hairline)',
-            boxShadow: 'var(--shadow-popover)',
-          }}
-        >
-          {onOpenGlobalSearch ? (
-            <div className="mb-2 flex items-center justify-between gap-2 px-1">
-              <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Quick matches
-              </span>
-              <CustomButton
-                variant="ghost"
-                size="sm"
-                onClick={() => onOpenGlobalSearch(localSearch)}
-              >
-                <span>Open full search</span>
-              </CustomButton>
-            </div>
-          ) : null}
+      <Popover
+        open={isSearching && !suppressSearchDropdown && !searchDropdownDismissed}
+        onClose={() => setSearchDropdownDismissed(true)}
+        onEscapeDismiss={() => {
+          ignoreNextSearchFocusRef.current = true;
+          searchInputRef.current?.focus();
+        }}
+        anchorRef={searchBoxRef}
+        role="region"
+        ariaLabel="Search results"
+        align="end"
+        placement="bottom"
+        offsetPx={8}
+        minTopPx={56}
+        maxHeight="calc(var(--vn-viewport-height, 100dvh) * 0.68)"
+        focusFirst={false}
+        showArrow={false}
+        className="w-[368px] max-w-[calc(100vw-32px)] p-2.5"
+      >
+        {onOpenGlobalSearch ? (
+          <div className="mb-2 flex items-center justify-between gap-2 px-1">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+              Quick matches
+            </span>
+            <CustomButton
+              variant="ghost"
+              size="sm"
+              onClick={() => onOpenGlobalSearch(localSearch)}
+            >
+              <span>Open full search</span>
+            </CustomButton>
+          </div>
+        ) : null}
 
-          {publicHits.length > 0 ? (
-            <ul className="m-0 flex list-none flex-col gap-2 p-0">
-              {publicHits.map((hit) => {
-                const course = courses.find((c) => c.id === hit.courseId);
-                return (
-                  <li key={`${hit.lectureId}-${hit.blockId}`}>
-                    <button
-                      type="button"
-                      onClick={() => onSelectSearchHit(hit)}
-                      className="flex min-h-[56px] w-full flex-col gap-1 rounded-lg px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
-                      style={{
-                        backgroundColor: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-hairline)',
-                      }}
-                    >
-                      <div className="flex w-full items-center justify-between gap-2">
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            aria-hidden="true"
-                            className="size-2.5 shrink-0 rounded-full"
-                            style={{ backgroundColor: course?.colorHex ?? 'var(--accent)' }}
-                          />
-                          <span
-                            className="truncate text-[12px]"
-                            style={{ color: 'var(--text-secondary)' }}
-                          >
-                            {hit.courseTitle}
-                          </span>
-                        </span>
+        {publicHits.length > 0 ? (
+          <ul className="m-0 flex list-none flex-col gap-2 p-0">
+            {publicHits.map((hit) => {
+              const course = courses.find((c) => c.id === hit.courseId);
+              return (
+                <li key={`${hit.lectureId}-${hit.blockId}`}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchDropdownDismissed(true);
+                      onSelectSearchHit(hit);
+                    }}
+                    className="flex min-h-[56px] w-full flex-col gap-1 rounded-lg px-3 py-2 text-left transition-colors duration-150 hover:bg-[var(--bg-subtle)]"
+                    style={{
+                      backgroundColor: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5">
                         <span
-                          className="shrink-0 font-mono text-[12px] tabular-nums"
+                          aria-hidden="true"
+                          className="size-2.5 shrink-0 rounded-full"
+                          style={{ backgroundColor: course?.colorHex ?? 'var(--accent)' }}
+                        />
+                        <span
+                          className="truncate text-[12px]"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          {formatTimestampMs(hit.audioStartMs)}
+                          {hit.courseTitle}
                         </span>
-                      </div>
-                      <div
-                        className="truncate text-[13.5px] font-medium"
-                        style={{ color: 'var(--text-primary)' }}
-                      >
-                        {hit.lectureTitle}
-                      </div>
-                      <div
-                        className="line-clamp-2 text-[12.5px] leading-[1.45]"
+                      </span>
+                      <span
+                        className="shrink-0 font-mono text-[12px] tabular-nums"
                         style={{ color: 'var(--text-secondary)' }}
                       >
-                        {renderHighlightedSnippet(hit.snippet, localSearch)}
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          ) : searchSettled ? (
-            <div className="flex flex-col items-center px-3 py-6 text-center">
-              <p className="m-0 text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
-                No matching notes
-              </p>
-              <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
-                Try fewer words or check spelling.
-              </p>
-              <div className="mt-3">
-                <CustomButton variant="secondary" size="sm" onClick={handleClearSearch}>
-                  Clear search
-                </CustomButton>
-              </div>
+                        {formatTimestampMs(hit.audioStartMs)}
+                      </span>
+                    </div>
+                    <div
+                      className="truncate text-[13.5px] font-medium"
+                      style={{ color: 'var(--text-primary)' }}
+                    >
+                      {hit.lectureTitle}
+                    </div>
+                    <div
+                      className="line-clamp-2 text-[12.5px] leading-[1.45]"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
+                      {renderHighlightedSnippet(hit.snippet, localSearch)}
+                    </div>
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        ) : searchSettled ? (
+          <div className="flex flex-col items-center px-3 py-6 text-center">
+            <p className="m-0 text-[14px] font-medium" style={{ color: 'var(--text-primary)' }}>
+              No matching notes
+            </p>
+            <p className="m-0 mt-1 text-[12.5px]" style={{ color: 'var(--text-secondary)' }}>
+              Try fewer words or check spelling.
+            </p>
+            <div className="mt-3">
+              <CustomButton variant="secondary" size="sm" onClick={handleClearSearch}>
+                Clear search
+              </CustomButton>
             </div>
-          ) : (
-            <div className="px-3 py-5 text-center text-[13px]" style={{ color: 'var(--text-secondary)' }}>
-              Searching...
-            </div>
-          )}
-        </div>
-      ) : null}
+          </div>
+        ) : (
+          <div className="px-3 py-5 text-center text-[13px]" style={{ color: 'var(--text-secondary)' }}>
+            Searching...
+          </div>
+        )}
+      </Popover>
     </aside>
   );
 }

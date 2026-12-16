@@ -31,8 +31,8 @@ export const CustomTextarea = forwardRef<HTMLTextAreaElement, CustomTextareaProp
           aria-invalid={error ? 'true' : undefined}
           aria-describedby={describedBy}
           className={cn(
-            'min-h-[88px] w-full resize-y rounded-[9px] px-3 py-2.5 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
-            monospace && 'font-mono text-[13px] leading-[1.55]',
+            'min-h-[88px] w-full resize-y rounded-[9px] px-3 py-2.5 text-[16px] min-[960px]:text-[14px] outline-none placeholder:text-[var(--text-muted)]',
+            monospace && 'font-mono text-[16px] min-[960px]:text-[13px] leading-[1.55]',
             className,
           )}
           style={{

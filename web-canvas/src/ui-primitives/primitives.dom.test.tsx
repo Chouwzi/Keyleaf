@@ -782,6 +782,110 @@ describe('ui-primitives', () => {
     expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
   });
 
+  it('Tooltip suppresses flicker on pointerdown -> focus -> click and while aria-expanded="true", while restoring keyboard Tab focus', () => {
+    vi.useFakeTimers();
+    try {
+      function MenuTriggerHarness() {
+        const [expanded, setExpanded] = useState(false);
+        return (
+          <Tooltip content="Switch course" delayMs={100}>
+            <button
+              type="button"
+              data-testid="menu-trigger"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              Courses
+            </button>
+          </Tooltip>
+        );
+      }
+
+      const el = mount(<MenuTriggerHarness />);
+      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="menu-trigger"]')!;
+      const wrapper = trigger.parentElement!;
+
+      // Hover opens tooltip after delay
+      act(() => {
+        wrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(120);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Switch course');
+
+      // Real browser click sequence: pointerdown -> focus -> click -> MUST stay hidden with zero flicker
+      act(() => {
+        trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.click();
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      // Hovering / focusing while aria-expanded="true" also stays suppressed
+      act(() => {
+        wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+        wrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(150);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      // Close menu, commit aria-expanded="false", leave pointer, switch to keyboard modality (Tab) -> focus shows tooltip cleanly
+      act(() => {
+        trigger.click();
+        trigger.blur();
+        wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Switch course');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Popover respects minTopPx, maxHeight, and overflowY overrides for bounded side popovers', () => {
+    function BoundedPopoverHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <div>
+          <button ref={anchorRef} type="button">
+            Anchor
+          </button>
+          <Popover
+            open
+            onClose={() => {}}
+            anchorRef={anchorRef}
+            placement="left"
+            minTopPx={64}
+            maxHeight="min(560px, calc(var(--vn-viewport-height, 100dvh) - 140px))"
+            overflowY="hidden"
+            ariaLabel="Bounded side popover"
+          >
+            <div>Scrollable content</div>
+          </Popover>
+        </div>
+      );
+    }
+
+    mount(<BoundedPopoverHarness />);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="Bounded side popover"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.style.maxHeight).toContain('560px');
+    expect(dialog!.style.overflowY).toBe('hidden');
+    expect(Number.parseFloat(dialog!.style.top)).toBeGreaterThanOrEqual(64);
+  });
+
   it('ColorPicker updates color via HEX, RGB inputs, hue slider, and opacity slider', () => {
     const onChange = vi.fn();
     const el = mount(<ColorPicker value="#5823CD" onChange={onChange} showAlpha />);

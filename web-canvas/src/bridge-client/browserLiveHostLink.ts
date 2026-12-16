@@ -10,6 +10,7 @@ import {
 import { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
+import { readStoredNoteLanguage } from '../shared/noteLanguage';
 import {
   PRIVATE_NOTES_CHANGED,
   readPrivateNoteArrays,
@@ -40,9 +41,11 @@ import {
   type IntentReply,
   type IntentRequest,
   type NotebookIntentRequest,
+  type NoteSummaryStyle,
   type PlaybackIntentRequest,
   type PlaybackProjection,
   type PlaybackTelemetryPayload,
+  type SecretPersistenceBridge,
   type StatePatch,
   type VaultIntentRequest,
   type WriteOnlySecrets,
@@ -62,9 +65,31 @@ import { summarizeFileAsNotes } from './live-browser/pcFileSummary';
 import {
   createDefaultPcSettings,
   PcStorageNotebookPersistence,
+  persistSessionSecretsFallback,
+  scrubSessionSecrets,
   type PcNotebookStore,
+  type StudioCapturePreferences,
 } from './live-browser/pcStorage';
-import { runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
+import {
+  PcSecretVault,
+  readRememberKeysPreference,
+  writeRememberKeysPreference,
+} from './live-browser/pcSecretVault';
+import {
+  LIBRARY_QA_SCOPE_ID,
+  type CourseQaBridge,
+  type CourseQaResult,
+  type CourseQaTurn,
+} from './courseQaTypes';
+import {
+  buildCoursePromptContext,
+  buildEmptyCourseQaResult,
+  buildHostedCourseRequestPayload,
+  extractCourseAnswerCitations,
+  runLiveCourseQaTurn,
+  subscribeCourseQaStream,
+} from './live-browser/pcCourseQa';
+import { cleanTutorAnswer, runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
 import {
   classifyPipelineError,
   type ClassifiedPipelineError,
@@ -207,6 +232,9 @@ export interface BrowserLiveHostLinkOptions {
   getCloudAuthToken?: () => string | null | Promise<string | null>;
   useCloudCookieAuth?: boolean;
   serviceModeStorage?: Storage | null;
+  secretVault?: PcSecretVault | null;
+  rememberKeysStorage?: Storage | null;
+  secretSessionStorage?: Storage | null;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -256,6 +284,15 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly sessionController: LiveSessionController;
   private readonly listeners = new Set<(frame: HostToWebFrame) => void>();
   private readonly qaUndoSnapshots = new Map<string, NoteBlock[]>();
+  private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
+  private readonly secretVault: PcSecretVault | null;
+  private readonly rememberKeysStorage: Storage | null | undefined;
+  private readonly secretSessionStorage: Storage | null | undefined;
+  private rememberKeys: boolean;
+  private secretsHydrationPromise: Promise<void> | null = null;
+  private secretsHydrated = false;
+  readonly secretPersistence: SecretPersistenceBridge;
+  readonly courseQa: CourseQaBridge;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -264,6 +301,7 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private activeSourceId: string;
+  private sessionSummaryStyleOverride: NoteSummaryStyle | null = null;
   private captureNoticeSeq = 0;
   private lastPlaybackCold: PlaybackProjection = {
     lectureId: null,
@@ -283,6 +321,17 @@ export class BrowserLiveHostLink implements HostLink {
       options.meetExtensionOriginOverride,
     );
     this.store = options.store ?? createDefaultBrowserStore(this.clock);
+    this.secretVault = options.secretVault !== undefined ? options.secretVault : new PcSecretVault();
+    this.rememberKeysStorage = options.rememberKeysStorage;
+    this.secretSessionStorage = options.secretSessionStorage;
+    this.rememberKeys = readRememberKeysPreference(this.rememberKeysStorage);
+
+    this.secretPersistence = {
+      supported: Boolean(this.secretVault?.isSupported()),
+      getRememberKeys: () => this.rememberKeys,
+      setRememberKeys: (remember: boolean) => this.handleSetRememberKeys(remember),
+      isHydrated: () => this.secretsHydrated,
+    };
 
     const supportsMeeting =
       options.supportsMeetingAudio ??
@@ -296,6 +345,16 @@ export class BrowserLiveHostLink implements HostLink {
     this.activeSourceId =
       preferMeet && supportsMeeting ? MEETING_CAPTURE_SOURCE.id : MIC_CAPTURE_SOURCE.id;
 
+    this.courseQa = {
+      getCourseQaTurns: (courseId: string) => [...(this.courseQaTurns.get(courseId) ?? [])],
+      clearCourseQa: (courseId: string) => {
+        this.courseQaTurns.delete(courseId);
+      },
+      subscribeCourseQaStream,
+      askCourseQuestion: (courseId: string, question: string) =>
+        this.askCourseQuestion(courseId, question),
+    };
+
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.serviceModeStorage = options.serviceModeStorage;
     this.explicitCloudAuthTokenProvider = options.getCloudAuthToken;
@@ -306,9 +365,14 @@ export class BrowserLiveHostLink implements HostLink {
       : resolveHostedCloudBaseUrl(options.cloudBaseUrl);
     this.configureCloudClient(resolvedCloudBaseUrl, options.cloudSyncClient ?? null);
 
-    this.player = new PcAudioPlayerController((progress) => {
-      this.handlePlayerProgress(progress);
-    });
+    this.player = new PcAudioPlayerController(
+      (progress) => {
+        this.handlePlayerProgress(progress);
+      },
+      {
+        resolveLiveAudio: (lectureId) => this.sessionController.getLiveAudioSegments(lectureId),
+      },
+    );
 
     const self = this;
     this.sessionController = new LiveSessionController({
@@ -343,7 +407,7 @@ export class BrowserLiveHostLink implements HostLink {
       sleep: options.sleep,
       delegate: {
         getCaptureMode: () => this.resolveCaptureMode(),
-        getCapturePreferences: () => this.store.getPreferences(),
+        getCapturePreferences: () => this.getEffectiveCapturePreferences(),
         shouldKeepLocalAudio: () => this.store.getPreferences().saveLocalAudioBackup,
         getRefinementProgressScale: () => 1,
         resetPlayer: () => this.player.reset(),
@@ -373,6 +437,9 @@ export class BrowserLiveHostLink implements HostLink {
           const stored = this.store.setRefinement(status);
           this.emitNotebookDelta({ refinement: stored });
         },
+        onAudioUpdated: (lectureId) => {
+          this.player.invalidateLectureMedia(lectureId);
+        },
         onPipelineNotice: (code, userMessage) => {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
@@ -392,6 +459,7 @@ export class BrowserLiveHostLink implements HostLink {
   start(): void {
     this.disposed = false;
     this.sessionController.markStarted();
+    void this.ensureSecretsHydrated();
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
         this.unsubscribeMeetingWorkspace?.();
@@ -469,6 +537,19 @@ export class BrowserLiveHostLink implements HostLink {
 
   getMeetingCaptionHints(lectureId: string): readonly string[] {
     return this.sessionController.getMeetingCaptionHints(lectureId);
+  }
+
+  setCaptureStyleOverride(style: NoteSummaryStyle | null): void {
+    this.sessionSummaryStyleOverride = style;
+  }
+
+  private getEffectiveCapturePreferences(): StudioCapturePreferences {
+    const base = this.store.getPreferences();
+    return {
+      ...base,
+      summaryStyle: this.sessionSummaryStyleOverride ?? base.summaryStyle,
+      noteLanguage: readStoredNoteLanguage(),
+    };
   }
 
   createBlankLecture(courseId: string, title?: string): string | null {
@@ -554,6 +635,7 @@ export class BrowserLiveHostLink implements HostLink {
         setPrivateNotesUserScope(null);
         this.store.clearDocumentDataInMemory();
         this.qaUndoSnapshots.clear();
+        this.courseQaTurns.clear();
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
@@ -572,6 +654,7 @@ export class BrowserLiveHostLink implements HostLink {
       setPrivateNotesUserScope(nextUserId);
       this.store.setPersistenceUserScope(nextUserId);
       this.qaUndoSnapshots.clear();
+      this.courseQaTurns.clear();
       this.emitNotebookReset();
       this.emitPlaybackReset();
     }
@@ -614,10 +697,11 @@ export class BrowserLiveHostLink implements HostLink {
     };
   }
 
-  probePersonalModels(
+  async probePersonalModels(
     overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
     signal?: AbortSignal,
   ): Promise<ProbePersonalModelsResult> {
+    await this.ensureSecretsHydrated();
     const resolved = this.store.resolveSettingsForTest(overrides);
     return probePersonalServerModels(resolved, { signal });
   }
@@ -626,6 +710,7 @@ export class BrowserLiveHostLink implements HostLink {
     overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
     serviceMode?: AiServiceMode,
   ): Promise<EndpointHealthResult> {
+    await this.ensureSecretsHydrated();
     const candidate = this.store.resolveSettingsForTest(overrides);
     const useHosted =
       serviceMode !== undefined
@@ -699,6 +784,7 @@ export class BrowserLiveHostLink implements HostLink {
   private handleNotebookIntent(frame: NotebookIntentRequest): void {
     switch (frame.op) {
       case 'notebook.ready':
+        void this.ensureSecretsHydrated();
         this.emitAllResets();
         this.replyOk(frame.intentId);
         return;
@@ -733,6 +819,9 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteCourse': {
         const courseId = frame.payload.courseId;
+        this.courseQaTurns.delete(courseId);
+        // Guardrail S3: clear library-wide Q&A history when a course is deleted
+        this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const deletedLectureIds = this.store.deleteCourse(courseId);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
@@ -860,14 +949,15 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'capture.stop': {
         let replied = false;
-        const replyOnce = () => {
+        const replyOnce = (summary?: { noSpeechDetected?: boolean }) => {
           if (replied) return;
           replied = true;
-          this.replyOk(frame.intentId);
+          this.replyOk(frame.intentId, summary);
         };
         void this.sessionController
           .stopRecordingSession(frame.payload.lectureId, true, false, replyOnce)
           .finally(() => {
+            this.sessionSummaryStyleOverride = null;
             replyOnce();
             const stopped = this.store
               .getLectures()
@@ -900,7 +990,26 @@ export class BrowserLiveHostLink implements HostLink {
         const lec = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
         void this.player
           .seek(frame.payload.lectureId, frame.payload.positionMs, lec?.durationMs ?? 60_000)
-          .finally(() => this.replyOk(frame.intentId));
+          .then(
+            (ok) => {
+              if (ok) {
+                this.replyOk(frame.intentId);
+              } else {
+                this.replyError(
+                  frame.intentId,
+                  'NOT_FOUND',
+                  'No recorded audio is saved for this session on this device.',
+                );
+              }
+            },
+            () => {
+              this.replyError(
+                frame.intentId,
+                'INTERNAL_ERROR',
+                'Could not play audio for this session right now.',
+              );
+            },
+          );
         return;
       }
 
@@ -911,7 +1020,26 @@ export class BrowserLiveHostLink implements HostLink {
         const lec = this.store.getLectures().find((l) => l.id === (targetId || activeId));
         void this.player
           .togglePlayPause(targetId ?? null, activeId, lec?.durationMs ?? 60_000)
-          .finally(() => this.replyOk(frame.intentId));
+          .then(
+            (ok) => {
+              if (ok) {
+                this.replyOk(frame.intentId);
+              } else {
+                this.replyError(
+                  frame.intentId,
+                  'NOT_FOUND',
+                  'No recorded audio is saved for this session on this device.',
+                );
+              }
+            },
+            () => {
+              this.replyError(
+                frame.intentId,
+                'INTERNAL_ERROR',
+                'Could not play audio for this session right now.',
+              );
+            },
+          );
         return;
       }
 
@@ -951,10 +1079,7 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'vault.updateEndpoint':
-        this.store.updateEndpoint(frame.payload.config, frame.payload.writeOnlySecrets);
-        this.sessionController.resetPipelineRecoveryState(true);
-        this.emitVaultReset();
-        this.replyOk(frame.intentId);
+        void this.handleUpdateEndpoint(frame);
         return;
 
       case 'vault.testEndpoint':
@@ -962,10 +1087,7 @@ export class BrowserLiveHostLink implements HostLink {
         return;
 
       case 'vault.reset':
-        this.store.resetVault();
-        this.sessionController.resetPipelineRecoveryState(false);
-        this.emitVaultReset();
-        this.replyOk(frame.intentId);
+        void this.handleResetVault(frame);
         return;
     }
   }
@@ -1075,6 +1197,148 @@ export class BrowserLiveHostLink implements HostLink {
     this.replyOk(frame.intentId);
   }
 
+  private ensureSecretsHydrated(): Promise<void> {
+    if (this.secretsHydrated) return Promise.resolve();
+    if (!this.secretVault || !this.secretVault.isSupported()) {
+      this.secretsHydrated = true;
+      return Promise.resolve();
+    }
+    if (this.secretsHydrationPromise) return this.secretsHydrationPromise;
+
+    const run = async (): Promise<void> => {
+      const epoch = this.store.getSecretWriteEpoch();
+      if (!this.rememberKeys) {
+        await this.secretVault!.clear().catch(() => undefined);
+        this.secretsHydrated = true;
+        return;
+      }
+
+      const loaded = await this.secretVault!.load();
+      if (loaded.status === 'ok') {
+        if (this.store.hydratePersistedSecrets(loaded.secrets, epoch)) {
+          scrubSessionSecrets(this.secretSessionStorage);
+          if (!this.disposed) {
+            this.emitVaultReset();
+          }
+        }
+      } else if (loaded.status === 'empty') {
+        const current = this.store.getInternalSettings();
+        const hasRealSecret =
+          !this.store.areSecretsFromFallbackDefault() &&
+          (current.apiKey.trim().length > 0 || current.cfAccessClientSecret.trim().length > 0);
+        if (hasRealSecret && this.store.getSecretWriteEpoch() === epoch) {
+          try {
+            await this.secretVault!.save({
+              apiKey: current.apiKey,
+              cfAccessClientSecret: current.cfAccessClientSecret,
+            });
+            scrubSessionSecrets(this.secretSessionStorage);
+          } catch {
+            // Keep sessionStorage fallback intact if IndexedDB write fails
+          }
+        }
+      } else if (loaded.status === 'corrupted') {
+        if (!this.store.hasApiKey() && !this.store.hasCfAccess()) {
+          if (this.store.markVaultCorruptedIfUnchanged(epoch) && !this.disposed) {
+            this.emitVaultReset();
+          }
+        }
+      }
+      this.secretsHydrated = true;
+    };
+
+    this.secretsHydrationPromise = run().finally(() => {
+      this.secretsHydrationPromise = null;
+    });
+    return this.secretsHydrationPromise;
+  }
+
+  private async handleUpdateEndpoint(
+    frame: Extract<IntentRequest, { op: 'vault.updateEndpoint' }>,
+  ): Promise<void> {
+    const prevEpoch = this.store.getSecretWriteEpoch();
+    this.store.updateEndpoint(frame.payload.config, frame.payload.writeOnlySecrets);
+    const secretsChanged = this.store.getSecretWriteEpoch() !== prevEpoch;
+
+    if (secretsChanged && this.rememberKeys && this.secretVault?.isSupported()) {
+      const internal = this.store.getInternalSettings();
+      scrubSessionSecrets(this.secretSessionStorage);
+      try {
+        await this.secretVault.save({
+          apiKey: internal.apiKey,
+          cfAccessClientSecret: internal.cfAccessClientSecret,
+        });
+        scrubSessionSecrets(this.secretSessionStorage);
+      } catch {
+        // Restore sessionStorage fallback when encrypted IndexedDB write fails (Guardrail S6)
+        persistSessionSecretsFallback(
+          {
+            apiKey: internal.apiKey,
+            cfAccessClientSecret: internal.cfAccessClientSecret,
+          },
+          this.secretSessionStorage,
+        );
+      }
+    }
+
+    this.sessionController.resetPipelineRecoveryState(true);
+    if (!this.disposed) {
+      this.emitVaultReset();
+      this.replyOk(frame.intentId);
+    }
+  }
+
+  private async handleResetVault(
+    frame: Extract<IntentRequest, { op: 'vault.reset' }>,
+  ): Promise<void> {
+    this.store.resetVault();
+    if (this.secretVault?.isSupported()) {
+      await this.secretVault.clear().catch(() => undefined);
+    }
+    scrubSessionSecrets(this.secretSessionStorage);
+    this.sessionController.resetPipelineRecoveryState(false);
+    if (!this.disposed) {
+      this.emitVaultReset();
+      this.replyOk(frame.intentId);
+    }
+  }
+
+  private async handleSetRememberKeys(remember: boolean): Promise<boolean> {
+    this.rememberKeys = remember;
+    writeRememberKeysPreference(remember, this.rememberKeysStorage);
+    await this.ensureSecretsHydrated();
+    if (!this.secretVault?.isSupported()) {
+      return false;
+    }
+
+    const internal = this.store.getInternalSettings();
+    const hasRealSecret =
+      !this.store.areSecretsFromFallbackDefault() &&
+      (internal.apiKey.trim().length > 0 || internal.cfAccessClientSecret.trim().length > 0);
+    const secrets = {
+      apiKey: internal.apiKey,
+      cfAccessClientSecret: internal.cfAccessClientSecret,
+    };
+
+    if (remember) {
+      if (hasRealSecret) {
+        try {
+          await this.secretVault.save(secrets);
+          scrubSessionSecrets(this.secretSessionStorage);
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    await this.secretVault.clear().catch(() => undefined);
+    if (hasRealSecret) {
+      persistSessionSecretsFallback(secrets, this.secretSessionStorage);
+    }
+    return true;
+  }
+
   private handleTestEndpoint(
     frame: Extract<IntentRequest, { op: 'vault.testEndpoint' }>,
   ): void {
@@ -1096,6 +1360,7 @@ export class BrowserLiveHostLink implements HostLink {
   ): Promise<void> {
     let replied = false;
     try {
+      await this.ensureSecretsHydrated();
       if (frame.payload.sourceId) {
         if (this.sessionController.isCaptureTransitionInFlight()) {
           replied = true;
@@ -1133,10 +1398,13 @@ export class BrowserLiveHostLink implements HostLink {
       if (res.ok) {
         const started = this.store.getLectures().find((l) => l.id === res.lectureId);
         if (started) this.enqueueLectureUpsert(started);
+      } else {
+        this.sessionSummaryStyleOverride = null;
       }
       replied = true;
       this.replyCaptureAction(frame.intentId, res);
     } catch {
+      this.sessionSummaryStyleOverride = null;
       if (!replied) {
         this.replyError(frame.intentId, 'INTERNAL_ERROR', 'Could not start recording right now.');
       }
@@ -1148,6 +1416,7 @@ export class BrowserLiveHostLink implements HostLink {
   ): Promise<void> {
     let replied = false;
     try {
+      await this.ensureSecretsHydrated();
       const res = await this.sessionController.resumeCapture(frame.payload.lectureId);
       replied = true;
       this.replyCaptureAction(frame.intentId, res);
@@ -1233,11 +1502,90 @@ export class BrowserLiveHostLink implements HostLink {
     }
   };
 
+  private async askCourseQuestion(courseId: string, question: string): Promise<CourseQaResult> {
+    await this.ensureSecretsHydrated();
+    const trimmed = question.trim();
+    const priorTurns = this.courseQaTurns.get(courseId) ?? [];
+    if (!trimmed) {
+      return { turns: priorTurns };
+    }
+
+    if (this.isHostedModeActive() && this.hostedBridge) {
+      const context = buildCoursePromptContext({
+        store: this.store,
+        courseId,
+        question: trimmed,
+      });
+      if (!context || context.lectures.length === 0) {
+        const emptyResult = buildEmptyCourseQaResult({
+          courseId,
+          priorTurns,
+          question: trimmed,
+          nowMs: this.clock(),
+        });
+        this.courseQaTurns.set(courseId, [...emptyResult.turns]);
+        return emptyResult;
+      }
+
+      const hostedPayload = buildHostedCourseRequestPayload(context, trimmed);
+      const askRes = await this.hostedBridge.askQuestion({
+        lectureId: hostedPayload.anchorLectureId,
+        question: hostedPayload.scopedQuestion,
+        settings: this.store.getInternalSettings(),
+        preferences: this.getEffectiveCapturePreferences(),
+        courseGlossary: context.course.glossaryHint ?? '',
+        recentTranscripts: [],
+        existingBlocks: hostedPayload.syntheticBlocks,
+        nextRevision: this.store.getRevision() + 1,
+      });
+      this.syncHostedFallbackModel('deep', askRes.fallbackModelUsed);
+
+      const cleaned = cleanTutorAnswer(askRes.answerMd);
+      const { displayAnswerMd, citations } = extractCourseAnswerCitations(
+        cleaned,
+        context.refToLecture,
+        { includeCourseTitle: context.isLibraryScope === true },
+      );
+      const now = this.clock();
+      const userTurn: CourseQaTurn = {
+        id: `cqa_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        courseId,
+        role: 'user',
+        contentMd: trimmed,
+        createdAt: now,
+      };
+      const assistantTurn: CourseQaTurn = {
+        id: `cqa_a_${now + 1}_${Math.random().toString(36).slice(2, 6)}`,
+        courseId,
+        role: 'assistant',
+        contentMd: displayAnswerMd || 'No answer returned.',
+        createdAt: now + 1,
+        citations,
+        lecturesUsed: context.lectures.length,
+      };
+      const nextTurns = [...priorTurns, userTurn, assistantTurn];
+      this.courseQaTurns.set(courseId, nextTurns);
+      return { turns: nextTurns };
+    }
+
+    const result = await runLiveCourseQaTurn({
+      store: this.store,
+      aiClient: this.aiClient,
+      courseId,
+      question: trimmed,
+      priorTurns,
+      clock: this.clock,
+    });
+    this.courseQaTurns.set(courseId, [...result.turns]);
+    return result;
+  }
+
   // ─── Assistant Workflows (notebook.runAssistant) ───────────────────────────
 
   private async handleRunAssistant(
     frame: Extract<IntentRequest, { op: 'notebook.runAssistant' }>,
   ): Promise<void> {
+    await this.ensureSecretsHydrated();
     const p = frame.payload;
     try {
       switch (p.action) {
@@ -1255,7 +1603,7 @@ export class BrowserLiveHostLink implements HostLink {
               lectureId: p.lectureId,
               question: p.question,
               settings: this.store.getInternalSettings(),
-              preferences: this.store.getPreferences(),
+              preferences: this.getEffectiveCapturePreferences(),
               courseGlossary: course?.glossaryHint ?? '',
               recentTranscripts,
               existingBlocks,

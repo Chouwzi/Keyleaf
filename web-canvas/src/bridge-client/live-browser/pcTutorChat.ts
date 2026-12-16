@@ -617,7 +617,9 @@ function applyExplicitAskOps(
   const lastActive = [...existingBlocks].reverse().find((b) => b.status !== 'retracted');
   const defaultMs = lastActive?.audioEndMs ?? 0;
   const tempTimestamps = new Map<string, { audioStartMs: number; audioEndMs: number }>();
-  const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs)
+  const sanitized = sanitizeAiOps(normalizedOps, unlockedView, null, defaultMs, defaultMs, {
+    preserveAtomicUpdates: true,
+  })
     .map((op) => {
       if (op.kind === 'insert_after' || op.kind === 'insert_before') {
         const anchorId = op.kind === 'insert_after' ? op.afterBlockId : op.beforeBlockId;

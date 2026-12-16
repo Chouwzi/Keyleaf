@@ -1,13 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CaptureSourceOption, Course } from '../bridge-client';
+import type { CaptureSourceOption, Course, NoteSummaryStyle } from '../bridge-client';
+import { useI18n } from '../i18n';
 import type { BrowserTabAudioSupport } from '../shared/browserCaptureSupport';
+import type { NoteLanguage } from '../shared/noteLanguage';
 import {
   CustomButton,
   CustomDialog,
   CustomSelect,
   Icon,
+  SegmentedControl,
   type SelectOption,
 } from '../ui-primitives';
+import { NoteLanguageSelector } from './NoteLanguageSelector';
+
+export type NewLectureStartOptions = Readonly<{
+  sessionStyleOverride?: NoteSummaryStyle | null;
+}>;
 
 export type NewLectureModeDialogProps = Readonly<{
   open: boolean;
@@ -18,34 +26,20 @@ export type NewLectureModeDialogProps = Readonly<{
   activeSourceId: string;
   tabAudioSupport: BrowserTabAudioSupport;
   captureBusy?: boolean;
+  summaryStyle?: NoteSummaryStyle;
+  onChangeSummaryStyle?: (style: NoteSummaryStyle) => void;
+  noteLanguage?: NoteLanguage;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
   onClose: () => void;
-  onConfirmStart: (courseId: string, sourceId: string) => void;
+  onConfirmStart: (courseId: string, sourceId: string, options?: NewLectureStartOptions) => void;
 }>;
 
-function resolveSourceTitle(source: CaptureSourceOption): string {
-  if (source.kind === 'meeting') return 'Online Meeting';
-  return source.label;
-}
-
-function resolveSourceDescription(source: CaptureSourceOption): string {
-  if (source.kind === 'meeting') {
-    return 'Capture Zoom, Meet, or Teams browser tab audio alongside your microphone.';
-  }
-  if (source.kind === 'system' || source.kind === 'app') {
-    return 'Capture audio directly from your computer or meeting app.';
-  }
-  return 'Record audio from this device source.';
-}
-
-function resolveDialogDescription(showCoursePicker: boolean, courseTitle: string | null): string {
-  if (showCoursePicker) {
-    return 'Choose a course and how you want to capture audio.';
-  }
-  if (courseTitle) {
-    return `Choose how to capture audio for ${courseTitle}.`;
-  }
-  return 'Choose how to capture audio for this lecture.';
-}
+const QUICK_STYLES: readonly Exclude<NoteSummaryStyle, 'custom'>[] = [
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+];
 
 export function NewLectureModeDialog({
   open,
@@ -56,16 +50,23 @@ export function NewLectureModeDialog({
   activeSourceId,
   tabAudioSupport,
   captureBusy = false,
+  summaryStyle,
+  onChangeSummaryStyle,
+  noteLanguage,
+  onChangeNoteLanguage,
   onClose,
   onConfirmStart,
 }: NewLectureModeDialogProps) {
+  const { t } = useI18n();
   const [selectedCourseId, setSelectedCourseId] = useState<string>(
     initialCourseId ?? courses[0]?.id ?? '',
   );
   const firstChoiceRef = useRef<HTMLButtonElement | null>(null);
+  const styleExplicitlyToggledRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
+    styleExplicitlyToggledRef.current = false;
     if (initialCourseId && courses.some((c) => c.id === initialCourseId)) {
       setSelectedCourseId(initialCourseId);
       return;
@@ -94,27 +95,57 @@ export function NewLectureModeDialog({
   );
 
   const showCoursePicker = allowCourseChange && courses.length > 1;
-  const dialogDescription = resolveDialogDescription(
-    showCoursePicker,
-    activeCourse?.title ?? null,
-  );
+  let dialogDescription = t('newLecture.descDefault');
+  if (showCoursePicker) {
+    dialogDescription = t('newLecture.descWithCoursePicker');
+  } else if (activeCourse?.title) {
+    dialogDescription = t('newLecture.descForCourse', { course: activeCourse.title });
+  }
 
-  const startWithSource = (sourceId: string) => {
-    if (!activeCourse || captureBusy) return;
-    onConfirmStart(activeCourse.id, sourceId);
+  const resolveSourceTitle = (source: CaptureSourceOption): string =>
+    source.kind === 'meeting' ? t('newLecture.meetingTitle') : source.label;
+
+  const resolveSourceDescription = (source: CaptureSourceOption): string => {
+    if (source.kind === 'meeting') return t('newLecture.meetingDesc');
+    if (source.kind === 'system' || source.kind === 'app') return t('newLecture.systemDesc');
+    return t('newLecture.deviceDesc');
   };
+
+  const styleLabel = (style: Exclude<NoteSummaryStyle, 'custom'>): string => {
+    if (style === 'study') return t('newLecture.styleStudy');
+    if (style === 'meeting') return t('newLecture.styleMeeting');
+    if (style === 'concise') return t('newLecture.styleConcise');
+    return t('newLecture.styleAuto');
+  };
+
+  const startWithSource = (sourceId: string, sourceKind?: CaptureSourceOption['kind']) => {
+    if (!activeCourse || captureBusy) return;
+    // Guardrail S10: when summaryStyle is 'auto' and user picks Online Meeting without
+    // explicitly toggling style, apply a per-session 'meeting' override without overwriting
+    // persisted studioPreferences.summaryStyle = 'auto'.
+    const shouldOverrideToMeeting =
+      sourceKind === 'meeting' &&
+      summaryStyle === 'auto' &&
+      !styleExplicitlyToggledRef.current;
+    onConfirmStart(activeCourse.id, sourceId, {
+      sessionStyleOverride: shouldOverrideToMeeting ? 'meeting' : null,
+    });
+  };
+
+  const showPresetSection =
+    Boolean(onChangeSummaryStyle && summaryStyle) || Boolean(onChangeNoteLanguage && noteLanguage);
 
   return (
     <CustomDialog
       open={open}
       onClose={onClose}
-      title="Start a new lecture"
+      title={t('newLecture.title')}
       description={dialogDescription}
       initialFocusRef={firstChoiceRef}
       maxWidthClass="max-w-[464px]"
       footer={
         <CustomButton variant="secondary" size="sm" onClick={onClose}>
-          Cancel
+          {t('common.cancel')}
         </CustomButton>
       }
     >
@@ -122,7 +153,7 @@ export function NewLectureModeDialog({
         {showCoursePicker ? (
           <CustomSelect
             id="new-lecture-course-select"
-            label="Course"
+            label={t('newLecture.course')}
             value={activeCourse?.id ?? ''}
             options={courseOptions}
             onChange={setSelectedCourseId}
@@ -136,7 +167,7 @@ export function NewLectureModeDialog({
               type="button"
               data-testid="new-lecture-mode-mic"
               disabled={captureBusy || !activeCourse}
-              onClick={() => startWithSource(micSource.id)}
+              onClick={() => startWithSource(micSource.id, micSource.kind)}
               className="kl-focus-ring group flex min-h-[72px] w-full cursor-pointer items-start gap-3.5 rounded-[12px] p-3.5 text-left transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-rail)] disabled:cursor-not-allowed disabled:opacity-60"
               style={{
                 backgroundColor: 'var(--bg-canvas)',
@@ -160,7 +191,7 @@ export function NewLectureModeDialog({
               <span className="flex min-w-0 flex-1 flex-col gap-1">
                 <span className="flex flex-wrap items-center gap-2">
                   <span className="text-[14.5px] font-semibold leading-snug">
-                    In-person / Microphone
+                    {t('newLecture.micTitle')}
                   </span>
                   {!tabAudioSupport.supported ? (
                     <span
@@ -170,7 +201,7 @@ export function NewLectureModeDialog({
                         color: 'var(--accent-text)',
                       }}
                     >
-                      Recommended
+                      {t('newLecture.recommended')}
                     </span>
                   ) : null}
                 </span>
@@ -178,7 +209,7 @@ export function NewLectureModeDialog({
                   className="text-[12.5px] leading-[1.45]"
                   style={{ color: 'var(--text-secondary)' }}
                 >
-                  Record classroom lectures, voice notes, or meeting audio played on your speakers.
+                  {t('newLecture.micDesc')}
                 </span>
               </span>
               <Icon
@@ -203,7 +234,7 @@ export function NewLectureModeDialog({
                   style={{
                     backgroundColor: 'var(--warning-bg)',
                     color: 'var(--warning-text)',
-                    border: '1px solid var(--warning-border)',
+                    border: '1px solid var(--warning-surface-border)',
                   }}
                 >
                   <div className="flex items-start gap-3">
@@ -212,7 +243,7 @@ export function NewLectureModeDialog({
                       style={{
                         backgroundColor: 'var(--bg-canvas)',
                         color: 'var(--warning-text)',
-                        border: '1px solid var(--warning-border)',
+                        border: '1px solid var(--warning-surface-border)',
                       }}
                     >
                       <Icon name="monitor" size={18} />
@@ -220,7 +251,7 @@ export function NewLectureModeDialog({
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[14.5px] font-semibold leading-snug">
-                          Online Meeting
+                          {t('newLecture.meetingTitle')}
                         </span>
                         <span
                           className="rounded-full px-2 py-0.5 text-[11px] font-medium"
@@ -230,8 +261,10 @@ export function NewLectureModeDialog({
                           }}
                         >
                           {tabAudioSupport.browserLabel
-                            ? `Unavailable in ${tabAudioSupport.browserLabel}`
-                            : 'Unavailable here'}
+                            ? t('newLecture.unavailableInBrowser', {
+                                browser: tabAudioSupport.browserLabel,
+                              })
+                            : t('newLecture.unavailableHere')}
                         </span>
                       </div>
                       <p className="m-0 text-[12.5px] leading-[1.5]">
@@ -245,10 +278,10 @@ export function NewLectureModeDialog({
                       size="sm"
                       className="w-full"
                       disabled={captureBusy || !activeCourse}
-                      onClick={() => startWithSource(micSource.id)}
+                      onClick={() => startWithSource(micSource.id, micSource.kind)}
                     >
                       <Icon name="mic" size={14} />
-                      <span>Record Meeting with Microphone</span>
+                      <span>{t('newLecture.recordMeetingWithMic')}</span>
                     </CustomButton>
                   ) : null}
                 </div>
@@ -267,7 +300,7 @@ export function NewLectureModeDialog({
                     : `new-lecture-mode-${source.id}`
                 }
                 disabled={captureBusy || !activeCourse}
-                onClick={() => startWithSource(source.id)}
+                onClick={() => startWithSource(source.id, source.kind)}
                 className="kl-focus-ring group flex min-h-[72px] w-full cursor-pointer items-start gap-3.5 rounded-[12px] p-3.5 text-left transition-colors duration-150 hover:border-[var(--border-strong)] hover:bg-[var(--bg-rail)] disabled:cursor-not-allowed disabled:opacity-60"
                 style={{
                   backgroundColor: 'var(--bg-canvas)',
@@ -308,6 +341,57 @@ export function NewLectureModeDialog({
             );
           })}
         </div>
+
+        {showPresetSection ? (
+          <div
+            className="flex flex-col gap-3 border-t pt-3.5"
+            style={{ borderColor: 'var(--border-hairline)' }}
+            data-testid="new-lecture-note-presets"
+          >
+            {onChangeSummaryStyle && summaryStyle ? (
+              <div className="flex flex-col gap-1.5">
+                <span
+                  className="text-[12px] font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {t('newLecture.noteStyle')}
+                </span>
+                <SegmentedControl<Exclude<NoteSummaryStyle, 'custom'>>
+                  ariaLabel={t('newLecture.noteStyle')}
+                  fullWidth
+                  size="sm"
+                  value={summaryStyle === 'custom' ? 'auto' : summaryStyle}
+                  onChange={(style) => {
+                    styleExplicitlyToggledRef.current = true;
+                    onChangeSummaryStyle(style);
+                  }}
+                  options={QUICK_STYLES.map((style) => ({
+                    value: style,
+                    label: styleLabel(style),
+                    testId: `new-lecture-style-${style}`,
+                  }))}
+                />
+              </div>
+            ) : null}
+
+            {onChangeNoteLanguage && noteLanguage ? (
+              <div className="flex flex-col gap-1.5">
+                <span
+                  className="text-[12px] font-medium"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {t('noteLanguage.label')}
+                </span>
+                <NoteLanguageSelector
+                  value={noteLanguage}
+                  onChange={onChangeNoteLanguage}
+                  compact
+                  testIdPrefix="new-lecture-language"
+                />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </CustomDialog>
   );

@@ -18,6 +18,8 @@ import {
   type StatePatch,
   type TelemetryFrame,
 } from './hostLink';
+import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
+import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import {
   InMemoryNotebookPersistence,
@@ -104,6 +106,8 @@ export class InMemoryHostLink implements HostLink {
   private readonly listeners = new Set<(frame: HostToWebFrame) => void>();
   private readonly qaUndoSnapshots = new Map<string, NoteBlock[]>();
   private readonly importedAudioBlobs = new Map<string, Blob>();
+  private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
+  readonly courseQa: CourseQaBridge;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -182,6 +186,25 @@ export class InMemoryHostLink implements HostLink {
     if (this.autoInstallHook && this.win && !hasAndroidHostLink(this.win)) {
       this.installWindowHook(this.win);
     }
+
+    this.courseQa = {
+      getCourseQaTurns: (courseId: string) => [...(this.courseQaTurns.get(courseId) ?? [])],
+      clearCourseQa: (courseId: string) => {
+        this.courseQaTurns.delete(courseId);
+      },
+      askCourseQuestion: async (courseId: string, question: string) => {
+        const priorTurns = this.courseQaTurns.get(courseId) ?? [];
+        const result = runMockCourseQaTurn({
+          store: this.store,
+          courseId,
+          question,
+          priorTurns,
+          clock: this.clock,
+        });
+        this.courseQaTurns.set(courseId, [...result.turns]);
+        return result;
+      },
+    };
   }
 
   start(): void {
@@ -196,6 +219,7 @@ export class InMemoryHostLink implements HostLink {
     this.stopLiveSimulation();
     this.stopPlaybackTimer();
     this.importedAudioBlobs.clear();
+    this.courseQaTurns.clear();
     this.listeners.clear();
   }
 
@@ -291,6 +315,9 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'notebook.deleteCourse': {
+        this.courseQaTurns.delete(frame.payload.courseId);
+        // Guardrail S3: clear cross-course library history when a course is deleted
+        this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const removed = this.store.deleteCourse(frame.payload.courseId);
         for (const id of removed) {
           this.importedAudioBlobs.delete(id);
