@@ -664,13 +664,25 @@ export function LectureHeader({
   }
 
   const shortMeta = activeLecture !== null ? formatLectureShortMeta(activeLecture) : null;
+  const hasStudioSwitch = Boolean(showStudioSwitch && !isCapturing && onChangeStudioMode);
 
   return (
     <>
-      <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 flex-wrap gap-y-1.5 pb-3">
+      <header
+        data-studio-header="desktop"
+        className={
+          hasStudioSwitch
+            ? 'kl-doc-meta-bar mb-3.5 flex-wrap gap-y-1.5 pb-3'
+            : 'kl-doc-meta-bar mb-3.5 pb-3'
+        }
+      >
         <div
           data-testid="lecture-header-meta-left"
-          className="flex min-w-[min(210px,100%)] max-w-full flex-1 items-center gap-2 overflow-hidden"
+          className={
+            hasStudioSwitch
+              ? 'flex min-w-[min(210px,100%)] max-w-full flex-1 items-center gap-2 overflow-hidden'
+              : 'flex min-w-0 flex-1 items-center gap-2'
+          }
         >
           {renderDesktopHeaderLeft({
             activeCourse,
@@ -689,9 +701,13 @@ export function LectureHeader({
 
         <div
           data-testid="lecture-header-meta-right"
-          className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 whitespace-nowrap"
+          className={
+            hasStudioSwitch
+              ? 'ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 whitespace-nowrap'
+              : 'flex shrink-0 items-center gap-2 whitespace-nowrap'
+          }
         >
-          {showStudioSwitch && !isCapturing && onChangeStudioMode ? (
+          {hasStudioSwitch && onChangeStudioMode ? (
             <SegmentedControl<'notes' | 'studio'>
               ariaLabel={t('studio.modeAria')}
               size="sm"
