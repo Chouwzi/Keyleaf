@@ -28,8 +28,9 @@ import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './c
 import type { DocumentHistoryBridge } from './documentHistoryTypes';
 import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
 import {
-  deriveAutoLectureTitleFromBlocks,
-  resolveAutoTitleUpdate,
+  applyLectureAutoTitleUpdate,
+  hasH1BlockDelta,
+  hasNewOrChangedH1Block,
   type AutoTitleRecord,
 } from './live-browser/lectureAutoTitle';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
@@ -591,28 +592,11 @@ export class InMemoryHostLink implements HostLink {
       case 'notebook.editBlock': {
         const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         const mutations = this.store.applyUserEditBlock(frame.payload);
-        if (mutations.length > 0) {
-          this.historyStore.recordMutation({
-            lectureId: frame.payload.lectureId,
-            source: 'manual_edit',
-            label: 'Edited section',
-            beforeBlocks,
-            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
-            coalesceBlockId: frame.payload.blockId,
-          });
-          this.emitNotebookDelta({
-            lectureId: frame.payload.lectureId,
-            revision: this.store.getRevision(),
-            mutations,
-          });
-          if (mutations.some((m) => m.type === 'update' && m.block.type === 'h1')) {
-            this.maybeAutoTitleLecture(frame.payload.lectureId, {
-              allowBodyFallback: false,
-              onlyFromH1: true,
-            });
-          }
-        }
-        this.replyOk(frame.intentId, { revision: this.store.getRevision() });
+        this.commitUserBlockMutation(frame.intentId, frame.payload.lectureId, beforeBlocks, mutations, {
+          source: 'manual_edit',
+          label: 'Edited section',
+          coalesceBlockId: frame.payload.blockId,
+        });
         return;
       }
 
@@ -623,27 +607,10 @@ export class InMemoryHostLink implements HostLink {
           audioStartMs: this.elapsedMs,
           audioEndMs: this.elapsedMs + 2000,
         });
-        if (mutations.length > 0) {
-          this.historyStore.recordMutation({
-            lectureId: frame.payload.lectureId,
-            source: 'manual_create',
-            label: 'Added section',
-            beforeBlocks,
-            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
-          });
-          this.emitNotebookDelta({
-            lectureId: frame.payload.lectureId,
-            revision: this.store.getRevision(),
-            mutations,
-          });
-          if (mutations.some((m) => m.type === 'insert' && m.block.type === 'h1')) {
-            this.maybeAutoTitleLecture(frame.payload.lectureId, {
-              allowBodyFallback: false,
-              onlyFromH1: true,
-            });
-          }
-        }
-        this.replyOk(frame.intentId, { revision: this.store.getRevision() });
+        this.commitUserBlockMutation(frame.intentId, frame.payload.lectureId, beforeBlocks, mutations, {
+          source: 'manual_create',
+          label: 'Added section',
+        });
         return;
       }
 
@@ -1107,13 +1074,7 @@ export class InMemoryHostLink implements HostLink {
             afterBlocks,
             qaActionId: appliedEdit?.actionId ?? null,
           });
-          const beforeById = new Map(beforeBlocks.map((b) => [b.id, b]));
-          const mutatedH1 = afterBlocks.some((b) => {
-            if (b.type !== 'h1' || b.status === 'retracted') return false;
-            const prev = beforeById.get(b.id);
-            return !prev || prev.type !== 'h1' || prev.contentMd !== b.contentMd;
-          });
-          if (mutatedH1) {
+          if (hasNewOrChangedH1Block(beforeBlocks, afterBlocks)) {
             this.maybeAutoTitleLecture(p.lectureId, {
               allowBodyFallback: false,
               onlyFromH1: true,
@@ -1432,29 +1393,53 @@ export class InMemoryHostLink implements HostLink {
     }
   }
 
+  private commitUserBlockMutation(
+    intentId: string,
+    lectureId: string,
+    beforeBlocks: NoteBlock[],
+    mutations: ReturnType<NotebookStore['applyUserEditBlock']>,
+    meta: { source: 'manual_edit' | 'manual_create'; label: string; coalesceBlockId?: string },
+  ): void {
+    if (mutations.length > 0) {
+      this.historyStore.recordMutation({
+        lectureId,
+        source: meta.source,
+        label: meta.label,
+        beforeBlocks,
+        afterBlocks: this.store.getBlocks(lectureId),
+        ...(meta.coalesceBlockId ? { coalesceBlockId: meta.coalesceBlockId } : {}),
+      });
+      this.emitNotebookDelta({
+        lectureId,
+        revision: this.store.getRevision(),
+        mutations,
+      });
+      if (hasH1BlockDelta(mutations)) {
+        this.maybeAutoTitleLecture(lectureId, {
+          allowBodyFallback: false,
+          onlyFromH1: true,
+        });
+      }
+    }
+    this.replyOk(intentId, { revision: this.store.getRevision() });
+  }
+
   private maybeAutoTitleLecture(
     lectureId: string,
     options: { allowBodyFallback?: boolean; onlyFromH1?: boolean; emitDelta?: boolean } = {},
   ): boolean {
     if (this.disposed || !lectureId) return false;
-    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (!lecture) return false;
     const blocks = this.store.getBlocks(lectureId);
-    const candidate = deriveAutoLectureTitleFromBlocks(blocks, {
+    const changed = applyLectureAutoTitleUpdate({
+      store: this.store,
+      lectureId,
       privateBlockIds: this.getProtectedBlockIds(lectureId, blocks),
-      allowBodyFallback: options.allowBodyFallback === true,
-      onlyFromH1: options.onlyFromH1 === true,
+      userRenamedLectureIds: this.userRenamedLectureIds,
+      autoAppliedTitleByLecture: this.autoAppliedTitleByLecture,
+      allowBodyFallback: options.allowBodyFallback,
+      onlyFromH1: options.onlyFromH1,
     });
-    const next = resolveAutoTitleUpdate({
-      currentTitle: lecture.title,
-      candidate,
-      userRenamed: this.userRenamedLectureIds.has(lectureId),
-      lastAutoTitle: this.autoAppliedTitleByLecture.get(lectureId) ?? null,
-    });
-    if (!next) return false;
-    const updated = this.store.updateLecture(lectureId, { title: next.title });
-    if (!updated) return false;
-    this.autoAppliedTitleByLecture.set(lectureId, next);
+    if (!changed) return false;
     if (options.emitDelta !== false) {
       this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
     }

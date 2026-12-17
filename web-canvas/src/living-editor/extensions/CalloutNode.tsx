@@ -137,7 +137,16 @@ export const CalloutNode = Node.create<CalloutNodeOptions>({
         if (doc.childCount === 1) {
           const paragraphType = schema.nodes.paragraph;
           if (!paragraphType) return false;
-          const tr = state.tr.replaceWith(pos, end, paragraphType.create());
+          const calloutAttrs = $from.parent.attrs;
+          const preservedAttrs = {
+            blockId: calloutAttrs.blockId ?? null,
+            sortKey: calloutAttrs.sortKey ?? '',
+            audioStartMs: calloutAttrs.audioStartMs ?? 0,
+            audioEndMs: calloutAttrs.audioEndMs ?? 0,
+            status: 'user_locked',
+            revision: calloutAttrs.revision ?? 1,
+          };
+          const tr = state.tr.replaceWith(pos, end, paragraphType.create(preservedAttrs));
           const $target = tr.doc.resolve(Math.min(1, tr.doc.content.size));
           tr.setSelection(Selection.near($target, 1)).scrollIntoView();
           view.dispatch(tr);

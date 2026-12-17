@@ -240,6 +240,47 @@ function findLatestLectureForCourse(
   return latest;
 }
 
+type RestoreDeletedBlocksArg = Parameters<
+  NonNullable<Parameters<typeof LivingEditor>[0]['onRestoreDeletedBlocks']>
+>[0];
+
+function areAllBlocksPresent(
+  blocks: ReadonlyArray<{ id: string }>,
+  targetIds: readonly string[],
+): boolean {
+  const present = new Set(blocks.map((block) => block.id));
+  return targetIds.every((id) => present.has(id));
+}
+
+function doesBlockMatchPayload(
+  blocks: ReadonlyArray<{ id: string; type: string; contentMd: string; codeLang: string | null }>,
+  payload: RestoreDeletedBlocksArg['modifiedPayloads'][number],
+): boolean {
+  const block = blocks.find((candidate) => candidate.id === payload.blockId);
+  return Boolean(
+    block &&
+      block.type === payload.type &&
+      block.contentMd === payload.contentMd &&
+      (block.codeLang ?? null) === (payload.codeLang ?? null),
+  );
+}
+
+async function runBoundedUndoSteps(
+  maxSteps: number,
+  isSatisfied: () => boolean,
+  isSameLecture: () => boolean,
+  undoStep: () => Promise<{ ok: boolean }>,
+): Promise<boolean> {
+  let didUndo = false;
+  for (let step = 0; step < maxSteps; step += 1) {
+    if (!isSameLecture() || isSatisfied()) break;
+    const res = await undoStep();
+    if (!res.ok) break;
+    didUndo = true;
+  }
+  return didUndo;
+}
+
 export function reconcileLecturesForDisplay(
   lectures: readonly Lecture[],
   audioStatus: Readonly<{
@@ -261,6 +302,22 @@ export function reconcileLecturesForDisplay(
         };
       }
       return lecture;
+    });
+    return changed ? next : lectures;
+  }
+
+  if (audioStatus.captureState === 'PAUSED' && Boolean(audioStatus.lectureId)) {
+    let changed = false;
+    const next = lectures.map((lecture) => {
+      if (lecture.status !== 'RECORDING') return lecture;
+      changed = true;
+      const nextStatus =
+        lecture.id === audioStatus.lectureId
+          ? ('PAUSED' as const)
+          : lecture.endedAt !== null
+            ? ('COMPLETED' as const)
+            : ('PAUSED' as const);
+      return { ...lecture, status: nextStatus };
     });
     return changed ? next : lectures;
   }
@@ -1139,8 +1196,58 @@ function WorkspaceShellInner() {
     }
   }, [docHistory, pushToast, t]);
 
+  const restoreDeletedQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const handleRestoreDeletedBlocks = useCallback(
+    (request: RestoreDeletedBlocksArg): Promise<void> => {
+      const run = async () => {
+        const isSameLecture = () => runtime.read().document.activeLectureId === request.lectureId;
+        if (!isSameLecture()) return;
+
+        const restoredDeleted = await runBoundedUndoSteps(
+          request.restoredBlockIds.length,
+          () => areAllBlocksPresent(runtime.read().document.blocks, request.restoredBlockIds),
+          isSameLecture,
+          docHistory.undo,
+        );
+        const revertedModified = await runBoundedUndoSteps(
+          request.modifiedPayloads.length,
+          () =>
+            request.modifiedPayloads.every((payload) =>
+              doesBlockMatchPayload(runtime.read().document.blocks, payload),
+            ),
+          isSameLecture,
+          docHistory.undo,
+        );
+
+        if (!isSameLecture()) return;
+        const currentBlocks = runtime.read().document.blocks;
+        for (const payload of request.modifiedPayloads) {
+          if (!doesBlockMatchPayload(currentBlocks, payload)) {
+            await doc.editBlock(payload);
+          }
+        }
+        for (const blockId of request.deletedBlockIds) {
+          await doc.deleteBlock(request.lectureId, blockId);
+        }
+
+        if (restoredDeleted || revertedModified) {
+          setEditorForceSyncNonce((n) => n + 1);
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('history.undoneToast'),
+          });
+        }
+      };
+      const next = restoreDeletedQueueRef.current.then(run, run);
+      restoreDeletedQueueRef.current = next;
+      return next;
+    },
+    [doc, docHistory.undo, pushToast, runtime, t],
+  );
+
   const handleDeleteBlockWithUndo = useCallback(
-    async (lectureId: string, blockId: string) => {
+    async (lectureId: string, blockId: string): Promise<IntentReply> => {
       const reply = await doc.deleteBlock(lectureId, blockId);
       if (reply.ok) {
         pushToast({
@@ -1159,6 +1266,7 @@ function WorkspaceShellInner() {
             : {}),
         });
       }
+      return reply;
     },
     [doc, docHistory.supported, handleDocumentUndo, pushToast, t],
   );
@@ -3465,25 +3573,50 @@ function WorkspaceShellInner() {
     />
   );
 
+  const sharedLectureHeaderProps = {
+    theme: vault.state.theme,
+    activeCourse,
+    activeLecture,
+    canEditNotes: canEditActiveLectureNotes,
+    audioStatus: capture.state,
+    isOnline,
+    editorMode,
+    exportResult,
+    scrollProgress,
+    captureSources: capture.state.captureSources,
+    activeSourceId: capture.state.activeSourceId,
+    pendingCaptureSourceKind,
+    supportsLectureQa,
+    refinementStatus: displayRefinement,
+    isStarred: activeLecture ? isStarred(activeLecture.id) : false,
+    onOpenSidebar: () => setSidebarOpen(true),
+    onOpenStudioControls: openMobileControls,
+    onOpenCourseDetail: openCourseDetail,
+    onOpenExportModal: () => setExportModalOpen(true),
+    onToggleStarred: handleToggleStarred,
+    onToggleTheme: () =>
+      void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light'),
+    onStartLecture: handleRequestLectureForCourse,
+    onPauseLecture: (lectureId: string) => void capture.pause(lectureId),
+    onResumeLecture: handleResumeLecture,
+    onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => {
+      if (requiresConfirm) {
+        setConfirmDialog({ type: 'end-lecture', lectureId });
+      } else {
+        handleStopLectureWithFeedback(lectureId);
+      }
+    },
+    onChangeEditorMode: handleChangeEditorMode,
+    onSelectSource: handleSelectCaptureSource,
+    onExport: handleExportMarkdown,
+    onClearExportResult: () => setExportResult(null),
+  };
+
   const renderDesktopMetaBar = () => (
     <LectureHeader
+      {...sharedLectureHeaderProps}
       isCompact={false}
       isDesktop={isWide}
-      theme={vault.state.theme}
-      activeCourse={activeCourse}
-      activeLecture={activeLecture}
-      canEditNotes={canEditActiveLectureNotes}
-      audioStatus={capture.state}
-      isOnline={isOnline}
-      editorMode={editorMode}
-      exportResult={exportResult}
-      scrollProgress={scrollProgress}
-      captureSources={capture.state.captureSources}
-      activeSourceId={capture.state.activeSourceId}
-      pendingCaptureSourceKind={pendingCaptureSourceKind}
-      supportsLectureQa={supportsLectureQa}
-      refinementStatus={displayRefinement}
-      isStarred={activeLecture ? isStarred(activeLecture.id) : false}
       showSheetTitle={!hasDocumentH1 && !isCapturing && activeLecture?.status !== 'RECORDING'}
       hideQuickMarkBar={!isCompact && studioRailOpen}
       privateCount={privateNoteCount}
@@ -3503,26 +3636,6 @@ function WorkspaceShellInner() {
         setExternalRailToolPanel('privacy');
       }}
       onPlaySessionAudio={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
-      onOpenSidebar={() => setSidebarOpen(true)}
-      onOpenStudioControls={openMobileControls}
-      onOpenCourseDetail={openCourseDetail}
-      onOpenExportModal={() => setExportModalOpen(true)}
-      onToggleStarred={handleToggleStarred}
-      onToggleTheme={() =>
-        void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
-      }
-      onStartLecture={handleRequestLectureForCourse}
-      onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-      onResumeLecture={handleResumeLecture}
-      onRequestStopLecture={(lectureId, requiresConfirm) => {
-        if (requiresConfirm) {
-          setConfirmDialog({ type: 'end-lecture', lectureId });
-        } else {
-          handleStopLectureWithFeedback(lectureId);
-        }
-      }}
-      onChangeEditorMode={handleChangeEditorMode}
-      onSelectSource={handleSelectCaptureSource}
       onOpenAsk={() => {
         if (studioRailOpen) {
           setStudioExternalTab('ask');
@@ -3530,8 +3643,6 @@ function WorkspaceShellInner() {
           setDesktopAskOpen(true);
         }
       }}
-      onExport={handleExportMarkdown}
-      onClearExportResult={() => setExportResult(null)}
       onQuickMark={handleQuickMark}
     />
   );
@@ -4139,52 +4250,16 @@ function WorkspaceShellInner() {
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
               {isCompact ? (
                 <LectureHeader
+                  {...sharedLectureHeaderProps}
                   isCompact={true}
                   isDesktop={false}
-                  theme={vault.state.theme}
-                  activeCourse={activeCourse}
-                  activeLecture={activeLecture}
-                  canEditNotes={canEditActiveLectureNotes}
-                  audioStatus={capture.state}
-                  isOnline={isOnline}
-                  editorMode={editorMode}
-                  exportResult={exportResult}
-                  scrollProgress={scrollProgress}
-                  captureSources={capture.state.captureSources}
-                  activeSourceId={capture.state.activeSourceId}
-                  pendingCaptureSourceKind={pendingCaptureSourceKind}
-                  supportsLectureQa={supportsLectureQa}
-                  refinementStatus={displayRefinement}
-                  isStarred={activeLecture ? isStarred(activeLecture.id) : false}
                   hasToolsBadge={openTaskCount > 0 || privateNoteCount > 0}
-                  onOpenSidebar={() => setSidebarOpen(true)}
-                  onOpenStudioControls={openMobileControls}
                   onOpenStudioRail={
                     activeLecture !== null || doc.state.courses.length > 0
                       ? openMobileStudioRail
                       : undefined
                   }
-                  onOpenCourseDetail={openCourseDetail}
-                  onOpenExportModal={() => setExportModalOpen(true)}
-                  onToggleStarred={handleToggleStarred}
-                  onToggleTheme={() =>
-                    void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
-                  }
-                  onStartLecture={handleRequestLectureForCourse}
-                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-                  onResumeLecture={handleResumeLecture}
-                  onRequestStopLecture={(lectureId, requiresConfirm) => {
-                    if (requiresConfirm) {
-                      setConfirmDialog({ type: 'end-lecture', lectureId });
-                    } else {
-                      handleStopLectureWithFeedback(lectureId);
-                    }
-                  }}
-                  onChangeEditorMode={handleChangeEditorMode}
-                  onSelectSource={handleSelectCaptureSource}
                   onOpenAsk={openMobileAskSheet}
-                  onExport={handleExportMarkdown}
-                  onClearExportResult={() => setExportResult(null)}
                 />
               ) : (
                 <div
@@ -4515,6 +4590,7 @@ function WorkspaceShellInner() {
                           canDocumentRedo={docHistory.state.canRedo}
                           onDocumentUndo={() => void handleDocumentUndo()}
                           onDocumentRedo={() => void handleDocumentRedo()}
+                          onRestoreDeletedBlocks={handleRestoreDeletedBlocks}
                           blocks={doc.state.blocks}
                           attachEditor={doc.attachEditor}
                           observePlaybackTelemetry={playback.observeTelemetry}
@@ -4544,9 +4620,7 @@ function WorkspaceShellInner() {
                           onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                           onTogglePlayPause={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
                           onEditBlock={(input) => void doc.editBlock(input)}
-                          onDeleteBlock={(lectureId, blockId) =>
-                            void handleDeleteBlockWithUndo(lectureId, blockId)
-                          }
+                          onDeleteBlock={handleDeleteBlockWithUndo}
                           onDismissCapture={(input) => void handleDismissScreenCapture(input)}
                           onCreateBlock={async (input, replaceBlockId) => {
                             const reply = replaceBlockId

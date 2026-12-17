@@ -1,7 +1,7 @@
 import { stripEditorOnlyTags } from '../../shared/markdownText';
 import { stripHeadingMarkdown } from '../../shared/noteFormatting';
 import { isScreenCaptureBlock } from '../../shared/screenCapturePayload';
-import type { NoteBlock } from '../types';
+import type { BlockDelta, Lecture, NoteBlock } from '../types';
 
 export type AutoTitleSource = 'h1' | 'h2' | 'lead';
 
@@ -28,6 +28,22 @@ export interface ResolveAutoTitleUpdateParams {
   lastAutoTitle: AutoTitleRecord | null;
 }
 
+export interface AutoTitleLectureStoreLike {
+  getLectures(): readonly Lecture[];
+  getBlocks(lectureId: string): readonly NoteBlock[];
+  updateLecture(lectureId: string, patch: Partial<Lecture>): Lecture | null;
+}
+
+export interface ApplyLectureAutoTitleParams {
+  store: AutoTitleLectureStoreLike;
+  lectureId: string;
+  privateBlockIds: ReadonlySet<string>;
+  userRenamedLectureIds: ReadonlySet<string>;
+  autoAppliedTitleByLecture: Map<string, AutoTitleRecord>;
+  allowBodyFallback?: boolean;
+  onlyFromH1?: boolean;
+}
+
 const MIN_AUTO_TITLE_LEN = 3;
 const MAX_AUTO_TITLE_LEN = 72;
 
@@ -41,6 +57,15 @@ const LEADING_CHECKBOX_RE = /^\[[ xX]\]\s+/;
 const LEADING_NUM_PREFIX_RE = /^\d{1,3}[.)]\s+/;
 const COLLAPSE_SPACE_RE = /\s+/g;
 const LETTER_OR_DIGIT_RE = /[\p{L}\p{N}]/u;
+const PRIVATE_WORD_RE = /\bprivate\b/iu;
+
+const SENSITIVE_TITLE_CUES: readonly string[] = [
+  'off the record',
+  'off-the-record',
+  'nói riêng',
+  'đừng ghi',
+  'bí mật',
+];
 
 const TRIM_EDGE_CHARS: ReadonlySet<string> = new Set([
   ' ',
@@ -213,6 +238,199 @@ function findLeadClauseEnd(text: string): number {
   return text.length;
 }
 
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isEmailLocalChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    isAsciiDigit(code) ||
+    code === 46 || // .
+    code === 95 || // _
+    code === 37 || // %
+    code === 43 || // +
+    code === 45 // -
+  );
+}
+
+function isEmailDomainChar(code: number): boolean {
+  return isAsciiLetter(code) || isAsciiDigit(code) || code === 45 || code === 46;
+}
+
+function isAllAsciiLetters(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isAsciiLetter(value.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function scanEmailDomainEnd(text: string, start: number): number {
+  let end = start;
+  while (end < text.length && isEmailDomainChar(text.charCodeAt(end))) {
+    end += 1;
+  }
+  return end;
+}
+
+function isValidEmailDomain(text: string, start: number): boolean {
+  const end = scanEmailDomainEnd(text, start);
+  const domain = text.slice(start, end);
+  const dotIdx = domain.lastIndexOf('.');
+  if (dotIdx <= 0 || domain.startsWith('.') || domain.includes('..')) {
+    return false;
+  }
+  const tld = domain.slice(dotIdx + 1);
+  return tld.length >= 2 && isAllAsciiLetters(tld);
+}
+
+function containsEmailPii(text: string): boolean {
+  let at = text.indexOf('@', 1);
+  while (at !== -1 && at < text.length - 3) {
+    if (isEmailLocalChar(text.charCodeAt(at - 1)) && isValidEmailDomain(text, at + 1)) {
+      return true;
+    }
+    at = text.indexOf('@', at + 1);
+  }
+  return false;
+}
+
+function isYearNumber(group: string, minYear: number, maxYear: number): boolean {
+  if (group.length !== 4) return false;
+  const n = Number(group);
+  return n >= minYear && n <= maxYear;
+}
+
+function isMonthDayPair(first: string, second: string): boolean {
+  if (first.length === 0 || first.length > 2 || second.length === 0 || second.length > 2) {
+    return false;
+  }
+  const a = Number(first);
+  const b = Number(second);
+  const validMd = a >= 1 && a <= 12 && b >= 1 && b <= 31;
+  const validDm = a >= 1 && a <= 31 && b >= 1 && b <= 12;
+  return validMd || validDm;
+}
+
+function isCalendarDateGroups(groups: readonly string[], hasPhoneMarker: boolean): boolean {
+  if (hasPhoneMarker || groups.length !== 3) return false;
+  const [g0, g1, g2] = groups as [string, string, string];
+  if (isYearNumber(g0, 1900, 2199) && isMonthDayPair(g1, g2)) return true;
+  return isYearNumber(g2, 1900, 2199) && isMonthDayPair(g0, g1);
+}
+
+function isYearRangeGroups(
+  groups: readonly string[],
+  hasPhoneMarker: boolean,
+  hasDash: boolean,
+): boolean {
+  if (hasPhoneMarker || !hasDash || groups.length !== 2) return false;
+  const [g0, g1] = groups as [string, string];
+  return isYearNumber(g0, 1000, 2199) && isYearNumber(g1, 1000, 2199);
+}
+
+function extractDigitGroups(candidate: string): string[] {
+  const groups: string[] = [];
+  let start = -1;
+  for (let i = 0; i <= candidate.length; i += 1) {
+    const isDigit = i < candidate.length && isAsciiDigit(candidate.charCodeAt(i));
+    if (isDigit && start === -1) {
+      start = i;
+    } else if (!isDigit && start !== -1) {
+      groups.push(candidate.slice(start, i));
+      start = -1;
+    }
+  }
+  return groups;
+}
+
+function isPhoneRunStart(code: number): boolean {
+  return isAsciiDigit(code) || code === 43 || code === 40;
+}
+
+function isPhoneSeparator(code: number): boolean {
+  return code === 45 || code === 46 || code === 32 || code === 40 || code === 41;
+}
+
+function scanPhoneRun(
+  text: string,
+  start: number,
+): { end: number; hasPhoneMarker: boolean; hasDash: boolean } {
+  const first = text.charCodeAt(start);
+  let end = start + 1;
+  let hasPhoneMarker = first === 43 || first === 40;
+  let hasDash = false;
+  while (end < text.length) {
+    const c = text.charCodeAt(end);
+    if (!isAsciiDigit(c) && !isPhoneSeparator(c)) break;
+    if (c === 40 || c === 41) hasPhoneMarker = true;
+    if (c === 45) hasDash = true;
+    end += 1;
+  }
+  return { end, hasPhoneMarker, hasDash };
+}
+
+function matchesPlainPhoneGroups(
+  groups: readonly string[],
+  digits: number,
+  hasDash: boolean,
+): boolean {
+  if (groups.length === 1) {
+    return digits >= 10 || (digits === 9 && groups[0]!.startsWith('0'));
+  }
+  if (groups.length === 2) {
+    const [g0, g1] = groups as [string, string];
+    return hasDash && g0.length >= 3 && g0.length <= 4 && g1.length >= 4 && g1.length <= 7;
+  }
+  return digits >= 8 && groups.every((g) => g.length <= 4);
+}
+
+function isPhoneCandidate(
+  candidate: string,
+  hasPhoneMarker: boolean,
+  hasDash: boolean,
+): boolean {
+  const groups = extractDigitGroups(candidate);
+  const digits = groups.reduce((sum, g) => sum + g.length, 0);
+  if (digits < 7 || digits > 15) return false;
+  if (isCalendarDateGroups(groups, hasPhoneMarker)) return false;
+  if (isYearRangeGroups(groups, hasPhoneMarker, hasDash)) return false;
+  if (hasPhoneMarker) return true;
+  return matchesPlainPhoneGroups(groups, digits, hasDash);
+}
+
+function containsPhonePii(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    if (!isPhoneRunStart(text.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    const run = scanPhoneRun(text, i);
+    const candidate = text.slice(i, run.end).trim();
+    if (isPhoneCandidate(candidate, run.hasPhoneMarker, run.hasDash)) {
+      return true;
+    }
+    i = run.end;
+  }
+  return false;
+}
+
+export function containsSensitiveTitleContent(text: string): boolean {
+  if (!text) return false;
+  const lowered = text.toLocaleLowerCase();
+  for (const cue of SENSITIVE_TITLE_CUES) {
+    if (lowered.includes(cue)) return true;
+  }
+  if (PRIVATE_WORD_RE.test(text)) return true;
+  return containsEmailPii(text) || containsPhonePii(text);
+}
+
 function extractLeadSentenceTitle(contentMd: string): string | null {
   const line = firstNonEmptyLine(contentMd, true);
   if (!line) return null;
@@ -222,7 +440,7 @@ function extractLeadSentenceTitle(contentMd: string): string | null {
   )
     .replace(COLLAPSE_SPACE_RE, ' ')
     .trim();
-  if (!cleaned) return null;
+  if (!cleaned || containsSensitiveTitleContent(cleaned)) return null;
 
   const colonIdx = cleaned.indexOf(': ');
   if (colonIdx > 0 && colonIdx <= 24) {
@@ -267,7 +485,11 @@ export function sanitizeAutoLectureTitle(raw: string): string | null {
   if (trimmed.length < MIN_AUTO_TITLE_LEN || !LETTER_OR_DIGIT_RE.test(trimmed)) {
     return null;
   }
-  if (isAutoTitlePlaceholder(trimmed) || isGenericSectionHeading(trimmed)) {
+  if (
+    isAutoTitlePlaceholder(trimmed) ||
+    isGenericSectionHeading(trimmed) ||
+    containsSensitiveTitleContent(trimmed)
+  ) {
     return null;
   }
 
@@ -350,4 +572,47 @@ export function resolveAutoTitleUpdate(
     return null;
   }
   return candidate;
+}
+
+export function applyLectureAutoTitleUpdate(params: ApplyLectureAutoTitleParams): boolean {
+  const lecture = params.store.getLectures().find((l) => l.id === params.lectureId);
+  if (!lecture) return false;
+  const blocks = params.store.getBlocks(params.lectureId);
+  const candidate = deriveAutoLectureTitleFromBlocks(blocks, {
+    privateBlockIds: params.privateBlockIds,
+    allowBodyFallback: params.allowBodyFallback === true,
+    onlyFromH1: params.onlyFromH1 === true,
+  });
+  const next = resolveAutoTitleUpdate({
+    currentTitle: lecture.title,
+    candidate,
+    userRenamed: params.userRenamedLectureIds.has(params.lectureId),
+    lastAutoTitle: params.autoAppliedTitleByLecture.get(params.lectureId) ?? null,
+  });
+  if (!next) return false;
+  const updated = params.store.updateLecture(params.lectureId, { title: next.title });
+  if (!updated) return false;
+  params.autoAppliedTitleByLecture.set(params.lectureId, next);
+  return true;
+}
+
+export function hasH1BlockDelta(deltas: readonly BlockDelta[]): boolean {
+  return deltas.some(
+    (d) =>
+      (d.type === 'insert' && d.block.type === 'h1') ||
+      (d.type === 'update' && d.block.type === 'h1') ||
+      (d.type === 'replace' && d.replacement.type === 'h1'),
+  );
+}
+
+export function hasNewOrChangedH1Block(
+  beforeBlocks: readonly NoteBlock[],
+  afterBlocks: readonly NoteBlock[],
+): boolean {
+  const beforeById = new Map(beforeBlocks.map((b) => [b.id, b]));
+  return afterBlocks.some((b) => {
+    if (b.type !== 'h1' || b.status === 'retracted') return false;
+    const prev = beforeById.get(b.id);
+    return !prev || prev.type !== 'h1' || prev.contentMd !== b.contentMd;
+  });
 }

@@ -20,6 +20,13 @@ export interface NodeViewEditInput {
   codeLang?: string | null;
 }
 
+export interface RestoreDeletedBlocksRequest {
+  lectureId: string;
+  restoredBlockIds: readonly string[];
+  modifiedPayloads: readonly BlockEditPayload[];
+  deletedBlockIds: readonly string[];
+}
+
 export interface BlockEditSyncDeps {
   getLectureId: () => string | null;
   getHydratedLectureId: () => string | null | undefined;
@@ -36,6 +43,26 @@ export interface BlockEditSyncDeps {
     | undefined;
   getOnLockBlock?: () => ((lectureId: string, blockId: string) => void) | undefined;
   getOnDeleteBlock?: () => ((lectureId: string, blockId: string) => void) | undefined;
+  isBlockDeletedOnHost?: (lectureId: string, blockId: string) => boolean;
+  getOnRestoreDeletedBlocks?: () =>
+    | ((request: RestoreDeletedBlocksRequest) => void)
+    | undefined;
+}
+
+function isBlockContentUnchanged(
+  prevNode: ProseMirrorNode,
+  nextNode: ProseMirrorNode,
+): boolean {
+  const prevExtracted = extractBlockContentMd(prevNode);
+  const nextExtracted = extractBlockContentMd(nextNode);
+  const prevCalloutKind = prevNode.attrs.calloutKind ?? null;
+  const nextCalloutKind = nextNode.attrs.calloutKind ?? null;
+  return (
+    prevExtracted.type === nextExtracted.type &&
+    prevExtracted.contentMd === nextExtracted.contentMd &&
+    prevExtracted.codeLang === nextExtracted.codeLang &&
+    prevCalloutKind === nextCalloutKind
+  );
 }
 
 function collectTopLevelBlockIds(doc: ProseMirrorNode): Set<string> {
@@ -142,9 +169,11 @@ export class BlockEditSyncController {
     { timer: ReturnType<typeof setTimeout>; payload: BlockEditPayload }
   >();
   private pendingCompositionEdits = new Map<string, BlockEditPayload>();
+  private pendingCompositionDeletes = new Map<string, string>();
   private compositionFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private retractingIds = new Set<string>();
   private pendingLockedIds = new Set<string>();
+  private locallyDeletedIds = new Set<string>();
   private pendingLocalEdits = new Map<
     string,
     { payload: BlockEditPayload; baseRevision: number }
@@ -170,10 +199,15 @@ export class BlockEditSyncController {
     this.retractingIds.clear();
   }
 
+  unmarkLocallyDeleted(blockId: string): void {
+    this.locallyDeletedIds.delete(blockId);
+  }
+
   isBlockPendingEdit(blockId: string): boolean {
     return (
       this.editDebounceTimers.has(blockId) ||
       this.pendingCompositionEdits.has(blockId) ||
+      this.pendingCompositionDeletes.has(blockId) ||
       this.pendingLockedIds.has(blockId) ||
       this.pendingLocalEdits.has(blockId)
     );
@@ -202,7 +236,9 @@ export class BlockEditSyncController {
   clearPendingEdits(): void {
     this.pendingLockedIds.clear();
     this.pendingCompositionEdits.clear();
+    this.pendingCompositionDeletes.clear();
     this.pendingLocalEdits.clear();
+    this.locallyDeletedIds.clear();
     if (this.compositionFlushTimer) {
       clearTimeout(this.compositionFlushTimer);
       this.compositionFlushTimer = null;
@@ -211,6 +247,7 @@ export class BlockEditSyncController {
 
   cancelPendingForBlock(blockId: string): void {
     this.pendingLockedIds.delete(blockId);
+    this.pendingCompositionDeletes.delete(blockId);
     const debounced = this.editDebounceTimers.get(blockId);
     if (debounced) {
       clearTimeout(debounced.timer);
@@ -334,8 +371,24 @@ export class BlockEditSyncController {
     }
   }
 
+  private flushPendingCompositionDeletes(ed: Editor): void {
+    if (ed.isDestroyed || this.pendingCompositionDeletes.size === 0) return;
+    const entries = Array.from(this.pendingCompositionDeletes.entries());
+    this.pendingCompositionDeletes.clear();
+    for (const [blockId, lectureId] of entries) {
+      if (this.deps.getHydratedLectureId() !== lectureId) continue;
+      if (this.retractingIds.has(blockId)) continue;
+      if (findBlockRange(ed.state.doc, blockId)) continue;
+      this.cancelPendingForBlock(blockId);
+      this.pendingLocalEdits.delete(blockId);
+      this.locallyDeletedIds.add(blockId);
+      this.deps.getOnDeleteBlock?.()?.(lectureId, blockId);
+    }
+  }
+
   flushPendingCompositionEdit(ed: Editor): void {
     this.flushPendingCompositionEditsForSet(ed);
+    this.flushPendingCompositionDeletes(ed);
   }
 
   flushAll(ed: Editor, allowComposing = false): void {
@@ -344,6 +397,176 @@ export class BlockEditSyncController {
     if (!ed.view.composing || allowComposing) {
       for (const blockId of Array.from(this.pendingLockedIds)) {
         this.lockBlockNode(ed, blockId, allowComposing);
+      }
+    }
+  }
+
+  private collectDeletedBlockIds(
+    beforeIds: ReadonlySet<string>,
+    afterIds: ReadonlySet<string>,
+  ): string[] {
+    const deleted: string[] = [];
+    for (const blockId of beforeIds) {
+      if (!afterIds.has(blockId) && !this.retractingIds.has(blockId)) {
+        deleted.push(blockId);
+      }
+    }
+    return deleted;
+  }
+
+  private collectRestoredDeletedIds(
+    beforeIds: ReadonlySet<string>,
+    afterIds: ReadonlySet<string>,
+    targetLectureId: string,
+  ): string[] {
+    const restored: string[] = [];
+    for (const blockId of afterIds) {
+      if (beforeIds.has(blockId)) continue;
+      if (
+        this.locallyDeletedIds.has(blockId) ||
+        Boolean(this.deps.isBlockDeletedOnHost?.(targetLectureId, blockId))
+      ) {
+        restored.push(blockId);
+      }
+    }
+    return restored;
+  }
+
+  private handleRestoredDeletedUpdate(
+    targetLectureId: string,
+    restoredDeletedIds: readonly string[],
+    modifiedEntries: ReadonlyArray<{ blockId: string; payload: BlockEditPayload }>,
+    deletedBlockIds: readonly string[],
+  ): void {
+    for (const blockId of restoredDeletedIds) {
+      this.locallyDeletedIds.delete(blockId);
+      this.cancelPendingForBlock(blockId);
+      this.pendingLocalEdits.delete(blockId);
+    }
+    for (const { blockId } of modifiedEntries) {
+      this.cancelPendingForBlock(blockId);
+    }
+    for (const blockId of deletedBlockIds) {
+      this.cancelPendingForBlock(blockId);
+      this.pendingLocalEdits.delete(blockId);
+    }
+    if (this.deps.getHydratedLectureId() !== targetLectureId) return;
+
+    const restoreHandler = this.deps.getOnRestoreDeletedBlocks?.();
+    if (!restoreHandler) return;
+
+    for (const blockId of deletedBlockIds) {
+      this.locallyDeletedIds.add(blockId);
+    }
+    restoreHandler({
+      lectureId: targetLectureId,
+      restoredBlockIds: restoredDeletedIds,
+      modifiedPayloads: modifiedEntries.map((entry) => entry.payload),
+      deletedBlockIds,
+    });
+  }
+
+  private collectModifiedEntries(
+    ed: Editor,
+    transaction: Transaction,
+    targetLectureId: string,
+    skipIds: ReadonlySet<string>,
+  ): Array<{ blockId: string; payload: BlockEditPayload }> {
+    const candidateBlockIds = resolveModifiedBlockIds(
+      ed.state.doc,
+      transaction,
+      ed.state.selection.from,
+    );
+    const entries: Array<{ blockId: string; payload: BlockEditPayload }> = [];
+
+    for (const blockId of candidateBlockIds) {
+      if (this.retractingIds.has(blockId)) {
+        this.cancelPendingForBlock(blockId);
+        continue;
+      }
+      if (skipIds.has(blockId)) continue;
+
+      const range = findBlockRange(ed.state.doc, blockId);
+      if (!range) continue;
+
+      const prevRange = findBlockRange(transaction.before, blockId);
+      if (prevRange && isBlockContentUnchanged(prevRange.node, range.node)) {
+        continue;
+      }
+
+      const extracted = extractBlockContentMd(range.node);
+      entries.push({
+        blockId,
+        payload: {
+          lectureId: targetLectureId,
+          blockId,
+          type: extracted.type,
+          contentMd: extracted.contentMd,
+          codeLang: extracted.codeLang,
+        },
+      });
+    }
+
+    return entries;
+  }
+
+  private handleComposingUpdate(
+    ed: Editor,
+    targetLectureId: string,
+    deletedBlockIds: readonly string[],
+    modifiedEntries: ReadonlyArray<{ blockId: string; payload: BlockEditPayload }>,
+  ): void {
+    for (const blockId of deletedBlockIds) {
+      this.cancelPendingForBlock(blockId);
+      this.pendingCompositionDeletes.set(blockId, targetLectureId);
+    }
+    if (modifiedEntries.length === 0) return;
+
+    const modifiedSet = new Set(modifiedEntries.map((entry) => entry.blockId));
+    if (this.pendingCompositionEdits.size > 0) {
+      this.flushPendingCompositionEditsForSet(ed, modifiedSet, targetLectureId);
+    }
+    this.flushDebouncedEditsForSet(ed, modifiedSet);
+
+    for (const { blockId, payload } of modifiedEntries) {
+      this.deps.getOnLockBlock?.()?.(targetLectureId, blockId);
+      const existingDebounce = this.editDebounceTimers.get(blockId);
+      if (existingDebounce) {
+        clearTimeout(existingDebounce.timer);
+        this.editDebounceTimers.delete(blockId);
+      }
+      this.pendingLockedIds.add(blockId);
+      this.pendingCompositionEdits.set(blockId, payload);
+    }
+  }
+
+  private handleDeleteUpdate(
+    ed: Editor,
+    targetLectureId: string,
+    deletedBlockIds: readonly string[],
+    modifiedEntries: ReadonlyArray<{ blockId: string; payload: BlockEditPayload }>,
+  ): void {
+    for (const blockId of deletedBlockIds) {
+      this.cancelPendingForBlock(blockId);
+      this.pendingLocalEdits.delete(blockId);
+    }
+    const modifiedSet = new Set(modifiedEntries.map((entry) => entry.blockId));
+    if (this.pendingCompositionEdits.size > 0) {
+      this.flushPendingCompositionEditsForSet(ed, modifiedSet, targetLectureId);
+    }
+    this.flushDebouncedEditsForSet(ed, modifiedSet);
+
+    // Flush surviving receiving-block edits synchronously before deleting absorbed blocks.
+    for (const { blockId, payload } of modifiedEntries) {
+      this.deps.getOnLockBlock?.()?.(targetLectureId, blockId);
+      this.cancelPendingForBlock(blockId);
+      this.emitIfLive(ed, payload);
+    }
+
+    if (this.deps.getHydratedLectureId() === targetLectureId) {
+      for (const blockId of deletedBlockIds) {
+        this.locallyDeletedIds.add(blockId);
+        this.deps.getOnDeleteBlock?.()?.(targetLectureId, blockId);
       }
     }
   }
@@ -357,73 +580,44 @@ export class BlockEditSyncController {
 
     const beforeIds = collectTopLevelBlockIds(transaction.before);
     const afterIds = collectTopLevelBlockIds(ed.state.doc);
-    const deletedBlockIds: string[] = [];
-    for (const blockId of beforeIds) {
-      if (!afterIds.has(blockId) && !this.retractingIds.has(blockId)) {
-        deletedBlockIds.push(blockId);
-      }
+
+    for (const blockId of afterIds) {
+      this.pendingCompositionDeletes.delete(blockId);
     }
 
-    for (const blockId of deletedBlockIds) {
-      this.cancelPendingForBlock(blockId);
-      this.pendingLocalEdits.delete(blockId);
-      if (this.deps.getHydratedLectureId() === targetLectureId) {
-        this.deps.getOnDeleteBlock?.()?.(targetLectureId, blockId);
-      }
-    }
+    const deletedBlockIds = this.collectDeletedBlockIds(beforeIds, afterIds);
+    const restoredDeletedIds = isHistoryStep
+      ? this.collectRestoredDeletedIds(beforeIds, afterIds, targetLectureId)
+      : [];
 
-    const candidateBlockIds = resolveModifiedBlockIds(
-      ed.state.doc,
+    const modifiedEntries = this.collectModifiedEntries(
+      ed,
       transaction,
-      ed.state.selection.from,
+      targetLectureId,
+      new Set(restoredDeletedIds),
     );
-    const modifiedEntries: Array<{ blockId: string; payload: BlockEditPayload }> = [];
 
-    for (const blockId of candidateBlockIds) {
-      if (this.retractingIds.has(blockId)) {
-        this.cancelPendingForBlock(blockId);
-        continue;
-      }
-      const range = findBlockRange(ed.state.doc, blockId);
-      if (!range) continue;
-
-      const extracted = extractBlockContentMd(range.node);
-      const prevRange = findBlockRange(transaction.before, blockId);
-      if (prevRange) {
-        const prevExtracted = extractBlockContentMd(prevRange.node);
-        const prevCalloutKind = prevRange.node.attrs.calloutKind ?? null;
-        const nextCalloutKind = range.node.attrs.calloutKind ?? null;
-        if (
-          prevExtracted.type === extracted.type &&
-          prevExtracted.contentMd === extracted.contentMd &&
-          prevExtracted.codeLang === extracted.codeLang &&
-          prevCalloutKind === nextCalloutKind
-        ) {
-          continue;
-        }
-      }
-
-      modifiedEntries.push({
-        blockId,
-        payload: {
-          lectureId: targetLectureId,
-          blockId,
-          type: extracted.type,
-          contentMd: extracted.contentMd,
-          codeLang: extracted.codeLang,
-        },
-      });
-    }
-
-    if (modifiedEntries.length === 0) {
-      if (deletedBlockIds.length > 0) {
-        if (this.pendingCompositionEdits.size > 0) {
-          this.flushPendingCompositionEditsForSet(ed, undefined, targetLectureId);
-        }
-        this.flushDebouncedEditsForSet(ed);
-      }
+    if (restoredDeletedIds.length > 0) {
+      this.handleRestoredDeletedUpdate(
+        targetLectureId,
+        restoredDeletedIds,
+        modifiedEntries,
+        deletedBlockIds,
+      );
       return;
     }
+
+    if (ed.view.composing) {
+      this.handleComposingUpdate(ed, targetLectureId, deletedBlockIds, modifiedEntries);
+      return;
+    }
+
+    if (deletedBlockIds.length > 0) {
+      this.handleDeleteUpdate(ed, targetLectureId, deletedBlockIds, modifiedEntries);
+      return;
+    }
+
+    if (modifiedEntries.length === 0) return;
 
     const modifiedSet = new Set(modifiedEntries.map((entry) => entry.blockId));
 
@@ -434,18 +628,6 @@ export class BlockEditSyncController {
 
     for (const { blockId, payload } of modifiedEntries) {
       this.deps.getOnLockBlock?.()?.(targetLectureId, blockId);
-
-      if (ed.view.composing) {
-        const existingDebounce = this.editDebounceTimers.get(blockId);
-        if (existingDebounce) {
-          clearTimeout(existingDebounce.timer);
-          this.editDebounceTimers.delete(blockId);
-        }
-        this.pendingLockedIds.add(blockId);
-        this.pendingCompositionEdits.set(blockId, payload);
-        continue;
-      }
-
       this.pendingCompositionEdits.delete(blockId);
       this.lockBlockNode(ed, blockId);
       this.scheduleDebounce(ed, payload);
@@ -505,10 +687,11 @@ export class BlockEditSyncController {
             return;
           }
         }
-        if (this.pendingCompositionEdits.size === 0) {
+        if (this.pendingCompositionEdits.size === 0 && this.pendingCompositionDeletes.size === 0) {
           for (const blockId of Array.from(this.pendingLockedIds)) this.lockBlockNode(ed, blockId);
           return;
         }
+        const hasPendingDeletes = this.pendingCompositionDeletes.size > 0;
         const entries = Array.from(this.pendingCompositionEdits.values());
         this.pendingCompositionEdits.clear();
         for (const pending of entries) {
@@ -519,12 +702,15 @@ export class BlockEditSyncController {
           }
           const payload = this.extractLiveBlockPayload(ed, pending);
           if (!payload) continue;
-          if (immediate) {
+          if (immediate || hasPendingDeletes) {
             this.emitIfLive(ed, payload);
           } else {
             this.lockBlockNode(ed, payload.blockId);
             this.scheduleDebounce(ed, payload);
           }
+        }
+        if (hasPendingDeletes) {
+          this.flushPendingCompositionDeletes(ed);
         }
         if (!ed.view.composing) {
           for (const blockId of Array.from(this.pendingLockedIds)) this.lockBlockNode(ed, blockId);
@@ -550,8 +736,10 @@ export class BlockEditSyncController {
       }
       this.editDebounceTimers.clear();
       this.pendingCompositionEdits.clear();
+      this.pendingCompositionDeletes.clear();
       this.retractingIds.clear();
       this.pendingLockedIds.clear();
+      this.locallyDeletedIds.clear();
     };
   }
 }

@@ -88,6 +88,7 @@ export class CloudSyncCoordinator {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private syncInFlight: Promise<void> | null = null;
   private syncQueuedAgain = false;
+  private inFlightBatchCount = 0;
   private disposed = false;
 
   private readonly listeners = new Set<() => void>();
@@ -130,6 +131,7 @@ export class CloudSyncCoordinator {
       this.activeScopeKey = null;
       this.lastServerSeq = 0;
       this.pendingOps = [];
+      this.inFlightBatchCount = 0;
       this.blockRevisions = {};
       this.bootstrapped = false;
       this.lastSyncedAt = null;
@@ -190,10 +192,18 @@ export class CloudSyncCoordinator {
 
       // Coalesce consecutive pending writes targeting the same entity so rapid edits
       // collapse cleanly and never hit same-batch REVISION_MISMATCH conflicts.
+      // Never mutate slots [0..inFlightBatchCount-1] that are already in flight in pushOps.
       let coalesced = false;
       for (let i = this.pendingOps.length - 1; i >= 0; i -= 1) {
         const prev = this.pendingOps[i]!;
         if (prev.entityId !== op.entityId || prev.lectureId !== op.lectureId) continue;
+
+        if (i < this.inFlightBatchCount) {
+          if (op.baseRevision !== undefined && op.baseRevision !== null) {
+            op.baseRevision = null;
+          }
+          break;
+        }
 
         if (
           op.opKind === 'user_edit_block' &&
@@ -239,7 +249,15 @@ export class CloudSyncCoordinator {
     if (!added) return;
 
     if (this.pendingOps.length > MAX_PENDING_OPS) {
-      this.pendingOps = this.pendingOps.slice(this.pendingOps.length - MAX_PENDING_OPS);
+      const excess = this.pendingOps.length - MAX_PENDING_OPS;
+      if (this.inFlightBatchCount > 0) {
+        const dropCount = Math.min(excess, this.pendingOps.length - this.inFlightBatchCount);
+        if (dropCount > 0) {
+          this.pendingOps.splice(this.inFlightBatchCount, dropCount);
+        }
+      } else {
+        this.pendingOps = this.pendingOps.slice(excess);
+      }
     }
     this.persistState();
     this.emitChange();
@@ -299,7 +317,13 @@ export class CloudSyncCoordinator {
 
         while (this.pendingOps.length > 0 && !this.disposed) {
           const batch = this.pendingOps.slice(0, PUSH_BATCH_SIZE);
-          const pushRes = await this.client.pushOps(batch);
+          this.inFlightBatchCount = batch.length;
+          let pushRes: Awaited<ReturnType<CloudSyncClient['pushOps']>>;
+          try {
+            pushRes = await this.client.pushOps(batch);
+          } finally {
+            this.inFlightBatchCount = 0;
+          }
 
           const resultByClientOpId = new Map(pushRes.results.map((r) => [r.clientOpId, r]));
           const remaining: CloudSyncOpInput[] = [];
@@ -359,7 +383,9 @@ export class CloudSyncCoordinator {
             // NOT_FOUND or INVALID: drop unrecoverable op to avoid infinite retry loop.
           }
 
-          this.pendingOps = [...remaining, ...this.pendingOps.slice(batch.length)];
+          const batchIds = new Set(batch.map((op) => op.clientOpId));
+          const tail = this.pendingOps.filter((op) => !batchIds.has(op.clientOpId));
+          this.pendingOps = [...remaining, ...tail];
           for (const lectureId of pushRes.shouldRebalanceLectureIds) {
             rebalanceLectureIds.add(lectureId);
           }

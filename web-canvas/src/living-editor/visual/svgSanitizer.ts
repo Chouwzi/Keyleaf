@@ -391,6 +391,11 @@ const ALLOWED_STYLE_PROPERTIES: ReadonlySet<string> = new Set([
   'display',
 ]);
 
+const MAX_SVG_INPUT_CHARS = 512 * 1024;
+const MAX_SVG_ELEMENTS = 4_000;
+const MAX_SVG_DEPTH = 64;
+const MAX_SVG_USE_EXPANSIONS = 256;
+
 const VALID_ID_RE = /^[A-Za-z_][\w-]*$/;
 const INTERNAL_HREF_RE = /^#([A-Za-z_][\w-]*)$/;
 const INTERNAL_URL_RE = /^url\(#([A-Za-z_][\w-]*)\)$/;
@@ -554,6 +559,7 @@ function ensureXlinkNamespace(svgXml: string): string {
 function isWellFormedSvgXml(xml: string): boolean {
   const stack: string[] = [];
   let seenRoot = false;
+  let elementCount = 0;
   let i = 0;
   const n = xml.length;
 
@@ -614,6 +620,8 @@ function isWellFormedSvgXml(xml: string): boolean {
       if (tagName.toLowerCase() !== 'svg') return false;
       seenRoot = true;
     }
+    elementCount += 1;
+    if (elementCount > MAX_SVG_ELEMENTS) return false;
 
     let selfClosing = false;
     while (i < n) {
@@ -653,6 +661,7 @@ function isWellFormedSvgXml(xml: string): boolean {
 
     if (!selfClosing) {
       stack.push(tagName);
+      if (stack.length > MAX_SVG_DEPTH) return false;
     }
   }
 
@@ -716,13 +725,15 @@ function parseHexBody(hex: string): ParsedRgba | null {
   return null;
 }
 
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
 function splitAsciiWhitespace(value: string): string[] {
   const parts: string[] = [];
   let start = -1;
   for (let i = 0; i < value.length; i += 1) {
-    const ch = value.charCodeAt(i);
-    const isSpace = ch === 32 || ch === 9 || ch === 10 || ch === 13 || ch === 12;
-    if (isSpace) {
+    if (isAsciiWhitespaceCode(value.charCodeAt(i))) {
       if (start !== -1) {
         parts.push(value.slice(start, i));
         start = -1;
@@ -1064,6 +1075,32 @@ function normalizeSvgColorValue(
   return trimmed;
 }
 
+function splitImportantSuffix(raw: string): { core: string; important: boolean } {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().endsWith('important')) {
+    return { core: trimmed, important: false };
+  }
+  let idx = trimmed.length - 'important'.length - 1;
+  while (idx >= 0 && isAsciiWhitespaceCode(trimmed.charCodeAt(idx))) {
+    idx -= 1;
+  }
+  if (idx >= 0 && trimmed[idx] === '!') {
+    return { core: trimmed.slice(0, idx).trim(), important: true };
+  }
+  return { core: trimmed, important: false };
+}
+
+function normalizeStyleColorValue(
+  prop: ColorPropertyName,
+  val: string,
+  colorCtx: ColorNormalizationContext,
+): string {
+  const { core, important } = splitImportantSuffix(val);
+  if (!core) return val;
+  const normalized = normalizeSvgColorValue(prop, core, colorCtx);
+  return important ? `${normalized} !important` : normalized;
+}
+
 function sanitizeStyleAttribute(
   rawStyle: string,
   colorCtx: ColorNormalizationContext,
@@ -1083,20 +1120,31 @@ function sanitizeStyleAttribute(
     if (!ALLOWED_STYLE_PROPERTIES.has(prop)) continue;
     if (UNSAFE_STYLE_RE.test(val)) return null;
     if (prop === 'fill' || prop === 'stroke' || prop === 'color') {
-      const lowerVal = val.toLowerCase();
-      if (lowerVal.endsWith('!important')) {
-        const core = val.slice(0, val.length - '!important'.length).trim();
-        if (core) {
-          const normalized = normalizeSvgColorValue(prop, core, colorCtx);
-          val = `${normalized} !important`;
-        }
-      } else {
-        val = normalizeSvgColorValue(prop, val, colorCtx);
-      }
+      val = normalizeStyleColorValue(prop, val, colorCtx);
     }
     safeParts.push(`${prop}:${val}`);
   }
   return safeParts.length > 0 ? safeParts.join(';') : null;
+}
+
+function applyDefaultForegroundFill(attrs: Map<string, string>, sanitizedStyle: string | null): void {
+  if (sanitizedStyle !== null && extractInlineStyleProp(sanitizedStyle, 'fill') !== null) {
+    const rewritten = sanitizedStyle
+      .split(';')
+      .map((decl) => {
+        const idx = decl.indexOf(':');
+        if (idx === -1 || decl.slice(0, idx).trim().toLowerCase() !== 'fill') {
+          return decl;
+        }
+        const { core, important } = splitImportantSuffix(decl.slice(idx + 1));
+        if (core.toLowerCase() !== 'inherit') return decl;
+        return important ? 'fill:var(--text-primary) !important' : 'fill:var(--text-primary)';
+      })
+      .join(';');
+    attrs.set('style', rewritten);
+    return;
+  }
+  attrs.set('fill', 'var(--text-primary)');
 }
 
 function parsePositiveDimension(raw: string | null): number | null {
@@ -1161,11 +1209,16 @@ function extractInlineStyleProp(style: string | null, propName: string): string 
   if (!style) return null;
   const target = propName.toLowerCase();
   let found: string | null = null;
+  let foundImportant = false;
   for (const decl of style.split(';')) {
     const idx = decl.indexOf(':');
-    if (idx === -1) continue;
-    if (decl.slice(0, idx).trim().toLowerCase() === target) {
-      found = decl.slice(idx + 1).trim();
+    if (idx === -1 || decl.slice(0, idx).trim().toLowerCase() !== target) continue;
+    const rawVal = decl.slice(idx + 1).trim();
+    if (!rawVal) continue;
+    const { important } = splitImportantSuffix(rawVal);
+    if (important || !foundImportant) {
+      found = rawVal;
+      foundImportant = important;
     }
   }
   return found;
@@ -1174,12 +1227,18 @@ function extractInlineStyleProp(style: string | null, propName: string): string 
 function isFullBleedWhiteBackgroundRect(el: Element, vb: ParsedViewBox): boolean {
   if (el.localName.toLowerCase() !== 'rect') return false;
 
-  const styleAttr = el.getAttribute('style');
-  const fill = el.getAttribute('fill') ?? extractInlineStyleProp(styleAttr, 'fill');
+  const rawStyleAttr = el.getAttribute('style');
+  const safeStyleAttr =
+    rawStyleAttr && !UNSAFE_STYLE_RE.test(rawStyleAttr) ? rawStyleAttr : null;
+
+  // CSS cascade: inline style declarations override SVG presentation attributes.
+  const rawFill = extractInlineStyleProp(safeStyleAttr, 'fill') ?? el.getAttribute('fill');
+  const fill = rawFill === null ? null : splitImportantSuffix(rawFill).core;
   if (!fill || !isPureWhite(fill)) return false;
 
-  const stroke = el.getAttribute('stroke') ?? extractInlineStyleProp(styleAttr, 'stroke');
-  if (stroke && stroke.trim().toLowerCase() !== 'none' && stroke.trim().toLowerCase() !== 'transparent') {
+  const rawStroke = extractInlineStyleProp(safeStyleAttr, 'stroke') ?? el.getAttribute('stroke');
+  const stroke = rawStroke === null ? null : splitImportantSuffix(rawStroke).core.toLowerCase();
+  if (stroke && stroke !== 'none' && stroke !== 'transparent') {
     return false;
   }
 
@@ -1213,6 +1272,79 @@ interface SanitizeWalkState {
   title: string | null;
   hasDrawable: boolean;
   theme: AppTheme | undefined;
+  elementCount: number;
+  limitError: string | null;
+  refEdges: Map<string, string[]>;
+  rootUseTargets: string[];
+}
+
+function recordRefEdge(refEdges: Map<string, string[]>, fromId: string, targetId: string): void {
+  const existing = refEdges.get(fromId);
+  if (existing) {
+    existing.push(targetId);
+  } else {
+    refEdges.set(fromId, [targetId]);
+  }
+}
+
+function computeUseNodeCost(
+  id: string,
+  refEdges: ReadonlyMap<string, readonly string[]>,
+  visiting: Set<string>,
+  costMemo: Map<string, number>,
+): number | 'cycle' | 'limit' {
+  if (visiting.has(id)) return 'cycle';
+  const cached = costMemo.get(id);
+  if (cached !== undefined) return cached;
+
+  visiting.add(id);
+  let cost = 1;
+  for (const nextId of refEdges.get(id) ?? []) {
+    const sub = computeUseNodeCost(nextId, refEdges, visiting, costMemo);
+    if (typeof sub !== 'number') {
+      visiting.delete(id);
+      return sub;
+    }
+    cost += sub;
+    if (cost > MAX_SVG_USE_EXPANSIONS) {
+      visiting.delete(id);
+      return 'limit';
+    }
+  }
+  visiting.delete(id);
+  costMemo.set(id, cost);
+  return cost;
+}
+
+function useCostErrorMessage(result: 'cycle' | 'limit'): string {
+  return result === 'cycle'
+    ? 'SVG contains cyclic <use> references'
+    : 'SVG exceeds maximum <use> expansion limit';
+}
+
+function validateUseExpansionBudget(
+  rootUseTargets: readonly string[],
+  refEdges: ReadonlyMap<string, readonly string[]>,
+): string | null {
+  const visiting = new Set<string>();
+  const costMemo = new Map<string, number>();
+
+  let totalCost = 0;
+  for (const targetId of rootUseTargets) {
+    const cost = computeUseNodeCost(targetId, refEdges, visiting, costMemo);
+    if (typeof cost !== 'number') return useCostErrorMessage(cost);
+    totalCost += cost;
+    if (totalCost > MAX_SVG_USE_EXPANSIONS) {
+      return useCostErrorMessage('limit');
+    }
+  }
+
+  for (const id of refEdges.keys()) {
+    const cost = computeUseNodeCost(id, refEdges, visiting, costMemo);
+    if (typeof cost !== 'number') return useCostErrorMessage(cost);
+  }
+
+  return null;
 }
 
 function sanitizeElement(
@@ -1223,10 +1355,24 @@ function sanitizeElement(
   inheritedFill: boolean,
   isRoot: boolean,
   viewBox: ParsedViewBox,
+  depth: number,
+  enclosingId: string | null,
 ): string | null {
+  if (state.limitError) return null;
+  if (depth > MAX_SVG_DEPTH) {
+    state.limitError = 'SVG exceeds maximum nesting depth';
+    return null;
+  }
+
   const lowerTag = el.localName.toLowerCase();
   const canonicalTag = ALLOWED_ELEMENTS.get(lowerTag);
   if (!canonicalTag) {
+    return null;
+  }
+
+  state.elementCount += 1;
+  if (state.elementCount > MAX_SVG_ELEMENTS) {
+    state.limitError = 'SVG exceeds maximum element count';
     return null;
   }
 
@@ -1239,6 +1385,7 @@ function sanitizeElement(
 
   const attrs = new Map<string, string>();
   let useHref: string | null = null;
+  let useTargetId: string | null = null;
   let hasUnsafeHrefOnUse = false;
 
   for (let i = 0; i < el.attributes.length; i += 1) {
@@ -1256,7 +1403,8 @@ function sanitizeElement(
       if (lowerTag !== 'use') continue;
       const match = trimmedValue.match(INTERNAL_HREF_RE);
       if (match?.[1]) {
-        useHref = `#${prefixSvgId(match[1], state.prefix)}`;
+        useTargetId = prefixSvgId(match[1], state.prefix);
+        useHref = `#${useTargetId}`;
       } else {
         hasUnsafeHrefOnUse = true;
       }
@@ -1313,27 +1461,50 @@ function sanitizeElement(
     attrs.set(canonicalAttr, finalValue);
   }
 
+  const ownId = attrs.get('id') ?? null;
+  if (ownId !== null && enclosingId !== null) {
+    recordRefEdge(state.refEdges, enclosingId, ownId);
+  }
+
   if (lowerTag === 'use') {
-    if (!useHref || hasUnsafeHrefOnUse) {
+    if (!useHref || !useTargetId || hasUnsafeHrefOnUse) {
       return null;
     }
     attrs.set('href', useHref);
+    const referrerId = ownId ?? enclosingId;
+    if (referrerId !== null) {
+      recordRefEdge(state.refEdges, referrerId, useTargetId);
+    } else {
+      state.rootUseTargets.push(useTargetId);
+    }
   }
 
   const sanitizedStyle = attrs.get('style') ?? null;
-  const explicitFill = attrs.get('fill') ?? extractInlineStyleProp(sanitizedStyle, 'fill');
+  // CSS cascade: inline style overrides presentation attributes; strip `! important` before keyword checks.
+  const rawExplicitFill = extractInlineStyleProp(sanitizedStyle, 'fill') ?? attrs.get('fill') ?? null;
+  const explicitFillCore = rawExplicitFill === null ? null : splitImportantSuffix(rawExplicitFill).core;
   const hasExplicitFill =
-    explicitFill !== null && explicitFill.trim().toLowerCase() !== 'inherit';
+    explicitFillCore !== null &&
+    explicitFillCore.length > 0 &&
+    explicitFillCore.toLowerCase() !== 'inherit';
 
-  const explicitStroke = attrs.get('stroke') ?? extractInlineStyleProp(sanitizedStyle, 'stroke');
-  const explicitStrokeNorm = explicitStroke?.trim().toLowerCase() ?? '';
+  const rawExplicitStroke =
+    extractInlineStyleProp(sanitizedStyle, 'stroke') ?? attrs.get('stroke') ?? null;
+  const explicitStrokeCore =
+    rawExplicitStroke === null ? null : splitImportantSuffix(rawExplicitStroke).core;
+  const explicitStrokeNorm = explicitStrokeCore?.toLowerCase() ?? '';
   const hasExplicitStroke =
-    explicitStroke !== null && explicitStrokeNorm !== 'inherit' && explicitStrokeNorm !== 'none';
+    explicitStrokeCore !== null &&
+    explicitStrokeCore.length > 0 &&
+    explicitStrokeNorm !== 'inherit' &&
+    explicitStrokeNorm !== 'none';
 
   // Unthemed <text> and unthemed <marker> shapes default to pitch black (#000000) per SVG spec;
   // bind them to the theme foreground token so they remain legible in both light and dark modes.
+  let injectedForegroundFill = false;
   if (lowerTag === 'text' && !hasExplicitFill && !inheritedFill) {
-    attrs.set('fill', 'var(--text-primary)');
+    applyDefaultForegroundFill(attrs, sanitizedStyle);
+    injectedForegroundFill = true;
   } else if (
     nextInsideMarker &&
     MARKER_SHAPE_ELEMENTS.has(lowerTag) &&
@@ -1341,10 +1512,12 @@ function sanitizeElement(
     !hasExplicitStroke &&
     !inheritedFill
   ) {
-    attrs.set('fill', 'var(--text-primary)');
+    applyDefaultForegroundFill(attrs, sanitizedStyle);
+    injectedForegroundFill = true;
   }
 
-  const nextInheritedFill = inheritedFill || hasExplicitFill || attrs.has('fill');
+  const nextInheritedFill = inheritedFill || hasExplicitFill || injectedForegroundFill;
+  const nextEnclosingId = ownId ?? enclosingId;
 
   const nextInsideNonVisual = insideNonVisual || NON_VISUAL_CONTAINER_ELEMENTS.has(lowerTag);
   if (!nextInsideNonVisual && DRAWABLE_ELEMENTS.has(lowerTag)) {
@@ -1355,6 +1528,7 @@ function sanitizeElement(
   let checkedFirstVisualChild = false;
 
   for (let i = 0; i < el.childNodes.length; i += 1) {
+    if (state.limitError) return null;
     const child = el.childNodes[i];
     if (!child) continue;
 
@@ -1380,6 +1554,8 @@ function sanitizeElement(
         nextInheritedFill,
         false,
         viewBox,
+        depth + 1,
+        nextEnclosingId,
       );
       if (renderedChild !== null) {
         childrenOut.push(renderedChild);
@@ -1439,6 +1615,10 @@ export function sanitizeSvg(
     return { ok: false, error: 'Empty SVG input' };
   }
 
+  if (rawSvg.length > MAX_SVG_INPUT_CHARS) {
+    return { ok: false, error: 'SVG exceeds maximum size limit' };
+  }
+
   const extracted = extractSvgElementMarkup(rawSvg);
   if (!extracted) {
     return { ok: false, error: 'No <svg> root element found' };
@@ -1475,9 +1655,20 @@ export function sanitizeSvg(
     title: null,
     hasDrawable: false,
     theme,
+    elementCount: 0,
+    limitError: null,
+    refEdges: new Map(),
+    rootUseTargets: [],
   };
 
-  const serialized = sanitizeElement(root, state, false, false, false, true, viewBox);
+  const serialized = sanitizeElement(root, state, false, false, false, true, viewBox, 0, null);
+  if (state.limitError) {
+    return { ok: false, error: state.limitError };
+  }
+  const useGraphError = validateUseExpansionBudget(state.rootUseTargets, state.refEdges);
+  if (useGraphError) {
+    return { ok: false, error: useGraphError };
+  }
   if (!serialized || !state.hasDrawable) {
     return { ok: false, error: 'SVG contains no drawable geometry or text' };
   }

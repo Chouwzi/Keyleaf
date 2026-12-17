@@ -495,6 +495,79 @@ describe('svgSanitizer', () => {
     expect(advRes.ok).toBe(true);
     expect(elapsed).toBeLessThan(20);
   });
+
+  it('handles CSS ! important whitespace, inline style cascade precedence, and SVG structural DoS caps', () => {
+    const cascadeSvg = `
+      <svg viewBox="0 0 400 240">
+        <defs>
+          <marker id="inhMarker" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+            <polygon points="0 0, 10 5, 0 10" style="fill: inherit ! important" />
+          </marker>
+        </defs>
+        <rect x="0" y="0" width="100%" height="100%" fill="none" style="fill: #ffffff ! important; stroke: none !\timportant" stroke="#000" />
+        <text x="20" y="40" style="fill: #000 ! important">ImpBlack</text>
+        <text x="20" y="80" style="fill: #0f172a !\timportant">ImpSlate</text>
+        <text x="20" y="120" style="fill: inherit ! important">ImpInherit</text>
+      </svg>
+    `;
+
+    const darkRes = sanitizeSvg(cascadeSvg, 'cas_dk', 'dark');
+    expect(darkRes.ok).toBe(true);
+    if (!darkRes.ok) return;
+    const dkDoc = new DOMParser().parseFromString(darkRes.svgHtml, 'image/svg+xml');
+    // Full-bleed white rect removed even with fill="none", stroke="#000", and "! important" whitespace
+    expect(dkDoc.querySelectorAll('rect')).toHaveLength(0);
+    const dkTexts = Array.from(dkDoc.querySelectorAll('text'));
+    expect(dkTexts[0]?.getAttribute('style')).toBe('fill:var(--text-primary) !important');
+    expect(dkTexts[1]?.getAttribute('style')).toBe('fill:var(--text-primary) !important');
+    expect(dkTexts[2]?.getAttribute('style')).toBe('fill:var(--text-primary) !important');
+    expect(dkDoc.querySelector('marker polygon')?.getAttribute('style')).toBe(
+      'fill:var(--text-primary) !important',
+    );
+
+    // Light mode still normalizes "#000 ! important" and strips the white rect while keeping #0f172a
+    const lightRes = sanitizeSvg(cascadeSvg, 'cas_lt', 'light');
+    expect(lightRes.ok).toBe(true);
+    if (lightRes.ok) {
+      const ltDoc = new DOMParser().parseFromString(lightRes.svgHtml, 'image/svg+xml');
+      expect(ltDoc.querySelectorAll('rect')).toHaveLength(0);
+      const ltTexts = Array.from(ltDoc.querySelectorAll('text'));
+      expect(ltTexts[0]?.getAttribute('style')).toBe('fill:var(--text-primary) !important');
+      expect(ltTexts[1]?.getAttribute('style')).toBe('fill:#0f172a !important');
+    }
+
+    // Inline style color overrides fill="#ffffff" so colored full-bleed background is preserved
+    const coloredBg = sanitizeSvg(
+      '<svg viewBox="0 0 200 100"><rect x="0" y="0" width="200" height="100" fill="#ffffff" style="fill:#2563eb" /></svg>',
+      'cas_bg',
+      'dark',
+    );
+    expect(coloredBg.ok).toBe(true);
+    if (coloredBg.ok) {
+      expect(coloredBg.svgHtml).toContain('fill:#2563eb');
+    }
+
+    // Deep nesting, cyclic <use>, exponential <use> Billion Laughs, and oversized payloads fail cleanly
+    const deepNested = `<svg viewBox="0 0 10 10">${'<g>'.repeat(120)}<circle cx="5" cy="5" r="2" />${'</g>'.repeat(120)}</svg>`;
+    expect(sanitizeSvg(deepNested, 'dos_depth', 'dark').ok).toBe(false);
+
+    const cyclicUse =
+      '<svg viewBox="0 0 10 10"><defs><g id="a"><use href="#b" /></g><g id="b"><use href="#a" /></g></defs><use href="#a" /></svg>';
+    expect(sanitizeSvg(cyclicUse, 'dos_cycle', 'dark').ok).toBe(false);
+
+    const billionLayers = [
+      '<g id="g0"><circle cx="5" cy="5" r="1" /></g>',
+      ...Array.from(
+        { length: 10 },
+        (_, i) => `<g id="g${i + 1}"><use href="#g${i}" /><use href="#g${i}" /></g>`,
+      ),
+    ].join('');
+    const billionUse = `<svg viewBox="0 0 10 10"><defs>${billionLayers}</defs><use href="#g10" /></svg>`;
+    expect(sanitizeSvg(billionUse, 'dos_fanout', 'dark').ok).toBe(false);
+
+    const oversized = `<svg viewBox="0 0 10 10"><title>${'a'.repeat(520 * 1024)}</title><circle cx="5" cy="5" r="1" /></svg>`;
+    expect(sanitizeSvg(oversized, 'dos_size', 'dark').ok).toBe(false);
+  });
 });
 
 describe('chartRenderer', () => {

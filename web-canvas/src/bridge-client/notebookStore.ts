@@ -1629,18 +1629,30 @@ export class NotebookStore {
             ? p.status
             : prev?.status ?? 'COMPLETED';
 
+          const hasFinitePayloadEndedAt =
+            typeof p.endedAt === 'number' && Number.isFinite(p.endedAt);
+
           if (status === 'RECORDING' && lecId !== activeRecordingLectureId) {
-            if (
+            if (hasFinitePayloadEndedAt) {
+              status = 'COMPLETED';
+              const payloadEndedAt = p.endedAt as number;
+              endedAt =
+                prev?.status === 'COMPLETED' && prev.endedAt !== null
+                  ? Math.max(prev.endedAt, payloadEndedAt)
+                  : payloadEndedAt;
+              demotedRemoteRecordingOps.delete(lecId);
+            } else if (
               prev?.status === 'COMPLETED' &&
               prev.endedAt !== null &&
-              typeof p.endedAt !== 'number' &&
               prev.endedAt >= startedAt
             ) {
               status = 'COMPLETED';
               endedAt = prev.endedAt;
+              demotedRemoteRecordingOps.delete(lecId);
             } else if (activeRecordingLectureId !== null) {
               status = 'COMPLETED';
               endedAt = prev?.endedAt ?? op.createdAt;
+              demotedRemoteRecordingOps.delete(lecId);
             } else {
               status = 'PAUSED';
               demotedRemoteRecordingOps.set(lecId, op.createdAt);
@@ -1938,10 +1950,17 @@ export class NotebookStore {
         );
         if (!hasNewerLecture) return lec;
         changed = true;
+        const computedEnd = lec.startedAt + lec.durationMs;
+        const safeComputedEnd = Number.isFinite(computedEnd) ? computedEnd : fallbackEndedAt;
+        const resolvedEndedAt =
+          lec.endedAt ??
+          (Number.isFinite(fallbackEndedAt)
+            ? Math.max(fallbackEndedAt, safeComputedEnd)
+            : safeComputedEnd);
         return {
           ...lec,
           status: 'COMPLETED',
-          endedAt: lec.endedAt ?? Math.max(fallbackEndedAt, lec.startedAt + lec.durationMs),
+          endedAt: resolvedEndedAt,
         };
       });
     }

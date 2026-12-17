@@ -52,8 +52,7 @@ import {
   type UserEditOrigin,
 } from './canonicalSnapshotStore';
 import {
-  deriveAutoLectureTitleFromBlocks,
-  resolveAutoTitleUpdate,
+  applyLectureAutoTitleUpdate,
   type AutoTitleRecord,
 } from './lectureAutoTitle';
 import { auditDocumentRedundancy } from './liveDedupEngine';
@@ -1117,27 +1116,17 @@ export class LiveSessionController {
     } = {},
   ): boolean {
     if (this.disposed || !lectureId) return false;
-    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (!lecture) return false;
-
-    const blocks = this.store.getBlocks(lectureId);
-    const privateIds = this.getProtectedBlockIds(lectureId, blocks);
-    const candidate = deriveAutoLectureTitleFromBlocks(blocks, {
-      privateBlockIds: privateIds,
-      allowBodyFallback: options.allowBodyFallback === true,
-      onlyFromH1: options.onlyFromH1 === true,
+    const changed = applyLectureAutoTitleUpdate({
+      store: this.store,
+      lectureId,
+      // Omit blocks override so getProtectedBlockIds merges snapshotStore.canonicalBlocks lineage.
+      privateBlockIds: this.getProtectedBlockIds(lectureId),
+      userRenamedLectureIds: this.userRenamedLectureIds,
+      autoAppliedTitleByLecture: this.autoAppliedTitleByLecture,
+      allowBodyFallback: options.allowBodyFallback,
+      onlyFromH1: options.onlyFromH1,
     });
-    const next = resolveAutoTitleUpdate({
-      currentTitle: lecture.title,
-      candidate,
-      userRenamed: this.userRenamedLectureIds.has(lectureId),
-      lastAutoTitle: this.autoAppliedTitleByLecture.get(lectureId) ?? null,
-    });
-    if (!next) return false;
-
-    const updated = this.store.updateLecture(lectureId, { title: next.title });
-    if (!updated) return false;
-    this.autoAppliedTitleByLecture.set(lectureId, next);
+    if (!changed) return false;
     if (!this.disposed) {
       if (options.emitListDelta !== false) {
         this.delegate.onLectureListChanged(lectureId);
@@ -1180,9 +1169,11 @@ export class LiveSessionController {
               (other.startedAt === lec.startedAt && otherIdx < lecIdx)),
         );
         if (hasNewerLecture) {
+          const computedEnd = lec.startedAt + lec.durationMs;
+          const safeComputedEnd = Number.isFinite(computedEnd) ? computedEnd : now;
           this.store.updateLecture(lec.id, {
             status: 'COMPLETED',
-            endedAt: lec.endedAt ?? Math.max(now, lec.startedAt + lec.durationMs),
+            endedAt: lec.endedAt ?? Math.max(now, safeComputedEnd),
           });
         } else {
           this.store.updateLecture(lec.id, { status: 'PAUSED' });

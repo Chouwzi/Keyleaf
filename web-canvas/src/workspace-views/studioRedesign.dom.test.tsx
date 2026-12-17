@@ -151,6 +151,41 @@ function mountShell(options?: {
   return { el: container, runtime };
 }
 
+async function scrollCanvasToRevealJumpTop(el: HTMLElement): Promise<void> {
+  const scroller = el.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+  Object.defineProperty(scroller, 'scrollTop', { value: 260, writable: true, configurable: true });
+  vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+    top: 0,
+    bottom: 800,
+    left: 0,
+    right: 760,
+    width: 760,
+    height: 800,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  });
+  const headingNodes = Array.from(scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]'));
+  headingNodes.forEach((node, idx) => {
+    vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
+      top: idx === 0 ? -120 : 20,
+      bottom: idx === 0 ? -80 : 60,
+      left: 0,
+      right: 700,
+      width: 700,
+      height: 40,
+      x: 0,
+      y: idx === 0 ? -120 : 20,
+      toJSON: () => ({}),
+    });
+  });
+
+  await act(async () => {
+    scroller.dispatchEvent(new Event('scroll'));
+    await new Promise((r) => setTimeout(r, 25));
+  });
+}
+
 function unmountAll(): void {
   if (root) {
     act(() => {
@@ -1888,38 +1923,7 @@ describe('Apple HIG Studio Redesign — Group 13: Sticky Rail Edit/Scrollspy (#1
       btn.scrollIntoView = scrollIntoViewSpy;
     }
 
-    const scroller = el.querySelector<HTMLElement>('.vn-canvas-scroll')!;
-    Object.defineProperty(scroller, 'scrollTop', { value: 260, writable: true, configurable: true });
-    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
-      top: 0,
-      bottom: 800,
-      left: 0,
-      right: 760,
-      width: 760,
-      height: 800,
-      x: 0,
-      y: 0,
-      toJSON: () => ({}),
-    });
-    const headingNodes = Array.from(scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]'));
-    headingNodes.forEach((node, idx) => {
-      vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
-        top: idx === 0 ? -120 : 20,
-        bottom: idx === 0 ? -80 : 60,
-        left: 0,
-        right: 700,
-        width: 700,
-        height: 40,
-        x: 0,
-        y: idx === 0 ? -120 : 20,
-        toJSON: () => ({}),
-      });
-    });
-
-    await act(async () => {
-      scroller.dispatchEvent(new Event('scroll'));
-      await new Promise((r) => setTimeout(r, 25));
-    });
+    await scrollCanvasToRevealJumpTop(el);
 
     expect(el.querySelector('[data-testid="studio-outline-jump-top"]')).not.toBeNull();
     expect(scrollIntoViewSpy).not.toHaveBeenCalled();
@@ -2608,38 +2612,7 @@ describe('UI Focus Ring Polish & Stale Duplicate Recording Badge Defense', () =>
 
     // 4. DesktopStudioRail studio-outline-jump-top uses kl-hit-target-btn + kl-hit-target-pill
     const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
-    const scroller = el.querySelector<HTMLElement>('.vn-canvas-scroll')!;
-    Object.defineProperty(scroller, 'scrollTop', { value: 260, writable: true, configurable: true });
-    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
-      top: 0,
-      bottom: 800,
-      left: 0,
-      right: 760,
-      width: 760,
-      height: 800,
-      x: 0,
-      y: 0,
-      toJSON: () => ({}),
-    });
-    const headingNodes = Array.from(scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]'));
-    headingNodes.forEach((node, idx) => {
-      vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
-        top: idx === 0 ? -120 : 20,
-        bottom: idx === 0 ? -80 : 60,
-        left: 0,
-        right: 700,
-        width: 700,
-        height: 40,
-        x: 0,
-        y: idx === 0 ? -120 : 20,
-        toJSON: () => ({}),
-      });
-    });
-
-    await act(async () => {
-      scroller.dispatchEvent(new Event('scroll'));
-      await new Promise((r) => setTimeout(r, 25));
-    });
+    await scrollCanvasToRevealJumpTop(el);
 
     const jumpTopBtn = el.querySelector<HTMLButtonElement>('[data-testid="studio-outline-jump-top"]')!;
     expect(jumpTopBtn).not.toBeNull();
@@ -2703,14 +2676,24 @@ describe('UI Focus Ring Polish & Stale Duplicate Recording Badge Defense', () =>
       ['lec_ended_stale', 'COMPLETED'],
     ]);
 
+    // Unit (c): when captureState === 'PAUSED' with lectureId set, zero stale RECORDING badges survive
     const multiPausedMatch = reconcileLecturesForDisplay(multiIdleInput, {
       captureState: 'PAUSED',
       lectureId: 'lec_old',
     });
     expect(multiPausedMatch.map((l) => [l.id, l.status])).toEqual([
-      ['lec_old', 'RECORDING'],
+      ['lec_old', 'PAUSED'],
       ['lec_newer', 'PAUSED'],
       ['lec_ended_stale', 'COMPLETED'],
+    ]);
+
+    const singlePausedStale = reconcileLecturesForDisplay(singleIdleInput, {
+      captureState: 'PAUSED',
+      lectureId: 'lec_only',
+    });
+    expect(singlePausedStale.map((l) => [l.id, l.status])).toEqual([
+      ['lec_only', 'PAUSED'],
+      ['lec_done', 'COMPLETED'],
     ]);
 
     // DOM integration: mount WorkspaceShell against a HostLink emitting 2 simultaneous RECORDING lectures
