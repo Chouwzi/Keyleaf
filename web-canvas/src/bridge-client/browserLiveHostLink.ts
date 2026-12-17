@@ -583,6 +583,7 @@ export class BrowserLiveHostLink implements HostLink {
         onCaptureTelemetry: () => this.emitCaptureTelemetry(),
         onCapturePendingChange: (pendingChunks) => this.emitCapturePendingDelta(pendingChunks),
         onNotebookReset: () => this.emitNotebookReset(),
+        onNewLectureSaved: (id) => this.enqueueNewLectureForSync(id),
         onPlaybackReset: () => this.emitPlaybackReset(),
         onBlockDeltas: (lectureId, revision, mutations) => {
           this.emitNotebookDelta({ lectureId, revision, mutations });
@@ -758,43 +759,11 @@ export class BrowserLiveHostLink implements HostLink {
   }
 
   createBlankLecture(courseId: string, title?: string): string | null {
-    const id = this.sessionController.createBlankLecture(courseId, title);
-    if (id) {
-      const created = this.store.getLectures().find((l) => l.id === id);
-      const initialBlocks = this.store.getBlocks(id);
-      if (created) {
-        this.enqueueLectureUpsert(created, initialBlocks.length === 0);
-      }
-      if (initialBlocks.length > 0) {
-        this.enqueueBlockDeltasForSync(
-          id,
-          initialBlocks.map((block) => ({ type: 'insert' as const, block, afterBlockId: null })),
-          'user',
-          true,
-        );
-      }
-    }
-    return id;
+    return this.sessionController.createBlankLecture(courseId, title);
   }
 
-  async importAudioFile(courseId: string, file: File): Promise<string | null> {
-    const id = await this.sessionController.importAudioFile(courseId, file);
-    if (id) {
-      const created = this.store.getLectures().find((l) => l.id === id);
-      const initialBlocks = this.store.getBlocks(id);
-      if (created) {
-        this.enqueueLectureUpsert(created, initialBlocks.length === 0);
-      }
-      if (initialBlocks.length > 0) {
-        this.enqueueBlockDeltasForSync(
-          id,
-          initialBlocks.map((block) => ({ type: 'insert' as const, block, afterBlockId: null })),
-          'user',
-          true,
-        );
-      }
-    }
-    return id;
+  importAudioFile(courseId: string, file: File, signal?: AbortSignal): Promise<string | null> {
+    return this.sessionController.importAudioFile(courseId, file, signal);
   }
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {
@@ -1028,7 +997,7 @@ export class BrowserLiveHostLink implements HostLink {
     if (validation) throw new Error(validation);
     const format = summaryFileFormat(summaryFileExtension(file.name), file.type.startsWith('audio/'));
     if (format?.type !== 'document') {
-      const lectureId = await this.sessionController.importAudioFile(courseId, file, signal);
+      const lectureId = await this.importAudioFile(courseId, file, signal);
       signal.throwIfAborted();
       if (!lectureId) throw new Error('Check that the file can be played and try again.');
       return;
@@ -1036,7 +1005,7 @@ export class BrowserLiveHostLink implements HostLink {
     const notes = await summarizeFileAsNotes(file, signal, onProgress);
     ensureCourseAvailable();
     onProgress?.({ stage: 'saving' });
-    const lectureId = this.sessionController.createBlankLecture(courseId, sanitizeImportedAudioTitle(file.name));
+    const lectureId = this.createBlankLecture(courseId, sanitizeImportedAudioTitle(file.name));
     if (!lectureId) throw new Error('That course could not be found.');
     this.sessionController.commitSanitizedOps(lectureId, notes, { renameSession: false });
   }
@@ -2201,6 +2170,21 @@ export class BrowserLiveHostLink implements HostLink {
     );
     for (const lecId of deletedLectureIds) {
       void this.syncCoordinator.tryDeleteLectureAudio(lecId);
+    }
+  }
+
+  private enqueueNewLectureForSync(lectureId: string): void {
+    const lecture = this.store.getLectures().find(({ id }) => id === lectureId);
+    if (!lecture) return;
+    const blocks = this.store.getBlocks(lectureId);
+    this.enqueueLectureUpsert(lecture, blocks.length === 0);
+    if (blocks.length > 0) {
+      this.enqueueBlockDeltasForSync(
+        lectureId,
+        blocks.map((block) => ({ type: 'insert' as const, block, afterBlockId: null })),
+        'user',
+        true,
+      );
     }
   }
 

@@ -76,6 +76,7 @@ export interface SubmitOptions {
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
   readonly importCourseFile?: CourseFileImporter;
+  readonly canImportAudioFile: boolean;
   /**
    * Whether an assistant turn can also write note blocks. The browser host
    * applies the model's ops itself; the desktop and Android hosts only answer
@@ -377,6 +378,10 @@ export class DefaultHostRuntime implements HostRuntime {
 
   importAudioFile(courseId: string, file: File): Promise<string | null> {
     return this.link.importAudioFile?.(courseId, file) ?? Promise.resolve(null);
+  }
+
+  get canImportAudioFile(): boolean {
+    return this.link.importAudioFile !== undefined;
   }
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {

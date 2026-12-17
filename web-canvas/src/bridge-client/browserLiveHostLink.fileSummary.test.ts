@@ -5,6 +5,7 @@ import { createHostRuntime } from './hostRuntime';
 import { summarizeFileAsNotes } from './live-browser/pcFileSummary';
 import type { SanitizedPcOp } from './live-browser/pcAiPipeline';
 import { NotebookStore } from './notebookStore';
+import { CloudSyncClient } from './pwa/cloudSyncClient';
 
 vi.mock('./live-browser/pcFileSummary', () => ({ summarizeFileAsNotes: vi.fn() }));
 
@@ -53,6 +54,34 @@ it('does not leave an empty Home lecture if a document summary fails', async () 
   await expect(link.importCourseFile(store.getCourses()[0]!.id, new File(['pdf'], 'handout.pdf'), new AbortController().signal))
     .rejects.toThrow('Gemini unavailable');
   expect(store.getLectures().map(({ id }) => id)).toEqual([lectureId]);
+});
+
+it('syncs the new Home import lecture before its initial and summarized blocks', async () => {
+  link.dispose();
+  const client = new CloudSyncClient({ baseUrl: 'https://cloud.example', getAuthToken: () => 'test-token' });
+  vi.spyOn(client, 'pullOps').mockResolvedValue({ ops: [], latestSeq: 0, hasMore: false });
+  let serverSeq = 0;
+  const push = vi.spyOn(client, 'pushOps').mockImplementation(async (ops) => ({
+    results: ops.map(({ clientOpId }) => ({
+      clientOpId, outcome: 'APPLIED', serverSeq: ++serverSeq,
+      revision: 1, conflictReason: null, needsRebalance: false,
+    })),
+    shouldRebalanceLectureIds: [],
+    lockedConflicts: [],
+  }));
+  link = new BrowserLiveHostLink({ store, cloudSyncClient: client });
+  await link.notifyCloudAuthChanged(true, 'document-import-test');
+  const course = store.saveCourse({ title: 'Sync course', colorHex: '#2563eb' });
+  summarize.mockResolvedValue([imported]);
+  await link.importCourseFile(course.id, new File(['sample'], 'Handout.docx'), new AbortController().signal);
+  const [lecture] = store.getLectures().filter(({ courseId }) => courseId === course.id);
+  await vi.waitFor(async () => {
+    await link.triggerCloudSync();
+    const ops = push.mock.calls.flatMap(([batch]) => batch).filter(({ lectureId }) => lectureId === lecture?.id);
+    expect(ops[0]).toMatchObject({ opKind: 'upsert_lecture', payload: { status: 'COMPLETED', title: 'Handout' } });
+    expect(ops.some((op) => op.opKind === 'insert_block' && op.payload.contentMd === imported.contentMd)).toBe(true);
+    expect(ops.filter((op) => op.opKind === 'upsert_lecture')).toHaveLength(1);
+  });
 });
 
 it('commits imported notes through the browser runtime and retains the session title', async () => {

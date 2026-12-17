@@ -222,6 +222,7 @@ export interface LiveSessionHostDelegate {
   onCaptureTelemetry(): void;
   onCapturePendingChange(pendingChunks: number): void;
   onNotebookReset(requestId?: string | null): void;
+  onNewLectureSaved?(lectureId: string): void;
   onPlaybackReset(): void;
   onBlockDeltas(lectureId: string, revision: number, mutations: BlockDelta[]): void;
   onLectureListChanged(): void;
@@ -301,6 +302,7 @@ async function probeImportedAudioDurationMs(
 
 const MAX_DIRECT_VIDEO_BYTES = 50 * 1024 * 1024;
 const MAX_AUDIO_DECODE_BYTES = 50 * 1024 * 1024;
+const LARGE_AUDIO_REBUILD_MESSAGE = 'Split audio into files of 50 MB or less to rebuild notes.';
 
 function probeLargeAudioMetadata(file: File, signal: AbortSignal): Promise<number | null> {
   if (signal.aborted) return Promise.resolve(null);
@@ -320,7 +322,10 @@ function probeLargeAudioMetadata(file: File, signal: AbortSignal): Promise<numbe
     const cancel = () => finish(null);
     const timeout = setTimeout(cancel, 30_000);
     signal.addEventListener('abort', cancel, { once: true });
-    audio.onloadedmetadata = () => finish(Number.isFinite(audio.duration) ? Math.round(audio.duration * 1000) : 0);
+    audio.onloadedmetadata = () => {
+      const duration = Math.round(audio.duration * 1000);
+      finish(Number.isSafeInteger(duration) && duration > 0 ? duration : null);
+    };
     audio.onerror = cancel;
     audio.preload = 'metadata';
     audio.src = url;
@@ -1532,6 +1537,7 @@ export class LiveSessionController {
       type: 'paragraph',
       contentMd: '',
     });
+    this.delegate.onNewLectureSaved?.(lecture.id);
     this.delegate.onNotebookReset(null);
     return lecture.id;
   }
@@ -1568,7 +1574,8 @@ export class LiveSessionController {
         if (signal.aborted || !audio.size) return null;
         filename = filename.replace(/\.[^/.]+$/, '') + '.mp3';
       }
-    } else if (file.size > MAX_AUDIO_DECODE_BYTES && typeof document !== 'undefined') {
+    } else if (file.size > MAX_AUDIO_DECODE_BYTES) {
+      if (typeof document === 'undefined') return null;
       const duration = await probeLargeAudioMetadata(file, signal);
       if (duration === null) return null;
       durationMs = duration;
@@ -1591,14 +1598,22 @@ export class LiveSessionController {
     );
     if (!saved) return null;
 
+    this.delegate.onNewLectureSaved?.(lecture.id);
     this.delegate.onNotebookReset(null);
     const settings = this.store.getInternalSettings();
     const canAutoRebuild = this.isHostedModeActive()
       ? true
       : settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0;
-    if (canAutoRebuild) {
+    if (canAutoRebuild && audio.size > MAX_AUDIO_DECODE_BYTES) {
+      this.delegate.onPipelineNotice?.('VALIDATION_ERROR', 'Audio saved. ' + LARGE_AUDIO_REBUILD_MESSAGE);
+    } else if (canAutoRebuild) {
       this.importedAudioRebuilds = this.importedAudioRebuilds
-        .then(() => {
+        .then(async () => {
+          while (!this.disposed) {
+            const activeWork = this.activeStopFinalize ?? this.activeConsolidation;
+            if (!activeWork) break;
+            await activeWork.catch(() => undefined);
+          }
           if (this.disposed || !this.store.getLectures().some((saved) => saved.id === lecture.id)) return null;
           return this.rebuildLectureFromAudio(lecture.id);
         })
@@ -3074,6 +3089,14 @@ export class LiveSessionController {
           emitToast: true,
         };
       }
+      if (segments.some(({ blob }) => blob.size > MAX_AUDIO_DECODE_BYTES)) {
+        return {
+          ok: false,
+          message: LARGE_AUDIO_REBUILD_MESSAGE,
+          errorCode: 'VALIDATION_ERROR',
+          emitToast: true,
+        };
+      }
 
       const decoded = await decodeSavedAudioSegmentsToSpeechChunks(segments);
       if (this.disposed) {
@@ -3093,12 +3116,14 @@ export class LiveSessionController {
         };
       }
       if (!decoded.ok) {
+        const messages = {
+          unreadable: 'Could not read the saved audio. Try another copy or format.',
+          too_short: 'Recorded audio is too short to rebuild notes.',
+          no_speech: 'No clear speech detected in the saved recording.',
+        };
         return {
           ok: false,
-          message:
-            decoded.reason === 'too_short'
-              ? 'Recorded audio is too short to rebuild notes.'
-              : 'No clear speech detected in the saved recording.',
+          message: messages[decoded.reason],
           errorCode: 'VALIDATION_ERROR',
           emitToast: true,
         };
@@ -3935,12 +3960,16 @@ export class LiveSessionController {
         await deleteLectureAudio(lectureId).catch(() => undefined);
         return false;
       }
-      this.store.updateLecture(lectureId, {
+      const savedLecture = this.store.updateLecture(lectureId, {
         status: 'COMPLETED',
         endedAt: this.clock(),
         durationMs,
         audioPath: filename,
       });
+      if (!savedLecture) {
+        await deleteLectureAudio(lectureId).catch(() => undefined);
+        return false;
+      }
       this.delegate.onAudioUpdated?.(lectureId);
       return true;
     } catch {

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { saveStoredServiceMode } from '../aiServiceConfig';
 import { BrowserLiveHostLink } from '../browserLiveHostLink';
 import type { HostToWebFrame } from '../hostLink';
 import { createHostRuntime } from '../hostRuntime';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
+import { CloudSyncClient } from '../pwa/cloudSyncClient';
 import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
@@ -1544,48 +1546,105 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     link.dispose();
   });
 
-  it('rebuilds multiple audio and video imports from Home in order without a conflict', async () => {
+  it.each([
+    [4, 'Could not read the saved audio. Try another copy or format.'],
+    [50 * 1024 * 1024 + 1, 'Split audio into files of 50 MB or less to rebuild notes.'],
+  ])('explains why stored audio of %i bytes cannot be rebuilt', async (size, message) => {
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Saved audio', colorHex: '#2563eb' });
+    const lecture = store.createLecture(course.id);
+    store.updateLecture(lecture.id, { status: 'COMPLETED', audioPath: 'saved.wav' });
+    const read = vi.fn(async () => new ArrayBuffer(4));
+    await savePcAudioBlob(lecture.id, { size, arrayBuffer: read } as unknown as Blob);
+    audioBlobIdsToClean.push(lecture.id);
+    const runtime = createHostRuntime(new BrowserLiveHostLink({ store }));
+    runtime.start();
+    try {
+      const reply = await runtime.submit('notebook.runAssistant', { action: 'rebuild', lectureId: lecture.id });
+      expect(reply).toMatchObject({ ok: false, error: { userMessage: message } });
+      if (size > 4) expect(read).not.toHaveBeenCalled();
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it('waits for active polishing, then syncs multiple Home imports before their rebuilt blocks', async () => {
     stubAudioContextForDecode(makeMultiChunkSpeechPcm());
     const store = makeHostStore();
-    const course = store.saveCourse({ title: 'Imported', colorHex: '#2563EB', glossaryHint: '' });
+    const cloud = new CloudSyncClient({ baseUrl: 'https://cloud.example', getAuthToken: () => 'test-token' });
+    vi.spyOn(cloud, 'pullOps').mockResolvedValue({ ops: [], latestSeq: 0, hasMore: false });
+    let serverSeq = 0;
+    const push = vi.spyOn(cloud, 'pushOps').mockImplementation(async (ops) => ({
+      results: ops.map(({ clientOpId }) => ({
+        clientOpId, outcome: 'APPLIED', serverSeq: ++serverSeq, revision: 1,
+        conflictReason: null, needsRebalance: false,
+      })),
+      shouldRebalanceLectureIds: [],
+      lockedConflicts: [],
+    }));
+    const serviceModeStorage = makeMemoryStorage();
+    saveStoredServiceMode('personal', serviceModeStorage);
+    const manualCanFinish = makeDeferred();
     let releaseFirst!: () => void;
     const firstCanFinish = new Promise<void>((resolve) => { releaseFirst = resolve; });
     const completeAudioChunk = vi.fn(async () => {
       await firstCanFinish;
       return makeDraftResponse('Audio summary', ['Recognized speech from the saved file.']);
     });
+    const consolidateDrafts = vi.fn(async () => {
+      await manualCanFinish.promise;
+      return { rawContent: '{"ops":[]}', latencyMs: 10 };
+    });
     const link = new BrowserLiveHostLink({
       store,
+      cloudSyncClient: cloud,
+      serviceModeStorage,
       sleep: vi.fn(async () => {}),
       aiClient: {
         testConnection: vi.fn(),
         completeAudioChunk,
-        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+        consolidateDrafts,
       },
     });
     const frames: HostToWebFrame[] = [];
     link.subscribe((frame) => frames.push(frame));
-    link.start();
+    const runtime = createHostRuntime(link);
+    runtime.start();
     const signal = new AbortController().signal;
     try {
+      await link.notifyCloudAuthChanged(true, 'audio-import-test');
+      store.updateEndpoint({ baseUrl: BASE_SETTINGS.baseUrl }, { apiKey: BASE_SETTINGS.apiKey });
+      const course = store.saveCourse({ title: 'Imported', colorHex: '#2563EB', glossaryHint: '' });
+      const manual = store.createLecture(course.id, 'Earlier lecture');
+      store.updateLecture(manual.id, { status: 'COMPLETED', audioPath: 'earlier.wav' });
+      await seedLectureWithBlocksAndAudio(store, manual.id);
+      const polish = runtime.submit('notebook.runAssistant', { action: 'polish', lectureId: manual.id });
+      await vi.waitFor(() => expect(consolidateDrafts).toHaveBeenCalledTimes(1));
       await link.importCourseFile(course.id, new File(['audio'], 'first.wav', { type: 'audio/wav' }), signal);
-      await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
       await link.importCourseFile(course.id, new File(['video'], 'second.mp4', { type: 'video/mp4' }), signal);
-      const lectures = store.getLectures().filter((lecture) => lecture.courseId === course.id);
+      const lectures = store.getLectures().filter((lecture) => lecture.courseId === course.id && lecture.id !== manual.id);
       audioBlobIdsToClean.push(...lectures.map((lecture) => lecture.id));
       expect(lectures).toHaveLength(2);
-      expect(completeAudioChunk).toHaveBeenCalledTimes(1);
+      expect(completeAudioChunk).not.toHaveBeenCalled();
+      manualCanFinish.resolve();
+      expect((await polish).ok).toBe(true);
+      await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
       releaseFirst();
-      await vi.waitFor(() => {
+      await vi.waitFor(async () => {
+        await link.triggerCloudSync();
         for (const lecture of lectures) {
           expect(store.getBlocks(lecture.id).some((block) => block.contentMd.includes('Recognized speech'))).toBe(true);
+          const ops = push.mock.calls.flatMap(([batch]) => batch).filter(({ lectureId }) => lectureId === lecture.id);
+          expect(ops[0]).toMatchObject({ opKind: 'upsert_lecture', payload: { audioPath: expect.any(String) } });
+          expect(ops.some((op) => op.opKind === 'insert_block' && String(op.payload.contentMd).includes('Recognized speech'))).toBe(true);
         }
       }, { timeout: 10_000 });
       expect(frames.some((frame) =>
         frame.frame === 'intent_res' && !frame.ok && frame.error.code === 'CONFLICT')).toBe(false);
     } finally {
+      manualCanFinish.resolve();
       releaseFirst();
-      link.dispose();
+      runtime.dispose();
     }
   });
 

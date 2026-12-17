@@ -2024,6 +2024,14 @@ function WorkspaceShellInner() {
         pushToast({ kind: 'error', title, description: validated.reason });
         return;
       }
+      if (!runtime.canImportAudioFile) {
+        pushToast({
+          kind: 'error',
+          title,
+          description: 'Open the local Keyleaf web app to import this file.',
+        });
+        return;
+      }
       const fallback = 'Check that the file can be played and try again.';
       try {
         const importedId = await doc.importAudioFile(courseId, file);
@@ -2041,7 +2049,7 @@ function WorkspaceShellInner() {
         pushToast({
           kind: 'error',
           title,
-          description: 'This file could not be imported here. Try another file or open the local Keyleaf web app.',
+          description: fallback,
         });
       } catch (err) {
         pushToast({
@@ -2051,7 +2059,7 @@ function WorkspaceShellInner() {
         });
       }
     },
-    [doc, pushToast],
+    [doc, pushToast, runtime],
   );
 
   const handleToggleStarred = useCallback(

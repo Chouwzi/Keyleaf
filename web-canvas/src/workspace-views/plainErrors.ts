@@ -26,6 +26,8 @@ const ALLOWED_PLAIN_PATTERNS: ReadonlyArray<RegExp> = [
   /^Cannot rebuild while capture or review is running\.$/,
   /^No saved audio found for this lecture\.$/,
   /^Recorded audio is too short to rebuild notes\.$/,
+  /^Could not read the saved audio\. Try another copy or format\.$/,
+  /^(?:Audio saved\. )?Split audio into files of 50 MB or less to rebuild notes\.$/,
   /^No clear speech detected in the saved recording\.$/,
   /^Audio saved locally\.$/,
   /^Audio file unavailable\.$/,

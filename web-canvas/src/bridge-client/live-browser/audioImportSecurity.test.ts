@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MAX_SUMMARY_VIDEO_BYTES } from '../../shared/fileSummary';
+import { MAX_SUMMARY_VIDEO_BYTES, VIDEO_AUDIO_DURATION_HEADER, VIDEO_AUDIO_IMPORT_PATH } from '../../shared/fileSummary';
 import {
   MAX_IMPORT_AUDIO_BYTES,
   MAX_IMPORT_TITLE_LENGTH,
@@ -11,7 +11,7 @@ import { InMemoryHostLink } from '../inMemoryHostLink';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { importVideoAudio } from './importVideoAudio';
-import { PcNotebookStore } from './pcStorage';
+import { deletePcAudioBlob, PcNotebookStore } from './pcStorage';
 
 function makeMemoryStorage(): Storage {
   const backing = new Map<string, string>();
@@ -57,6 +57,93 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
     await expect(importVideoAudio(new File(['video'], 'class.mp4'), 'mp4', new AbortController().signal))
       .rejects.toThrow('Open the local Keyleaf web app to import this video.');
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each(['loadedmetadata', 'error', 'abort'] as const)(
+    'reads large audio through media metadata and cleans up after %s',
+    async (event) => {
+      const audio = document.createElement('audio');
+      const createElement = document.createElement.bind(document);
+      vi.spyOn(document, 'createElement').mockImplementation((tag, options) =>
+        tag === 'audio' ? audio : createElement(tag, options),
+      );
+      const load = vi.spyOn(audio, 'load').mockImplementation(() => {});
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:keyleaf-test');
+      const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      Object.defineProperty(audio, 'duration', { value: 242.3 });
+      const decode = vi.fn();
+      vi.stubGlobal('AudioContext', class { decodeAudioData = decode; });
+
+      const store = new NotebookStore({
+        seedDemo: false,
+        defaultEndpoint: { baseUrl: 'https://example.test/v1' },
+        defaultSecrets: { apiKey: 'test-key' },
+      });
+      const course = store.saveCourse({ title: 'Audio imports', colorHex: '#2563eb' });
+      const link = new BrowserLiveHostLink({ store });
+      const notices = vi.fn();
+      link.subscribe(notices);
+      const controller = new AbortController();
+      const file = makeFakeOversizedAudioFile('recording.m4a', 'audio/mp4', MAX_IMPORT_AUDIO_BYTES);
+      try {
+        const pending = link.importAudioFile(course.id, file, controller.signal);
+        expect(audio.preload).toBe('metadata');
+        if (event === 'abort') controller.abort();
+        else audio.dispatchEvent(new Event(event));
+        const id = await pending;
+        expect(decode).not.toHaveBeenCalled();
+        expect(load).toHaveBeenCalledOnce();
+        expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:keyleaf-test');
+        expect(audio.hasAttribute('src')).toBe(false);
+        if (event === 'loadedmetadata') {
+          expect(id).toBeTruthy();
+          expect(store.getLectures()).toEqual([expect.objectContaining({ id, durationMs: 242_300, status: 'COMPLETED' })]);
+          expect(notices).toHaveBeenCalledWith(expect.objectContaining({
+            error: expect.objectContaining({
+              userMessage: 'Audio saved. Split audio into files of 50 MB or less to rebuild notes.',
+            }),
+          }));
+        } else {
+          expect(id).toBeNull();
+          expect(store.getLectures()).toEqual([]);
+        }
+      } finally {
+        link.dispose();
+        for (const lecture of store.getLectures()) await deletePcAudioBlob(lecture.id);
+      }
+    },
+  );
+
+  it.each([
+    ['video.mkv', 'video/x-matroska', 1_000],
+    ['video.mp4', 'video/mp4', 51 * 1024 * 1024],
+    ['video.mp4', 'video/mp4', 1_000],
+  ])('uses local extraction for %s with %s and %i bytes when needed', async (name, type, size) => {
+    const decode = vi.fn().mockRejectedValue(new Error('Browser cannot decode the video'));
+    vi.stubGlobal('window', {
+      location: new URL('http://127.0.0.1:5173'),
+      addEventListener: vi.fn(), removeEventListener: vi.fn(),
+      AudioContext: class { decodeAudioData = decode; close = vi.fn().mockResolvedValue(undefined); },
+    });
+    const send = vi.fn().mockResolvedValue(new Response('extracted audio', {
+      headers: { 'Content-Type': 'audio/mpeg', [VIDEO_AUDIO_DURATION_HEADER]: '242300' },
+    }));
+    vi.stubGlobal('fetch', send);
+    const store = new NotebookStore({ seedDemo: false });
+    const course = store.saveCourse({ title: 'Video imports', colorHex: '#2563eb' });
+    const link = new BrowserLiveHostLink({ store });
+    const file = makeFakeOversizedAudioFile(name, type, size);
+    try {
+      await link.importCourseFile(course.id, file, new AbortController().signal);
+      expect(send).toHaveBeenCalledExactlyOnceWith(VIDEO_AUDIO_IMPORT_PATH, expect.objectContaining({ body: file }));
+      expect(decode).toHaveBeenCalledTimes(name === 'video.mp4' && size === 1_000 ? 1 : 0);
+      expect(store.getLectures()).toEqual([expect.objectContaining({ audioPath: 'video.mp3', durationMs: 242_300 })]);
+      const audio = await link.getAudioBlob(store.getLectures()[0]!.id);
+      expect(audio?.size).toBe('extracted audio'.length);
+    } finally {
+      link.dispose();
+      for (const lecture of store.getLectures()) await deletePcAudioBlob(lecture.id);
+    }
   });
 
   it.each([['lecture.mp4', 'video/mp4'], ['lecture.webm', 'video/webm'], ['lecture.MP4', ''], ['lecture.mkv', 'video/x-matroska']])(
