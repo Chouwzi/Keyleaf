@@ -454,6 +454,13 @@ describe('useOnboardingGuide', () => {
     });
     expect(hook.current.suspended).toBe(true);
 
+    // Pressing Escape while invite is suspended behind PWA install banner must NOT silently dismiss it
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(hook.current.phase).toBe('invite');
+    expect(readOnboardingRecord()).toBeNull();
+
     act(() => {
       pwaBanner.remove();
     });

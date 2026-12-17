@@ -294,7 +294,7 @@ describe('OnboardingSpotlightOverlay, OnboardingPracticeStage & GhostCursorCue',
     expect(document.body.querySelector('[data-testid="onboarding-ghost-cursor"]')).toBeNull();
   });
 
-  it('renders full 4-step interactive practice stage, SVG scrim, Liquid Glass coach card, Replay Next, and Done', () => {
+  it('renders full 4-step interactive practice stage, SVG scrim, Liquid Glass coach card, Replay Next, and Done', async () => {
     const triggerStepAction = vi.fn();
     const advanceStep = vi.fn();
     const completeGuide = vi.fn();
@@ -335,6 +335,9 @@ describe('OnboardingSpotlightOverlay, OnboardingPracticeStage & GhostCursorCue',
     expect(coachCard?.textContent).toContain('1 / 4');
     expect(coachCard?.textContent).toContain('Create your first course');
     expect(liveRegion?.getAttribute('aria-live')).toBe('polite');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
     expect(liveRegion?.textContent).toContain('1 / 4');
 
     // Step 1 first-run shows Skip step button (not Next)
@@ -691,10 +694,17 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
 
     const fakeRoot = document.createElement('div');
     fakeRoot.id = 'root';
+    const fakeMain = document.createElement('main');
+    fakeMain.id = 'main-content';
+    fakeMain.tabIndex = -1;
     const bgButton = document.createElement('button');
     bgButton.textContent = 'Background Button';
-    fakeRoot.appendChild(bgButton);
+    fakeMain.appendChild(bgButton);
+    fakeRoot.appendChild(fakeMain);
     document.body.appendChild(fakeRoot);
+
+    const bgShortcutSpy = vi.fn();
+    window.addEventListener('keydown', bgShortcutSpy);
 
     try {
       const mounted = mountElement(
@@ -712,6 +722,13 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
 
       expect(fakeRoot.getAttribute('aria-hidden')).toBe('true');
       expect((fakeRoot as HTMLElement & { inert?: boolean }).inert).toBe(true);
+
+      // Background workspace shortcuts (Ctrl+K, single-key 'r') are shielded in capture phase
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }));
+      });
+      expect(bgShortcutSpy).not.toHaveBeenCalled();
 
       // Only Step 1 target is focusable; dimmed targets are tabIndex=-1 and pointer-events-none
       const step1Target = document.body.querySelector<HTMLElement>(
@@ -731,7 +748,7 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
       const liveRegion = document.body.querySelector('[data-testid="onboarding-live-region"]');
       expect(liveRegion?.textContent).toContain('1 / 4');
 
-      // Exiting active phase restores #root inert and aria-hidden cleanly
+      // Exiting active phase restores #root inert/aria-hidden and falls back focus to #main-content
       mounted.rerender(
         <OnboardingSpotlightOverlay
           controller={makeController({ phase: 'idle' })}
@@ -741,7 +758,9 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
       );
       expect(fakeRoot.getAttribute('aria-hidden')).toBeNull();
       expect((fakeRoot as HTMLElement & { inert?: boolean }).inert).toBe(false);
+      expect(document.activeElement).toBe(fakeMain);
     } finally {
+      window.removeEventListener('keydown', bgShortcutSpy);
       fakeRoot.remove();
     }
   });

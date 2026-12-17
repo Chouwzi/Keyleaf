@@ -133,16 +133,35 @@ export function OnboardingSpotlightOverlay({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+        return;
+      }
       if (event.key === 'Tab' && portalRef.current) {
         trapTabKey(event, portalRef.current);
+        return;
+      }
+      if (event.key === 'Escape') {
+        return;
+      }
+      // Shield background workspace window shortcuts (Ctrl/Cmd+K/F/Z/Y/Shift+E, r, n, Alt+1..4)
+      // while allowing normal Enter / Space button activation inside the portal.
+      if (event.key === 'Enter' || event.key === ' ') {
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey || event.key.length === 1) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, true);
 
     return () => {
       if (raf1 !== null) window.cancelAnimationFrame(raf1);
       if (raf2 !== null) window.cancelAnimationFrame(raf2);
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
 
       if (appRoot) {
         appRoot.inert = prevInert;
@@ -155,12 +174,16 @@ export function OnboardingSpotlightOverlay({
 
       const restoreTarget = previousFocusRef.current;
       previousFocusRef.current = null;
-      if (
-        restoreTarget &&
-        restoreTarget.isConnected &&
-        !document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
-      ) {
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+        return;
+      }
+      if (restoreTarget && restoreTarget.isConnected) {
         restoreTarget.focus({ preventScroll: true });
+        return;
+      }
+      const mainFallback = document.getElementById('main-content');
+      if (mainFallback instanceof HTMLElement) {
+        mainFallback.focus({ preventScroll: true });
       }
     };
   }, [isActive]);

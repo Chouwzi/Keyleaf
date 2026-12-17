@@ -4,11 +4,11 @@
 @keyframes kl-onboarding-card-in {
   from {
     opacity: 0;
-    transform: translate3d(0, 10px, 0) scale(0.97);
+    transform: translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 
@@ -399,19 +399,18 @@
 .kl-touch-cue {
   position: relative;
   display: block;
-  width: 0;
-  height: 0;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
   pointer-events: none;
 }
 
 .kl-touch-cue-ring {
   position: absolute;
-  top: 0;
-  left: 0;
+  inset: 0;
   width: 28px;
   height: 28px;
-  margin-left: -14px;
-  margin-top: -14px;
   border-radius: 9999px;
   box-sizing: border-box;
   border: 2px solid var(--accent);
@@ -431,10 +430,10 @@
 }
 
 .kl-touch-cue-ripple {
+  inset: 0;
   width: 28px;
   height: 28px;
-  margin-left: -14px;
-  margin-top: -14px;
+  margin: 0;
 }
 
 /* -------------------------------------------------------------------------- */

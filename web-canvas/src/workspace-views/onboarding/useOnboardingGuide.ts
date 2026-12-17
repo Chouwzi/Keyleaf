@@ -407,7 +407,7 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
       if (hasOpenDomDialog()) {
         return;
       }
-      if (phase === 'invite' && hasOpenWorkspaceOverlayRef.current) {
+      if (phase === 'invite' && (hasOpenWorkspaceOverlayRef.current || hasVisiblePwaBanner())) {
         return;
       }
       event.preventDefault();

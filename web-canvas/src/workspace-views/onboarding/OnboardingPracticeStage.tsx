@@ -226,10 +226,10 @@ export function OnboardingPracticeStage({
       >
         {/* Compact Mobile Glass Header */}
         <header
-          className="kl-mobile-glass-header flex shrink-0 items-center justify-between gap-2 px-3 py-2"
+          className="kl-mobile-glass-header flex shrink-0 items-center justify-between gap-2 px-3 py-3"
           style={{
-            minHeight: 'calc(60px + env(safe-area-inset-top))',
-            paddingTop: 'max(8px, env(safe-area-inset-top))',
+            minHeight: 'calc(68px + env(safe-area-inset-top))',
+            paddingTop: 'max(12px, env(safe-area-inset-top))',
             borderBottom: '1px solid var(--border-hairline)',
           }}
         >
@@ -416,7 +416,7 @@ export function OnboardingPracticeStage({
     >
       {/* Desktop Top Studio Strip */}
       <header
-        className="flex h-[64px] shrink-0 items-center justify-between gap-3 px-4"
+        className="flex h-[68px] shrink-0 items-center justify-between gap-3 px-4"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           borderBottom: '1px solid var(--border-hairline)',
