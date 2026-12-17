@@ -801,7 +801,9 @@ describe('WelcomeSignInView (PC Split-Screen & Mobile Vertical)', () => {
   });
 
   it('links Keyleaf logo to landing page on desktop, omits Academic badge, and hides Active profile banner when unauthenticated in cloud mode while pre-filling email', () => {
-    const defaultProviders: CloudAuthProvidersResponse = {
+    const noop = vi.fn();
+    const resolveVoid = vi.fn(async () => undefined);
+    const providers: CloudAuthProvidersResponse = {
       emailPassword: true,
       registrationEnabled: true,
       providers: {
@@ -811,27 +813,27 @@ describe('WelcomeSignInView (PC Split-Screen & Mobile Vertical)', () => {
       },
     };
     const makeCloud = (isAuthenticated: boolean): CloudSessionController => ({
-      profile: SIGNED_IN_PROFILE,
-      saveProfile: vi.fn(),
-      signOutToGuest: vi.fn(),
       isCloudConfigured: true,
       cloudBaseUrl: 'https://api.keyleaf.dev',
       isAuthenticated,
-      authBootstrapping: false,
       requiresAuthGate: !isAuthenticated,
+      authBootstrapping: false,
       authLoading: false,
-      providers: defaultProviders,
       providersLoading: false,
-      syncStatus: { status: 'local', pendingCount: 0, lastSyncedAt: null, lastError: null },
+      providers,
       oauthError: null,
-      clearOAuthError: vi.fn(),
-      signInWithPassword: vi.fn(),
-      registerWithPassword: vi.fn(),
-      startOAuthSignIn: vi.fn(),
-      signOut: vi.fn(async () => undefined),
-      setCloudBaseUrl: vi.fn(),
-      syncNow: vi.fn(async () => undefined),
-      refreshProviders: vi.fn(async () => undefined),
+      profile: SIGNED_IN_PROFILE,
+      syncStatus: { status: 'local', pendingCount: 0, lastSyncedAt: null, lastError: null },
+      saveProfile: noop,
+      signOutToGuest: noop,
+      clearOAuthError: noop,
+      signInWithPassword: noop,
+      registerWithPassword: noop,
+      startOAuthSignIn: noop,
+      setCloudBaseUrl: noop,
+      signOut: resolveVoid,
+      syncNow: resolveVoid,
+      refreshProviders: resolveVoid,
     });
 
     // Unauthenticated cloud gate: no misleading Active profile banner, no Academic tag, email still pre-filled, clickable logo link
