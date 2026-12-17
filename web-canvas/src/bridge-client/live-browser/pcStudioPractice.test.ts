@@ -403,4 +403,56 @@ describe('pcStudioPractice — fail-closed privacy, Hosted/BYOK routing & determ
     expect(mockDeck.deck?.cards.length).toBeGreaterThanOrEqual(2);
     expect(JSON.stringify(mockDeck.deck)).not.toContain('TOP SECRET');
   });
+
+  it('LOW-2: forwards maskSensitive into runMockStudioQuizGeneration and runMockStudioFlashcardGeneration', () => {
+    const sensitiveStore: CourseQaStoreReader = {
+      ...makeStore(),
+      getBlocks: () => [
+        block('h1', 'lec_1', 'h2', '## Contacts', 10_000),
+        block(
+          'b_pii',
+          'lec_1',
+          'callout',
+          '**Instructor Contact**: Reach alice.smith@university.edu or +1-415-555-0199 for lab access.',
+          20_000,
+          'definition',
+        ),
+        block(
+          'b_aside',
+          'lec_1',
+          'bullet',
+          '- Off the record: skip question 4 on Friday exam.',
+          30_000,
+        ),
+      ],
+    };
+
+    const maskedQuiz = runMockStudioQuizGeneration({
+      store: sensitiveStore,
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      maskSensitive: true,
+      filterPublicBlocks: hidePrivate,
+      clock: () => NOW,
+    });
+    const quizSerialized = JSON.stringify(maskedQuiz.quiz);
+    expect(maskedQuiz.quiz).not.toBeNull();
+    expect(quizSerialized).not.toContain('alice.smith@university.edu');
+    expect(quizSerialized).not.toContain('415-555-0199');
+    expect(quizSerialized).not.toContain('skip question 4');
+
+    const maskedDeck = runMockStudioFlashcardGeneration({
+      store: sensitiveStore,
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      maskSensitive: true,
+      filterPublicBlocks: hidePrivate,
+      clock: () => NOW,
+    });
+    const deckSerialized = JSON.stringify(maskedDeck.deck);
+    expect(maskedDeck.deck).not.toBeNull();
+    expect(deckSerialized).not.toContain('alice.smith@university.edu');
+    expect(deckSerialized).not.toContain('415-555-0199');
+    expect(deckSerialized).not.toContain('skip question 4');
+  });
 });

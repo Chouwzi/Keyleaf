@@ -14,6 +14,8 @@ import {
   countDeckStats,
   createInitialFlashcardSrs,
   formatFlashcardsTsv,
+  MAX_FLASHCARD_COUNT,
+  MAX_MANUAL_CARD_CHARS,
   previewNextReviewInterval,
   scheduleFlashcardReview,
   type DeckStats,
@@ -52,11 +54,16 @@ function createManualCardId(nowMs: number): string {
   return `fc_man_${nowMs.toString(36)}_${manualCardSeq.toString(36)}`;
 }
 
+const FLASHCARD_HOTKEY_BLOCKED_SELECTOR =
+  '[role="textbox"], [role="combobox"], [role="dialog"], [aria-modal="true"]';
+
 function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (target instanceof HTMLElement) {
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  }
+  return target instanceof Element && Boolean(target.closest(FLASHCARD_HOTKEY_BLOCKED_SELECTOR));
 }
 
 function buildAskAiCardPrompt(card: StudioFlashcard): string {
@@ -90,11 +97,15 @@ function appendManualCardToDeck(
   backMd: string,
   meta: DeckScopeMeta,
   nowMs: number,
-): StudioFlashcardDeck {
+): StudioFlashcardDeck | null {
+  if (deck && deck.cards.length >= MAX_FLASHCARD_COUNT) return null;
+  const safeFront = frontMd.trim().slice(0, MAX_MANUAL_CARD_CHARS);
+  const safeBack = backMd.trim().slice(0, MAX_MANUAL_CARD_CHARS);
+  if (!safeFront || !safeBack) return null;
   const newCard: StudioFlashcard = {
     id: createManualCardId(nowMs),
-    frontMd,
-    backMd,
+    frontMd: safeFront,
+    backMd: safeBack,
     srs: createInitialFlashcardSrs(nowMs),
     origin: 'manual',
     createdAt: nowMs,
@@ -133,10 +144,12 @@ function handleFlashcardHotkey(
   onToggleReveal: () => void,
   onRate: (rating: FlashcardRating) => void,
 ): void {
+  if (event.isComposing || event.repeat) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return;
   if (isEditableTarget(event.target)) return;
   if (event.key === ' ' || event.code === 'Space') {
-    if (event.target instanceof HTMLElement && event.target.closest('button, a')) return;
+    if (event.target instanceof Element && event.target.closest('button, a')) return;
     event.preventDefault();
     onToggleReveal();
     return;
@@ -233,7 +246,10 @@ function FlashcardInlineForm({
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!canSave) return;
-    onSubmit(front.trim(), back.trim());
+    onSubmit(
+      front.trim().slice(0, MAX_MANUAL_CARD_CHARS),
+      back.trim().slice(0, MAX_MANUAL_CARD_CHARS),
+    );
   };
 
   return (
@@ -258,9 +274,10 @@ function FlashcardInlineForm({
           id={frontId}
           data-testid={`${testIdPrefix}-front-input`}
           rows={2}
+          maxLength={MAX_MANUAL_CARD_CHARS}
           value={front}
           placeholder={t('studio.practice.frontPlaceholder')}
-          onChange={(e) => setFront(e.target.value)}
+          onChange={(e) => setFront(e.target.value.slice(0, MAX_MANUAL_CARD_CHARS))}
           className="min-h-[68px] w-full resize-y rounded-[10px] border px-3 py-2 text-[16px] leading-[1.5] outline-none placeholder:text-[var(--text-muted)] min-[960px]:text-[14px]"
           style={{
             backgroundColor: 'var(--bg-canvas)',
@@ -282,9 +299,10 @@ function FlashcardInlineForm({
           id={backId}
           data-testid={`${testIdPrefix}-back-input`}
           rows={3}
+          maxLength={MAX_MANUAL_CARD_CHARS}
           value={back}
           placeholder={t('studio.practice.backPlaceholder')}
-          onChange={(e) => setBack(e.target.value)}
+          onChange={(e) => setBack(e.target.value.slice(0, MAX_MANUAL_CARD_CHARS))}
           className="min-h-[84px] w-full resize-y rounded-[10px] border px-3 py-2 text-[16px] leading-[1.5] outline-none placeholder:text-[var(--text-muted)] min-[960px]:text-[14px]"
           style={{
             backgroundColor: 'var(--bg-canvas)',
@@ -689,6 +707,7 @@ interface DeckToolbarProps {
   hasCards: boolean;
   generating: boolean;
   canGenerate: boolean;
+  canAddCard: boolean;
   isCompact: boolean;
   onChangeMode: (next: DeckViewMode) => void;
   onGenerate: () => void;
@@ -702,6 +721,7 @@ function FlashcardDeckToolbar({
   hasCards,
   generating,
   canGenerate,
+  canAddCard,
   isCompact,
   onChangeMode,
   onGenerate,
@@ -791,6 +811,7 @@ function FlashcardDeckToolbar({
           variant="secondary"
           visualSize="sm"
           data-testid="flashcards-add-card-btn"
+          disabled={!canAddCard}
           onClick={onToggleAdd}
         >
           <Icon name="plus" size={14} />
@@ -927,6 +948,36 @@ function FlashcardEditorList({
   );
 }
 
+function applyCardEditToDeck(
+  deck: StudioFlashcardDeck | null,
+  cardId: string,
+  frontMd: string,
+  backMd: string,
+  nowMs: number,
+): StudioFlashcardDeck | null {
+  if (!deck) return null;
+  const safeFront = frontMd.trim().slice(0, MAX_MANUAL_CARD_CHARS);
+  const safeBack = backMd.trim().slice(0, MAX_MANUAL_CARD_CHARS);
+  if (!safeFront || !safeBack) return null;
+  return replaceCardInDeck(
+    deck,
+    cardId,
+    (c) => ({ ...c, frontMd: safeFront, backMd: safeBack, updatedAt: nowMs }),
+    nowMs,
+  );
+}
+
+function buildExportTsvToast(ok: boolean, successTitle: string, errorTitle: string) {
+  if (ok) {
+    return { kind: 'success' as const, icon: 'check' as const, title: successTitle };
+  }
+  return { kind: 'error' as const, title: errorTitle };
+}
+
+function hasExportableDeckCards(deck: StudioFlashcardDeck | null): deck is StudioFlashcardDeck {
+  return Boolean(deck && deck.cards.length > 0);
+}
+
 function useFlashcardDeckMutations(params: {
   deck: StudioFlashcardDeck | null;
   scopeMeta: DeckScopeMeta;
@@ -945,6 +996,10 @@ function useFlashcardDeckMutations(params: {
     async (frontMd: string, backMd: string) => {
       const nowMs = Date.now();
       const nextDeck = appendManualCardToDeck(deck, frontMd, backMd, scopeMeta, nowMs);
+      if (!nextDeck) {
+        setAddingCard(false);
+        return;
+      }
       setClockTick(nowMs);
       setAddingCard(false);
       await onSaveDeck(nextDeck);
@@ -955,9 +1010,8 @@ function useFlashcardDeckMutations(params: {
 
   const handleSaveCardEdit = useCallback(
     async (cardId: string, frontMd: string, backMd: string) => {
-      if (!deck) return;
-      const nowMs = Date.now();
-      const next = replaceCardInDeck(deck, cardId, (c) => ({ ...c, frontMd, backMd, updatedAt: nowMs }), nowMs);
+      const next = applyCardEditToDeck(deck, cardId, frontMd, backMd, Date.now());
+      if (!next) return;
       setEditingCardId(null);
       await onSaveDeck(next);
       pushToast({ kind: 'success', icon: 'check', title: t('studio.practice.cardSavedToast') });
@@ -978,12 +1032,15 @@ function useFlashcardDeckMutations(params: {
   );
 
   const handleExportTsv = useCallback(async () => {
-    if (!deck || deck.cards.length === 0) return;
+    if (!hasExportableDeckCards(deck)) return;
     const ok = await exportDeckTsvWithFallback(deck, scopeMeta.scopeTitle);
-    const toast = ok
-      ? { kind: 'success' as const, icon: 'check' as const, title: t('studio.practice.exportedTsvToast') }
-      : { kind: 'error' as const, title: t('studio.practice.exportTsv') };
-    pushToast(toast);
+    pushToast(
+      buildExportTsvToast(
+        ok,
+        t('studio.practice.exportedTsvToast'),
+        t('studio.practice.exportTsv'),
+      ),
+    );
   }, [deck, pushToast, scopeMeta.scopeTitle, t]);
 
   return { handleAddManualCard, handleSaveCardEdit, handleDeleteCard, handleExportTsv };
@@ -997,6 +1054,112 @@ function filterStudyCards(
   if (!deck) return [];
   if (filter === 'all') return deck.cards;
   return deck.cards.filter((card) => card.srs.dueAt <= effectiveNow);
+}
+
+function useCloseAddFormAtLimit(
+  canAddCard: boolean,
+  addingCard: boolean,
+  setAddingCard: (v: boolean) => void,
+): void {
+  useEffect(() => {
+    if (!canAddCard && addingCard) {
+      setAddingCard(false);
+    }
+  }, [addingCard, canAddCard, setAddingCard]);
+}
+
+interface FlashcardDeckBodyProps {
+  deck: StudioFlashcardDeck | null;
+  hasCards: boolean;
+  loading: boolean;
+  generating: boolean;
+  canGenerate: boolean;
+  mode: DeckViewMode;
+  filter: StudyFilter;
+  revealed: boolean;
+  activeCard: StudioFlashcard | null;
+  studyCount: number;
+  safeIndex: number;
+  editingCardId: string | null;
+  onGenerate: () => void;
+  onStartAddCard: () => void;
+  onChangeFilter: (next: StudyFilter) => void;
+  onToggleReveal: () => void;
+  onRate: (rating: FlashcardRating) => void;
+  onStartEdit: (id: string) => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (id: string, front: string, back: string) => void;
+  onDelete: (id: string) => void;
+  onPeekSource?: (ref: ArtifactSourceRef) => void;
+  onSeekAudio?: (ref: ArtifactSourceRef) => void;
+  onExploreInAi?: (prompt: string) => void;
+}
+
+function FlashcardDeckBody({
+  deck,
+  hasCards,
+  loading,
+  generating,
+  canGenerate,
+  mode,
+  filter,
+  revealed,
+  activeCard,
+  studyCount,
+  safeIndex,
+  editingCardId,
+  onGenerate,
+  onStartAddCard,
+  onChangeFilter,
+  onToggleReveal,
+  onRate,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onDelete,
+  onPeekSource,
+  onSeekAudio,
+  onExploreInAi,
+}: FlashcardDeckBodyProps) {
+  if (!loading && !hasCards) {
+    return (
+      <FlashcardEmptyState
+        disabled={generating || !canGenerate}
+        onGenerate={onGenerate}
+        onAddCard={onStartAddCard}
+      />
+    );
+  }
+  if (hasCards && mode === 'study') {
+    return (
+      <FlashcardStudyStage
+        activeCard={activeCard}
+        totalInFilter={studyCount}
+        displayIndex={safeIndex}
+        filter={filter}
+        revealed={revealed}
+        onChangeFilter={onChangeFilter}
+        onToggleReveal={onToggleReveal}
+        onRate={onRate}
+        onPeekSource={onPeekSource}
+        onSeekAudio={onSeekAudio}
+        onExploreInAi={onExploreInAi}
+      />
+    );
+  }
+  if (hasCards && mode === 'edit' && deck) {
+    return (
+      <FlashcardEditorList
+        cards={deck.cards}
+        editingCardId={editingCardId}
+        onStartEdit={onStartEdit}
+        onCancelEdit={onCancelEdit}
+        onSaveEdit={onSaveEdit}
+        onDelete={onDelete}
+      />
+    );
+  }
+  return null;
 }
 
 export function FlashcardDeckView({
@@ -1080,9 +1243,9 @@ export function FlashcardDeckView({
     onSaveDeck,
   });
 
-  const hasCards = Boolean(deck && deck.cards.length > 0);
-  const showStudy = hasCards && mode === 'study';
-  const showEditor = hasCards && mode === 'edit' && Boolean(deck);
+  const hasCards = hasExportableDeckCards(deck);
+  const canAddCard = (deck?.cards.length ?? 0) < MAX_FLASHCARD_COUNT;
+  useCloseAddFormAtLimit(canAddCard, addingCard, setAddingCard);
 
   return (
     <div data-testid="flashcard-deck-view" className="flex flex-col gap-4">
@@ -1092,14 +1255,15 @@ export function FlashcardDeckView({
         hasCards={hasCards}
         generating={generating}
         canGenerate={canGenerate}
+        canAddCard={canAddCard}
         isCompact={isCompact}
         onChangeMode={setMode}
         onGenerate={() => void onGenerate()}
-        onToggleAdd={() => setAddingCard((prev) => !prev)}
+        onToggleAdd={() => setAddingCard((prev) => canAddCard && !prev)}
         onExportTsv={() => void mutations.handleExportTsv()}
       />
 
-      {addingCard && (
+      {addingCard && canAddCard && (
         <FlashcardInlineForm
           testIdPrefix="flashcard-add"
           onSubmit={(front, back) => void mutations.handleAddManualCard(front, back)}
@@ -1107,40 +1271,32 @@ export function FlashcardDeckView({
         />
       )}
 
-      {!loading && !hasCards && (
-        <FlashcardEmptyState
-          disabled={generating || !canGenerate}
-          onGenerate={() => void onGenerate()}
-          onAddCard={() => setAddingCard(true)}
-        />
-      )}
-
-      {showStudy && (
-        <FlashcardStudyStage
-          activeCard={activeCard}
-          totalInFilter={studyCards.length}
-          displayIndex={safeIndex}
-          filter={filter}
-          revealed={revealed}
-          onChangeFilter={setFilter}
-          onToggleReveal={toggleReveal}
-          onRate={handleRateCard}
-          onPeekSource={onPeekSource}
-          onSeekAudio={onSeekAudio}
-          onExploreInAi={onExploreInAi}
-        />
-      )}
-
-      {showEditor && deck && (
-        <FlashcardEditorList
-          cards={deck.cards}
-          editingCardId={editingCardId}
-          onStartEdit={setEditingCardId}
-          onCancelEdit={() => setEditingCardId(null)}
-          onSaveEdit={(id, front, back) => void mutations.handleSaveCardEdit(id, front, back)}
-          onDelete={(id) => void mutations.handleDeleteCard(id)}
-        />
-      )}
+      <FlashcardDeckBody
+        deck={deck}
+        hasCards={hasCards}
+        loading={loading}
+        generating={generating}
+        canGenerate={canGenerate}
+        mode={mode}
+        filter={filter}
+        revealed={revealed}
+        activeCard={activeCard}
+        studyCount={studyCards.length}
+        safeIndex={safeIndex}
+        editingCardId={editingCardId}
+        onGenerate={() => void onGenerate()}
+        onStartAddCard={() => setAddingCard(true)}
+        onChangeFilter={setFilter}
+        onToggleReveal={toggleReveal}
+        onRate={handleRateCard}
+        onStartEdit={setEditingCardId}
+        onCancelEdit={() => setEditingCardId(null)}
+        onSaveEdit={(id, front, back) => void mutations.handleSaveCardEdit(id, front, back)}
+        onDelete={(id) => void mutations.handleDeleteCard(id)}
+        onPeekSource={onPeekSource}
+        onSeekAudio={onSeekAudio}
+        onExploreInAi={onExploreInAi}
+      />
     </div>
   );
 }

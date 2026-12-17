@@ -244,6 +244,7 @@ export function runMockStudioQuizGeneration(
       | 'difficulty'
       | 'questionCount'
       | 'language'
+      | 'maskSensitive'
       | 'filterPublicBlocks'
       | 'clock'
     >
@@ -255,6 +256,7 @@ export function runMockStudioQuizGeneration(
     scopeKind,
     scopeId,
     filterPublicBlocks: params.filterPublicBlocks,
+    maskSensitive: params.maskSensitive ?? false,
   });
   const privacy = extractPrivacyInfo(context);
   if (!context || context.lectures.length === 0) {
@@ -347,6 +349,7 @@ export function runMockStudioFlashcardGeneration(
       | 'cardCount'
       | 'language'
       | 'existingDeck'
+      | 'maskSensitive'
       | 'filterPublicBlocks'
       | 'clock'
     >
@@ -358,6 +361,7 @@ export function runMockStudioFlashcardGeneration(
     scopeKind,
     scopeId,
     filterPublicBlocks: params.filterPublicBlocks,
+    maskSensitive: params.maskSensitive ?? false,
   });
   const privacy = extractPrivacyInfo(context);
   if (!context || context.lectures.length === 0) {

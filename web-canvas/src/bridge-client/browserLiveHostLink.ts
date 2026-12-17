@@ -125,6 +125,11 @@ import type {
   StudioReportSectionRegenOptions,
   StudioReportSectionRegenResult,
 } from './studioArtifactBridge';
+import { mergeFlashcardDeckWithLatest } from '../shared/studioPracticeEngine';
+import {
+  mergeRegeneratedSectionIntoLatest,
+  mergeReportDocWithLatestLocks,
+} from '../shared/studioReportEngine';
 import type {
   MindmapDocument,
   StudioReportDocument,
@@ -186,6 +191,30 @@ import {
 import { HostedSynthesisBridge } from './pwa/hostedSynthesisBridge';
 import type { QaTurn } from './transport';
 import { isPlainObject, type Course, type Lecture, type NoteBlock } from './types';
+
+interface StudioScopeWriteGuard {
+  epoch: number;
+  generation: number;
+  privacySignature: string;
+  excludedPrivateCount: number;
+}
+
+function pickMatchingOrLatestArtifact<T extends { id: string; updatedAt: number }>(
+  records: readonly T[],
+  preferredId: string,
+): T | null {
+  if (records.length === 0) return null;
+  const exact = records.find((item) => item.id === preferredId);
+  if (exact) return exact;
+  let latest = records[0]!;
+  for (let i = 1; i < records.length; i += 1) {
+    const candidate = records[i]!;
+    if (candidate.updatedAt >= latest.updatedAt) {
+      latest = candidate;
+    }
+  }
+  return latest;
+}
 
 export const PINNED_MEET_EXTENSION_ID = 'cpdncineeejjkjfdemcaedklicmohkcl';
 export const PINNED_MEET_EXTENSION_ORIGIN = `chrome-extension://${PINNED_MEET_EXTENSION_ID}`;
@@ -646,14 +675,50 @@ export class BrowserLiveHostLink implements HostLink {
     };
   }
 
+  private studioScopeExists(scope: StudioScopeRef): boolean {
+    if (scope.scopeKind === 'lecture') {
+      return this.store.getLectures().some((l) => l.id === scope.scopeId);
+    }
+    return this.store.getCourses().some((c) => c.id === scope.scopeId);
+  }
+
+  private captureStudioScopeGuard(scope: StudioScopeRef): StudioScopeWriteGuard {
+    const privacy = readStudioScopePrivacyInfo(this.store, scope);
+    return {
+      epoch: this.studioStore.getScopeEpoch(),
+      generation: this.studioStore.getScopeGeneration(scope),
+      privacySignature: privacy.sourceSignature,
+      excludedPrivateCount: privacy.excludedPrivateCount,
+    };
+  }
+
+  private isStudioScopeActive(scope: StudioScopeRef, guard: StudioScopeWriteGuard): boolean {
+    return (
+      this.studioStore.getScopeEpoch() === guard.epoch &&
+      this.studioStore.getScopeGeneration(scope) === guard.generation
+    );
+  }
+
+  private isStudioScopeGuardValid(
+    scope: StudioScopeRef,
+    guard: StudioScopeWriteGuard,
+  ): boolean {
+    if (!this.isStudioScopeActive(scope, guard)) return false;
+    if (!this.studioScopeExists(scope)) return false;
+    const currentPrivacy = readStudioScopePrivacyInfo(this.store, scope);
+    if (currentPrivacy.privacyUnavailable) return false;
+    if (currentPrivacy.sourceSignature !== guard.privacySignature) return false;
+    return currentPrivacy.excludedPrivateCount <= guard.excludedPrivateCount;
+  }
+
   private async extractStudioActionItems(
     scope: StudioScopeRef,
     extractOptions?: StudioActionExtractOptions,
   ): Promise<StudioActionExtractResult> {
-    const startEpoch = this.studioStore.getScopeEpoch();
+    const guard = this.captureStudioScopeGuard(scope);
     const stored =
       extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeActive(scope, guard)) {
       return {
         items: [],
         detectedParticipants: [],
@@ -669,10 +734,15 @@ export class BrowserLiveHostLink implements HostLink {
       useAi: extractOptions?.useAi ?? true,
       maskSensitive: extractOptions?.maskSensitive ?? false,
     });
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
-      return res;
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return {
+        items: [],
+        detectedParticipants: [],
+        privacy: res.privacy,
+        usedAi: false,
+      };
     }
-    await this.studioStore.saveActionItems(scope, res.items);
+    await this.studioStore.saveActionItems(scope, res.items, guard.generation);
     return res;
   }
 
@@ -722,7 +792,7 @@ export class BrowserLiveHostLink implements HostLink {
     scope: StudioScopeRef,
     genOptions?: StudioQuizGenerateOptions,
   ): Promise<StudioQuizGenerateResult> {
-    const startEpoch = this.studioStore.getScopeEpoch();
+    const guard = this.captureStudioScopeGuard(scope);
     const res = await runLiveStudioQuizGeneration({
       ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
       difficulty: genOptions?.difficulty,
@@ -731,11 +801,11 @@ export class BrowserLiveHostLink implements HostLink {
       useAi: genOptions?.useAi ?? true,
       maskSensitive: genOptions?.maskSensitive ?? false,
     });
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
       return { quiz: null, privacy: res.privacy, usedAi: false };
     }
     if (res.quiz) {
-      await this.studioStore.saveQuiz(res.quiz);
+      await this.studioStore.replaceScopeQuizzes(scope, [res.quiz], guard.generation);
     }
     return res;
   }
@@ -744,12 +814,12 @@ export class BrowserLiveHostLink implements HostLink {
     scope: StudioScopeRef,
     genOptions?: StudioFlashcardGenerateOptions,
   ): Promise<StudioFlashcardGenerateResult> {
-    const startEpoch = this.studioStore.getScopeEpoch();
+    const guard = this.captureStudioScopeGuard(scope);
     const existingDeck =
       genOptions?.existingDeck ??
       (await this.studioStore.listFlashcardDecks(scope))[0] ??
       null;
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeActive(scope, guard)) {
       return { deck: null, privacy: extractPrivacyInfo(null), usedAi: false };
     }
     const res = await runLiveStudioFlashcardGeneration({
@@ -760,22 +830,29 @@ export class BrowserLiveHostLink implements HostLink {
       maskSensitive: genOptions?.maskSensitive ?? false,
       existingDeck,
     });
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
       return { deck: null, privacy: res.privacy, usedAi: false };
     }
-    if (res.deck) {
-      await this.studioStore.saveFlashcardDeck(res.deck);
+    if (!res.deck) {
+      return res;
     }
-    return res;
+    const latestDecks = await this.studioStore.listFlashcardDecks(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { deck: null, privacy: res.privacy, usedAi: false };
+    }
+    const latestDeck = pickMatchingOrLatestArtifact(latestDecks, res.deck.id);
+    const mergedDeck = mergeFlashcardDeckWithLatest(res.deck, latestDeck);
+    await this.studioStore.saveFlashcardDeck(mergedDeck, guard.generation);
+    return { ...res, deck: mergedDeck };
   }
 
   private async generateStudioReport(
     scope: StudioScopeRef,
     genOptions: StudioReportGenerateOptions,
   ): Promise<StudioReportGenerateResult> {
-    const startEpoch = this.studioStore.getScopeEpoch();
+    const guard = this.captureStudioScopeGuard(scope);
     const actionItems = await this.studioStore.listActionItems(scope);
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeActive(scope, guard)) {
       return { report: null, privacy: extractPrivacyInfo(null), usedAi: false };
     }
     const res = await runLiveStudioReportGeneration({
@@ -787,13 +864,20 @@ export class BrowserLiveHostLink implements HostLink {
       useAi: genOptions.useAi ?? true,
       maskSensitive: genOptions.maskSensitive ?? false,
     });
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
       return { report: null, privacy: res.privacy, usedAi: false };
     }
-    if (res.report) {
-      await this.studioStore.saveReport(res.report);
+    if (!res.report) {
+      return res;
     }
-    return res;
+    const latestReports = await this.studioStore.listReports(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: null, privacy: res.privacy, usedAi: false };
+    }
+    const latestReport = pickMatchingOrLatestArtifact(latestReports, res.report.id);
+    const mergedReport = mergeReportDocWithLatestLocks(res.report, latestReport);
+    await this.studioStore.saveReport(mergedReport, guard.generation);
+    return { ...res, report: mergedReport };
   }
 
   private async regenerateStudioReportSection(
@@ -802,9 +886,9 @@ export class BrowserLiveHostLink implements HostLink {
     sectionId: string,
     regenOptions?: StudioReportSectionRegenOptions,
   ): Promise<StudioReportSectionRegenResult> {
-    const startEpoch = this.studioStore.getScopeEpoch();
+    const guard = this.captureStudioScopeGuard(scope);
     const actionItems = await this.studioStore.listActionItems(scope);
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeActive(scope, guard)) {
       return { report: doc, usedAi: false, changed: false };
     }
     const res = await runLiveStudioReportSectionRegen({
@@ -816,13 +900,27 @@ export class BrowserLiveHostLink implements HostLink {
       useAi: regenOptions?.useAi ?? true,
       maskSensitive: regenOptions?.maskSensitive ?? false,
     });
-    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
       return { report: doc, usedAi: false, changed: false };
     }
-    if (res.changed) {
-      await this.studioStore.saveReport(res.report);
+    if (!res.changed) {
+      return res;
     }
-    return res;
+    const latestReports = await this.studioStore.listReports(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: doc, usedAi: false, changed: false };
+    }
+    const latestReport = pickMatchingOrLatestArtifact(latestReports, doc.id);
+    const mergedReport = latestReport
+      ? mergeRegeneratedSectionIntoLatest(latestReport, res.report, sectionId)
+      : res.report;
+    const targetLockedInLatest =
+      latestReport?.sections.some((s) => s.id === sectionId && s.lockedByUser) ?? false;
+    if (latestReport && (mergedReport === latestReport || targetLockedInLatest)) {
+      return { ...res, report: mergedReport, changed: false };
+    }
+    await this.studioStore.saveReport(mergedReport, guard.generation);
+    return { ...res, report: mergedReport };
   }
 
   private get isSilenced(): boolean {

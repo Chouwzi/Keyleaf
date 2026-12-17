@@ -2859,8 +2859,14 @@ export function downloadBlobFile(
   mimeType: string,
   filename: string,
 ): { ok: boolean; filename: string } {
-  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof Blob === 'undefined') {
-    return { ok: false, filename };
+  const safeFilename = filename.replace(/[\\/]/g, '_').trim() || 'export.txt';
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof Blob === 'undefined'
+  ) {
+    return { ok: false, filename: safeFilename };
   }
   let url: string | null = null;
   try {
@@ -2868,15 +2874,15 @@ export function downloadBlobFile(
     url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = filename;
+    link.download = safeFilename;
     link.rel = 'noopener';
     link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
     link.remove();
-    return { ok: true, filename };
+    return { ok: true, filename: safeFilename };
   } catch {
-    return { ok: false, filename };
+    return { ok: false, filename: safeFilename };
   } finally {
     if (url) {
       const toRevoke = url;

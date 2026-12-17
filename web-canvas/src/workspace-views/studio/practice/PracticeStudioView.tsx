@@ -12,6 +12,7 @@ import type { NoteLanguage } from '../../../shared/noteLanguage';
 import type {
   ArtifactSourceRef,
   QuizDifficulty,
+  StudioFlashcard,
   StudioFlashcardDeck,
   StudioQuizSet,
   StudioScopeKind,
@@ -20,6 +21,7 @@ import type {
 import {
   buildFlashcardsFromMissedQuiz,
   countDeckStats,
+  mergeFlashcardDeckWithLatest,
 } from '../../../shared/studioPracticeEngine';
 import { Icon, SegmentedControl, useToast, type ToastInput } from '../../../ui-primitives';
 import { FlashcardDeckView } from './FlashcardDeckView';
@@ -40,6 +42,33 @@ export interface PracticeStudioViewProps {
   onSeekAudio?: (ref: ArtifactSourceRef) => void;
   onPeekSource?: (ref: ArtifactSourceRef) => void;
   onExploreInAi?: (prompt: string) => void;
+}
+
+function areFlashcardCardsEquivalent(a: StudioFlashcard, b: StudioFlashcard): boolean {
+  return (
+    a.id === b.id &&
+    a.frontMd === b.frontMd &&
+    a.backMd === b.backMd &&
+    a.origin === b.origin &&
+    a.srs.repetitions === b.srs.repetitions &&
+    a.srs.intervalDays === b.srs.intervalDays &&
+    a.srs.easeFactor === b.srs.easeFactor &&
+    a.srs.dueAt === b.srs.dueAt &&
+    a.srs.lapses === b.srs.lapses &&
+    a.srs.lastReviewedAt === b.srs.lastReviewedAt
+  );
+}
+
+function areFlashcardDecksEquivalent(
+  a: StudioFlashcardDeck,
+  b: StudioFlashcardDeck,
+): boolean {
+  if (a === b) return true;
+  if (a.id !== b.id || a.cards.length !== b.cards.length) return false;
+  for (let i = 0; i < a.cards.length; i += 1) {
+    if (!areFlashcardCardsEquivalent(a.cards[i]!, b.cards[i]!)) return false;
+  }
+  return true;
 }
 
 function pickLatestByUpdatedAt<T extends { updatedAt: number }>(list: readonly T[]): T | null {
@@ -123,6 +152,7 @@ function usePracticeScopeData(params: {
 
     return () => {
       cancelled = true;
+      activeScopeEpochRef.current += 1;
     };
   }, [accountScopeKey, scopeId, scopeKind, studioArtifacts]);
 
@@ -136,8 +166,9 @@ interface PracticeGenerationParams {
   studioArtifacts?: StudioArtifactsBridge;
   activeScopeEpochRef: MutableRefObject<number>;
   deckRef: MutableRefObject<StudioFlashcardDeck | null>;
-  saveQuiz: (nextQuiz: StudioQuizSet) => Promise<void>;
-  saveDeck: (nextDeck: StudioFlashcardDeck) => Promise<void>;
+  setQuiz: (nextQuiz: StudioQuizSet) => void;
+  setDeck: (nextDeck: StudioFlashcardDeck) => void;
+  onSummaryChanged?: () => void;
   pushToast: (toast: ToastInput) => void;
   quizGeneratedMsg: string;
   quizOfflineMsg: string;
@@ -164,7 +195,8 @@ async function runQuizGenerateFlow(
       },
     );
     if (params.activeScopeEpochRef.current !== startEpoch || !res.quiz) return;
-    await params.saveQuiz(res.quiz);
+    params.setQuiz(res.quiz);
+    params.onSummaryChanged?.();
     const title = res.usedAi ? params.quizGeneratedMsg : params.quizOfflineMsg;
     params.pushToast({ kind: 'success', icon: 'check', title });
   } finally {
@@ -191,7 +223,18 @@ async function runDeckGenerateFlow(
       },
     );
     if (params.activeScopeEpochRef.current !== startEpoch || !res.deck) return;
-    await params.saveDeck(res.deck);
+    const mergedDeck = mergeFlashcardDeckWithLatest(res.deck, params.deckRef.current);
+    params.deckRef.current = mergedDeck;
+    params.setDeck(mergedDeck);
+    if (!areFlashcardDecksEquivalent(mergedDeck, res.deck)) {
+      try {
+        await params.studioArtifacts.saveFlashcardDeck(mergedDeck);
+      } catch {
+        // Ignore bridge save failure so local state stays responsive
+      }
+      if (params.activeScopeEpochRef.current !== startEpoch) return;
+    }
+    params.onSummaryChanged?.();
     const title = res.usedAi ? params.cardsGeneratedMsg : params.cardsOfflineMsg;
     params.pushToast({ kind: 'success', icon: 'check', title });
   } finally {
@@ -289,6 +332,99 @@ function PracticeStudioHeader({ activeTab, dueCount, onChangeTab }: PracticeHead
   );
 }
 
+async function persistStudioArtifact(
+  persistFn: (() => Promise<unknown>) | undefined,
+  activeScopeEpochRef: MutableRefObject<number>,
+  startEpoch: number,
+  onSummaryChanged?: () => void,
+): Promise<boolean> {
+  try {
+    await persistFn?.();
+  } catch {
+    return false;
+  }
+  if (activeScopeEpochRef.current === startEpoch) {
+    onSummaryChanged?.();
+    return true;
+  }
+  return false;
+}
+
+function usePracticePersistenceActions(params: {
+  studioArtifacts?: StudioArtifactsBridge;
+  activeScopeEpochRef: MutableRefObject<number>;
+  deckRef: MutableRefObject<StudioFlashcardDeck | null>;
+  setQuiz: (nextQuiz: StudioQuizSet) => void;
+  setDeck: (nextDeck: StudioFlashcardDeck) => void;
+  onSummaryChanged?: () => void;
+  pushToast: (toast: ToastInput) => void;
+}) {
+  const { t } = useI18n();
+  const {
+    studioArtifacts,
+    activeScopeEpochRef,
+    deckRef,
+    setQuiz,
+    setDeck,
+    onSummaryChanged,
+    pushToast,
+  } = params;
+
+  const handleSaveQuiz = useCallback(
+    async (nextQuiz: StudioQuizSet) => {
+      const startEpoch = activeScopeEpochRef.current;
+      setQuiz(nextQuiz);
+      await persistStudioArtifact(
+        studioArtifacts ? () => studioArtifacts.saveQuiz(nextQuiz) : undefined,
+        activeScopeEpochRef,
+        startEpoch,
+        onSummaryChanged,
+      );
+    },
+    [activeScopeEpochRef, onSummaryChanged, setQuiz, studioArtifacts],
+  );
+
+  const handleSaveDeck = useCallback(
+    async (nextDeck: StudioFlashcardDeck) => {
+      const startEpoch = activeScopeEpochRef.current;
+      deckRef.current = nextDeck;
+      setDeck(nextDeck);
+      await persistStudioArtifact(
+        studioArtifacts ? () => studioArtifacts.saveFlashcardDeck(nextDeck) : undefined,
+        activeScopeEpochRef,
+        startEpoch,
+        onSummaryChanged,
+      );
+    },
+    [activeScopeEpochRef, deckRef, onSummaryChanged, setDeck, studioArtifacts],
+  );
+
+  const handleAddMissedToFlashcards = useCallback(
+    async (currentQuiz: StudioQuizSet) => {
+      const startEpoch = activeScopeEpochRef.current;
+      const { deck: nextDeck, addedCount } = buildFlashcardsFromMissedQuiz(
+        currentQuiz,
+        deckRef.current,
+        Date.now(),
+      );
+      if (addedCount === 0) {
+        pushToast({ kind: 'info', title: t('studio.practice.missedAlreadySynced') });
+        return;
+      }
+      await handleSaveDeck(nextDeck);
+      if (activeScopeEpochRef.current !== startEpoch) return;
+      pushToast({
+        kind: 'success',
+        icon: 'check',
+        title: t('studio.practice.missedAddedToast', { count: addedCount }),
+      });
+    },
+    [activeScopeEpochRef, deckRef, handleSaveDeck, pushToast, t],
+  );
+
+  return { handleSaveQuiz, handleSaveDeck, handleAddMissedToFlashcards };
+}
+
 export function PracticeStudioView({
   scopeKind,
   scopeId,
@@ -320,25 +456,16 @@ export function PracticeStudioView({
 
   const deckStats = useMemo(() => countDeckStats(deck), [deck]);
 
-  const handleSaveQuiz = useCallback(
-    async (nextQuiz: StudioQuizSet) => {
-      const startEpoch = activeScopeEpochRef.current;
-      setQuiz(nextQuiz);
-      await studioArtifacts?.saveQuiz(nextQuiz);
-      if (activeScopeEpochRef.current === startEpoch) onSummaryChanged?.();
-    },
-    [activeScopeEpochRef, onSummaryChanged, setQuiz, studioArtifacts],
-  );
-
-  const handleSaveDeck = useCallback(
-    async (nextDeck: StudioFlashcardDeck) => {
-      const startEpoch = activeScopeEpochRef.current;
-      setDeck(nextDeck);
-      await studioArtifacts?.saveFlashcardDeck(nextDeck);
-      if (activeScopeEpochRef.current === startEpoch) onSummaryChanged?.();
-    },
-    [activeScopeEpochRef, onSummaryChanged, setDeck, studioArtifacts],
-  );
+  const { handleSaveQuiz, handleSaveDeck, handleAddMissedToFlashcards } =
+    usePracticePersistenceActions({
+      studioArtifacts,
+      activeScopeEpochRef,
+      deckRef,
+      setQuiz,
+      setDeck,
+      onSummaryChanged,
+      pushToast,
+    });
 
   const genParams = useMemo<PracticeGenerationParams>(
     () => ({
@@ -348,8 +475,9 @@ export function PracticeStudioView({
       studioArtifacts,
       activeScopeEpochRef,
       deckRef,
-      saveQuiz: handleSaveQuiz,
-      saveDeck: handleSaveDeck,
+      setQuiz,
+      setDeck,
+      onSummaryChanged,
       pushToast,
       quizGeneratedMsg: t('studio.practice.quizGeneratedToast'),
       quizOfflineMsg: t('studio.practice.quizOfflineToast'),
@@ -359,12 +487,13 @@ export function PracticeStudioView({
     [
       activeScopeEpochRef,
       deckRef,
-      handleSaveDeck,
-      handleSaveQuiz,
       noteLanguage,
+      onSummaryChanged,
       pushToast,
       scopeId,
       scopeKind,
+      setDeck,
+      setQuiz,
       studioArtifacts,
       t,
     ],
@@ -382,27 +511,6 @@ export function PracticeStudioView({
     if (generatingDeck) return;
     await runDeckGenerateFlow(genParams, setGeneratingDeck);
   }, [genParams, generatingDeck]);
-
-  const handleAddMissedToFlashcards = useCallback(
-    async (currentQuiz: StudioQuizSet) => {
-      const { deck: nextDeck, addedCount } = buildFlashcardsFromMissedQuiz(
-        currentQuiz,
-        deckRef.current,
-        Date.now(),
-      );
-      if (addedCount === 0) {
-        pushToast({ kind: 'info', title: t('studio.practice.missedAlreadySynced') });
-        return;
-      }
-      await handleSaveDeck(nextDeck);
-      pushToast({
-        kind: 'success',
-        icon: 'check',
-        title: t('studio.practice.missedAddedToast', { count: addedCount }),
-      });
-    },
-    [deckRef, handleSaveDeck, pushToast, t],
-  );
 
   const isPrivacyEmpty = privacy.privacyUnavailable || privacy.publicBlockCount === 0;
   const canGenerate = !isPrivacyEmpty && Boolean(studioArtifacts);

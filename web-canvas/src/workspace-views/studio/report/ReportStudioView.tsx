@@ -20,6 +20,7 @@ import type {
   ReportSectionKind,
   ReportTemplateId,
   ReportTone,
+  StudioActionItem,
   StudioReportDocument,
   StudioScopeKind,
   StudioScopePrivacyInfo,
@@ -31,6 +32,9 @@ import {
   downloadReportFile,
   formatReportMarkdown,
   formatReportPrintableHtml,
+  MAX_REPORT_SECTION_CHARS,
+  mergeRegeneratedSectionIntoLatest,
+  mergeReportDocWithLatestLocks,
   normalizeReportCustomization,
   REPORT_TEMPLATE_ORDER,
   REPORT_TEMPLATE_PRESETS,
@@ -45,6 +49,7 @@ import {
   SegmentedControl,
   useToast,
   type IconName,
+  type ToastInput,
 } from '../../../ui-primitives';
 import { ReportSectionCard } from './ReportSectionCard';
 
@@ -122,31 +127,188 @@ const SECTION_KIND_LABEL_KEYS: Readonly<Record<ReportSectionKind, TranslationKey
   custom: 'studio.report.sectionKindCustom',
 };
 
-function printReportHtml(doc: StudioReportDocument): boolean {
-  if (typeof window === 'undefined' || typeof URL === 'undefined') return false;
-  let url: string | null = null;
+const PRINT_IFRAME_CLEANUP_MS = 60_000;
+
+function triggerIframePrint(iframe: HTMLIFrameElement, cleanup: () => void): boolean {
   try {
-    const html = formatReportPrintableHtml(doc);
-    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-    url = URL.createObjectURL(blob);
-    const win = window.open(url, '_blank', 'noopener,noreferrer');
-    if (!win) return false;
-    win.focus?.();
+    const frameWin = iframe.contentWindow;
+    if (!frameWin || typeof frameWin.print !== 'function') {
+      cleanup();
+      return false;
+    }
+    frameWin.addEventListener?.('afterprint', cleanup, { once: true });
+    frameWin.focus?.();
+    frameWin.print();
     return true;
   } catch {
+    cleanup();
     return false;
-  } finally {
-    if (url) {
-      const toRevoke = url;
-      setTimeout(() => {
-        try {
-          URL.revokeObjectURL?.(toRevoke);
-        } catch {
-          // Ignore teardown errors
+  }
+}
+
+function createHiddenPrintIframe(): HTMLIFrameElement {
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.setAttribute('data-testid', 'report-print-iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.right = '0';
+  iframe.style.bottom = '0';
+  iframe.style.width = '0';
+  iframe.style.height = '0';
+  iframe.style.border = '0';
+  return iframe;
+}
+
+function createIframeCleanup(iframe: HTMLIFrameElement): {
+  cleanup: () => void;
+  scheduleSafetyCleanup: () => void;
+} {
+  let cleaned = false;
+  let safetyTimer: ReturnType<typeof setTimeout> | null = null;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (safetyTimer !== null) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+    iframe.remove();
+  };
+  const scheduleSafetyCleanup = () => {
+    if (!cleaned) {
+      safetyTimer = setTimeout(cleanup, PRINT_IFRAME_CLEANUP_MS);
+    }
+  };
+  return { cleanup, scheduleSafetyCleanup };
+}
+
+function hasPrintableFrameWindow(iframe: HTMLIFrameElement): boolean {
+  const frameWin = iframe.contentWindow;
+  return Boolean(frameWin && typeof frameWin.print === 'function');
+}
+
+function printReportHtml(doc: StudioReportDocument, onPrintError?: () => void): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  let iframe: HTMLIFrameElement | null = null;
+  try {
+    const html = formatReportPrintableHtml(doc);
+    iframe = createHiddenPrintIframe();
+    const { cleanup, scheduleSafetyCleanup } = createIframeCleanup(iframe);
+    let asyncPhase = false;
+    let syncFailed = false;
+    let printTriggered = false;
+
+    const targetIframe = iframe;
+    targetIframe.addEventListener(
+      'load',
+      () => {
+        if (triggerIframePrint(targetIframe, cleanup)) {
+          printTriggered = true;
+          return;
         }
-      }, 60_000);
+        if (asyncPhase) onPrintError?.();
+        else syncFailed = true;
+      },
+      { once: true },
+    );
+
+    targetIframe.srcdoc = html;
+    document.body.appendChild(targetIframe);
+
+    if (syncFailed || (!printTriggered && !hasPrintableFrameWindow(targetIframe))) {
+      cleanup();
+      return false;
+    }
+
+    asyncPhase = true;
+    scheduleSafetyCleanup();
+    return true;
+  } catch {
+    iframe?.remove();
+    return false;
+  }
+}
+
+function isActionItemAllowedInLectures(
+  item: StudioActionItem,
+  allowed: ReadonlySet<string>,
+): boolean {
+  if (
+    item.linkedNoteBlock?.blockId &&
+    !allowed.has(`${item.linkedNoteBlock.lectureId}::${item.linkedNoteBlock.blockId}`)
+  ) {
+    return false;
+  }
+  if (
+    item.sourceRef?.blockId &&
+    !allowed.has(`${item.sourceRef.lectureId}::${item.sourceRef.blockId}`)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function filterActionItemsByPublicLectures(
+  actionItems: readonly StudioActionItem[],
+  lectures: readonly ReportLectureInput[],
+): StudioActionItem[] {
+  if (actionItems.length === 0) return [];
+  const allowed = new Set<string>();
+  for (const lec of lectures) {
+    for (const block of lec.publicBlocks) {
+      allowed.add(`${lec.lectureId}::${block.id}`);
     }
   }
+  return actionItems.filter((item) => isActionItemAllowedInLectures(item, allowed));
+}
+
+function areCitationsEqual(
+  left: readonly ArtifactSourceRef[],
+  right: readonly ArtifactSourceRef[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (a.lectureId !== b.lectureId || a.blockId !== b.blockId || a.audioStartMs !== b.audioStartMs) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areReportSectionsEqual(
+  left: readonly ReportSection[],
+  right: readonly ReportSection[],
+): boolean {
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    const a = left[i]!;
+    const b = right[i]!;
+    if (
+      a.id !== b.id ||
+      a.kind !== b.kind ||
+      a.heading !== b.heading ||
+      a.bodyMd !== b.bodyMd ||
+      a.enabled !== b.enabled ||
+      a.lockedByUser !== b.lockedByUser ||
+      !areCitationsEqual(a.citations, b.citations)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areReportDocsEqual(a: StudioReportDocument, b: StudioReportDocument): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    (a.subtitle ?? '') === (b.subtitle ?? '') &&
+    a.templateId === b.templateId &&
+    areReportSectionsEqual(a.sections, b.sections)
+  );
 }
 
 function readLocalPublicLectures(
@@ -173,7 +335,7 @@ async function generateReportFromSource(params: Readonly<{
   customization: ReportCustomization;
   existingDoc: StudioReportDocument | null;
   sourceSignature: string;
-}>): Promise<{ report: StudioReportDocument | null; usedAi: boolean }> {
+}>): Promise<{ report: StudioReportDocument | null; usedAi: boolean; persistedByBridge: boolean }> {
   const scope = { scopeKind: params.scopeKind, scopeId: params.scopeId };
   if (params.studioArtifacts?.generateReport) {
     const result = await params.studioArtifacts.generateReport(scope, {
@@ -181,12 +343,13 @@ async function generateReportFromSource(params: Readonly<{
       customization: params.customization,
       existingDoc: params.existingDoc,
     });
-    return { report: result.report, usedAi: result.usedAi };
+    return { report: result.report, usedAi: result.usedAi, persistedByBridge: true };
   }
   const lectures = readLocalPublicLectures(params.studioArtifacts, params.scopeKind, params.scopeId);
-  const actionItems = params.studioArtifacts
+  const rawActionItems = params.studioArtifacts
     ? await params.studioArtifacts.listActionItems(scope)
     : [];
+  const actionItems = filterActionItemsByPublicLectures(rawActionItems, lectures);
   const report = buildDeterministicReport({
     scope,
     scopeTitle: params.scopeTitle,
@@ -197,7 +360,7 @@ async function generateReportFromSource(params: Readonly<{
     actionItems,
     sourceSignature: params.sourceSignature,
   });
-  return { report, usedAi: false };
+  return { report, usedAi: false, persistedByBridge: false };
 }
 
 async function regenerateSectionFromSource(params: Readonly<{
@@ -206,7 +369,7 @@ async function regenerateSectionFromSource(params: Readonly<{
   scopeId: string;
   current: StudioReportDocument;
   sectionId: string;
-}>): Promise<StudioReportDocument | null> {
+}>): Promise<{ report: StudioReportDocument | null; persistedByBridge: boolean }> {
   const scope = { scopeKind: params.scopeKind, scopeId: params.scopeId };
   if (params.studioArtifacts?.regenerateReportSection) {
     const res = await params.studioArtifacts.regenerateReportSection(
@@ -214,25 +377,29 @@ async function regenerateSectionFromSource(params: Readonly<{
       params.current,
       params.sectionId,
     );
-    return res.changed ? res.report : null;
+    return { report: res.changed ? res.report : null, persistedByBridge: true };
   }
   const target = params.current.sections.find((s) => s.id === params.sectionId);
-  if (!target) return null;
+  if (!target) return { report: null, persistedByBridge: false };
   const lectures = readLocalPublicLectures(params.studioArtifacts, params.scopeKind, params.scopeId);
-  const actionItems = params.studioArtifacts
+  const rawActionItems = params.studioArtifacts
     ? await params.studioArtifacts.listActionItems(scope)
     : [];
+  const actionItems = filterActionItemsByPublicLectures(rawActionItems, lectures);
   const rebuilt = buildDeterministicSingleSection({
     lectures,
     section: target,
     customization: params.current.customization,
     actionItems,
   });
-  if (!rebuilt) return null;
+  if (!rebuilt) return { report: null, persistedByBridge: false };
   return {
-    ...params.current,
-    sections: params.current.sections.map((s) => (s.id === params.sectionId ? rebuilt : s)),
-    updatedAt: Date.now(),
+    report: {
+      ...params.current,
+      sections: params.current.sections.map((s) => (s.id === params.sectionId ? rebuilt : s)),
+      updatedAt: Date.now(),
+    },
+    persistedByBridge: false,
   };
 }
 
@@ -996,6 +1163,7 @@ function useReportDocumentState({
   docRef.current = doc;
 
   const applyLoadedReport = useCallback((latest: StudioReportDocument | null) => {
+    docRef.current = latest;
     setDoc(latest);
     if (!latest) return;
     setTitleDraft(latest.title);
@@ -1004,12 +1172,20 @@ function useReportDocumentState({
     setCustomization(normalizeReportCustomization(latest.customization, latest.templateId));
   }, []);
 
+  const applyReportState = useCallback((next: StudioReportDocument) => {
+    docRef.current = next;
+    setDoc(next);
+    setTitleDraft(next.title);
+    setSubtitleDraft(next.subtitle ?? '');
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     activeScopeEpochRef.current += 1;
     const loadEpoch = activeScopeEpochRef.current;
 
     setLoading(true);
+    docRef.current = null;
     setDoc(null);
     setTitleDraft('');
     setSubtitleDraft('');
@@ -1027,21 +1203,30 @@ function useReportDocumentState({
 
     return () => {
       cancelled = true;
+      activeScopeEpochRef.current += 1;
     };
   }, [accountScopeKey, applyLoadedReport, noteLanguage, scopeId, scopeKind, studioArtifacts]);
 
   const persistDoc = useCallback(
     (next: StudioReportDocument) => {
-      setDoc(next);
-      setTitleDraft(next.title);
-      setSubtitleDraft(next.subtitle ?? '');
+      const writeEpoch = activeScopeEpochRef.current;
+      applyReportState(next);
       if (!studioArtifacts?.saveReport) {
         onSummaryChanged?.();
         return;
       }
-      void studioArtifacts.saveReport(next).then(() => onSummaryChanged?.());
+      void studioArtifacts
+        .saveReport(next)
+        .then(() => {
+          if (activeScopeEpochRef.current === writeEpoch) {
+            onSummaryChanged?.();
+          }
+        })
+        .catch(() => {
+          // Ignore persistence errors when scope changed or storage is unavailable
+        });
     },
-    [onSummaryChanged, studioArtifacts],
+    [applyReportState, onSummaryChanged, studioArtifacts],
   );
 
   const selectTemplate = useCallback((nextTemplate: ReportTemplateId) => {
@@ -1067,6 +1252,7 @@ function useReportDocumentState({
     subtitleDraft,
     setSubtitleDraft,
     activeScopeEpochRef,
+    applyReportState,
     persistDoc,
     selectTemplate,
   };
@@ -1076,12 +1262,29 @@ interface ReportGenerationHookParams {
   scopeKind: StudioScopeKind;
   scopeId: string;
   scopeTitle: string;
+  accountScopeKey?: string;
   privacy: StudioScopePrivacyInfo;
   studioArtifacts?: StudioArtifactsBridge;
   canGenerate: boolean;
   isWideStage: boolean;
   state: ReturnType<typeof useReportDocumentState>;
+  onSummaryChanged?: () => void;
   onCollapseCustomizer: () => void;
+}
+
+function commitMergedReport(
+  state: ReturnType<typeof useReportDocumentState>,
+  merged: StudioReportDocument,
+  sourceReport: StudioReportDocument,
+  persistedByBridge: boolean,
+  onSummaryChanged?: () => void,
+): void {
+  if (!persistedByBridge || !areReportDocsEqual(merged, sourceReport)) {
+    state.persistDoc(merged);
+    return;
+  }
+  state.applyReportState(merged);
+  onSummaryChanged?.();
 }
 
 function useReportGenerateAction(params: Readonly<ReportGenerationHookParams>) {
@@ -1092,7 +1295,7 @@ function useReportGenerateAction(params: Readonly<ReportGenerationHookParams>) {
 
   useEffect(() => {
     setGenerating(false);
-  }, [params.scopeKind, params.scopeId, params.studioArtifacts]);
+  }, [params.accountScopeKey, params.scopeKind, params.scopeId, params.studioArtifacts]);
 
   const handleGenerate = async () => {
     if (!params.canGenerate || generating) return;
@@ -1110,7 +1313,14 @@ function useReportGenerateAction(params: Readonly<ReportGenerationHookParams>) {
         sourceSignature: params.privacy.sourceSignature,
       });
       if (state.activeScopeEpochRef.current !== runEpoch || !result.report) return;
-      state.persistDoc(result.report);
+      const merged = mergeReportDocWithLatestLocks(result.report, state.docRef.current);
+      commitMergedReport(
+        state,
+        merged,
+        result.report,
+        result.persistedByBridge,
+        params.onSummaryChanged,
+      );
       const toastKey = result.usedAi
         ? 'studio.report.reportGeneratedToast'
         : 'studio.report.reportOfflineToast';
@@ -1127,9 +1337,11 @@ function useReportGenerateAction(params: Readonly<ReportGenerationHookParams>) {
 function useReportSectionRegenAction(params: Readonly<{
   scopeKind: StudioScopeKind;
   scopeId: string;
+  accountScopeKey?: string;
   studioArtifacts?: StudioArtifactsBridge;
   canGenerate: boolean;
   state: ReturnType<typeof useReportDocumentState>;
+  onSummaryChanged?: () => void;
 }>) {
   const { t } = useI18n();
   const { pushToast } = useToast();
@@ -1138,7 +1350,7 @@ function useReportSectionRegenAction(params: Readonly<{
 
   useEffect(() => {
     setRegeneratingSectionId(null);
-  }, [params.scopeKind, params.scopeId, params.studioArtifacts]);
+  }, [params.accountScopeKey, params.scopeKind, params.scopeId, params.studioArtifacts]);
 
   const handleRegenerateSection = async (sectionId: string) => {
     const current = state.docRef.current;
@@ -1146,15 +1358,25 @@ function useReportSectionRegenAction(params: Readonly<{
     const runEpoch = state.activeScopeEpochRef.current;
     setRegeneratingSectionId(sectionId);
     try {
-      const updated = await regenerateSectionFromSource({
+      const result = await regenerateSectionFromSource({
         studioArtifacts: params.studioArtifacts,
         scopeKind: params.scopeKind,
         scopeId: params.scopeId,
         current,
         sectionId,
       });
-      if (state.activeScopeEpochRef.current !== runEpoch || !updated) return;
-      state.persistDoc(updated);
+      if (state.activeScopeEpochRef.current !== runEpoch || !result.report) return;
+      const latest = state.docRef.current;
+      if (!latest) return;
+      const merged = mergeRegeneratedSectionIntoLatest(latest, result.report, sectionId);
+      if (merged === latest) return;
+      commitMergedReport(
+        state,
+        merged,
+        result.report,
+        result.persistedByBridge,
+        params.onSummaryChanged,
+      );
       pushToast({ kind: 'success', icon: 'check', title: t('studio.report.sectionRegeneratedToast') });
     } finally {
       if (state.activeScopeEpochRef.current === runEpoch) setRegeneratingSectionId(null);
@@ -1221,6 +1443,38 @@ function useReportEditingActions(state: ReturnType<typeof useReportDocumentState
   return { commitTitle, commitSubtitle, updateSection, moveSection };
 }
 
+function buildDownloadReportToast(
+  format: 'md' | 'doc',
+  ok: boolean,
+  t: (key: TranslationKey) => string,
+): ToastInput {
+  if (!ok) {
+    const failKey = format === 'md' ? 'studio.report.downloadMd' : 'studio.report.downloadWord';
+    return { kind: 'error', title: t(failKey), description: t('export.unavailable') };
+  }
+  const key =
+    format === 'md' ? 'studio.report.downloadedMdToast' : 'studio.report.downloadedWordToast';
+  return { kind: 'success', icon: 'check', title: t(key) };
+}
+
+function runReportPdfPrint(
+  doc: StudioReportDocument | null,
+  pushToast: (input: ToastInput) => void,
+  t: (key: TranslationKey) => string,
+): void {
+  if (!doc) return;
+  const notifyError = () => {
+    pushToast({
+      kind: 'error',
+      title: t('studio.report.printPdf'),
+      description: t('export.unavailable'),
+    });
+  };
+  if (!printReportHtml(doc, notifyError)) {
+    notifyError();
+  }
+}
+
 function useReportExportActions(
   docRef: RefObject<StudioReportDocument | null>,
   scopeTitle: string,
@@ -1243,14 +1497,12 @@ function useReportExportActions(
   const downloadFile = (format: 'md' | 'doc') => {
     const current = docRef.current;
     if (!current) return;
-    if (!downloadReportFile(current, format).ok) return;
-    const key =
-      format === 'md' ? 'studio.report.downloadedMdToast' : 'studio.report.downloadedWordToast';
-    pushToast({ kind: 'success', icon: 'check', title: t(key) });
+    const { ok } = downloadReportFile(current, format);
+    pushToast(buildDownloadReportToast(format, ok, t));
   };
 
   const printPdf = () => {
-    if (docRef.current) printReportHtml(docRef.current);
+    runReportPdfPrint(docRef.current, pushToast, t);
   };
 
   const askAiSection = (section: ReportSection) => {
@@ -1311,19 +1563,23 @@ export function ReportStudioView({
     scopeKind,
     scopeId,
     scopeTitle,
+    accountScopeKey,
     privacy,
     studioArtifacts,
     canGenerate,
     isWideStage,
     state,
+    onSummaryChanged,
     onCollapseCustomizer: () => setCustomizerOpen(false),
   });
   const { regeneratingSectionId, handleRegenerateSection } = useReportSectionRegenAction({
     scopeKind,
     scopeId,
+    accountScopeKey,
     studioArtifacts,
     canGenerate,
     state,
+    onSummaryChanged,
   });
   const edits = useReportEditingActions(state);
 
@@ -1418,7 +1674,12 @@ export function ReportStudioView({
               onDownloadFile={exportsApi.downloadFile}
               onPrintPdf={exportsApi.printPdf}
               onSaveSectionEdit={(id, heading, bodyMd) =>
-                edits.updateSection(id, (s) => ({ ...s, heading, bodyMd, lockedByUser: true }))
+                edits.updateSection(id, (s) => ({
+                  ...s,
+                  heading: heading.slice(0, 160),
+                  bodyMd: bodyMd.slice(0, MAX_REPORT_SECTION_CHARS),
+                  lockedByUser: true,
+                }))
               }
               onToggleSectionLock={(id) =>
                 edits.updateSection(id, (s) => ({ ...s, lockedByUser: !s.lockedByUser }))

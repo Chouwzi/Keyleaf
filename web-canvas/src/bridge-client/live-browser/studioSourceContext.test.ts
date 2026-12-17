@@ -5,9 +5,12 @@ import { runLiveStudioActionExtraction, runMockStudioActionExtraction } from './
 import {
   buildHostedStudioLectureId,
   buildHostedStudioRequestPayload,
+  buildPrefixedStudioLectureId,
   buildStudioSourceContext,
   detectStudioSessionMode,
+  requestStudioStructuredJson,
 } from './studioSourceContext';
+import { downloadBlobFile } from '../../shared/noteFormatting';
 import type { HostedSynthesisBridge } from '../pwa/hostedSynthesisBridge';
 
 function makeCourse(overrides: Partial<Course> = {}): Course {
@@ -316,5 +319,136 @@ describe('studioSourceContext — fail-closed privacy & hosted cloud safety (M5)
 
     expect(mockRes.privacy.excludedPrivateCount).toBe(1);
     expect(mockRes.items.map((i) => i.title)).toEqual(['Public task']);
+  });
+
+  it('HIGH-4: preserves grounding rules and JSON schema in Hosted requestStudioStructuredJson when user input or titles contain "PUBLIC NOTES:" and rejects <2 messages', async () => {
+    const store = makeStore(
+      [makeCourse({ title: 'Course with PUBLIC NOTES: in title' })],
+      [makeLecture({ id: 'lec_1', title: 'Session PUBLIC NOTES: Intro' })],
+      {
+        lec_1: [makeBlock({ id: 'blk_1', contentMd: 'Dijkstra uses a min-heap for O((V+E) log V).' })],
+      },
+    );
+
+    const ctx = buildStudioSourceContext({
+      store,
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      filterPublicBlocks: (_id, blocks) => blocks,
+    })!;
+
+    const hostedAsk = vi.fn(async () => ({
+      answerMd: '{"ok":true}',
+      citations: [],
+      deltas: [],
+      model: 'gemini-3-flash',
+      skippedLockedBlockIds: [],
+      fallbackModelUsed: null,
+    }));
+    const byokComplete = vi.fn();
+
+    // <2 messages must fail closed without touching Hosted or BYOK
+    const emptyRes = await requestStudioStructuredJson({
+      store,
+      context: ctx,
+      hostedLectureId: 'studio_rep_lec_1',
+      messages: [],
+      isHostedActive: true,
+      hostedBridge: { askQuestion: hostedAsk } as unknown as HostedSynthesisBridge,
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk: vi.fn(),
+        consolidateDrafts: vi.fn(),
+        completeStructuredJson: byokComplete,
+      },
+    });
+    expect(emptyRes).toEqual({ raw: null, fallbackReason: 'invalid_messages' });
+
+    const singleRes = await requestStudioStructuredJson({
+      store,
+      context: ctx,
+      hostedLectureId: 'studio_rep_lec_1',
+      messages: [{ role: 'system', content: 'Only system prompt' }],
+      isHostedActive: true,
+      hostedBridge: { askQuestion: hostedAsk } as unknown as HostedSynthesisBridge,
+    });
+    expect(singleRes).toEqual({ raw: null, fallbackReason: 'invalid_messages' });
+    expect(hostedAsk).not.toHaveBeenCalled();
+    expect(byokComplete).not.toHaveBeenCalled();
+
+    // "PUBLIC NOTES:" inside user focus instruction & title must NOT strip grounding rules or schema
+    const systemPromptWithPrefix = [
+      'USER FOCUS INSTRUCTION: Focus on PUBLIC NOTES: section 2',
+      'GROUNDING & FORMAT RULES:',
+      '1. Never invent facts.',
+      'Output ONLY valid JSON: {"title":"string","sections":[]}',
+      '',
+      ctx.canonicalContextPrefix,
+    ].join('\n');
+
+    const okRes = await requestStudioStructuredJson({
+      store,
+      context: ctx,
+      hostedLectureId: 'studio_rep_lec_1',
+      messages: [
+        { role: 'system', content: systemPromptWithPrefix },
+        { role: 'user', content: 'Generate report. Return strict JSON only.' },
+      ],
+      isHostedActive: true,
+      hostedBridge: { askQuestion: hostedAsk } as unknown as HostedSynthesisBridge,
+    });
+
+    expect(okRes.raw).toBe('{"ok":true}');
+    expect(hostedAsk).toHaveBeenCalledTimes(1);
+    const sentQuestion = (hostedAsk.mock.calls[0] as unknown as [{ question: string }])[0].question;
+    expect(sentQuestion).toContain('GROUNDING & FORMAT RULES:');
+    expect(sentQuestion).toContain('Output ONLY valid JSON: {"title":"string","sections":[]}');
+    expect(sentQuestion).toContain('Generate report. Return strict JSON only.');
+    // Trailing canonicalContextPrefix should be stripped (sent via existingBlocks instead)
+    expect(sentQuestion).not.toContain('Dijkstra uses a min-heap for O((V+E) log V).');
+
+    // Fallback stripping when canonicalContextPrefix is absent but trailing \nPUBLIC NOTES:\n is present
+    hostedAsk.mockClear();
+    const customSystem = [
+      'Focus on PUBLIC NOTES: summary',
+      'KEEP_THIS_SCHEMA_MARKER',
+      '',
+      'PUBLIC NOTES:',
+      'Synthetic trailing note body',
+    ].join('\n');
+    await requestStudioStructuredJson({
+      store,
+      context: ctx,
+      hostedLectureId: 'studio_rep_lec_1',
+      messages: [
+        { role: 'system', content: customSystem },
+        { role: 'user', content: 'Return JSON.' },
+      ],
+      isHostedActive: true,
+      hostedBridge: { askQuestion: hostedAsk } as unknown as HostedSynthesisBridge,
+    });
+    const fallbackSent = (hostedAsk.mock.calls[0] as unknown as [{ question: string }])[0].question;
+    expect(fallbackSent).toContain('KEEP_THIS_SCHEMA_MARKER');
+    expect(fallbackSent).not.toContain('Synthetic trailing note body');
+  });
+
+  it('LOW-4: sanitizes untrusted prefixes in buildPrefixedStudioLectureId and handles missing DOM in downloadBlobFile', () => {
+    const ENTITY_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+    expect(buildPrefixedStudioLectureId('studio_quiz_', 'lec_1')).toBe('studio_quiz_lec_1');
+    for (const prefix of ['_bad_', '-dash-', '   ', '///!@#', 'a'.repeat(140)]) {
+      const id = buildPrefixedStudioLectureId(prefix, 'lec / 123 !');
+      expect(ENTITY_ID_REGEX.test(id), `Expected ENTITY_ID_REGEX match for prefix="${prefix}" -> "${id}"`).toBe(
+        true,
+      );
+    }
+
+    // In Node environment (no document), downloadBlobFile fails gracefully with sanitized basename
+    const res = downloadBlobFile('hello', 'text/plain', '../dir\\file.md');
+    expect(res).toEqual({ ok: false, filename: '.._dir_file.md' });
+    expect(downloadBlobFile('hello', 'text/plain', '   ')).toEqual({
+      ok: false,
+      filename: 'export.txt',
+    });
   });
 });

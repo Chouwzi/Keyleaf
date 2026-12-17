@@ -13,7 +13,11 @@ import type {
   StudioQuizSet,
   StudioScopePrivacyInfo,
 } from '../../../shared/studioArtifactTypes';
-import { createInitialFlashcardSrs } from '../../../shared/studioPracticeEngine';
+import {
+  createInitialFlashcardSrs,
+  MAX_FLASHCARD_COUNT,
+  MAX_MANUAL_CARD_CHARS,
+} from '../../../shared/studioPracticeEngine';
 import { ToastProvider, ToastViewport } from '../../../ui-primitives';
 import { PracticeStudioView, type PracticeStudioViewProps } from './PracticeStudioView';
 
@@ -279,11 +283,11 @@ describe('PracticeStudioView — Full Quiz + Flashcards SRS DOM Flows', () => {
 
     expect(container!.querySelector('[data-testid="quiz-empty-state"]')).not.toBeNull();
 
-    // Generate Quiz
+    // Generate Quiz — bridge already persists under scopeEpoch, so UI must NOT call saveQuiz redundantly (HIGH-1)
     await clickEl(container!.querySelector('[data-testid="quiz-generate-btn"]')!);
     await flushUi();
     expect(spies.generateQuiz).toHaveBeenCalledTimes(1);
-    expect(spies.saveQuiz).toHaveBeenCalledTimes(1);
+    expect(spies.saveQuiz).not.toHaveBeenCalled();
     expect(onSummaryChanged).toHaveBeenCalled();
 
     // Source peek + Ask AI on Q1 (MCQ)
@@ -502,5 +506,305 @@ describe('PracticeStudioView — Full Quiz + Flashcards SRS DOM Flows', () => {
     expect(container!.querySelector('[data-testid="quiz-question-card"]')).toBeNull();
     const genBtn = container!.querySelector<HTMLButtonElement>('[data-testid="quiz-generate-btn"]')!;
     expect(genBtn.disabled).toBe(true);
+  });
+
+  it('HIGH-1: skips redundant save* after generate* and aborts post-unmount commits/toasts via epoch guard', async () => {
+    // 1. Fresh generateFlashcards without concurrent edits must NOT call redundant saveFlashcardDeck
+    const cleanDeckBridge = createFakeBridge();
+    const cleanOnSummaryChanged = vi.fn();
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      scopeTitle: 'Shortest Paths',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: cleanDeckBridge.bridge,
+      onSummaryChanged: cleanOnSummaryChanged,
+    });
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="practice-tab-flashcards"]')!);
+    await flushUi();
+    await clickEl(container!.querySelector('[data-testid="flashcards-generate-btn"]')!);
+    await flushUi();
+
+    expect(cleanDeckBridge.spies.generateFlashcards).toHaveBeenCalledTimes(1);
+    expect(cleanDeckBridge.spies.saveFlashcardDeck).not.toHaveBeenCalled();
+    expect(cleanOnSummaryChanged).toHaveBeenCalledTimes(1);
+    expect(container!.querySelector('[data-testid="flashcard-stage-card"]')).not.toBeNull();
+
+    // 2. Unmounting mid-flight aborts post-unmount state commits, saves, and summary callbacks
+    let resolveQuiz!: (value: StudioQuizGenerateResult) => void;
+    const pendingQuizPromise = new Promise<StudioQuizGenerateResult>((resolve) => {
+      resolveQuiz = resolve;
+    });
+    const { bridge, spies } = createFakeBridge();
+    spies.generateQuiz.mockImplementationOnce(() => pendingQuizPromise);
+    const onSummaryChanged = vi.fn();
+
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_2',
+      scopeTitle: 'Shortest Paths',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: bridge,
+      onSummaryChanged,
+    });
+    await flushUi();
+    await clickEl(container!.querySelector('[data-testid="practice-tab-quiz"]')!);
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="quiz-generate-btn"]')!);
+    expect(spies.generateQuiz).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      root!.unmount();
+    });
+    root = null;
+
+    resolveQuiz({
+      quiz: makeSampleQuiz(),
+      privacy: BASE_PRIVACY,
+      usedAi: true,
+    });
+    await flushUi();
+
+    expect(spies.saveQuiz).not.toHaveBeenCalled();
+    expect(onSummaryChanged).not.toHaveBeenCalled();
+  });
+
+  it('MEDIUM-2: preserves concurrent manual cards and SRS reviews added while generateFlashcards is in flight', async () => {
+    const baseNow = Date.now();
+    const initialDeck = makeSampleDeck(baseNow);
+    let resolveDeck!: (value: StudioFlashcardGenerateResult) => void;
+    const pendingDeckPromise = new Promise<StudioFlashcardGenerateResult>((resolve) => {
+      resolveDeck = resolve;
+    });
+    const { bridge, decks, spies } = createFakeBridge({ decks: [initialDeck] });
+    spies.generateFlashcards.mockImplementationOnce(() => pendingDeckPromise);
+
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      scopeTitle: 'Shortest Paths',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: bridge,
+    });
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="practice-tab-flashcards"]')!);
+    await flushUi();
+
+    // Kick off Refresh Flashcards (stays pending)
+    await clickEl(container!.querySelector('[data-testid="flashcards-generate-btn"]')!);
+    expect(spies.generateFlashcards).toHaveBeenCalledTimes(1);
+
+    // While refresh is in flight, user reviews fc_1 ("Good") AND adds a manual card
+    await clickEl(container!.querySelector('[data-testid="flashcard-show-answer-btn"]')!);
+    await flushUi();
+    await clickEl(container!.querySelector('[data-testid="flashcard-rate-good"]')!);
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="flashcards-add-card-btn"]')!);
+    await flushUi();
+    await setTextareaValue(
+      container!.querySelector<HTMLTextAreaElement>('[data-testid="flashcard-add-front-input"]')!,
+      'Concurrent User Card',
+    );
+    await setTextareaValue(
+      container!.querySelector<HTMLTextAreaElement>('[data-testid="flashcard-add-back-input"]')!,
+      'Must survive AI refresh!',
+    );
+    await clickEl(container!.querySelector('[data-testid="flashcard-add-save-btn"]')!);
+    await flushUi();
+
+    // Now the in-flight bridge generation resolves with stale pre-flight SRS & without the manual card
+    resolveDeck({
+      deck: {
+        ...initialDeck,
+        updatedAt: baseNow + 100,
+        cards: [
+          {
+            ...initialDeck.cards[0]!,
+            backMd: 'Refreshed AI explanation for Dijkstra',
+            srs: createInitialFlashcardSrs(baseNow - 1000),
+          },
+          {
+            id: 'fc_ai_new',
+            frontMd: 'Bellman-Ford complexity',
+            backMd: '$O(VE)$ time.',
+            srs: createInitialFlashcardSrs(baseNow + 100),
+            origin: 'ai',
+            createdAt: baseNow + 100,
+            updatedAt: baseNow + 100,
+          },
+        ],
+      },
+      privacy: BASE_PRIVACY,
+      usedAi: true,
+    });
+    await flushUi();
+
+    const finalDeck = decks.get(initialDeck.id)!;
+    expect(finalDeck.cards.some((c) => c.frontMd === 'Concurrent User Card' && c.origin === 'manual')).toBe(
+      true,
+    );
+    expect(finalDeck.cards.some((c) => c.frontMd === 'Bellman-Ford complexity')).toBe(true);
+    const dijkstraCard = finalDeck.cards.find((c) => c.frontMd === 'Dijkstra time complexity')!;
+    expect(dijkstraCard.backMd).toBe('Refreshed AI explanation for Dijkstra');
+    expect(dijkstraCard.srs.repetitions).toBe(1);
+    expect(dijkstraCard.srs.intervalDays).toBe(1);
+  });
+
+  it('MEDIUM-5 & LOW-3: renders localized True/False options and blocks hotkeys during modal, IME composition, or repeat', async () => {
+    const customQuiz: StudioQuizSet = {
+      ...makeSampleQuiz(),
+      questions: [
+        {
+          id: 'q_tf_vi',
+          kind: 'true_false',
+          promptMd: 'Thuật toán Bellman-Ford xử lý được cạnh âm.',
+          options: ['Đúng', 'Sai'],
+          correctIndex: 0,
+          modelAnswerMd: 'Đúng',
+          explanationMd: 'Bellman-Ford duyệt V-1 lần.',
+        },
+      ],
+    };
+    const deck = makeSampleDeck();
+    const { bridge, spies } = createFakeBridge({ quizzes: [customQuiz], decks: [deck] });
+
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      scopeTitle: 'Shortest Paths',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: bridge,
+    });
+    await flushUi();
+
+    // MEDIUM-5: True/False buttons render question.options verbatim
+    expect(container!.querySelector('[data-testid="quiz-option-0"]')?.textContent).toContain('Đúng');
+    expect(container!.querySelector('[data-testid="quiz-option-1"]')?.textContent).toContain('Sai');
+
+    // LOW-3: open modal blocks Quiz numeric hotkeys
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(spies.saveQuiz).not.toHaveBeenCalled();
+
+    // Remove modal, verify textbox/combobox target, isComposing, and repeat still block Quiz hotkeys
+    modal.remove();
+    const customTextbox = document.createElement('div');
+    customTextbox.setAttribute('role', 'textbox');
+    document.body.appendChild(customTextbox);
+    const customCombobox = document.createElement('div');
+    customCombobox.setAttribute('role', 'combobox');
+    document.body.appendChild(customCombobox);
+
+    await act(async () => {
+      customTextbox.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }));
+      customCombobox.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }));
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '1', isComposing: true, bubbles: true }),
+      );
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    customTextbox.remove();
+    customCombobox.remove();
+    expect(spies.saveQuiz).not.toHaveBeenCalled();
+
+    // Switch to Flashcards and verify modal + isComposing + repeat block Space flip hotkey
+    await clickEl(container!.querySelector('[data-testid="practice-tab-flashcards"]')!);
+    await flushUi();
+
+    const modal2 = document.createElement('div');
+    modal2.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal2);
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(container!.querySelector('[data-testid="flashcard-back-section"]')).toBeNull();
+    modal2.remove();
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ' ', code: 'Space', isComposing: true, bubbles: true }),
+      );
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: true, bubbles: true }),
+      );
+      await Promise.resolve();
+    });
+    expect(container!.querySelector('[data-testid="flashcard-back-section"]')).toBeNull();
+  });
+
+  it('LOW-4: enforces MAX_MANUAL_CARD_CHARS maxLength and MAX_FLASHCARD_COUNT capacity on manual cards', async () => {
+    const baseNow = Date.now();
+    const smallDeck = makeSampleDeck(baseNow);
+    const { bridge } = createFakeBridge({ decks: [smallDeck] });
+
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      scopeTitle: 'Shortest Paths',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: bridge,
+    });
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="practice-tab-flashcards"]')!);
+    await flushUi();
+
+    await clickEl(container!.querySelector('[data-testid="flashcards-add-card-btn"]')!);
+    await flushUi();
+
+    const frontInput = container!.querySelector<HTMLTextAreaElement>(
+      '[data-testid="flashcard-add-front-input"]',
+    )!;
+    const backInput = container!.querySelector<HTMLTextAreaElement>(
+      '[data-testid="flashcard-add-back-input"]',
+    )!;
+    expect(frontInput.maxLength).toBe(MAX_MANUAL_CARD_CHARS);
+    expect(backInput.maxLength).toBe(MAX_MANUAL_CARD_CHARS);
+
+    // Render with a full deck at MAX_FLASHCARD_COUNT -> add button disabled
+    const fullDeck: StudioFlashcardDeck = {
+      ...smallDeck,
+      id: 'deck_full',
+      cards: Array.from({ length: MAX_FLASHCARD_COUNT }, (_, idx) => ({
+        ...smallDeck.cards[0]!,
+        id: `fc_full_${idx}`,
+        frontMd: `Card ${idx}`,
+      })),
+    };
+    const fullBridge = createFakeBridge({ decks: [fullDeck] });
+    renderPractice({
+      scopeKind: 'lecture',
+      scopeId: 'lec_full',
+      scopeTitle: 'Full Deck',
+      isCompact: false,
+      privacy: BASE_PRIVACY,
+      studioArtifacts: fullBridge.bridge,
+    });
+    await flushUi();
+
+    const addBtn = container!.querySelector<HTMLButtonElement>(
+      '[data-testid="flashcards-add-card-btn"]',
+    )!;
+    expect(addBtn.disabled).toBe(true);
   });
 });

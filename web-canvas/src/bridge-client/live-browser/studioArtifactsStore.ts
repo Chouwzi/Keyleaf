@@ -168,6 +168,27 @@ function runDbMutation(
   });
 }
 
+function replaceScopeInTransaction<K extends StudioStoreName>(
+  tx: IDBTransaction,
+  storeName: K,
+  scopeKind: StudioScopeKind,
+  scopeId: string,
+  records: readonly StudioStoreRecordMap[K][],
+): void {
+  const store = tx.objectStore(storeName);
+  const idx = store.index('by_scope');
+  const keysReq = idx.getAllKeys([scopeKind, scopeId]);
+  keysReq.onsuccess = () => {
+    const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
+    for (const existingKey of existingKeys) {
+      store.delete(existingKey);
+    }
+    for (const rec of records) {
+      store.put(rec);
+    }
+  };
+}
+
 export class StudioArtifactsStore {
   private readonly baseDbName: string;
   private activeDbName: string;
@@ -196,6 +217,10 @@ export class StudioArtifactsStore {
 
   getScopeEpoch(): number {
     return this.scopeEpoch;
+  }
+
+  getScopeGeneration(scope: StudioScopeRef): number {
+    return this.getGeneration(scopeKey(scope.scopeKind, scope.scopeId));
   }
 
   getUserScope(): string | null {
@@ -262,6 +287,20 @@ export class StudioArtifactsStore {
   private readonly handleDbClosed = (closedDb: IDBDatabase): void => {
     this.openDbs.delete(closedDb);
   };
+
+  private closeDbHandle(db: IDBDatabase | null): void {
+    if (!db) return;
+    try {
+      db.close();
+    } catch {
+      // Ignore close errors
+    }
+    this.handleDbClosed(db);
+  }
+
+  private isScopeWriteCurrent(key: string, expectedEpoch: number, targetGen: number): boolean {
+    return this.scopeEpoch === expectedEpoch && this.getGeneration(key) === targetGen;
+  }
 
   private enqueueOp<T>(
     key: string,
@@ -368,20 +407,27 @@ export class StudioArtifactsStore {
   async putRecord<K extends StudioStoreName>(
     storeName: K,
     record: StudioStoreRecordMap[K],
+    expectedGeneration?: number,
   ): Promise<StudioStoreRecordMap[K]> {
     const key = scopeKey(record.scopeKind, record.scopeId);
     const expectedEpoch = this.scopeEpoch;
     const targetDbName = this.activeDbName;
-    const expectedGen = this.getGeneration(key);
+    const targetGen = expectedGeneration ?? this.getGeneration(key);
+    if (this.getGeneration(key) !== targetGen) {
+      return record;
+    }
     return this.enqueueOp(key, expectedEpoch, record, async () => {
-      if (this.scopeEpoch !== expectedEpoch || this.getGeneration(key) !== expectedGen) {
+      if (!this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) {
         return record;
       }
       this.memoryStores[storeName].set(record.id, record);
       if (this.useMemoryOnly) return record;
 
       const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
-      if (this.scopeEpoch !== expectedEpoch) return record;
+      if (!this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) {
+        this.closeDbHandle(db);
+        return record;
+      }
       if (!db) {
         this.fallbackScopes.add(key);
         return record;
@@ -394,7 +440,7 @@ export class StudioArtifactsStore {
         },
         this.handleDbClosed,
       );
-      if (!ok && this.scopeEpoch === expectedEpoch) {
+      if (!ok && this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) {
         this.fallbackScopes.add(key);
       }
       return record;
@@ -406,19 +452,26 @@ export class StudioArtifactsStore {
     scopeKind: StudioScopeKind,
     scopeId: string,
     records: readonly StudioStoreRecordMap[K][],
+    expectedGeneration?: number,
   ): Promise<StudioStoreRecordMap[K][]> {
     const key = scopeKey(scopeKind, scopeId);
     const expectedEpoch = this.scopeEpoch;
     const targetDbName = this.activeDbName;
-    const expectedGen = this.getGeneration(key);
+    const targetGen = expectedGeneration ?? this.getGeneration(key);
+    if (this.getGeneration(key) !== targetGen) {
+      return [];
+    }
     const normalized = records.map((rec) => ({ ...rec, scopeKind, scopeId }));
     return this.enqueueOp(key, expectedEpoch, [] as StudioStoreRecordMap[K][], async () => {
-      if (this.scopeEpoch !== expectedEpoch || this.getGeneration(key) !== expectedGen) return [];
+      if (!this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) return [];
       this.replaceMemoryScope(storeName, scopeKind, scopeId, normalized);
       if (this.useMemoryOnly) return [...normalized];
 
       const db = await this.openScopedDatabase(targetDbName, expectedEpoch);
-      if (this.scopeEpoch !== expectedEpoch) return [];
+      if (!this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) {
+        this.closeDbHandle(db);
+        return [];
+      }
       if (!db) {
         this.fallbackScopes.add(key);
         return [...normalized];
@@ -426,23 +479,10 @@ export class StudioArtifactsStore {
       const ok = await runDbMutation(
         db,
         [storeName],
-        (tx) => {
-          const store = tx.objectStore(storeName);
-          const idx = store.index('by_scope');
-          const keysReq = idx.getAllKeys([scopeKind, scopeId]);
-          keysReq.onsuccess = () => {
-            const existingKeys = Array.isArray(keysReq.result) ? keysReq.result : [];
-            for (const existingKey of existingKeys) {
-              store.delete(existingKey);
-            }
-            for (const rec of normalized) {
-              store.put(rec);
-            }
-          };
-        },
+        (tx) => replaceScopeInTransaction(tx, storeName, scopeKind, scopeId, normalized),
         this.handleDbClosed,
       );
-      if (!ok && this.scopeEpoch === expectedEpoch) {
+      if (!ok && this.isScopeWriteCurrent(key, expectedEpoch, targetGen)) {
         this.fallbackScopes.add(key);
       }
       return [...normalized];
@@ -532,15 +572,25 @@ export class StudioArtifactsStore {
     return this.listByScope('action_items', scope.scopeKind, scope.scopeId);
   }
 
-  saveActionItem(item: StudioActionItem): Promise<StudioActionItem> {
-    return this.putRecord('action_items', item);
+  saveActionItem(
+    item: StudioActionItem,
+    expectedGeneration?: number,
+  ): Promise<StudioActionItem> {
+    return this.putRecord('action_items', item, expectedGeneration);
   }
 
   saveActionItems(
     scope: StudioScopeRef,
     items: readonly StudioActionItem[],
+    expectedGeneration?: number,
   ): Promise<StudioActionItem[]> {
-    return this.replaceScopeRecords('action_items', scope.scopeKind, scope.scopeId, items);
+    return this.replaceScopeRecords(
+      'action_items',
+      scope.scopeKind,
+      scope.scopeId,
+      items,
+      expectedGeneration,
+    );
   }
 
   deleteActionItem(id: string, scope?: StudioScopeRef): Promise<void> {
@@ -552,8 +602,8 @@ export class StudioArtifactsStore {
     return this.listByScope('mindmaps', scope.scopeKind, scope.scopeId);
   }
 
-  saveMindmap(doc: MindmapDocument): Promise<MindmapDocument> {
-    return this.putRecord('mindmaps', doc);
+  saveMindmap(doc: MindmapDocument, expectedGeneration?: number): Promise<MindmapDocument> {
+    return this.putRecord('mindmaps', doc, expectedGeneration);
   }
 
   deleteMindmap(id: string, scope?: StudioScopeRef): Promise<void> {
@@ -565,8 +615,22 @@ export class StudioArtifactsStore {
     return this.listByScope('quizzes', scope.scopeKind, scope.scopeId);
   }
 
-  saveQuiz(quiz: StudioQuizSet): Promise<StudioQuizSet> {
-    return this.putRecord('quizzes', quiz);
+  saveQuiz(quiz: StudioQuizSet, expectedGeneration?: number): Promise<StudioQuizSet> {
+    return this.putRecord('quizzes', quiz, expectedGeneration);
+  }
+
+  replaceScopeQuizzes(
+    scope: StudioScopeRef,
+    quizzes: readonly StudioQuizSet[],
+    expectedGeneration?: number,
+  ): Promise<StudioQuizSet[]> {
+    return this.replaceScopeRecords(
+      'quizzes',
+      scope.scopeKind,
+      scope.scopeId,
+      quizzes,
+      expectedGeneration,
+    );
   }
 
   deleteQuiz(id: string, scope?: StudioScopeRef): Promise<void> {
@@ -577,8 +641,11 @@ export class StudioArtifactsStore {
     return this.listByScope('flashcard_decks', scope.scopeKind, scope.scopeId);
   }
 
-  saveFlashcardDeck(deck: StudioFlashcardDeck): Promise<StudioFlashcardDeck> {
-    return this.putRecord('flashcard_decks', deck);
+  saveFlashcardDeck(
+    deck: StudioFlashcardDeck,
+    expectedGeneration?: number,
+  ): Promise<StudioFlashcardDeck> {
+    return this.putRecord('flashcard_decks', deck, expectedGeneration);
   }
 
   deleteFlashcardDeck(id: string, scope?: StudioScopeRef): Promise<void> {
@@ -590,8 +657,11 @@ export class StudioArtifactsStore {
     return this.listByScope('reports', scope.scopeKind, scope.scopeId);
   }
 
-  saveReport(doc: StudioReportDocument): Promise<StudioReportDocument> {
-    return this.putRecord('reports', doc);
+  saveReport(
+    doc: StudioReportDocument,
+    expectedGeneration?: number,
+  ): Promise<StudioReportDocument> {
+    return this.putRecord('reports', doc, expectedGeneration);
   }
 
   deleteReport(id: string, scope?: StudioScopeRef): Promise<void> {

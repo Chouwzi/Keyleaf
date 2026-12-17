@@ -9,6 +9,10 @@ import {
   formatReportMarkdown,
   formatReportPrintableHtml,
   formatReportWordHtml,
+  MAX_AI_JSON_CHARS,
+  MAX_REPORT_SECTIONS,
+  mergeRegeneratedSectionIntoLatest,
+  mergeReportDocWithLatestLocks,
   parseAiReportJson,
   parseAiSingleSectionJson,
   parseReportMarkdownBlocks,
@@ -559,5 +563,203 @@ describe('studioReportEngine', () => {
       URL.createObjectURL = origCreateObjectUrl;
       URL.revokeObjectURL = origRevokeObjectUrl;
     }
+  });
+
+  it('enforces HIGH-5 parser bounds and O(L) linear performance on pathological Markdown pipe runs', () => {
+    // 1. Oversized > 300KB JSON rejected immediately
+    const oversized = `{"title":"x","sections":[{"kind":"executive_overview","bodyMd":"${'a'.repeat(MAX_AI_JSON_CHARS + 64)}"}]}`;
+    expect(extractBalancedJsonObject(oversized)).toBeNull();
+    expect(
+      parseAiReportJson(oversized, SAMPLE_LECTURES, SCOPE, {
+        templateId: 'executive_summary',
+        customization: createDefaultReportCustomization('executive_summary', 'en'),
+      }),
+    ).toBeNull();
+
+    // 2. 1,000 AI sections (<300KB JSON) capped strictly to MAX_REPORT_SECTIONS (24)
+    const manySections = Array.from({ length: 1_000 }, (_, i) => ({
+      kind: 'custom',
+      heading: `S${i}`,
+      bodyMd: `B${i}`,
+    }));
+    const rawManySections = JSON.stringify({ title: 'Capped', sections: manySections });
+    expect(rawManySections.length).toBeLessThan(MAX_AI_JSON_CHARS);
+    const cappedDoc = parseAiReportJson(
+      rawManySections,
+      SAMPLE_LECTURES,
+      SCOPE,
+      {
+        templateId: 'executive_summary',
+        customization: createDefaultReportCustomization('executive_summary', 'en'),
+      },
+    );
+    expect(cappedDoc).not.toBeNull();
+    expect(cappedDoc!.sections.length).toBe(MAX_REPORT_SECTIONS);
+
+    // 2b. Huge citations list inside a single section is bounded cleanly
+    const manyCitationsDoc = parseAiReportJson(
+      JSON.stringify({
+        title: 'Cited',
+        sections: [
+          {
+            kind: 'executive_overview',
+            heading: 'Overview',
+            bodyMd: 'Grounded summary',
+            citations: Array.from({ length: 200 }, (_, i) => ({
+              lectureRef: 'L1',
+              timestamp: `00:${String(i % 60).padStart(2, '0')}`,
+            })),
+          },
+        ],
+      }),
+      SAMPLE_LECTURES,
+      SCOPE,
+      {
+        templateId: 'executive_summary',
+        customization: createDefaultReportCustomization('executive_summary', 'en'),
+      },
+    );
+    expect(manyCitationsDoc).not.toBeNull();
+    expect(manyCitationsDoc!.sections[0]!.citations.length).toBeLessThanOrEqual(6);
+
+    // 3. Pathological single-column & malformed multi-column pipe runs parse in O(L) (< 50ms)
+    const singleColEvil = '| --- |\n'.repeat(2_000);
+    const t0 = performance.now();
+    const singleBlocks = parseReportMarkdownBlocks(singleColEvil);
+    const elapsedSingle = performance.now() - t0;
+    expect(elapsedSingle).toBeLessThan(50);
+    expect(singleBlocks.length).toBeGreaterThan(0);
+
+    const multiColFailedRun = `${'| --- | --- |\n'.repeat(1_500)}escaped \\| only`;
+    const t1 = performance.now();
+    const multiBlocks = parseReportMarkdownBlocks(multiColFailedRun);
+    const elapsedMulti = performance.now() - t1;
+    expect(elapsedMulti).toBeLessThan(50);
+    expect(multiBlocks.length).toBeGreaterThan(0);
+
+    // 4. Valid GFM table immediately after a pipe-containing prose line still parses cleanly
+    const proseThenTable = [
+      'Use a | b notation for bitwise OR.',
+      '| Algorithm | Time |',
+      '| :--- | :--- |',
+      '| Dijkstra | O((V+E) log V) |',
+    ].join('\n');
+    const mixedBlocks = parseReportMarkdownBlocks(proseThenTable);
+    expect(mixedBlocks.map((b) => b.kind)).toEqual(['paragraph', 'table']);
+  });
+
+  it('handles LOW-4 Unicode İ think-block stripping without index drift and strict parseClockMs validation', () => {
+    // U+0130 (İ) expands 1->2 code units under .toLowerCase(); ASCII matching must not drift!
+    const rawWithTurkishI =
+      '\u0130stanbul <THINK>internal reasoning with {braces}</ThInK> {"heading":"Exact","bodyMd":"Intact JSON","citations":[{"lectureRef":"L1","timestamp":"02:00"}]}';
+    const extracted = extractBalancedJsonObject(rawWithTurkishI);
+    expect(extracted).toBe(
+      '{"heading":"Exact","bodyMd":"Intact JSON","citations":[{"lectureRef":"L1","timestamp":"02:00"}]}',
+    );
+
+    const baseSection = {
+      id: 'repsec_key_concepts_1',
+      kind: 'key_concepts' as const,
+      heading: 'Key Concepts',
+      bodyMd: 'Old',
+      enabled: true,
+      lockedByUser: false,
+      citations: [],
+    };
+    const parsedValid = parseAiSingleSectionJson(rawWithTurkishI, SAMPLE_LECTURES, baseSection)!;
+    expect(parsedValid.heading).toBe('Exact');
+    expect(parsedValid.citations[0]!.audioStartMs).toBe(120_000);
+
+    // Malformed timestamps must NOT parse via loose Number() coercions
+    const badTimestamps = ['', ' ', ':', '0x10:00', '1e2:00', '1.5:00', '01:60', '01: 05', '-1:00'];
+    for (const badTs of badTimestamps) {
+      const res = parseAiSingleSectionJson(
+        JSON.stringify({
+          heading: 'Test',
+          bodyMd: 'Body',
+          citations: [{ lectureRef: 'L1', timestamp: badTs }],
+        }),
+        SAMPLE_LECTURES,
+        baseSection,
+      )!;
+      expect(res.citations[0]!.audioStartMs).toBeNull();
+      expect(res.citations[0]!.blockId).toBeNull();
+    }
+  });
+
+  it('merges concurrent report locks and single-section regeneration safely (MEDIUM-2 helpers)', () => {
+    const base = buildDeterministicReport({
+      scope: SCOPE,
+      scopeTitle: 'Shortest Paths',
+      lectures: SAMPLE_LECTURES,
+      templateId: 'executive_summary',
+      customization: createDefaultReportCustomization('executive_summary', 'en'),
+      nowMs: 1_000,
+    })!;
+
+    // Latest has a newly locked section (section 1) + concurrent title/subtitle/order edits
+    const latest: StudioReportDocument = {
+      ...base,
+      title: 'User Edited Title',
+      subtitle: 'User Edited Subtitle',
+      sections: [
+        {
+          ...base.sections[1]!,
+          heading: 'Locked Concepts',
+          bodyMd: 'Hand-written concepts',
+          lockedByUser: true,
+        },
+        { ...base.sections[0]!, bodyMd: 'Concurrently edited overview', enabled: false },
+        ...base.sections.slice(2),
+      ],
+      updatedAt: 2_000,
+    };
+
+    // 1. Full regen merge preserves newly locked section verbatim
+    const freshFull: StudioReportDocument = {
+      ...base,
+      title: 'Fresh AI Title',
+      sections: base.sections.map((s) => ({ ...s, bodyMd: `Fresh ${s.kind}`, lockedByUser: false })),
+      updatedAt: 2_500,
+    };
+    const mergedFull = mergeReportDocWithLatestLocks(freshFull, latest);
+    const preservedLocked = mergedFull.sections.find((s) => s.kind === 'key_concepts')!;
+    expect(preservedLocked.heading).toBe('Locked Concepts');
+    expect(preservedLocked.bodyMd).toBe('Hand-written concepts');
+    expect(preservedLocked.lockedByUser).toBe(true);
+    const refreshedOverview = mergedFull.sections.find((s) => s.kind === 'executive_overview')!;
+    expect(refreshedOverview.bodyMd).toBe('Fresh executive_overview');
+
+    // 2. Single-section regen on UNLOCKED section preserves latest title, subtitle, order, enabled, and other sections
+    const targetId = base.sections[0]!.id;
+    const staleSingleRegen: StudioReportDocument = {
+      ...base,
+      title: 'Stale Title',
+      subtitle: 'Stale Sub',
+      sections: base.sections.map((s) =>
+        s.id === targetId ? { ...s, heading: 'Regen Overview', bodyMd: 'Fresh single body' } : s,
+      ),
+      updatedAt: 2_600,
+    };
+    const mergedSingle = mergeRegeneratedSectionIntoLatest(latest, staleSingleRegen, targetId);
+    expect(mergedSingle.title).toBe('User Edited Title');
+    expect(mergedSingle.subtitle).toBe('User Edited Subtitle');
+    expect(mergedSingle.sections[0]!.heading).toBe('Locked Concepts');
+    expect(mergedSingle.sections[1]!.id).toBe(targetId);
+    expect(mergedSingle.sections[1]!.bodyMd).toBe('Fresh single body');
+    expect(mergedSingle.sections[1]!.enabled).toBe(false);
+
+    // 3. Single-section regen refuses to overwrite if target became locked in latest
+    const lockedTargetId = base.sections[1]!.id;
+    const staleOverwriteLocked: StudioReportDocument = {
+      ...base,
+      sections: base.sections.map((s) =>
+        s.id === lockedTargetId ? { ...s, bodyMd: 'Should NOT overwrite locked!' } : s,
+      ),
+      updatedAt: 2_700,
+    };
+    const refused = mergeRegeneratedSectionIntoLatest(latest, staleOverwriteLocked, lockedTargetId);
+    expect(refused).toBe(latest);
+    expect(refused.sections[0]!.bodyMd).toBe('Hand-written concepts');
   });
 });

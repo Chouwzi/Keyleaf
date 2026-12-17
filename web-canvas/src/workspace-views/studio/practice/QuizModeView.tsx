@@ -28,11 +28,16 @@ export interface QuizModeViewProps {
   onExploreInAi?: (prompt: string) => void;
 }
 
+const QUIZ_HOTKEY_BLOCKED_SELECTOR =
+  '[role="textbox"], [role="combobox"], [role="dialog"], [aria-modal="true"]';
+
 function isEditableEventTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+  if (target instanceof HTMLElement) {
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  }
+  return target instanceof Element && Boolean(target.closest(QUIZ_HOTKEY_BLOCKED_SELECTOR));
 }
 
 function computeQuizScore(
@@ -108,7 +113,9 @@ function handleChoiceHotkeyEvent(
   maxChoices: number,
   onSelect: (index: number) => void,
 ): void {
+  if (event.isComposing || event.repeat) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]')) return;
   if (isEditableEventTarget(event.target)) return;
   const digit = Number.parseInt(event.key, 10);
   if (Number.isInteger(digit) && digit >= 1 && digit <= maxChoices) {
@@ -253,13 +260,15 @@ interface ChoiceOptionsProps {
 
 function QuizChoiceOptions({ question, answer, onSelect }: ChoiceOptionsProps) {
   const { t } = useI18n();
-  const options = useMemo(
-    () =>
-      question.kind === 'true_false'
-        ? [t('studio.practice.trueLabel'), t('studio.practice.falseLabel')]
-        : (question.options ?? []),
-    [question.kind, question.options, t],
-  );
+  const options = useMemo(() => {
+    if (question.kind === 'true_false') {
+      if (question.options && question.options.length === 2) {
+        return question.options;
+      }
+      return [t('studio.practice.trueLabel'), t('studio.practice.falseLabel')];
+    }
+    return question.options ?? [];
+  }, [question.kind, question.options, t]);
   const descriptors = useMemo(() => buildChoiceDescriptors(question, options), [options, question]);
   const gridClass =
     question.kind === 'true_false' ? 'grid grid-cols-2 gap-2.5' : 'flex flex-col gap-2';

@@ -1,8 +1,9 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useI18n } from '../../../i18n';
 import { formatTimestampMs, RichInlineText } from '../../../living-editor';
 import type { ArtifactSourceRef, ReportSection } from '../../../shared/studioArtifactTypes';
 import {
+  MAX_REPORT_SECTION_CHARS,
   parseReportMarkdownBlocks,
   type ReportRenderedBlock,
 } from '../../../shared/studioReportEngine';
@@ -404,6 +405,7 @@ function ReportSectionEditor({
         <input
           id={headingInputId}
           type="text"
+          maxLength={160}
           data-testid={`report-section-heading-input-${sectionId}`}
           value={headingDraft}
           onChange={(e) => onChangeHeading(e.target.value)}
@@ -423,6 +425,7 @@ function ReportSectionEditor({
           id={bodyInputId}
           data-testid={`report-section-body-input-${sectionId}`}
           rows={editorRows}
+          maxLength={MAX_REPORT_SECTION_CHARS}
           value={bodyDraft}
           onChange={(e) => onChangeBody(e.target.value)}
           className={`w-full rounded-[10px] border px-3 py-2.5 leading-[1.6] outline-none focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent-text)] ${bodyFontClass}`}
@@ -463,7 +466,14 @@ function ReportSectionReadBody({
   onSeekAudio,
 }: ReportSectionReadBodyProps) {
   const { t } = useI18n();
-  const keyedBlocks = withStableKeys(parseReportMarkdownBlocks(section.bodyMd), blockKeySeed);
+  const parsedBlocks = useMemo(
+    () => parseReportMarkdownBlocks(section.bodyMd),
+    [section.bodyMd],
+  );
+  const keyedBlocks = useMemo(
+    () => withStableKeys(parsedBlocks, blockKeySeed),
+    [parsedBlocks],
+  );
 
   return (
     <div className="mt-3 flex flex-col gap-2.5">
@@ -534,6 +544,7 @@ function SectionActionToolbar({
           ariaLabel={t('studio.report.sectionEdit')}
           testId={`report-section-edit-${section.id}`}
           active={editing}
+          disabled={regenerating}
           onClick={onToggleEdit}
         />
         <ToolbarIconButton
@@ -548,7 +559,7 @@ function SectionActionToolbar({
           icon="refresh-cw"
           ariaLabel={regenLabel}
           testId={`report-section-regen-${section.id}`}
-          disabled={!canRegenerate || regenerating}
+          disabled={!canRegenerate || regenerating || editing}
           spinning={regenerating}
           onClick={() => onRegenerate(section.id)}
         />
@@ -625,15 +636,22 @@ export function ReportSectionCard({
   const [headingDraft, setHeadingDraft] = useState(section.heading);
   const [bodyDraft, setBodyDraft] = useState(section.bodyMd);
 
+  useEffect(() => {
+    if (regenerating) {
+      setEditing(false);
+    }
+  }, [regenerating]);
+
   const toggleEditMode = () => {
+    if (regenerating) return;
     if (editing) {
       const cleanHeading = headingDraft.trim() || section.heading;
-      onSaveEdit(section.id, cleanHeading, bodyDraft);
+      onSaveEdit(section.id, cleanHeading, bodyDraft.slice(0, MAX_REPORT_SECTION_CHARS));
       setEditing(false);
       return;
     }
     setHeadingDraft(section.heading);
-    setBodyDraft(section.bodyMd);
+    setBodyDraft(section.bodyMd.slice(0, MAX_REPORT_SECTION_CHARS));
     setEditing(true);
   };
 

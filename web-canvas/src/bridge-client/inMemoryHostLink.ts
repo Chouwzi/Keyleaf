@@ -44,6 +44,7 @@ import type {
   StudioQuizGenerateResult,
   StudioReportGenerateOptions,
   StudioReportGenerateResult,
+  StudioReportSectionRegenOptions,
   StudioReportSectionRegenResult,
 } from './studioArtifactBridge';
 import type { StudioReportDocument, StudioScopeRef } from '../shared/studioArtifactTypes';
@@ -385,8 +386,8 @@ export class InMemoryHostLink implements HostLink {
       saveReport: (doc) => this.studioStore.saveReport(doc),
       deleteReport: (id, scope) => this.studioStore.deleteReport(id, scope),
       generateReport: (scope, genOptions) => this.generateMockStudioReport(scope, genOptions),
-      regenerateReportSection: (scope, doc, sectionId) =>
-        this.regenerateMockStudioReportSection(scope, doc, sectionId),
+      regenerateReportSection: (scope, doc, sectionId, regenOptions) =>
+        this.regenerateMockStudioReportSection(scope, doc, sectionId, regenOptions),
     };
   }
 
@@ -419,10 +420,11 @@ export class InMemoryHostLink implements HostLink {
       difficulty: genOptions?.difficulty,
       questionCount: genOptions?.questionCount,
       language: genOptions?.language,
+      maskSensitive: genOptions?.maskSensitive ?? false,
       clock: this.clock,
     });
     if (res.quiz) {
-      await this.studioStore.saveQuiz(res.quiz);
+      await this.studioStore.replaceScopeQuizzes(scope, [res.quiz]);
     }
     return res;
   }
@@ -441,6 +443,7 @@ export class InMemoryHostLink implements HostLink {
       scopeId: scope.scopeId,
       cardCount: genOptions?.cardCount,
       language: genOptions?.language,
+      maskSensitive: genOptions?.maskSensitive ?? false,
       existingDeck,
       clock: this.clock,
     });
@@ -463,6 +466,7 @@ export class InMemoryHostLink implements HostLink {
       customization: genOptions.customization,
       existingDoc: genOptions.existingDoc ?? null,
       actionItems,
+      maskSensitive: genOptions.maskSensitive ?? false,
       clock: this.clock,
     });
     if (res.report) {
@@ -475,6 +479,7 @@ export class InMemoryHostLink implements HostLink {
     scope: StudioScopeRef,
     doc: StudioReportDocument,
     sectionId: string,
+    regenOptions?: StudioReportSectionRegenOptions,
   ): Promise<StudioReportSectionRegenResult> {
     const actionItems = await this.studioStore.listActionItems(scope);
     const res = runMockStudioReportSectionRegen({
@@ -483,6 +488,8 @@ export class InMemoryHostLink implements HostLink {
       scopeId: scope.scopeId,
       doc,
       sectionId,
+      instruction: regenOptions?.instruction,
+      maskSensitive: regenOptions?.maskSensitive ?? false,
       actionItems,
       clock: this.clock,
     });

@@ -29,6 +29,10 @@ export const MIN_QUIZ_COUNT = 1;
 export const MAX_QUIZ_COUNT = 20;
 export const DEFAULT_FLASHCARD_COUNT = 12;
 export const MAX_FLASHCARD_COUNT = 60;
+export const MAX_AI_JSON_CHARS = 300_000;
+export const MAX_MCQ_OPTIONS = 6;
+export const MAX_SCAN_ITEMS = 128;
+export const MAX_MANUAL_CARD_CHARS = 4_000;
 
 export const SM2_MIN_EASE = 1.3;
 export const SM2_MAX_EASE = 2.8;
@@ -899,32 +903,116 @@ export function buildDeterministicQuizSet(
 // 4. Deterministic Flashcard Generator & Deck Merger
 // ---------------------------------------------------------------------------
 
+function pickNewerSrs(
+  candidate: FlashcardSrsState,
+  latest: FlashcardSrsState,
+): FlashcardSrsState {
+  const candRev = candidate.lastReviewedAt ?? -1;
+  const latestRev = latest.lastReviewedAt ?? -1;
+  if (latestRev > candRev) return latest;
+  if (candRev > latestRev) return candidate;
+  const latestActivity = latest.repetitions + latest.lapses;
+  const candActivity = candidate.repetitions + candidate.lapses;
+  return latestActivity > candActivity ? latest : candidate;
+}
+
+function deduplicateManualCards(manualCards: readonly StudioFlashcard[]): StudioFlashcard[] {
+  const unique: StudioFlashcard[] = [];
+  const indexByKey = new Map<string, number>();
+  for (const card of manualCards) {
+    const key = normalizePracticeKey(card.frontMd);
+    if (!key) continue;
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx === undefined) {
+      indexByKey.set(key, unique.length);
+      unique.push(card);
+    } else if (card.updatedAt >= unique[existingIdx]!.updatedAt) {
+      unique[existingIdx] = card;
+    }
+  }
+  return unique;
+}
+
+function selectPreservedManualCards(
+  manualCards: readonly StudioFlashcard[],
+  aiCardCount: number,
+): StudioFlashcard[] {
+  const unique = deduplicateManualCards(manualCards);
+  const reservedForAi =
+    aiCardCount > 0 && unique.length >= MAX_FLASHCARD_COUNT
+      ? Math.min(aiCardCount, DEFAULT_FLASHCARD_COUNT)
+      : 0;
+  const maxManualSlots = Math.max(0, MAX_FLASHCARD_COUNT - reservedForAi);
+  if (unique.length <= maxManualSlots) return unique;
+
+  const keepIds = new Set(
+    [...unique]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, maxManualSlots)
+      .map((card) => card.id),
+  );
+  return unique.filter((card) => keepIds.has(card.id)).slice(0, maxManualSlots);
+}
+
 function indexExistingDeckCards(existingDeck: StudioFlashcardDeck | null | undefined): {
   existingByKey: Map<string, StudioFlashcard>;
+  existingById: Map<string, StudioFlashcard>;
   preservedManual: StudioFlashcard[];
   preservedMissed: StudioFlashcard[];
-  usedKeys: Set<string>;
 } {
   const existingByKey = new Map<string, StudioFlashcard>();
+  const existingById = new Map<string, StudioFlashcard>();
   const preservedManual: StudioFlashcard[] = [];
   const preservedMissed: StudioFlashcard[] = [];
-  const usedKeys = new Set<string>();
   if (!existingDeck) {
-    return { existingByKey, preservedManual, preservedMissed, usedKeys };
+    return { existingByKey, existingById, preservedManual, preservedMissed };
   }
   for (const card of existingDeck.cards) {
     const key = normalizePracticeKey(card.frontMd);
     if (key && !existingByKey.has(key)) {
       existingByKey.set(key, card);
     }
+    if (!existingById.has(card.id)) {
+      existingById.set(card.id, card);
+    }
     if (card.origin === 'manual') {
       preservedManual.push(card);
-      if (key) usedKeys.add(key);
     } else if (card.origin === 'quiz_missed') {
       preservedMissed.push(card);
     }
   }
-  return { existingByKey, preservedManual, preservedMissed, usedKeys };
+  return { existingByKey, existingById, preservedManual, preservedMissed };
+}
+
+function mergeCardWithPrevious(
+  candidate: StudioFlashcard,
+  prev: StudioFlashcard | undefined,
+  fallbackUpdatedAt: number,
+): StudioFlashcard {
+  if (!prev) return candidate;
+  return {
+    ...candidate,
+    id: prev.id,
+    srs: pickNewerSrs(candidate.srs, prev.srs),
+    createdAt: Math.min(candidate.createdAt, prev.createdAt),
+    updatedAt: Math.max(fallbackUpdatedAt, candidate.updatedAt, prev.updatedAt),
+  };
+}
+
+function syncManualCardSrs(
+  manualCard: StudioFlashcard,
+  generatedByKey: ReadonlyMap<string, StudioFlashcard>,
+): StudioFlashcard {
+  const key = normalizePracticeKey(manualCard.frontMd);
+  const genMatch = key ? generatedByKey.get(key) : undefined;
+  if (!genMatch) return manualCard;
+  const nextSrs = pickNewerSrs(genMatch.srs, manualCard.srs);
+  if (nextSrs === manualCard.srs) return manualCard;
+  return {
+    ...manualCard,
+    srs: nextSrs,
+    updatedAt: Math.max(manualCard.updatedAt, genMatch.updatedAt),
+  };
 }
 
 function appendUniqueDeckCards(
@@ -942,6 +1030,68 @@ function appendUniqueDeckCards(
   }
 }
 
+function assembleMergedCards(
+  selectedManual: readonly StudioFlashcard[],
+  generatedCards: readonly StudioFlashcard[],
+  preservedMissed: readonly StudioFlashcard[],
+  resolveGenerated: (candidate: StudioFlashcard, key: string) => StudioFlashcard,
+): StudioFlashcard[] {
+  const usedKeys = new Set<string>(
+    selectedManual.map((card) => normalizePracticeKey(card.frontMd)).filter(Boolean),
+  );
+  const merged: StudioFlashcard[] = [...selectedManual];
+  appendUniqueDeckCards(merged, generatedCards, usedKeys, resolveGenerated);
+  appendUniqueDeckCards(merged, preservedMissed, usedKeys, (missed) => missed);
+  return merged;
+}
+
+export function mergeFlashcardDeckWithLatest(
+  generated: StudioFlashcardDeck,
+  latest: StudioFlashcardDeck | null,
+): StudioFlashcardDeck {
+  if (!latest) return generated;
+  if (latest.scopeKind !== generated.scopeKind || latest.scopeId !== generated.scopeId) {
+    return generated;
+  }
+
+  const { existingByKey, existingById, preservedManual, preservedMissed } =
+    indexExistingDeckCards(latest);
+  const generatedByKey = new Map<string, StudioFlashcard>();
+  const generatedNonManual: StudioFlashcard[] = [];
+  for (const card of generated.cards) {
+    const key = normalizePracticeKey(card.frontMd);
+    if (key && !generatedByKey.has(key)) {
+      generatedByKey.set(key, card);
+    }
+    if (card.origin !== 'manual' && card.origin !== 'quiz_missed') {
+      generatedNonManual.push(card);
+    }
+  }
+
+  const selectedManual = selectPreservedManualCards(
+    preservedManual,
+    generatedNonManual.length,
+  ).map((manualCard) => syncManualCardSrs(manualCard, generatedByKey));
+
+  const merged = assembleMergedCards(
+    selectedManual,
+    generatedNonManual,
+    preservedMissed,
+    (candidate, key) => {
+      const latestMatch = existingByKey.get(key) ?? existingById.get(candidate.id);
+      return mergeCardWithPrevious(candidate, latestMatch, candidate.updatedAt);
+    },
+  );
+
+  return {
+    ...generated,
+    id: latest.id || generated.id,
+    cards: merged,
+    createdAt: Math.min(generated.createdAt, latest.createdAt),
+    updatedAt: Math.max(generated.updatedAt, latest.updatedAt),
+  };
+}
+
 function mergeGeneratedCardsWithExisting(
   generatedCards: readonly StudioFlashcard[],
   existingDeck: StudioFlashcardDeck | null | undefined,
@@ -953,24 +1103,19 @@ function mergeGeneratedCardsWithExisting(
     sourceSignature: string;
   }>,
 ): StudioFlashcardDeck | null {
-  const { existingByKey, preservedManual, preservedMissed, usedKeys } =
+  const { existingByKey, existingById, preservedManual, preservedMissed } =
     indexExistingDeckCards(existingDeck);
 
-  const merged: StudioFlashcard[] = [...preservedManual];
-
-  appendUniqueDeckCards(merged, generatedCards, usedKeys, (candidate, key) => {
-    const prev = existingByKey.get(key);
-    if (!prev) return candidate;
-    return {
-      ...candidate,
-      id: prev.id,
-      srs: prev.srs,
-      createdAt: prev.createdAt,
-      updatedAt: meta.nowMs,
-    };
-  });
-
-  appendUniqueDeckCards(merged, preservedMissed, usedKeys, (missed) => missed);
+  const selectedManual = selectPreservedManualCards(preservedManual, generatedCards.length);
+  const merged = assembleMergedCards(
+    selectedManual,
+    generatedCards,
+    preservedMissed,
+    (candidate, key) => {
+      const prev = existingByKey.get(key) ?? existingById.get(candidate.id);
+      return mergeCardWithPrevious(candidate, prev, meta.nowMs);
+    },
+  );
 
   if (merged.length === 0) return null;
 
@@ -1144,7 +1289,10 @@ export function buildFlashcardsFromMissedQuiz(
 function stripCodeFence(raw: string): string {
   const trimmed = raw.trim();
   const fenceStart = trimmed.indexOf('```');
-  if (fenceStart < 0) return trimmed;
+  const firstBrace = trimmed.indexOf('{');
+  if (fenceStart < 0 || (firstBrace >= 0 && firstBrace < fenceStart)) {
+    return trimmed;
+  }
   const lineEnd = trimmed.indexOf('\n', fenceStart + 3);
   const fenceEnd = trimmed.lastIndexOf('```');
   if (lineEnd < 0 || fenceEnd <= lineEnd) return trimmed;
@@ -1170,7 +1318,9 @@ function skipJsonStringLiteral(text: string, openQuoteIdx: number): number {
  * Safely skips braces inside quoted strings and escaped quotes.
  */
 export function extractBalancedJsonObject(raw: string): string | null {
-  if (typeof raw !== 'string' || raw.length === 0) return null;
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_AI_JSON_CHARS) {
+    return null;
+  }
   const text = stripCodeFence(raw);
   const start = text.indexOf('{');
   if (start < 0) return null;
@@ -1327,28 +1477,92 @@ function resolveAiSourceRef(
   };
 }
 
+const TRUE_LABEL_SET: ReadonlySet<string> = new Set([
+  'true',
+  'đúng',
+  'dung',
+  'yes',
+  'có',
+  'co',
+  't',
+  'vrai',
+  'wahr',
+  'verdadero',
+]);
+
+const FALSE_LABEL_SET: ReadonlySet<string> = new Set([
+  'false',
+  'sai',
+  'no',
+  'không',
+  'khong',
+  'f',
+  'faux',
+  'falsch',
+  'falso',
+]);
+
+function classifyTrueFalseLabel(label: string): 'true' | 'false' | null {
+  const norm = label.trim().toLowerCase();
+  if (TRUE_LABEL_SET.has(norm)) return 'true';
+  if (FALSE_LABEL_SET.has(norm)) return 'false';
+  return null;
+}
+
+function collectBoundedMcqOptions(
+  rawOptions: readonly unknown[],
+  correctClean: string,
+  correctKey: string,
+): { options: string[]; correctIndex: number } | null {
+  const options: string[] = [];
+  const seen = new Set<string>();
+  const scanLimit = Math.min(rawOptions.length, MAX_SCAN_ITEMS);
+  for (let i = 0; i < scanLimit; i += 1) {
+    if (options.length >= MAX_MCQ_OPTIONS) break;
+    const clean = sanitizeInlineText(rawOptions[i], MAX_ANSWER_CHARS);
+    const key = normalizePracticeKey(clean);
+    if (!clean || !key || seen.has(key)) continue;
+    seen.add(key);
+    options.push(clean);
+  }
+  if (!seen.has(correctKey)) {
+    if (options.length >= MAX_MCQ_OPTIONS) {
+      options[MAX_MCQ_OPTIONS - 1] = correctClean;
+    } else {
+      options.push(correctClean);
+    }
+  }
+  if (options.length < 2) return null;
+  const remappedIndex = options.findIndex((opt) => normalizePracticeKey(opt) === correctKey);
+  if (remappedIndex < 0) return null;
+  return { options, correctIndex: remappedIndex };
+}
+
 function parseAiMcqQuestion(
   rec: Record<string, unknown>,
   promptMd: string,
   base: { id: string; topicHeading?: string; sourceRef?: ArtifactSourceRef },
 ): QuizQuestion | null {
   if (!Array.isArray(rec.options)) return null;
-  const options: string[] = [];
-  const seen = new Set<string>();
-  for (const opt of rec.options) {
-    const clean = sanitizeInlineText(opt, MAX_ANSWER_CHARS);
-    const key = normalizePracticeKey(clean);
-    if (!clean || !key || seen.has(key)) continue;
-    seen.add(key);
-    options.push(clean);
-  }
-  if (options.length < 2) return null;
-  const idx = rec.correctIndex;
-  if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0 || idx >= options.length) {
+  const rawIdx = rec.correctIndex;
+  if (
+    typeof rawIdx !== 'number' ||
+    !Number.isInteger(rawIdx) ||
+    rawIdx < 0 ||
+    rawIdx >= rec.options.length
+  ) {
     return null;
   }
+  const correctClean = sanitizeInlineText(rec.options[rawIdx], MAX_ANSWER_CHARS);
+  const correctKey = normalizePracticeKey(correctClean);
+  if (!correctClean || !correctKey) return null;
+
+  const collected = collectBoundedMcqOptions(rec.options, correctClean, correctKey);
+  if (!collected) return null;
+
+  const { options, correctIndex } = collected;
   const modelAnswerMd =
-    sanitizeMultilineText(rec.modelAnswerMd, MAX_ANSWER_CHARS) || options[idx]!;
+    sanitizeMultilineText(rec.modelAnswerMd, MAX_ANSWER_CHARS) || options[correctIndex]!;
   const explanationMd =
     sanitizeMultilineText(rec.explanationMd, MAX_EXPLANATION_CHARS) || modelAnswerMd;
   return {
@@ -1356,18 +1570,34 @@ function parseAiMcqQuestion(
     kind: 'mcq',
     promptMd,
     options,
-    correctIndex: idx,
+    correctIndex,
     modelAnswerMd,
     explanationMd,
   };
 }
 
-function resolveTrueFalseIndex(rec: Record<string, unknown>, options: readonly string[]): number | null {
-  if (rec.correctIndex === 0 || rec.correctIndex === 1) return rec.correctIndex;
+function resolveExplicitTrueFalseIndex(
+  rawIndex: unknown,
+  isReversed: boolean,
+): number | null | 'missing' {
+  if (rawIndex === undefined || rawIndex === null) return 'missing';
+  if (rawIndex !== 0 && rawIndex !== 1) return null;
+  return isReversed ? 1 - rawIndex : rawIndex;
+}
+
+function resolveTrueFalseIndex(
+  rec: Record<string, unknown>,
+  canonicalOptions: readonly [string, string],
+  isReversed: boolean,
+): number | null {
+  const explicit = resolveExplicitTrueFalseIndex(rec.correctIndex, isReversed);
+  if (explicit !== 'missing') return explicit;
   if (typeof rec.correctAnswer === 'boolean') return rec.correctAnswer ? 0 : 1;
   const ans = typeof rec.modelAnswerMd === 'string' ? rec.modelAnswerMd.trim().toLowerCase() : '';
-  if (ans === 'true' || ans === 'đúng' || ans === options[0]!.toLowerCase()) return 0;
-  if (ans === 'false' || ans === 'sai' || ans === options[1]!.toLowerCase()) return 1;
+  if (!ans) return null;
+  const ansKind = classifyTrueFalseLabel(ans);
+  if (ansKind === 'true' || ans === canonicalOptions[0].toLowerCase()) return 0;
+  if (ansKind === 'false' || ans === canonicalOptions[1].toLowerCase()) return 1;
   return null;
 }
 
@@ -1376,15 +1606,22 @@ function parseAiTrueFalseQuestion(
   promptMd: string,
   base: { id: string; topicHeading?: string; sourceRef?: ArtifactSourceRef },
 ): QuizQuestion | null {
-  let options: [string, string] = ['True', 'False'];
+  let rawOptions: [string, string] = ['True', 'False'];
   if (Array.isArray(rec.options) && rec.options.length === 2) {
     const first = sanitizeInlineText(rec.options[0], 40);
     const second = sanitizeInlineText(rec.options[1], 40);
     if (first && second && first.toLowerCase() !== second.toLowerCase()) {
-      options = [first, second];
+      rawOptions = [first, second];
     }
   }
-  const correctIndex = resolveTrueFalseIndex(rec, options);
+  const isReversed =
+    classifyTrueFalseLabel(rawOptions[0]) === 'false' &&
+    classifyTrueFalseLabel(rawOptions[1]) === 'true';
+  const options: [string, string] = isReversed
+    ? [rawOptions[1], rawOptions[0]]
+    : [rawOptions[0], rawOptions[1]];
+
+  const correctIndex = resolveTrueFalseIndex(rec, options, isReversed);
   if (correctIndex === null) return null;
   const modelAnswerMd =
     sanitizeMultilineText(rec.modelAnswerMd, MAX_ANSWER_CHARS) || options[correctIndex]!;
@@ -1471,10 +1708,11 @@ function collectAiQuizQuestions(
   const refIndex = buildLectureRefIndex(lectures);
   const questions: QuizQuestion[] = [];
   const seenPrompts = new Set<string>();
-  for (const item of rawQuestions) {
+  const scanLimit = Math.min(rawQuestions.length, MAX_SCAN_ITEMS);
+  for (let i = 0; i < scanLimit; i += 1) {
     if (questions.length >= limit) break;
     const question = parseSingleAiQuestion(
-      item,
+      rawQuestions[i],
       questions.length,
       lectures,
       refIndex,
@@ -1572,10 +1810,11 @@ export function parseAiFlashcardDeckJson(
   const aiCards: StudioFlashcard[] = [];
   const seenFronts = new Set<string>();
 
-  for (const item of root.cards) {
+  const scanLimit = Math.min(root.cards.length, MAX_SCAN_ITEMS);
+  for (let i = 0; i < scanLimit; i += 1) {
     if (aiCards.length >= limit) break;
     const card = parseSingleAiFlashcard(
-      item,
+      root.cards[i],
       aiCards.length,
       lectures,
       refIndex,
@@ -1605,14 +1844,28 @@ export function parseAiFlashcardDeckJson(
 // 7. Exports: Anki TSV & Quiz Markdown
 // ---------------------------------------------------------------------------
 
+const TSV_FORMULA_PREFIX_ENTITIES: Readonly<Record<string, string>> = {
+  '=': '&#61;',
+  '+': '&#43;',
+  '-': '&#45;',
+  '@': '&#64;',
+};
+
 function escapeTsvCell(raw: string | undefined): string {
   if (!raw) return '';
-  return raw
+  const normalized = raw
     .replaceAll('\r\n', '\n')
     .replaceAll('\r', '\n')
     .replaceAll('\t', ' ')
-    .replaceAll('\n', '<br>')
     .trim();
+  if (!normalized) return '';
+  const htmlSafe = normalized
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('\n', '<br>');
+  const prefixEntity = TSV_FORMULA_PREFIX_ENTITIES[htmlSafe[0]!];
+  return prefixEntity ? `${prefixEntity}${htmlSafe.slice(1)}` : htmlSafe;
 }
 
 export function formatFlashcardsTsv(deck: StudioFlashcardDeck): string {

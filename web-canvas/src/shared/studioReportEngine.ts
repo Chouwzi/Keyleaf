@@ -2,6 +2,7 @@ import {
   downloadBlobFile,
   formatExportTimestampMs,
   parseMarkdownTable,
+  splitTableRow,
   stripInlineFormatting,
   tableToMarkdown,
   toSafeExportFilename,
@@ -127,6 +128,12 @@ export const SELECTABLE_REPORT_SECTION_KINDS: readonly ReportSectionKind[] = [
   'exam_traps',
   'recommendations',
 ];
+
+export const MAX_AI_JSON_CHARS = 300_000;
+export const MAX_REPORT_SECTIONS = 24;
+export const MAX_SCAN_ITEMS = 128;
+export const MAX_SCAN_CITATIONS = 24;
+export const MAX_REPORT_SECTION_CHARS = 24_000;
 
 const VALID_TEMPLATE_IDS: ReadonlySet<string> = new Set(REPORT_TEMPLATE_ORDER);
 const VALID_TONES: ReadonlySet<string> = new Set(REPORT_TONE_ORDER);
@@ -1386,6 +1393,79 @@ export function mergeLockedReportSections(
   return merged;
 }
 
+/**
+ * Merges a freshly generated report document with the latest stored/UI document,
+ * preserving every `lockedByUser: true` section from `latest` verbatim while
+ * maintaining document identity and monotonic timestamps.
+ */
+export function mergeReportDocWithLatestLocks(
+  generated: StudioReportDocument,
+  latest: StudioReportDocument | null,
+): StudioReportDocument {
+  if (!latest) return generated;
+  const hasLocked = latest.sections.some((s) => s.lockedByUser);
+  const nextId = latest.id || generated.id;
+  const nextCreatedAt = latest.createdAt ?? generated.createdAt;
+  const nextUpdatedAt = Math.max(generated.updatedAt, latest.updatedAt);
+
+  if (!hasLocked) {
+    if (
+      nextId === generated.id &&
+      nextCreatedAt === generated.createdAt &&
+      nextUpdatedAt === generated.updatedAt
+    ) {
+      return generated;
+    }
+    return {
+      ...generated,
+      id: nextId,
+      createdAt: nextCreatedAt,
+      updatedAt: nextUpdatedAt,
+    };
+  }
+
+  return {
+    ...generated,
+    id: nextId,
+    sections: mergeLockedReportSections(generated.sections, latest),
+    createdAt: nextCreatedAt,
+    updatedAt: nextUpdatedAt,
+  };
+}
+
+/**
+ * Merges ONLY the regenerated target `sectionId` from `regenerated` into `latest`,
+ * preserving concurrent edits to `latest.title`, `latest.subtitle`, section order,
+ * and all other sections. Refuses to overwrite if `sectionId` became locked in `latest`.
+ */
+export function mergeRegeneratedSectionIntoLatest(
+  latest: StudioReportDocument,
+  regenerated: StudioReportDocument,
+  sectionId: string,
+): StudioReportDocument {
+  const currentIdx = latest.sections.findIndex((s) => s.id === sectionId);
+  if (currentIdx < 0) return latest;
+  const currentSection = latest.sections[currentIdx]!;
+  if (currentSection.lockedByUser) return latest;
+
+  const nextSection = regenerated.sections.find((s) => s.id === sectionId);
+  if (!nextSection) return latest;
+
+  const mergedSection: ReportSection = {
+    ...cloneSection(nextSection),
+    enabled: currentSection.enabled,
+  };
+  const sections = latest.sections.map((section, idx) =>
+    idx === currentIdx ? mergedSection : cloneSection(section),
+  );
+
+  return {
+    ...latest,
+    sections,
+    updatedAt: Math.max(latest.updatedAt, regenerated.updatedAt),
+  };
+}
+
 function buildReportTitle(
   scopeTitle: string,
   templateId: ReportTemplateId,
@@ -1485,18 +1565,36 @@ export function buildDeterministicSingleSection(
 // Strict Linear AI JSON Parsing
 // ---------------------------------------------------------------------------
 
+function matchesAsciiTagAt(text: string, index: number, lowerTag: string): boolean {
+  if (index + lowerTag.length > text.length) return false;
+  for (let j = 0; j < lowerTag.length; j += 1) {
+    let code = text.charCodeAt(index + j);
+    if (code >= 65 && code <= 90) code += 32;
+    if (code !== lowerTag.charCodeAt(j)) return false;
+  }
+  return true;
+}
+
+function findAsciiTagIndex(text: string, lowerTag: string, fromIndex: number): number {
+  let pos = text.indexOf('<', fromIndex);
+  while (pos >= 0 && pos + lowerTag.length <= text.length) {
+    if (matchesAsciiTagAt(text, pos, lowerTag)) return pos;
+    pos = text.indexOf('<', pos + 1);
+  }
+  return -1;
+}
+
 function stripThinkBlocksLinear(raw: string): string {
   let result = '';
   let cursor = 0;
-  const lower = raw.toLowerCase();
   while (cursor < raw.length) {
-    const open = lower.indexOf('<think>', cursor);
+    const open = findAsciiTagIndex(raw, '<think>', cursor);
     if (open < 0) {
       result += raw.slice(cursor);
       break;
     }
     result += raw.slice(cursor, open);
-    const close = lower.indexOf('</think>', open + 7);
+    const close = findAsciiTagIndex(raw, '</think>', open + 7);
     if (close < 0) break;
     cursor = close + 8;
   }
@@ -1522,6 +1620,7 @@ function advanceJsonStringEnd(text: string, openQuoteIndex: number): number {
  * Extracts the first top-level balanced `{ ... }` JSON object in strict O(n) linear time.
  */
 export function extractBalancedJsonObject(raw: string): string | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_AI_JSON_CHARS) return null;
   const cleaned = stripThinkBlocksLinear(raw);
   const start = cleaned.indexOf('{');
   if (start < 0) return null;
@@ -1550,15 +1649,31 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
+function parseClockSegment(part: string, maxDigits: number): number | null {
+  if (part.length === 0 || part.length > maxDigits) return null;
+  for (let i = 0; i < part.length; i += 1) {
+    const ch = part[i]!;
+    if (ch < '0' || ch > '9') return null;
+  }
+  return Number.parseInt(part, 10);
+}
+
 function parseClockMs(raw: unknown): number | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim().replace(/^\[|\]$/g, '');
-  if (!trimmed) return null;
-  const parts = trimmed.split(':').map((part) => Number(part));
-  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
-  if (parts.length === 2) return Math.round((parts[0]! * 60 + parts[1]!) * 1000);
-  if (parts.length === 3) return Math.round((parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000);
-  return null;
+  const trimmed = raw.trim().replace(/^\[/, '').replace(/\]$/, '');
+  if (trimmed.length === 0 || trimmed.length > 12) return null;
+  const parts = trimmed.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+
+  const first = parseClockSegment(parts[0]!, 3);
+  const second = parseClockSegment(parts[1]!, 2);
+  if (first === null || second === null || second >= 60) return null;
+  if (parts.length === 2) {
+    return (first * 60 + second) * 1000;
+  }
+  const third = parseClockSegment(parts[2]!, 2);
+  if (third === null || third >= 60) return null;
+  return (first * 3600 + second * 60 + third) * 1000;
 }
 
 function findMatchedLecture(
@@ -1627,8 +1742,9 @@ function resolveAiCitationsList(
 ): ArtifactSourceRef[] {
   if (!Array.isArray(rawCitations)) return [];
   const out: ArtifactSourceRef[] = [];
-  for (const item of rawCitations) {
-    const resolved = resolveAiCitation(item, lectures);
+  const scanLimit = Math.min(rawCitations.length, MAX_SCAN_CITATIONS);
+  for (let i = 0; i < scanLimit; i += 1) {
+    const resolved = resolveAiCitation(rawCitations[i], lectures);
     if (resolved) out.push(resolved);
   }
   return dedupeCitations(out);
@@ -1641,9 +1757,10 @@ function parseAiSectionsList(
 ): { sections: ReportSection[]; seenKinds: Set<ReportSectionKind> } {
   const sections: ReportSection[] = [];
   const seenKinds = new Set<ReportSectionKind>();
+  const scanLimit = Math.min(rawSections.length, MAX_SCAN_ITEMS);
 
-  for (const item of rawSections) {
-    const rawSec = asRecord(item);
+  for (let i = 0; i < scanLimit && sections.length < MAX_REPORT_SECTIONS; i += 1) {
+    const rawSec = asRecord(rawSections[i]);
     if (!rawSec) continue;
     const bodyMd = sanitizeMultilineBody(rawSec.bodyMd);
     if (!bodyMd) continue;
@@ -1671,6 +1788,7 @@ function appendMissingEnabledSections(
 ): void {
   if (ctx.entries.length === 0) return;
   for (const kind of ctx.customization.enabledSections) {
+    if (sections.length >= MAX_REPORT_SECTIONS) break;
     if (seenKinds.has(kind)) continue;
     const built = buildSectionBodyByKind(kind, ctx);
     sections.push({
@@ -1793,19 +1911,56 @@ export function parseAiSingleSectionJson(
 // Linear Markdown Block Parser (Shared by UI & HTML/Word Exporters)
 // ---------------------------------------------------------------------------
 
+interface TableScanState {
+  failedTableRunUntil: number;
+}
+
+function isGfmDelimiterCell(rawCell: string): boolean {
+  const cell = rawCell.trim();
+  let start = 0;
+  let end = cell.length;
+  if (start < end && cell[start] === ':') start += 1;
+  if (end > start && cell[end - 1] === ':') end -= 1;
+  if (end - start < 3) return false;
+  for (let i = start; i < end; i += 1) {
+    if (cell[i] !== '-') return false;
+  }
+  return true;
+}
+
+function isValidTableHeaderPair(headerLine: string, delimiterLine: string): boolean {
+  if (!headerLine.includes('|') || !delimiterLine.includes('|') || !delimiterLine.includes('---')) {
+    return false;
+  }
+  const delimCells = splitTableRow(delimiterLine);
+  if (delimCells.length < 2) return false;
+  for (const cell of delimCells) {
+    if (!isGfmDelimiterCell(cell)) return false;
+  }
+  const headerCells = splitTableRow(headerLine);
+  return headerCells.length === delimCells.length && headerCells.some((cell) => cell.length > 0);
+}
+
 function tryConsumeTableLines(
   lines: readonly string[],
   startIdx: number,
+  scanState: TableScanState,
 ): { table: ParsedMarkdownTable; nextIdx: number } | null {
-  if (startIdx + 2 >= lines.length) return null;
-  if (!lines[startIdx]!.includes('|') || !lines[startIdx + 1]!.includes('---')) return null;
+  if (startIdx < scanState.failedTableRunUntil || startIdx + 2 >= lines.length) return null;
+  if (!isValidTableHeaderPair(lines[startIdx]!, lines[startIdx + 1]!)) return null;
 
   let endIdx = startIdx + 2;
   while (endIdx < lines.length && lines[endIdx]!.trim().length > 0 && lines[endIdx]!.includes('|')) {
     endIdx += 1;
   }
+  if (endIdx <= startIdx + 2) return null;
+
   const parsed = parseMarkdownTable(lines.slice(startIdx, endIdx).join('\n'));
-  return parsed ? { table: parsed, nextIdx: endIdx } : null;
+  if (!parsed) {
+    scanState.failedTableRunUntil = Math.max(scanState.failedTableRunUntil, endIdx);
+    return null;
+  }
+  return { table: parsed, nextIdx: endIdx };
 }
 
 function consumeListLines(
@@ -1824,21 +1979,26 @@ function consumeListLines(
   return { items, nextIdx: idx };
 }
 
-function isBlockBoundaryLine(lines: readonly string[], idx: number): boolean {
+function isBlockBoundaryLine(
+  lines: readonly string[],
+  idx: number,
+  scanState: TableScanState,
+): boolean {
   const line = lines[idx]!;
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith('### ') || trimmed.startsWith('## ')) return true;
   if (parseBulletLine(line) !== null || parseNumberedLine(line) !== null) return true;
-  return tryConsumeTableLines(lines, idx) !== null;
+  return tryConsumeTableLines(lines, idx, scanState) !== null;
 }
 
 function consumeParagraphLines(
   lines: readonly string[],
   startIdx: number,
+  scanState: TableScanState,
 ): { text: string; nextIdx: number } {
   const paraLines: string[] = [];
   let idx = startIdx;
-  while (idx < lines.length && !isBlockBoundaryLine(lines, idx)) {
+  while (idx < lines.length && !isBlockBoundaryLine(lines, idx, scanState)) {
     paraLines.push(lines[idx]!.trim());
     idx += 1;
   }
@@ -1848,12 +2008,13 @@ function consumeParagraphLines(
 function consumeNextMarkdownBlock(
   lines: readonly string[],
   startIdx: number,
+  scanState: TableScanState,
 ): { block: ReportRenderedBlock | null; nextIdx: number } {
   const line = lines[startIdx]!;
   const trimmed = line.trim();
   if (!trimmed) return { block: null, nextIdx: startIdx + 1 };
 
-  const tableHit = tryConsumeTableLines(lines, startIdx);
+  const tableHit = tryConsumeTableLines(lines, startIdx, scanState);
   if (tableHit) return { block: { kind: 'table', table: tableHit.table }, nextIdx: tableHit.nextIdx };
 
   if (trimmed.startsWith('### ') || trimmed.startsWith('## ')) {
@@ -1871,7 +2032,7 @@ function consumeNextMarkdownBlock(
     return { block: { kind: 'numbered_list', items: list.items }, nextIdx: list.nextIdx };
   }
 
-  const para = consumeParagraphLines(lines, startIdx);
+  const para = consumeParagraphLines(lines, startIdx, scanState);
   const nextIdx = para.nextIdx > startIdx ? para.nextIdx : startIdx + 1;
   return { block: para.text ? { kind: 'paragraph', text: para.text } : null, nextIdx };
 }
@@ -1879,10 +2040,11 @@ function consumeNextMarkdownBlock(
 export function parseReportMarkdownBlocks(bodyMd: string): ReportRenderedBlock[] {
   const lines = bodyMd.replace(/\r\n?/g, '\n').split('\n');
   const blocks: ReportRenderedBlock[] = [];
+  const scanState: TableScanState = { failedTableRunUntil: 0 };
   let i = 0;
 
   while (i < lines.length) {
-    const step = consumeNextMarkdownBlock(lines, i);
+    const step = consumeNextMarkdownBlock(lines, i, scanState);
     if (step.block) blocks.push(step.block);
     i = step.nextIdx;
   }

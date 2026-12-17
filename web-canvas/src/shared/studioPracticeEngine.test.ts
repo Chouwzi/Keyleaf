@@ -9,6 +9,11 @@ import {
   extractBalancedJsonObject,
   formatFlashcardsTsv,
   formatQuizMarkdown,
+  MAX_AI_JSON_CHARS,
+  MAX_FLASHCARD_COUNT,
+  MAX_MCQ_OPTIONS,
+  MAX_SCAN_ITEMS,
+  mergeFlashcardDeckWithLatest,
   parseAiFlashcardDeckJson,
   parseAiQuizSetJson,
   previewNextReviewInterval,
@@ -627,5 +632,376 @@ describe('5. Anki TSV & Quiz Markdown Exports', () => {
     expect(md).toContain('<details>');
     expect(md).toContain('<summary>Answer Key</summary>');
     expect(md).toContain('</details>');
+  });
+});
+
+describe('6. Security, Bounds & Concurrency Hardening Regressions', () => {
+  it('HIGH-5: rejects oversized AI JSON (>300KB), caps 20k MCQ options to 6, and bounds 100k item scans', () => {
+    const oversized = `{"title":"${'a'.repeat(MAX_AI_JSON_CHARS + 50)}","questions":[]}`;
+    expect(extractBalancedJsonObject(oversized)).toBeNull();
+    expect(
+      parseAiQuizSetJson(oversized, SAMPLE_LECTURES, { scopeKind: 'lecture', scopeId: 'lec_algo_1' }),
+    ).toBeNull();
+    expect(
+      parseAiFlashcardDeckJson(oversized, SAMPLE_LECTURES, { scopeKind: 'lecture', scopeId: 'lec_algo_1' }),
+    ).toBeNull();
+
+    // 20k MCQ options (kept within MAX_AI_JSON_CHARS) capped to MAX_MCQ_OPTIONS = 6
+    const manyOptions = Array.from({ length: 20_000 }, (_, i) => `O${i}`);
+    const evilMcqJson = JSON.stringify({
+      title: 'Bounded MCQ',
+      questions: [
+        {
+          kind: 'mcq',
+          promptMd: 'Pick the first option',
+          options: manyOptions,
+          correctIndex: 0,
+          modelAnswerMd: 'O0',
+          explanationMd: 'Bounded cleanly.',
+        },
+      ],
+    });
+    expect(evilMcqJson.length).toBeLessThan(MAX_AI_JSON_CHARS);
+    const parsedQuiz = parseAiQuizSetJson(evilMcqJson, SAMPLE_LECTURES, {
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+    });
+    expect(parsedQuiz).not.toBeNull();
+    expect(parsedQuiz!.questions).toHaveLength(1);
+    expect(parsedQuiz!.questions[0]!.options).toHaveLength(MAX_MCQ_OPTIONS);
+    expect(parsedQuiz!.questions[0]!.correctIndex).toBe(0);
+    expect(parsedQuiz!.questions[0]!.options![0]).toBe('O0');
+
+    // Large malformed array scan bounded by MAX_SCAN_ITEMS = 128
+    const invalidPadding = Array.from({ length: 10_000 }, () => 0);
+    const quizPastBound = JSON.stringify({
+      title: 'Bounded Scan',
+      questions: [
+        ...invalidPadding,
+        {
+          kind: 'short_answer',
+          promptMd: 'Beyond scan limit',
+          modelAnswerMd: 'Should not be reached',
+        },
+      ],
+    });
+    expect(quizPastBound.length).toBeLessThan(MAX_AI_JSON_CHARS);
+    expect(
+      parseAiQuizSetJson(quizPastBound, SAMPLE_LECTURES, {
+        scopeKind: 'lecture',
+        scopeId: 'lec_algo_1',
+      }),
+    ).toBeNull();
+
+    const cardsPastBound = JSON.stringify({
+      title: 'Bounded Cards',
+      cards: [
+        ...invalidPadding,
+        {
+          frontMd: 'Beyond scan limit',
+          backMd: 'Should not be reached',
+        },
+      ],
+    });
+    expect(cardsPastBound.length).toBeLessThan(MAX_AI_JSON_CHARS);
+    expect(
+      parseAiFlashcardDeckJson(cardsPastBound, SAMPLE_LECTURES, {
+        scopeKind: 'lecture',
+        scopeId: 'lec_algo_1',
+      }),
+    ).toBeNull();
+
+    // Valid item right before MAX_SCAN_ITEMS is still parsed
+    const withinScan = JSON.stringify({
+      title: 'Within Scan',
+      cards: [
+        ...Array.from({ length: MAX_SCAN_ITEMS - 1 }, () => null),
+        { frontMd: 'Valid Card', backMd: 'Valid Back' },
+      ],
+    });
+    const parsedWithin = parseAiFlashcardDeckJson(withinScan, SAMPLE_LECTURES, {
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+    });
+    expect(parsedWithin?.cards).toHaveLength(1);
+    expect(parsedWithin?.cards[0]?.frontMd).toBe('Valid Card');
+  });
+
+  it('MEDIUM-1: escapes HTML tags & ampersands before <br> and neutralizes spreadsheet formula prefixes in Anki TSV', () => {
+    const deck: StudioFlashcardDeck = {
+      id: 'deck_sec',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_1',
+      title: 'Security Deck',
+      language: 'en',
+      cards: [
+        makeCard({
+          id: 'c_xss',
+          frontMd: '<script>alert(1)</script>\nstd::vector<int> & x < y',
+          backMd: '<img src=x onerror=fetch("https://evil.tld")>',
+          topicHeading: 'C++ & Security',
+        }),
+        makeCard({
+          id: 'c_eq',
+          frontMd: '=HYPERLINK("https://evil.tld","Click")',
+          backMd: '+cmd|\' /C calc\'!A0',
+          topicHeading: '-1+1',
+        }),
+        makeCard({
+          id: 'c_at',
+          frontMd: '\t@SUM(1+1)\nLine 2',
+          backMd: '  =1<2',
+          topicHeading: '@tag',
+        }),
+      ],
+      createdAt: NOW,
+      updatedAt: NOW,
+      sourceSignature: 'sig_1',
+    };
+
+    const rows = formatFlashcardsTsv(deck).trimEnd().split('\n');
+    expect(rows).toHaveLength(3);
+
+    const row0 = rows[0]!.split('\t');
+    expect(row0[0]).toBe('&lt;script&gt;alert(1)&lt;/script&gt;<br>std::vector&lt;int&gt; &amp; x &lt; y');
+    expect(row0[1]).toBe('&lt;img src=x onerror=fetch("https://evil.tld")&gt;');
+    expect(row0[2]).toBe('C++ &amp; Security');
+
+    const row1 = rows[1]!.split('\t');
+    expect(row1[0]).toBe('&#61;HYPERLINK("https://evil.tld","Click")');
+    expect(row1[1]).toBe("&#43;cmd|' /C calc'!A0");
+    expect(row1[2]).toBe('&#45;1+1');
+
+    const row2 = rows[2]!.split('\t');
+    expect(row2[0]).toBe('&#64;SUM(1+1)<br>Line 2');
+    expect(row2[1]).toBe('&#61;1&lt;2');
+    expect(row2[2]).toBe('&#64;tag');
+  });
+
+  it('MEDIUM-5: remaps MCQ correctIndex across blank/duplicate options and canonicalizes reversed True/False options', () => {
+    const raw = JSON.stringify({
+      title: 'Grading Accuracy',
+      questions: [
+        {
+          kind: 'mcq',
+          promptMd: 'Duplicate and blank options before correctIndex',
+          options: ['Wrong', 'Wrong', '   ', 'Right Answer', 'Other'],
+          correctIndex: 3,
+          explanationMd: 'Right Answer is index 3 before deduplication and index 1 after.',
+        },
+        {
+          kind: 'mcq',
+          promptMd: 'Blank raw correct option must be rejected',
+          options: ['Opt A', '   ', 'Opt C'],
+          correctIndex: 1,
+        },
+        {
+          kind: 'mcq',
+          promptMd: 'Correct option beyond 6 unique options stays preserved',
+          options: ['A', 'B', 'C', 'D', 'E', 'F', 'Correct G'],
+          correctIndex: 6,
+        },
+        {
+          kind: 'true_false',
+          promptMd: 'Reversed English False-first options with True answer',
+          options: ['False', 'True'],
+          correctIndex: 1,
+          explanationMd: 'True is canonicalized to index 0.',
+        },
+        {
+          kind: 'true_false',
+          promptMd: 'Reversed English False-first options with False answer',
+          options: ['False', 'True'],
+          correctIndex: 0,
+          explanationMd: 'False is canonicalized to index 1.',
+        },
+        {
+          kind: 'true_false',
+          promptMd: 'Reversed Vietnamese Sai-first options with Đúng answer',
+          options: ['Sai', 'Đúng'],
+          correctIndex: 1,
+          explanationMd: 'Đúng is canonicalized to index 0.',
+        },
+      ],
+    });
+
+    const quiz = parseAiQuizSetJson(raw, SAMPLE_LECTURES, {
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+    });
+    expect(quiz).not.toBeNull();
+    expect(quiz!.questions).toHaveLength(5);
+
+    const qDedup = quiz!.questions[0]!;
+    expect(qDedup.options).toEqual(['Wrong', 'Right Answer', 'Other']);
+    expect(qDedup.correctIndex).toBe(1);
+    expect(qDedup.options![qDedup.correctIndex!]).toBe('Right Answer');
+
+    const qBeyondCap = quiz!.questions[1]!;
+    expect(qBeyondCap.options).toHaveLength(MAX_MCQ_OPTIONS);
+    expect(qBeyondCap.options![qBeyondCap.correctIndex!]).toBe('Correct G');
+
+    const qTfTrue = quiz!.questions[2]!;
+    expect(qTfTrue.options).toEqual(['True', 'False']);
+    expect(qTfTrue.correctIndex).toBe(0);
+    expect(qTfTrue.modelAnswerMd).toBe('True');
+
+    const qTfFalse = quiz!.questions[3]!;
+    expect(qTfFalse.options).toEqual(['True', 'False']);
+    expect(qTfFalse.correctIndex).toBe(1);
+    expect(qTfFalse.modelAnswerMd).toBe('False');
+
+    const qTfVi = quiz!.questions[4]!;
+    expect(qTfVi.options).toEqual(['Đúng', 'Sai']);
+    expect(qTfVi.correctIndex).toBe(0);
+    expect(qTfVi.modelAnswerMd).toBe('Đúng');
+  });
+
+  it('MEDIUM-6: parses unfenced pretty-printed JSON containing multiple inner Markdown code fences', () => {
+    const unfencedDeckJson = JSON.stringify(
+      {
+        title: 'Coding Flashcards',
+        cards: [
+          {
+            frontMd: 'Python list comprehension',
+            backMd: 'Use:\n```python\nsquares = [x * x for x in range(5)]\n```',
+          },
+          {
+            frontMd: 'JS arrow function',
+            backMd: 'Use:\n```js\nconst add = (a, b) => a + b;\n```',
+          },
+        ],
+      },
+      null,
+      2,
+    );
+
+    expect(extractBalancedJsonObject(unfencedDeckJson)).toBe(unfencedDeckJson);
+    const deck = parseAiFlashcardDeckJson(unfencedDeckJson, SAMPLE_LECTURES, {
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+    });
+    expect(deck).not.toBeNull();
+    expect(deck!.cards).toHaveLength(2);
+    expect(deck!.cards[0]!.backMd).toContain('```python');
+    expect(deck!.cards[1]!.backMd).toContain('```js');
+  });
+
+  it('MEDIUM-2: mergeFlashcardDeckWithLatest preserves concurrent manual/missed cards, newer SRS, and never starves AI cards', () => {
+    const generated: StudioFlashcardDeck = {
+      id: 'deck_gen',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+      title: 'Refreshed Deck',
+      language: 'en',
+      cards: [
+        makeCard({
+          id: 'ai_1',
+          frontMd: 'Dijkstra Algorithm',
+          backMd: 'Updated AI definition',
+          origin: 'ai',
+          srs: createInitialFlashcardSrs(NOW),
+          createdAt: NOW,
+          updatedAt: NOW + 5000,
+        }),
+        makeCard({
+          id: 'ai_2',
+          frontMd: 'Bellman-Ford',
+          backMd: 'Handles negative weights',
+          origin: 'ai',
+          srs: createInitialFlashcardSrs(NOW),
+          createdAt: NOW,
+          updatedAt: NOW + 5000,
+        }),
+      ],
+      createdAt: NOW,
+      updatedAt: NOW + 5000,
+      sourceSignature: 'sig_new',
+    };
+
+    const latest: StudioFlashcardDeck = {
+      id: 'deck_persisted',
+      schemaVersion: 1,
+      scopeKind: 'lecture',
+      scopeId: 'lec_algo_1',
+      title: 'Old Title',
+      language: 'en',
+      cards: [
+        makeCard({
+          id: 'fc_manual_concurrent',
+          frontMd: 'Concurrent Manual Card',
+          backMd: 'Added while AI was running',
+          origin: 'manual',
+          createdAt: NOW + 2000,
+          updatedAt: NOW + 2000,
+        }),
+        makeCard({
+          id: 'fc_missed_concurrent',
+          frontMd: 'Concurrent Missed Question',
+          backMd: 'Synced from quiz while refreshing',
+          origin: 'quiz_missed',
+          createdAt: NOW + 2500,
+          updatedAt: NOW + 2500,
+        }),
+        makeCard({
+          id: 'fc_dijkstra_live',
+          frontMd: 'Dijkstra Algorithm',
+          backMd: 'Old back',
+          origin: 'ai',
+          srs: {
+            repetitions: 2,
+            intervalDays: 6,
+            easeFactor: 2.5,
+            dueAt: NOW + 6 * DAY_MS,
+            lapses: 0,
+            lastReviewedAt: NOW + 3000,
+          },
+          createdAt: NOW - 2000,
+          updatedAt: NOW + 3000,
+        }),
+      ],
+      createdAt: NOW - 5000,
+      updatedAt: NOW + 3000,
+      sourceSignature: 'sig_old',
+    };
+
+    expect(mergeFlashcardDeckWithLatest(generated, null)).toBe(generated);
+
+    const merged = mergeFlashcardDeckWithLatest(generated, latest);
+    expect(merged.id).toBe('deck_persisted');
+    expect(merged.createdAt).toBe(NOW - 5000);
+    expect(merged.cards.some((c) => c.id === 'fc_manual_concurrent' && c.origin === 'manual')).toBe(
+      true,
+    );
+    expect(
+      merged.cards.some((c) => c.id === 'fc_missed_concurrent' && c.origin === 'quiz_missed'),
+    ).toBe(true);
+    expect(merged.cards.some((c) => c.frontMd === 'Bellman-Ford' && c.origin === 'ai')).toBe(true);
+
+    const dijkstra = merged.cards.find((c) => c.frontMd === 'Dijkstra Algorithm')!;
+    expect(dijkstra.id).toBe('fc_dijkstra_live');
+    expect(dijkstra.backMd).toBe('Updated AI definition');
+    expect(dijkstra.srs.repetitions).toBe(2);
+    expect(dijkstra.srs.intervalDays).toBe(6);
+    expect(dijkstra.srs.lastReviewedAt).toBe(NOW + 3000);
+
+    // 65 manual cards in latest must NOT exceed MAX_FLASHCARD_COUNT or starve AI cards
+    const manyManualLatest: StudioFlashcardDeck = {
+      ...latest,
+      cards: Array.from({ length: 65 }, (_, idx) =>
+        makeCard({
+          id: `manual_${idx}`,
+          frontMd: `Manual Card ${idx}`,
+          backMd: `Back ${idx}`,
+          origin: 'manual',
+          updatedAt: NOW + idx,
+        }),
+      ),
+    };
+    const boundedMerge = mergeFlashcardDeckWithLatest(generated, manyManualLatest);
+    expect(boundedMerge.cards.length).toBe(MAX_FLASHCARD_COUNT);
+    expect(boundedMerge.cards.filter((c) => c.origin === 'ai')).toHaveLength(2);
   });
 });

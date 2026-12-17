@@ -122,9 +122,20 @@ export function toStudioEntitySegment(raw: string, maxLen = 96): string {
   return out || 'scope';
 }
 
+function sanitizeStudioIdPrefix(prefix: string): string {
+  const trimmed = prefix.trim();
+  if (!trimmed) return 'studio_';
+  const cleaned = toStudioEntitySegment(trimmed, 32);
+  if (/^[A-Za-z0-9]/.test(cleaned)) {
+    return cleaned;
+  }
+  return `s${cleaned}`.slice(0, 32);
+}
+
 export function buildPrefixedStudioLectureId(prefix: string, rawSegment: string): string {
-  const candidate = `${prefix}${toStudioEntitySegment(rawSegment)}`.slice(0, 128);
-  return ENTITY_ID_REGEX.test(candidate) ? candidate : `${prefix}scope`;
+  const safePrefix = sanitizeStudioIdPrefix(prefix);
+  const candidate = `${safePrefix}${toStudioEntitySegment(rawSegment)}`.slice(0, 128);
+  return ENTITY_ID_REGEX.test(candidate) ? candidate : `${safePrefix}scope`;
 }
 
 export function hasUsableByokConfig(settings: AppSettings | undefined): boolean {
@@ -461,6 +472,23 @@ export interface StudioStructuredJsonRequestParams {
   temperature?: number;
 }
 
+function stripCanonicalContextPrefix(
+  systemContent: string,
+  canonicalContextPrefix: string,
+): string {
+  if (canonicalContextPrefix.length > 0) {
+    const prefixIdx = systemContent.lastIndexOf(canonicalContextPrefix);
+    if (prefixIdx >= 0) {
+      return systemContent.slice(0, prefixIdx).trimEnd();
+    }
+  }
+  const markerIdx = systemContent.lastIndexOf('\nPUBLIC NOTES:\n');
+  if (markerIdx >= 0) {
+    return systemContent.slice(0, markerIdx).trimEnd();
+  }
+  return systemContent.trimEnd();
+}
+
 /**
  * Shared Hosted Cloud + BYOK structured-JSON transport for Post-Session Studio
  * generators (Practice, Report, Mindmap). Always routes Hosted calls via
@@ -481,9 +509,16 @@ export async function requestStudioStructuredJson(
     onFallbackModel,
     temperature = 0.3,
   } = params;
+  if (messages.length < 2) {
+    return { raw: null, fallbackReason: 'invalid_messages' };
+  }
   try {
     if (isHostedActive && hostedBridge) {
-      const instruction = `${messages[0]!.content.split('PUBLIC NOTES:')[0]}\n${messages[1]!.content}`;
+      const systemInstructions = stripCanonicalContextPrefix(
+        messages[0]!.content,
+        context.canonicalContextPrefix,
+      );
+      const instruction = `${systemInstructions}\n${messages[1]!.content}`;
       const payload = buildHostedStudioRequestPayload(context, instruction);
       const syntheticBlocks = payload.syntheticBlocks.map((b) => ({
         ...b,
