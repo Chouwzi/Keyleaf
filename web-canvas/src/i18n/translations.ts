@@ -1,7 +1,13 @@
+import authMessages from './authMessages.json';
+
 export type Language = 'vi' | 'en';
 
 export const DEFAULT_LANGUAGE: Language = 'en';
 export const LANGUAGE_STORAGE_KEY = 'keyleaf.language.v1';
+export const LANDING_LANGUAGE_STORAGE_KEY = 'keyleaf:landing_lang';
+
+const authEn = authMessages.en satisfies Record<keyof typeof authMessages.vi, string>;
+const authVi = authMessages.vi satisfies Record<keyof typeof authMessages.en, string>;
 
 const en = {
   'common.cancel': 'Cancel',
@@ -955,6 +961,7 @@ const en = {
   'pwa.updateAvailableTitle': 'Update available',
   'pwa.updateAvailableDesc': 'A newer version of Keyleaf is ready to load.',
   'pwa.updateAction': 'Reload',
+  ...authEn,
 } as const;
 
 export type TranslationKey = keyof typeof en;
@@ -1911,12 +1918,47 @@ const vi: Record<TranslationKey, string> = {
   'pwa.updateAvailableTitle': 'Có bản cập nhật mới',
   'pwa.updateAvailableDesc': 'Phiên bản mới của Keyleaf đã sẵn sàng.',
   'pwa.updateAction': 'Tải lại',
+  ...authVi,
 };
 
 export const TRANSLATIONS: Record<Language, Record<TranslationKey, string>> = { en, vi };
 
 export function isLanguage(value: unknown): value is Language {
   return value === 'vi' || value === 'en';
+}
+
+export function detectBrowserLanguage(
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
+  const source =
+    nav !== undefined
+      ? nav
+      : typeof window !== 'undefined' && window.navigator
+        ? window.navigator
+        : null;
+  if (!source) return DEFAULT_LANGUAGE;
+
+  const candidates: string[] = [];
+  if (Array.isArray(source.languages)) {
+    for (const item of source.languages) {
+      if (typeof item === 'string') candidates.push(item);
+    }
+  }
+  if (typeof source.language === 'string') {
+    candidates.push(source.language);
+  }
+
+  for (const raw of candidates) {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'vi' || normalized.startsWith('vi-') || normalized.startsWith('vi_')) {
+      return 'vi';
+    }
+    if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
+      return 'en';
+    }
+  }
+
+  return DEFAULT_LANGUAGE;
 }
 
 export function translate(
@@ -1931,13 +1973,19 @@ export function translate(
   );
 }
 
-export function readStoredLanguage(storage?: Pick<Storage, 'getItem'>): Language {
+export function readStoredLanguage(
+  storage?: Pick<Storage, 'getItem'>,
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-    const raw = target?.getItem(LANGUAGE_STORAGE_KEY);
-    return isLanguage(raw) ? raw : DEFAULT_LANGUAGE;
+    const primary = target?.getItem(LANGUAGE_STORAGE_KEY);
+    if (isLanguage(primary)) return primary;
+    const sharedLanding = target?.getItem(LANDING_LANGUAGE_STORAGE_KEY);
+    if (isLanguage(sharedLanding)) return sharedLanding;
+    return detectBrowserLanguage(nav);
   } catch {
-    return DEFAULT_LANGUAGE;
+    return detectBrowserLanguage(nav);
   }
 }
 
@@ -1945,6 +1993,7 @@ export function writeStoredLanguage(language: Language, storage?: Pick<Storage, 
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
     target?.setItem(LANGUAGE_STORAGE_KEY, language);
+    target?.setItem(LANDING_LANGUAGE_STORAGE_KEY, language);
   } catch {
     // Storage can be unavailable (private mode); the choice then lasts for this session only.
   }

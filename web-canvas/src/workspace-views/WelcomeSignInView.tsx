@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { AppTheme, OAuthProviderId } from '../bridge-client';
+import { useI18n, type TranslationKey } from '../i18n';
 import {
   CustomButton,
   FluidDropletOrb,
@@ -8,6 +9,8 @@ import {
   SegmentedControl,
   useToast,
 } from '../ui-primitives';
+import { AuthLanguageMenu } from './AuthLanguageMenu';
+import { isValidEmailAddress, MAX_EMAIL_LENGTH } from './emailValidation';
 import { sanitizePlainError } from './plainErrors';
 import { useOptionalCloudSession, type CloudSessionController } from './useCloudSession';
 import {
@@ -15,7 +18,6 @@ import {
   type ProfileProvider,
   type UserProfile,
 } from './useWorkspaceStorage';
-import { isValidEmailAddress, MAX_EMAIL_LENGTH } from './emailValidation';
 
 export type WelcomeSignInViewProps = Readonly<{
   isCompact: boolean;
@@ -29,13 +31,17 @@ export type WelcomeSignInViewProps = Readonly<{
 }>;
 
 type AuthMode = 'signin' | 'signup';
+type AuthErrorState =
+  | Readonly<{ key: TranslationKey; params?: Readonly<Record<string, string | number>> }>
+  | Readonly<{ raw: string }>
+  | null;
 
 const MAX_NAME_LENGTH = 80;
 const MAX_PASSWORD_LENGTH = 128;
-const FEATURE_HIGHLIGHTS = [
-  'Live audio transcription synced to every note block',
-  'Instant math equations, code blocks, and exam callouts',
-  'Seamless study workflow across PC Studio and Mobile',
+const FEATURE_HIGHLIGHT_KEYS = [
+  'auth.highlight1',
+  'auth.highlight2',
+  'auth.highlight3',
 ] as const;
 
 function deriveNameFromEmail(email: string): string {
@@ -110,6 +116,7 @@ export function WelcomeSignInView({
   onContinueGuest,
   onToggleTheme,
 }: WelcomeSignInViewProps) {
+  const { t } = useI18n();
   const { pushToast } = useToast();
   const ctxCloud = useOptionalCloudSession();
   const effectiveCloud = cloudAuth !== undefined ? cloudAuth : ctxCloud;
@@ -129,7 +136,7 @@ export function WelcomeSignInView({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<AuthErrorState>(null);
   const [errorField, setErrorField] = useState<'name' | 'email' | 'password' | null>(null);
 
   useEffect(() => {
@@ -138,7 +145,14 @@ export function WelcomeSignInView({
     }
   }, [mode, registrationAllowed]);
 
-  const activeErrorMessage = errorMessage ?? (isCloudMode ? effectiveCloud?.oauthError ?? null : null);
+  const localErrorMessage =
+    errorState === null
+      ? null
+      : 'key' in errorState
+        ? t(errorState.key, errorState.params)
+        : errorState.raw;
+  const activeErrorMessage =
+    localErrorMessage ?? (isCloudMode ? effectiveCloud?.oauthError ?? null : null);
   const isBusy = submitting || Boolean(isCloudMode && effectiveCloud?.authLoading);
 
   const authBaseId = useId();
@@ -168,15 +182,14 @@ export function WelcomeSignInView({
   const handleModeChange = (nextMode: AuthMode) => {
     if (nextMode === 'signup' && !registrationAllowed) return;
     setMode(nextMode);
-    setErrorMessage(null);
+    setErrorState(null);
     setErrorField(null);
     effectiveCloud?.clearOAuthError();
   };
 
-
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
     if (isCloudMode && effectiveCloud) {
-      setErrorMessage(null);
+      setErrorState(null);
       effectiveCloud.clearOAuthError();
       effectiveCloud.startOAuthSignIn(provider as OAuthProviderId);
       return;
@@ -208,8 +221,8 @@ export function WelcomeSignInView({
     setPassword('');
     pushToast({
       kind: 'success',
-      title: `Signed in with ${providerTitle}`,
-      description: 'Local workspace profile saved on this device.',
+      title: t('auth.toastSignedInProvider', { provider: providerTitle }),
+      description: t('auth.toastLocalSaved'),
     });
     onCompleteAuth(nextProfile);
   };
@@ -218,18 +231,18 @@ export function WelcomeSignInView({
     if (isCloudMode) {
       pushToast({
         kind: 'info',
-        title: 'Password reset',
-        description: 'Contact your workspace administrator to reset your password.',
+        title: t('auth.toastPasswordResetTitle'),
+        description: t('auth.toastPasswordResetDesc'),
       });
       return;
     }
     const trimmedEmail = email.trim();
     pushToast({
       kind: 'info',
-      title: 'Local profile mode',
+      title: t('auth.toastLocalProfileTitle'),
       description: trimmedEmail
-        ? `Sign in directly as ${trimmedEmail} or update your profile anytime in Settings.`
-        : 'Sign in directly or manage your profile anytime in Settings.',
+        ? t('auth.toastLocalProfileWithEmail', { email: trimmedEmail })
+        : t('auth.toastLocalProfileNoEmail'),
     });
   };
 
@@ -237,8 +250,8 @@ export function WelcomeSignInView({
     setPassword('');
     pushToast({
       kind: 'info',
-      title: 'Local workspace ready',
-      description: 'Your notes and audio stay saved on this device.',
+      title: t('auth.toastGuestTitle'),
+      description: t('auth.toastGuestDesc'),
     });
     onContinueGuest();
   };
@@ -250,26 +263,26 @@ export function WelcomeSignInView({
     const trimmedName = fullName.trim();
 
     if (isSignUp && trimmedName.length > 0 && trimmedName.length < 2) {
-      setErrorMessage('Enter at least 2 characters for your name.');
+      setErrorState({ key: 'auth.errNameShort' });
       setErrorField('name');
       nameInputRef.current?.focus();
       return;
     }
     if (!isValidEmailAddress(trimmedEmail)) {
-      setErrorMessage('Enter a valid email address to continue.');
+      setErrorState({ key: 'auth.errInvalidEmail' });
       setErrorField('email');
       emailInputRef.current?.focus();
       return;
     }
     const minPasswordLength = isCloudMode && isSignUp ? 8 : 6;
     if (password.length < minPasswordLength) {
-      setErrorMessage(`Password must be at least ${minPasswordLength} characters.`);
+      setErrorState({ key: 'auth.errShortPassword', params: { min: minPasswordLength } });
       setErrorField('password');
       passwordInputRef.current?.focus();
       return;
     }
 
-    setErrorMessage(null);
+    setErrorState(null);
     setErrorField(null);
     effectiveCloud?.clearOAuthError();
 
@@ -286,20 +299,18 @@ export function WelcomeSignInView({
         setPassword('');
         pushToast({
           kind: 'success',
-          title: isSignUp ? 'Account created' : 'Signed in to Keyleaf',
+          title: isSignUp ? t('auth.toastAccountCreated') : t('auth.toastSignedInKeyleaf'),
           description: nextProfile.email,
         });
         onCompleteAuth(nextProfile);
       } catch (err: unknown) {
         const rawMsg = err instanceof Error ? err.message : '';
-        setErrorMessage(
-          sanitizePlainError(
-            rawMsg,
-            isSignUp
-              ? 'Could not create your account right now. Please try again.'
-              : 'Could not sign in right now. Check your email and password.',
-          ),
-        );
+        const fallbackKey: TranslationKey = isSignUp
+          ? 'auth.errCreateFailed'
+          : 'auth.errSignInFailed';
+        const fallbackText = t(fallbackKey);
+        const sanitized = sanitizePlainError(rawMsg, fallbackText);
+        setErrorState(sanitized === fallbackText ? { key: fallbackKey } : { raw: sanitized });
       } finally {
         setSubmitting(false);
       }
@@ -323,7 +334,7 @@ export function WelcomeSignInView({
 
     pushToast({
       kind: 'success',
-      title: isSignUp ? 'Account created' : 'Signed in to Keyleaf',
+      title: isSignUp ? t('auth.toastAccountCreated') : t('auth.toastSignedInKeyleaf'),
       description: trimmedEmail,
     });
     onCompleteAuth(nextProfile);
@@ -341,7 +352,8 @@ export function WelcomeSignInView({
           }}
         >
           <span className="truncate">
-            Active profile: <strong style={{ color: 'var(--text-primary)' }}>{currentProfile.name}</strong>
+            {t('auth.activeProfile')}{' '}
+            <strong style={{ color: 'var(--text-primary)' }}>{currentProfile.name}</strong>
           </span>
           <span
             className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
@@ -359,7 +371,7 @@ export function WelcomeSignInView({
       {registrationAllowed ? (
         <SegmentedControl<AuthMode>
           groupRole="tablist"
-          ariaLabel="Authentication mode"
+          ariaLabel={t('auth.modeAria')}
           fullWidth
           size={isCompact ? 'lg' : 'md'}
           className="mb-5"
@@ -369,13 +381,13 @@ export function WelcomeSignInView({
             {
               id: signinTabId,
               value: 'signin',
-              label: 'Sign in',
+              label: t('auth.tabSignIn'),
               ariaControls: !isSignUp ? authPanelId : undefined,
             },
             {
               id: signupTabId,
               value: 'signup',
-              label: 'Create account',
+              label: t('auth.tabCreateAccount'),
               ariaControls: isSignUp ? authPanelId : undefined,
             },
           ]}
@@ -383,102 +395,142 @@ export function WelcomeSignInView({
       ) : null}
 
       <div id={authPanelId} role="tabpanel" aria-labelledby={isSignUp ? signupTabId : signinTabId}>
-
-      {!isCompact ? (
-        <>
-          <h2
-            className="m-0 mb-1.5 text-[22px] font-semibold tracking-[-0.02em]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {isSignUp ? 'Create your Keyleaf account' : 'Welcome back'}
-          </h2>
-          <p
-            className="m-0 mb-5 text-[13.5px] leading-[1.5]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {isCloudMode
-              ? 'Sign in or create a free Keyleaf account to save and sync your courses and lecture notes across devices.'
-              : isSignUp
-                ? 'Start recording lectures and organizing your notes in seconds.'
-                : 'Sign in to access your lecture notes, transcripts, and courses.'}
-          </p>
-        </>
-      ) : null}
-
-      {/* OAuth Provider Buttons (Cloud: only enabled providers; Offline: local quick sign-in) */}
-      {enabledCloudProviders.length > 0 ? (
-        <>
-          <div className="mb-1.5" data-testid="welcome-oauth-providers">
-            <div
-              className={
-                isCloudMode && enabledCloudProviders.length <= 2
-                  ? 'flex flex-col gap-2'
-                  : `grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`
-              }
+        {!isCompact ? (
+          <>
+            <h2
+              className="m-0 mb-1.5 text-[22px] font-semibold tracking-[-0.02em]"
+              style={{ color: 'var(--text-primary)' }}
             >
-              {enabledCloudProviders.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  disabled={isBusy}
-                  data-testid={`welcome-oauth-${item.id}`}
-                  onClick={() => handleProviderSignIn(item.id)}
-                  className={`group inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-60 ${
-                    isCompact ? '' : '-my-0.5'
-                  }`}
-                >
-                  <span
-                    className={`inline-flex w-full items-center justify-center gap-2 px-3 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-rail)] ${
-                      isCompact ? 'h-[44px] rounded-[11px]' : 'h-[40px] rounded-[9px]'
-                    }`}
-                    style={{
-                      backgroundColor: 'var(--bg-canvas)',
-                      color: 'var(--text-primary)',
-                      border: '1px solid var(--border-control)',
-                    }}
-                  >
-                    {item.mark}
-                    <span>
-                      {isCloudMode && enabledCloudProviders.length <= 2
-                        ? `Continue with ${item.label}`
-                        : item.label}
-                    </span>
-                  </span>
-                </button>
-              ))}
-            </div>
-            {!isCloudMode ? (
-              <p
-                className="m-0 mt-2 mb-3 text-center text-[11.5px]"
-                style={{ color: 'var(--text-secondary)' }}
+              {isSignUp ? t('auth.cardTitleSignUp') : t('auth.cardTitleSignIn')}
+            </h2>
+            <p
+              className="m-0 mb-5 text-[13.5px] leading-[1.5]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {isCloudMode
+                ? t('auth.cardSubtitleCloud')
+                : isSignUp
+                  ? t('auth.cardSubtitleLocalSignUp')
+                  : t('auth.cardSubtitleLocalSignIn')}
+            </p>
+          </>
+        ) : null}
+
+        {/* OAuth Provider Buttons (Cloud: only enabled providers; Offline: local quick sign-in) */}
+        {enabledCloudProviders.length > 0 ? (
+          <>
+            <div className="mb-1.5" data-testid="welcome-oauth-providers">
+              <div
+                className={
+                  isCloudMode && enabledCloudProviders.length <= 2
+                    ? 'flex flex-col gap-2'
+                    : `grid grid-cols-3 ${isCompact ? 'gap-2' : 'gap-2.5'}`
+                }
               >
-                Quick sign-in saves a local profile on this device.
-              </p>
-            ) : null}
-          </div>
+                {enabledCloudProviders.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    disabled={isBusy}
+                    data-testid={`welcome-oauth-${item.id}`}
+                    onClick={() => handleProviderSignIn(item.id)}
+                    className={`group inline-flex min-h-[44px] min-w-[44px] w-full cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-60 ${
+                      isCompact ? '' : '-my-0.5'
+                    }`}
+                  >
+                    <span
+                      className={`inline-flex w-full items-center justify-center gap-2 px-3 text-[13px] font-medium transition-colors duration-150 group-hover:bg-[var(--bg-rail)] ${
+                        isCompact ? 'h-[44px] rounded-[11px]' : 'h-[40px] rounded-[9px]'
+                      }`}
+                      style={{
+                        backgroundColor: 'var(--bg-canvas)',
+                        color: 'var(--text-primary)',
+                        border: '1px solid var(--border-control)',
+                      }}
+                    >
+                      {item.mark}
+                      <span>
+                        {isCloudMode && enabledCloudProviders.length <= 2
+                          ? t('auth.continueWithProvider', { provider: item.label })
+                          : item.label}
+                      </span>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              {!isCloudMode ? (
+                <p
+                  className="m-0 mt-2 mb-3 text-center text-[11.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
+                >
+                  {t('auth.quickSignInLocalHint')}
+                </p>
+              ) : null}
+            </div>
 
-          {/* Divider */}
-          <div
-            className={`mb-4 flex items-center gap-3 text-[12px] ${isCloudMode ? 'mt-4' : ''}`}
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
-            <span>or continue with email</span>
-            <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
-          </div>
-        </>
-      ) : null}
+            {/* Divider */}
+            <div
+              className={`mb-4 flex items-center gap-3 text-[12px] ${isCloudMode ? 'mt-4' : ''}`}
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
+              <span>{t('auth.orContinueWithEmail')}</span>
+              <span className="h-px flex-1" style={{ backgroundColor: 'var(--border-hairline)' }} />
+            </div>
+          </>
+        ) : null}
 
-      {/* Email & Password Form */}
-      <form noValidate onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3.5">
-        {isSignUp ? (
+        {/* Email & Password Form */}
+        <form noValidate onSubmit={(e) => void handleSubmit(e)} className="flex flex-col gap-3.5">
+          {isSignUp ? (
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="welcome-name-input"
+                className="text-[12.5px] font-medium"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {t('auth.fullNameLabel')}
+              </label>
+              <div
+                className={`kl-focus-ring flex items-center px-3 ${
+                  isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
+                }`}
+                style={{
+                  backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
+                  border: '1px solid var(--border-control)',
+                }}
+              >
+                <input
+                  ref={nameInputRef}
+                  id="welcome-name-input"
+                  type="text"
+                  value={fullName}
+                  maxLength={MAX_NAME_LENGTH}
+                  aria-invalid={errorField === 'name' ? 'true' : undefined}
+                  aria-describedby={errorField === 'name' ? errorMessageId : undefined}
+                  onChange={(event) => {
+                    setFullName(event.target.value);
+                    if (errorField === 'name') {
+                      setErrorState(null);
+                      setErrorField(null);
+                    }
+                  }}
+                  placeholder={t('auth.fullNamePlaceholder')}
+                  autoComplete="name"
+                  className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
+                  style={{ color: 'var(--text-primary)' }}
+                />
+              </div>
+            </div>
+          ) : null}
+
           <div className="flex flex-col gap-1.5">
             <label
-              htmlFor="welcome-name-input"
+              htmlFor="welcome-email-input"
               className="text-[12.5px] font-medium"
               style={{ color: 'var(--text-primary)' }}
             >
-              Full name
+              {isCompact ? t('auth.emailLabelCompact') : t('auth.emailLabelDesktop')}
             </label>
             <div
               className={`kl-focus-ring flex items-center px-3 ${
@@ -490,186 +542,138 @@ export function WelcomeSignInView({
               }}
             >
               <input
-                ref={nameInputRef}
-                id="welcome-name-input"
-                type="text"
-                value={fullName}
-                maxLength={MAX_NAME_LENGTH}
-                aria-invalid={errorField === 'name' ? 'true' : undefined}
-                aria-describedby={errorField === 'name' ? errorMessageId : undefined}
+                ref={emailInputRef}
+                id="welcome-email-input"
+                type="email"
+                value={email}
+                maxLength={MAX_EMAIL_LENGTH}
+                aria-invalid={errorField === 'email' ? 'true' : undefined}
+                aria-describedby={errorField === 'email' ? errorMessageId : undefined}
                 onChange={(event) => {
-                  setFullName(event.target.value);
-                  if (errorField === 'name') {
-                    setErrorMessage(null);
+                  setEmail(event.target.value);
+                  if (errorState) {
+                    setErrorState(null);
                     setErrorField(null);
                   }
                 }}
-                placeholder="Your full name"
-                autoComplete="name"
+                placeholder={t('auth.emailPlaceholder')}
+                autoComplete="email"
+                required
                 className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
                 style={{ color: 'var(--text-primary)' }}
               />
             </div>
           </div>
-        ) : null}
 
-        <div className="flex flex-col gap-1.5">
-          <label
-            htmlFor="welcome-email-input"
-            className="text-[12.5px] font-medium"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {isCompact ? 'Email' : 'Email address'}
-          </label>
-          <div
-            className={`kl-focus-ring flex items-center px-3 ${
-              isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
-            }`}
-            style={{
-              backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
-              border: '1px solid var(--border-control)',
-            }}
-          >
-            <input
-              ref={emailInputRef}
-              id="welcome-email-input"
-              type="email"
-              value={email}
-              maxLength={MAX_EMAIL_LENGTH}
-              aria-invalid={errorField === 'email' ? 'true' : undefined}
-              aria-describedby={errorField === 'email' ? errorMessageId : undefined}
-              onChange={(event) => {
-                setEmail(event.target.value);
-                if (errorMessage) {
-                  setErrorMessage(null);
-                  setErrorField(null);
-                }
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="welcome-password-input"
+                className="text-[12.5px] font-medium"
+                style={{ color: 'var(--text-primary)' }}
+              >
+                {t('auth.passwordLabel')}
+              </label>
+              {!isSignUp ? (
+                <button
+                  type="button"
+                  onClick={handleForgotPassword}
+                  className="-my-2.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end bg-transparent p-0 text-[12px] font-medium"
+                  style={{ color: 'var(--accent-text)' }}
+                >
+                  {isCompact ? t('auth.forgotCompact') : t('auth.forgotDesktop')}
+                </button>
+              ) : null}
+            </div>
+
+            <div
+              className={`kl-focus-ring flex items-center gap-1 pl-3 pr-1 ${
+                isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
+              }`}
+              style={{
+                backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
+                border: '1px solid var(--border-control)',
               }}
-              placeholder="you@university.edu"
-              autoComplete="email"
-              required
-              className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
-              style={{ color: 'var(--text-primary)' }}
-            />
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between gap-2">
-            <label
-              htmlFor="welcome-password-input"
-              className="text-[12.5px] font-medium"
-              style={{ color: 'var(--text-primary)' }}
             >
-              Password
-            </label>
-            {!isSignUp ? (
+              <input
+                ref={passwordInputRef}
+                id="welcome-password-input"
+                type={showPassword ? 'text' : 'password'}
+                value={password}
+                maxLength={MAX_PASSWORD_LENGTH}
+                aria-invalid={errorField === 'password' ? 'true' : undefined}
+                aria-describedby={errorField === 'password' ? errorMessageId : undefined}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  if (errorState) {
+                    setErrorState(null);
+                    setErrorField(null);
+                  }
+                }}
+                placeholder={t('auth.passwordPlaceholder')}
+                autoComplete={isSignUp ? 'new-password' : 'current-password'}
+                required
+                className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
+                style={{ color: 'var(--text-primary)' }}
+              />
               <button
                 type="button"
-                onClick={handleForgotPassword}
-                className="-my-2.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-end bg-transparent p-0 text-[12px] font-medium"
-                style={{ color: 'var(--accent-text)' }}
+                aria-label={showPassword ? t('auth.hidePasswordAria') : t('auth.showPasswordAria')}
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent px-2 text-[12px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
+                style={{ color: 'var(--text-secondary)' }}
               >
-                {isCompact ? 'Forgot?' : 'Forgot password?'}
+                {isCompact ? (
+                  <Icon name={showPassword ? 'eye-off' : 'eye'} size={17} />
+                ) : (
+                  <span>{showPassword ? t('auth.hidePassword') : t('auth.showPassword')}</span>
+                )}
               </button>
-            ) : null}
+            </div>
           </div>
 
-          <div
-            className={`kl-focus-ring flex items-center gap-1 pl-3 pr-1 ${
-              isCompact ? 'h-[44px] rounded-[11px]' : 'h-[42px] rounded-[9px]'
-            }`}
-            style={{
-              backgroundColor: isCompact ? 'var(--bg-rail)' : 'var(--bg-canvas)',
-              border: '1px solid var(--border-control)',
-            }}
-          >
-            <input
-              ref={passwordInputRef}
-              id="welcome-password-input"
-              type={showPassword ? 'text' : 'password'}
-              value={password}
-              maxLength={MAX_PASSWORD_LENGTH}
-              aria-invalid={errorField === 'password' ? 'true' : undefined}
-              aria-describedby={errorField === 'password' ? errorMessageId : undefined}
-              onChange={(event) => {
-                setPassword(event.target.value);
-                if (errorMessage) {
-                  setErrorMessage(null);
-                  setErrorField(null);
-                }
+          {activeErrorMessage ? (
+            <div
+              id={errorMessageId}
+              role="alert"
+              className="rounded-[9px] px-3 py-2.5 text-[13px] font-medium"
+              style={{
+                backgroundColor: 'var(--danger-soft)',
+                color: 'var(--danger-text)',
               }}
-              placeholder="Enter password"
-              autoComplete={isSignUp ? 'new-password' : 'current-password'}
-              required
-              className={`kl-input-bare min-h-[44px] w-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--text-secondary)] ${inputFontClass}`}
-              style={{ color: 'var(--text-primary)' }}
-            />
-            <button
-              type="button"
-              aria-label={showPassword ? 'Hide password' : 'Show password'}
-              onClick={() => setShowPassword((prev) => !prev)}
-              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center rounded-lg bg-transparent px-2 text-[12px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
-              style={{ color: 'var(--text-secondary)' }}
             >
-              {isCompact ? (
-                <Icon name={showPassword ? 'eye-off' : 'eye'} size={17} />
-              ) : (
-                <span>{showPassword ? 'Hide' : 'Show'}</span>
-              )}
-            </button>
-          </div>
-        </div>
+              {activeErrorMessage}
+            </div>
+          ) : null}
 
-        {activeErrorMessage ? (
-          <div
-            id={errorMessageId}
-            role="alert"
-            className="rounded-[9px] px-3 py-2.5 text-[13px] font-medium"
-            style={{
-              backgroundColor: 'var(--danger-soft)',
-              color: 'var(--danger-text)',
-            }}
+          <CustomButton
+            type="submit"
+            variant="primary"
+            loading={isBusy}
+            visualSize={isCompact ? undefined : 'lg'}
+            pillClassName="h-[42px] rounded-[9px] text-[13.5px]"
+            className={
+              isCompact
+                ? 'mt-1 h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold'
+                : 'mt-1 w-full'
+            }
           >
-            {activeErrorMessage}
-          </div>
-        ) : null}
-
-        <CustomButton
-          type="submit"
-          variant="primary"
-          loading={isBusy}
-          visualSize={isCompact ? undefined : 'lg'}
-          pillClassName="h-[42px] rounded-[9px] text-[13.5px]"
-          className={isCompact ? 'mt-1 h-[46px] w-full rounded-[12px] text-[14.5px] font-semibold' : 'mt-1 w-full'}
-        >
-          <span>
-            {isBusy
-              ? isSignUp
-                ? 'Creating account...'
-                : 'Signing in...'
-              : isSignUp
-                ? isCompact
-                  ? 'Create Academic Account'
-                  : 'Create Keyleaf account'
-                : isCompact
-                  ? 'Continue to Keyleaf'
-                  : 'Sign in to Keyleaf'}
-          </span>
-          {isCompact && !isBusy ? <Icon name="arrow-right" size={16} /> : null}
-        </CustomButton>
-      </form>
-
-      {isCloudMode && enabledCloudProviders.length === 0 ? (
-        <p
-          data-testid="welcome-oauth-unconfigured-note"
-          className="m-0 mt-3 text-center text-[12px] leading-[1.5]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          Email and password sign-in is active. Google, Facebook, and GitHub sign-in will appear
-          automatically once enabled on your server.
-        </p>
-      ) : null}
+            <span>
+              {isBusy
+                ? isSignUp
+                  ? t('auth.submitBusySignUp')
+                  : t('auth.submitBusySignIn')
+                : isSignUp
+                  ? isCompact
+                    ? t('auth.submitSignUpCompact')
+                    : t('auth.submitSignUpDesktop')
+                  : isCompact
+                    ? t('auth.submitSignInCompact')
+                    : t('auth.submitSignInDesktop')}
+            </span>
+            {isCompact && !isBusy ? <Icon name="arrow-right" size={16} /> : null}
+          </CustomButton>
+        </form>
       </div>
 
       {/* Offline / Guest Entry (hidden when mandatory cloud account gate is active) */}
@@ -682,7 +686,7 @@ export function WelcomeSignInView({
             className="w-full"
             onClick={handleGuestContinue}
           >
-            <span>Continue without an account</span>
+            <span>{t('auth.continueGuest')}</span>
           </CustomButton>
         </div>
       ) : null}
@@ -691,7 +695,7 @@ export function WelcomeSignInView({
         className={`m-0 mt-4 text-center leading-[1.5] ${isCompact ? 'text-[11px]' : 'text-[12px]'}`}
         style={{ color: 'var(--text-secondary)' }}
       >
-        By continuing, you agree to Keyleaf&apos;s Terms and Privacy Policy.
+        {t('auth.legalNote')}
       </p>
     </div>
   );
@@ -707,34 +711,39 @@ export function WelcomeSignInView({
           color: 'var(--text-primary)',
         }}
       >
-        <header className="flex h-[54px] items-center justify-between gap-2">
-          <div className="flex min-w-[44px] items-center gap-1.5">
+        <header className="grid h-[54px] grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <div className="flex min-w-[44px] items-center gap-1.5 justify-self-start">
             {!isMandatoryAuth ? (
               <CustomButton
                 variant="ghost"
                 size="sm"
-                aria-label="Back to workspace"
+                aria-label={t('auth.backToWorkspace')}
                 onClick={onContinueGuest}
               >
                 <Icon name="arrow-left" size={16} />
-                <span>Back</span>
+                <span>{t('auth.back')}</span>
               </CustomButton>
             ) : null}
           </div>
-          <KeyleafLogo size={18} />
-          <CustomButton
-            variant="icon"
-            visualSize="md"
-            pillClassName="rounded-full bg-[var(--bg-subtle)]"
-            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
-            onClick={onToggleTheme}
-          >
-            <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
-          </CustomButton>
+          <div className="justify-self-center">
+            <KeyleafLogo size={18} />
+          </div>
+          <div className="flex items-center gap-1 justify-self-end">
+            <AuthLanguageMenu compact />
+            <CustomButton
+              variant="icon"
+              visualSize="md"
+              pillClassName="rounded-full bg-[var(--bg-subtle)]"
+              aria-label={theme === 'light' ? t('auth.switchToDark') : t('auth.switchToLight')}
+              onClick={onToggleTheme}
+            >
+              <Icon name={theme === 'light' ? 'moon' : 'sun'} size={17} />
+            </CustomButton>
+          </div>
         </header>
 
         <main className="mx-auto flex w-full max-w-[396px] flex-1 flex-col items-center">
-          <section className="pt-2 pb-5 flex flex-col items-center text-center">
+          <section className="flex flex-col items-center pt-2 pb-5 text-center">
             <div className="mb-3">
               <FluidDropletOrb size="mobile-auth" theme={theme} interactive />
             </div>
@@ -742,13 +751,13 @@ export function WelcomeSignInView({
               className="m-0 mb-1 text-[22px] font-semibold leading-[1.2] tracking-[-0.025em]"
               style={{ color: 'var(--text-primary)' }}
             >
-              {isSignUp ? 'Create your Keyleaf account' : 'Welcome back to Keyleaf'}
+              {isSignUp ? t('auth.mobileHeroSignUp') : t('auth.mobileHeroSignIn')}
             </h1>
             <p
               className="m-0 max-w-[300px] text-[13.5px] leading-[1.45]"
               style={{ color: 'var(--text-secondary)' }}
             >
-              Structured notes, synced audio, zero friction.
+              {t('auth.mobileTagline')}
             </p>
           </section>
 
@@ -762,102 +771,104 @@ export function WelcomeSignInView({
     <div
       data-view="welcome"
       data-layout="desktop"
-      className="grid h-full min-h-0 w-full overflow-y-auto md:grid-cols-[1.05fr_1fr]"
+      className="grid h-full min-h-0 w-full overflow-y-auto md:grid-cols-2"
       style={{
         backgroundColor: 'var(--bg-canvas)',
         color: 'var(--text-primary)',
       }}
     >
-      {/* Left Brand Hero Pane */}
+      {/* Left Brand Hero Pane — 3-row in-flow symmetry prevents top-bar collisions on short viewports */}
       <section
-        aria-label="Keyleaf overview"
-        className="flex flex-col justify-between px-10 py-10 lg:px-14"
+        aria-label={t('auth.overviewAria')}
+        className="flex min-h-full flex-col"
         style={{
           backgroundColor: 'var(--bg-rail)',
           borderRight: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="flex items-center justify-between gap-3">
+        <div className="flex shrink-0 items-center gap-3 px-7 pt-6 min-h-[68px]">
           <KeyleafLogo size={22} />
           {!isMandatoryAuth ? (
             <CustomButton
               variant="ghost"
               visualSize="sm"
-              aria-label="Back to workspace"
+              aria-label={t('auth.backToWorkspace')}
               onClick={onContinueGuest}
             >
               <Icon name="arrow-left" size={14} />
-              <span>Back</span>
+              <span>{t('auth.back')}</span>
             </CustomButton>
           ) : null}
         </div>
 
-        <div className="my-auto max-w-[440px] py-8">
-          <div className="mb-6">
-            <FluidDropletOrb size="lg" theme={theme} interactive />
-          </div>
+        <div className="flex flex-1 flex-col justify-center px-8 py-6 lg:px-14">
+          <div className="mx-auto w-full max-w-[420px]">
+            <div className="mb-6">
+              <FluidDropletOrb size="lg" theme={theme} interactive />
+            </div>
 
-          <h1
-            className="m-0 mb-3 text-[32px] font-semibold leading-[1.2] tracking-[-0.025em]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            Turn every lecture into structured, searchable knowledge.
-          </h1>
+            <h1
+              className="m-0 mb-3 text-[32px] font-semibold leading-[1.2] tracking-[-0.025em]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {t('auth.heroTitle')}
+            </h1>
 
-          <p
-            className="m-0 mb-7 text-[15px] leading-[1.65]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            Record classroom audio, capture live mathematical notation, and ask AI across all your courses without leaving your notes.
-          </p>
+            <p
+              className="m-0 mb-7 text-[15px] leading-[1.65]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {t('auth.heroSubtitle')}
+            </p>
 
-          <ul className="m-0 flex list-none flex-col gap-3 p-0">
-            {FEATURE_HIGHLIGHTS.map((item) => (
-              <li
-                key={item}
-                className="flex items-center gap-2.5 text-[13.5px]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <span
-                  aria-hidden="true"
-                  className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    color: 'var(--accent-text)',
-                  }}
+            <ul className="m-0 flex list-none flex-col gap-3 p-0">
+              {FEATURE_HIGHLIGHT_KEYS.map((key) => (
+                <li
+                  key={key}
+                  className="flex items-center gap-2.5 text-[13.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
                 >
-                  <Icon name="check" size={12} />
-                </span>
-                <span>{item}</span>
-              </li>
-            ))}
-          </ul>
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent-text)',
+                    }}
+                  >
+                    <Icon name="check" size={12} />
+                  </span>
+                  <span>{t(key)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
         </div>
 
-        <div
-          className="text-[12px]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          Keyleaf Academic Studio · Local-first &amp; private
-        </div>
+        <div aria-hidden="true" className="h-[68px] shrink-0" />
       </section>
 
       {/* Right Interactive Auth Form Pane */}
-      <main className="relative flex flex-col items-center justify-center px-10 py-10 lg:px-14">
-        <div className="absolute right-7 top-6 flex items-center gap-2">
+      <main className="flex min-h-full flex-col">
+        <div className="flex shrink-0 items-center justify-end gap-2 px-7 pt-6 min-h-[68px]">
+          <AuthLanguageMenu />
           <CustomButton
             variant="secondary"
             visualSize="sm"
-            aria-label={theme === 'light' ? 'Switch to dark mode' : 'Switch to light mode'}
+            aria-label={theme === 'light' ? t('auth.switchToDark') : t('auth.switchToLight')}
             onClick={onToggleTheme}
             style={{ backgroundColor: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
           >
             <Icon name={theme === 'light' ? 'moon' : 'sun'} size={14} />
-            <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
+            <span>{theme === 'light' ? t('auth.themeDark') : t('auth.themeLight')}</span>
           </CustomButton>
         </div>
 
-        <div className="w-full max-w-[380px] pt-8">{authCardContent}</div>
+        <div className="flex flex-1 flex-col items-center justify-center px-8 py-6 lg:px-14">
+          <div className="w-full max-w-[396px]">{authCardContent}</div>
+        </div>
+
+        <div aria-hidden="true" className="h-[68px] shrink-0" />
       </main>
     </div>
   );

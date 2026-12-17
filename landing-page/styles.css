@@ -444,6 +444,19 @@ button {
   background-color: var(--segment-track);
 }
 
+.lang-switch[hidden],
+.lang-switch:empty {
+  display: none;
+}
+
+.lang-switch__icon {
+  margin-left: 8px;
+  margin-right: 2px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
 .lang-pill {
   display: inline-flex;
   align-items: center;
@@ -1246,6 +1259,15 @@ button {
   gap: 16px;
 }
 
+.not-found-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .eyebrow {
   font-size: 0.875rem;
   font-weight: 500;
@@ -1267,12 +1289,6 @@ button {
   font-size: 1rem;
   line-height: 1.6;
   color: var(--text-primary);
-}
-
-.not-found-body-en {
-  font-size: 0.9375rem;
-  line-height: 1.55;
-  color: var(--text-secondary);
 }
 
 /* ---------- 17. Accessibility Media Queries ---------- */

@@ -10,6 +10,11 @@ import {
   type CloudModelCatalog,
   type HostCapabilities,
 } from '../bridge-client';
+import {
+  I18nProvider,
+  LANDING_LANGUAGE_STORAGE_KEY,
+  LANGUAGE_STORAGE_KEY,
+} from '../i18n';
 import { ToastProvider } from '../ui-primitives';
 import { AccountStatusButton } from './AccountStatusButton';
 import { CloudAuthGate } from './CloudAuthGate';
@@ -23,7 +28,7 @@ import { WelcomeSignInView } from './WelcomeSignInView';
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
-afterEach(() => {
+function unmountCurrent() {
   if (root) {
     act(() => {
       root!.unmount();
@@ -34,9 +39,14 @@ afterEach(() => {
     container.remove();
     container = null;
   }
+}
+
+afterEach(() => {
+  unmountCurrent();
 });
 
 function mount(node: React.ReactNode) {
+  unmountCurrent();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -87,7 +97,7 @@ function makeMockCloudSession(
 }
 
 describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)', () => {
-  it('hides unconfigured OAuth buttons in cloud mode and renders the quiet Apple HIG note beneath the form (User A3)', () => {
+  it('hides unconfigured OAuth buttons in cloud mode and omits unconfigured OAuth & bottom brand boilerplate', () => {
     const cloud = makeMockCloudSession();
     const el = mount(
       <WelcomeSignInView
@@ -103,12 +113,170 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
 
     expect(el.querySelector('[data-testid="welcome-oauth-providers"]')).toBeNull();
     expect(el.querySelector('[data-testid="welcome-oauth-google"]')).toBeNull();
-    const note = el.querySelector('[data-testid="welcome-oauth-unconfigured-note"]');
-    expect(note).not.toBeNull();
-    expect(note?.textContent).toContain('Email and password sign-in is active.');
+    expect(el.querySelector('[data-testid="welcome-oauth-unconfigured-note"]')).toBeNull();
+    expect(el.textContent).not.toContain('Email and password sign-in is active.');
+    expect(el.textContent).not.toContain('Keyleaf Academic Studio');
+    expect(el.textContent).not.toContain('Local-first & private');
     // Mandatory cloud auth gate hides guest bypass and Back escape button
     expect(el.textContent).not.toContain('Continue without an account');
     expect(el.querySelector('button[aria-label="Back to workspace"]')).toBeNull();
+  });
+
+  it('auto-detects browser language, supports AuthLanguageMenu keyboard/pointer flows, re-translates active errors, and syncs cross-tab storage', () => {
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
+    const origLanguages = Object.getOwnPropertyDescriptor(window.navigator, 'languages');
+    const origLanguage = Object.getOwnPropertyDescriptor(window.navigator, 'language');
+    Object.defineProperty(window.navigator, 'languages', {
+      configurable: true,
+      get: () => ['vi-VN', 'en-US'],
+    });
+    Object.defineProperty(window.navigator, 'language', {
+      configurable: true,
+      get: () => 'vi-VN',
+    });
+
+    try {
+      // 1. CloudAuthGate bootstrapping state renders localized Vietnamese copy
+      const bootCloud = makeMockCloudSession({
+        authBootstrapping: true,
+        requiresAuthGate: true,
+      });
+      const bootEl = mount(
+        <I18nProvider>
+          <CloudSessionContext.Provider value={bootCloud}>
+            <CloudAuthGate
+              isCompact={false}
+              theme="light"
+              onCompleteAuth={vi.fn()}
+              onToggleTheme={vi.fn()}
+            >
+              <div>Hidden</div>
+            </CloudAuthGate>
+          </CloudSessionContext.Provider>
+        </I18nProvider>,
+      );
+      expect(bootEl.textContent).toContain('Đang kết nối với Keyleaf...');
+
+      // 2. WelcomeSignInView renders in Vietnamese, re-translates an active inline error, and supports WAI-ARIA keyboard menu controls
+      const cloud = makeMockCloudSession();
+      const el = mount(
+        <I18nProvider>
+          <WelcomeSignInView
+            isCompact={false}
+            theme="light"
+            currentProfile={GUEST_USER_PROFILE}
+            cloudAuth={cloud}
+            onCompleteAuth={vi.fn()}
+            onContinueGuest={vi.fn()}
+            onToggleTheme={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+
+      expect(el.textContent).toContain('Chào mừng trở lại');
+      expect(el.textContent).toContain('Đăng nhập Keyleaf');
+
+      // Trigger invalid email validation error in Vietnamese
+      const form = el.querySelector('form') as HTMLFormElement;
+      act(() => {
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      });
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('email hợp lệ');
+
+      // Open via ArrowDown, cycle with ArrowDown to EN, close with Escape and confirm focus returns to trigger
+      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-trigger"]')!;
+      act(() => {
+        trigger.focus();
+        trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).not.toBeNull();
+      const menu = el.querySelector<HTMLDivElement>('[data-testid="auth-language-popover"]')!;
+      act(() => {
+        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      });
+      expect(document.activeElement).toBe(
+        el.querySelector('[data-testid="auth-language-option-en"]'),
+      );
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+
+      // Open via click, dismiss via Tab
+      act(() => {
+        trigger.click();
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).not.toBeNull();
+      act(() => {
+        el.querySelector('[data-testid="auth-language-popover"]')!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }),
+        );
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).toBeNull();
+
+      // Open via click, select English -> copy AND active validation alert re-translate immediately
+      act(() => {
+        trigger.click();
+      });
+      act(() => {
+        el.querySelector<HTMLButtonElement>('[data-testid="auth-language-option-en"]')!.click();
+      });
+      expect(el.textContent).toContain('Welcome back');
+      expect(el.textContent).toContain('Sign in to Keyleaf');
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('valid email');
+      expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe('en');
+      expect(window.localStorage.getItem(LANDING_LANGUAGE_STORAGE_KEY)).toBe('en');
+
+      // Cross-tab storage sync ignores invalid values and wrong storageArea, accepts valid landing key
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'fr',
+            storageArea: window.localStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Welcome back');
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'vi',
+            storageArea: window.sessionStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Welcome back');
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'vi',
+            storageArea: window.localStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Chào mừng trở lại');
+      expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe('vi');
+    } finally {
+      window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+      window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
+      if (origLanguages) {
+        Object.defineProperty(window.navigator, 'languages', origLanguages);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).languages;
+      }
+      if (origLanguage) {
+        Object.defineProperty(window.navigator, 'language', origLanguage);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).language;
+      }
+    }
   });
 
   it('keeps guest entry available in offline mode (cloudAuth omitted / unconfigured)', () => {
