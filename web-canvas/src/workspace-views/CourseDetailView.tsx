@@ -9,6 +9,7 @@ import {
   Icon,
   KeyleafLogo,
   Popover,
+  SegmentedControl,
   Tooltip,
   useToast,
   type SelectOption,
@@ -28,8 +29,12 @@ export type CourseDetailViewProps = Readonly<{
   supportsLectureQa: boolean;
   askInspectorSlot?: ReactNode;
   askInspectorOpen?: boolean;
+  courseMode?: 'lectures' | 'studio';
+  onChangeCourseMode?: (mode: 'lectures' | 'studio') => void;
+  studioSlot?: ReactNode;
   onBackHome: () => void;
   onOpenStarred?: () => void;
+  onOpenAiChat?: () => void;
   onSelectCourse?: (courseId: string) => void;
   onNewCourse?: () => void;
   onSelectLecture: (lectureId: string) => void;
@@ -118,8 +123,12 @@ export function CourseDetailView({
   supportsLectureQa,
   askInspectorSlot,
   askInspectorOpen = false,
+  courseMode = 'lectures',
+  onChangeCourseMode,
+  studioSlot,
   onBackHome,
   onOpenStarred,
+  onOpenAiChat,
   onSelectCourse,
   onNewCourse,
   onSelectLecture,
@@ -511,6 +520,7 @@ export function CourseDetailView({
             selection={{ kind: 'course', courseId: course.id }}
             onSelectAll={onBackHome}
             onSelectStarred={onOpenStarred}
+            onSelectAiChat={onOpenAiChat}
             onSelectCourse={onSelectCourse}
             onNewCourse={onNewCourse}
           />
@@ -655,6 +665,37 @@ export function CourseDetailView({
             </div>
           </section>
 
+          {/* Course Mode Switcher (Lectures | Study Studio) directly below Course header */}
+          {courseLectures.length > 0 && onChangeCourseMode ? (
+            <div data-testid="course-mode-switcher" className="flex items-center">
+              <SegmentedControl<'lectures' | 'studio'>
+                ariaLabel={t('studio.courseModeAria')}
+                size="sm"
+                fullWidth={isCompact}
+                value={courseMode}
+                onChange={onChangeCourseMode}
+                options={[
+                  {
+                    value: 'lectures',
+                    label: t('studio.courseLectures'),
+                    testId: 'course-mode-lectures',
+                  },
+                  {
+                    value: 'studio',
+                    label: t('studio.courseStudio'),
+                    testId: 'course-mode-studio',
+                  },
+                ]}
+              />
+            </div>
+          ) : null}
+
+          {courseMode === 'studio' && courseLectures.length > 0 && studioSlot ? (
+            <div data-testid="course-studio-container" className="min-w-0">
+              {studioSlot}
+            </div>
+          ) : (
+            <>
           {/* Filter Chips & Sort Selector (only shown when course has lectures) */}
           {courseLectures.length > 0 ? (
             <div className="flex flex-col gap-2.5">
@@ -941,6 +982,8 @@ export function CourseDetailView({
                 );
               })}
             </section>
+          )}
+            </>
           )}
         </div>
       </main>

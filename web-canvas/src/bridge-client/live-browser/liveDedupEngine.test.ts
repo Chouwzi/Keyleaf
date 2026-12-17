@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { parseMarkdownTable } from '../../shared/noteFormatting';
+import { normalizeOpContentToAtomicBlocks } from '../../shared/markdownBlockNormalizer';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import { convertCloudMutationsToBlockDeltas } from '../pwa/hostedSynthesisBridge';
 import type { AppSettings, NoteBlock } from '../types';
@@ -10,6 +11,8 @@ import {
   deduplicateTableRows,
   extractBlockSignature,
   leadTermsConflict,
+  listItemsMatch,
+  parseTopLevelListItems,
   resolveLiveCandidateDedup,
   tableRowsMatch,
 } from './liveDedupEngine';
@@ -1171,5 +1174,408 @@ describe('Layer 4: Atomic CAS, Monotonic Gate, 5x Final Review Idempotency & pcA
     if (highlightedListRegression.action === 'drop') {
       expect(highlightedListRegression.reason).toBe('table_regression_drop');
     }
+  });
+});
+
+describe('Notion-Grade Note Quality: Singleton H1, Exact-Subject Upgrade, Synonym Dedup, Capped append_lines & Nested Indentation', () => {
+  it('enforces Singleton H1 invariant across Live dedup, sanitizeAiOps (append + replace_blocks), and Deterministic Cleanup while protecting locked/private H1s', () => {
+    const firstH1 = makeBlock({
+      id: 'h1_top',
+      sortKey: 'a01',
+      type: 'h1',
+      contentMd: 'Chiến lược giải 1000 bài LeetCode',
+      audioStartMs: 2_000,
+      audioEndMs: 8_000,
+      status: 'stable',
+    });
+    const dupH1 = makeBlock({
+      id: 'h1_dup',
+      sortKey: 'a02',
+      type: 'h1',
+      contentMd: 'Chiến lược giải 1000 bài LeetCode',
+      audioStartMs: 9_000,
+      audioEndMs: 12_000,
+      status: 'draft',
+    });
+    const distinctH1 = makeBlock({
+      id: 'h1_other',
+      sortKey: 'a03',
+      type: 'h1',
+      contentMd: 'Kỹ thuật tối ưu mảng và đồ thị',
+      audioStartMs: 120_000,
+      audioEndMs: 126_000,
+      status: 'draft',
+    });
+
+    // 1. Live dedup drops duplicate h1 even across intermediate h2
+    const midH2 = makeBlock({
+      id: 'h2_mid',
+      sortKey: 'a015',
+      type: 'h2',
+      contentMd: 'Lộ trình bắt đầu',
+      audioStartMs: 15_000,
+      audioEndMs: 20_000,
+    });
+    const liveRes = resolveLiveCandidateDedup(
+      {
+        type: 'h1',
+        contentMd: 'Chiến lược giải 1000 bài LeetCode',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 40_000,
+      },
+      [firstH1, midH2],
+    );
+    expect(liveRes.action).toBe('drop');
+
+    // 2. sanitizeAiOps drops duplicate h1 and demotes distinct second h1 -> h2 (including replace_blocks)
+    const sanitizedAppend = sanitizeAiOps(
+      [
+        { op: 'append_block', type: 'h1', contentMd: 'Chiến lược giải 1000 bài LeetCode' },
+        { op: 'append_block', type: 'h1', contentMd: 'Phân loại thuật toán nâng cao' },
+      ],
+      [firstH1],
+      'lec_h1',
+      30_000,
+      40_000,
+    );
+    expect(sanitizedAppend).toHaveLength(1);
+    expect(sanitizedAppend[0]!.kind).toBe('append');
+    if (sanitizedAppend[0]!.kind === 'append') {
+      expect(sanitizedAppend[0]!.type).toBe('h2');
+      expect(sanitizedAppend[0]!.contentMd).toBe('Phân loại thuật toán nâng cao');
+    }
+
+    const bodyToReplace = makeBlock({
+      id: 'b_rep',
+      sortKey: 'a04',
+      type: 'paragraph',
+      contentMd: 'Đoạn nháp cũ',
+      audioStartMs: 50_000,
+      audioEndMs: 55_000,
+    });
+    const sanitizedReplace = sanitizeAiOps(
+      [
+        {
+          op: 'replace_blocks',
+          targetIds: ['b_rep'],
+          replacements: [
+            { type: 'h1', contentMd: 'Chiến lược giải 1000 bài LeetCode' },
+            { type: 'h1', contentMd: 'Giai đoạn tăng tốc' },
+          ],
+        },
+      ],
+      [firstH1, bodyToReplace],
+      'lec_h1',
+      50_000,
+      55_000,
+    );
+    const replaceOp = sanitizedReplace.find((o) => o.kind === 'replace');
+    expect(replaceOp?.kind).toBe('replace');
+    if (replaceOp?.kind === 'replace') {
+      expect(replaceOp.replacement.type).toBe('h2');
+      expect(replaceOp.replacement.contentMd).toBe('Giai đoạn tăng tốc');
+    }
+
+    // 3. Deterministic cleanup retracts duplicate h1, demotes distinct h1 -> h2, and never mutates locked/protected h1
+    const lockedFirstH1: NoteBlock = { ...firstH1, status: 'user_locked' };
+    const auditBefore = auditDocumentRedundancy([lockedFirstH1, dupH1, distinctH1]);
+    expect(auditBefore.duplicatePairCount).toBe(2);
+
+    const plan = buildDeterministicCleanupPlan([lockedFirstH1, dupH1, distinctH1]);
+    expect(plan.some((a) => a.kind === 'retract' && a.targetBlockId === 'h1_dup')).toBe(true);
+    expect(
+      plan.some((a) => a.kind === 'update' && a.targetBlockId === 'h1_other' && a.type === 'h2'),
+    ).toBe(true);
+    expect(plan.some((a) => 'targetBlockId' in a && a.targetBlockId === 'h1_top')).toBe(false);
+
+    // Protected private h1 is never counted as mutable duplicate or retracted
+    const protectedAudit = auditDocumentRedundancy([firstH1, dupH1], new Set(['h1_dup']));
+    expect(protectedAudit.duplicatePairCount).toBe(0);
+    expect(buildDeterministicCleanupPlan([firstH1, dupH1], new Set(['h1_dup']))).toHaveLength(0);
+  });
+
+  it('upgrades exact-subject Difference Array bullet (weak -> rich nested math/code) without collapsing generic repeatable Ví dụ / Lưu ý labels', () => {
+    const weakDiff = makeBlock({
+      id: 'b_diff_1',
+      sortKey: 'a01',
+      type: 'bullet',
+      contentMd: '- **Difference Array**: Kỹ thuật cập nhật nhanh một đoạn mảng khi cần thay đổi nhiều phần tử liên tiếp.',
+      audioStartMs: 300_000,
+      audioEndMs: 312_000,
+    });
+    const richDiffMd = [
+      '- **Difference Array**: Cập nhật một đoạn mảng trong $O(1)$ thay vì duyệt từng phần tử.',
+      '  - **Implementation**: Dùng `diff[start] += val` và `diff[end + 1] -= val`, sau đó lấy prefix sum.',
+    ].join('\n');
+
+    const upgradeRes = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: richDiffMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 318_000,
+      },
+      [weakDiff],
+    );
+    expect(upgradeRes.action).toBe('update');
+    if (upgradeRes.action === 'update') {
+      expect(upgradeRes.targetBlockId).toBe('b_diff_1');
+      expect(upgradeRes.contentMd).toContain('$O(1)$');
+      expect(upgradeRes.contentMd).toContain('  - **Implementation**:');
+      expect(upgradeRes.contentMd).toContain('`diff[start] += val`');
+    }
+
+    // Generic repeatable lead labels with distinct bodies must NOT falsely merge
+    const ex1 = makeBlock({
+      id: 'b_ex_1',
+      sortKey: 'a10',
+      type: 'bullet',
+      contentMd: '- **Ví dụ**: Bài Two Sum dùng HashMap để tìm cặp tổng bằng target trong thời gian tuyến tính.',
+      audioStartMs: 400_000,
+      audioEndMs: 410_000,
+    });
+    const ex2Res = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: '- **Ví dụ**: Bài Sliding Window tìm độ dài chuỗi con dài nhất không lặp ký tự.',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 418_000,
+      },
+      [ex1],
+    );
+    expect(ex2Res.action).toBe('keep');
+    expect(
+      listItemsMatch(
+        '- **Lưu ý**: Luôn kiểm tra mảng rỗng trước khi truy cập phần tử đầu.',
+        '- **Lưu ý**: Không dùng đệ quy quá sâu khi giới hạn stack bộ nhớ nhỏ.',
+      ),
+    ).toBe(false);
+  });
+
+  it('refines leadTermsConflict: deduplicates Vietnamese synonym labels with strong body overlap while strictly protecting minimal pairs & technical identifiers', () => {
+    // 3 real Vietnamese synonym label pairs from LeetCode capture -> MUST NOT conflict
+    expect(
+      leadTermsConflict(
+        '- **Tăng độ khó**: Sau giai đoạn làm quen, cần tăng dần số lượng bài tập mức độ Medium để nâng cao kỹ năng giải thuật.',
+        '- **Chuyển dịch độ khó**: Sau giai đoạn làm quen, tập trung tăng dần số lượng bài tập mức độ Medium để nâng cao kỹ năng giải thuật.',
+      ),
+    ).toBe(false);
+    expect(
+      leadTermsConflict(
+        '- **Duy trì Daily Challenge**: Thực hiện đều đặn các bài tập hàng ngày trên LeetCode để giữ thói quen và duy trì streak mỗi ngày.',
+        '- **Duy trì Daily LeetCode**: Giải đều đặn các bài tập hàng ngày trên LeetCode để giữ thói quen và duy trì streak mỗi ngày.',
+      ),
+    ).toBe(false);
+    expect(
+      leadTermsConflict(
+        '- **Chiến lược phỏng vấn**: Các bài tập mức độ Medium là công cụ chính của Google và Amazon để kiểm tra tư duy logic và giải quyết vấn đề.',
+        '- **Chiến lược đánh giá**: Các bài tập mức độ Medium là công cụ chính của Google và Amazon để kiểm tra tư duy logic và giải quyết vấn đề.',
+      ),
+    ).toBe(false);
+
+    // Hard guards MUST STILL return true (conflict) even with identical bodies!
+    const sharedBody = 'là khái niệm quan trọng trong chương này cần nhớ kỹ khi ôn tập và làm bài thi cuối kỳ.';
+    expect(leadTermsConflict(`- **Kinh tế vi mô**: ${sharedBody}`, `- **Kinh tế vĩ mô**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **BFS**: ${sharedBody}`, `- **DFS**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **Thuật toán BFS**: ${sharedBody}`, `- **Thuật toán DFS**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **Stack**: ${sharedBody}`, `- **Queue**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **TCP**: ${sharedBody}`, `- **UDP**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **O(n log n)**: ${sharedBody}`, `- **O(n^2)**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **C++**: ${sharedBody}`, `- **C#**: ${sharedBody}`)).toBe(true);
+    expect(leadTermsConflict(`- **Bước 1**: ${sharedBody}`, `- **Bước 2**: ${sharedBody}`)).toBe(true);
+  });
+
+  it('caps list append_lines at <=5 top items and <=60s span into new timestamped blocks while keeping leading indented sub-bullets attached', () => {
+    const fiveItemBullet = makeBlock({
+      id: 'b_list_5',
+      sortKey: 'a01',
+      type: 'bullet',
+      contentMd: [
+        '- **Mục 1**: Khởi động với bài Easy sau Tết 2024.',
+        '- **Mục 2**: Củng cố HashMap và mảng hai chiều.',
+        '- **Mục 3**: Đạt tỷ lệ 50/50 giữa Easy và Medium.',
+        '- **Mục 4**: Luyện Binary Search cho bài toán tối ưu.',
+        '- **Mục 5**: Học Sliding Window cho chuỗi con liên tiếp.',
+      ].join('\n'),
+      audioStartMs: 51_000,
+      audioEndMs: 80_000,
+    });
+
+    // 1. Leading indented child lines stay attached even when target already has 5 top-level items,
+    //    while the 6th top-level item overflows into a fresh timestamped append block!
+    const overflowOps = sanitizeAiOps(
+      [
+        {
+          op: 'append_lines',
+          targetId: 'b_list_5',
+          appendedMd: [
+            '  - **Ứng dụng**: Giảm độ phức tạp từ $O(n^2)$ xuống $O(n)$.',
+            '- **Mục 6**: Kết hợp Heap và Stack cho bài toán ưu tiên.',
+          ].join('\n'),
+        },
+      ],
+      [fiveItemBullet],
+      'lec_cap',
+      95_000,
+      108_000,
+    );
+
+    const childAppend = overflowOps.find(
+      (o) => o.kind === 'append_lines' && o.targetBlockId === 'b_list_5',
+    );
+    expect(childAppend).toBeDefined();
+    if (childAppend?.kind === 'append_lines') {
+      expect(childAppend.appendedMd).toContain('  - **Ứng dụng**:');
+      expect(childAppend.appendedMd).not.toContain('Mục 6');
+    }
+    const overflowBlock = overflowOps.find((o) => o.kind === 'append');
+    expect(overflowBlock).toBeDefined();
+    if (overflowBlock?.kind === 'append') {
+      expect(overflowBlock.type).toBe('bullet');
+      expect(overflowBlock.audioStartMs).toBe(95_000);
+      expect(overflowBlock.contentMd).toContain('Mục 6');
+    }
+
+    // 2. >60s timestamp span splits even when target has only 2 items (no 3.5-min mega-block!)
+    const twoItemOld = makeBlock({
+      id: 'b_list_2',
+      sortKey: 'a01',
+      type: 'bullet',
+      contentMd: '- **Khởi động**: Giải bài Easy.\n- **Tăng tốc**: Chuyển sang Medium.',
+      audioStartMs: 51_000,
+      audioEndMs: 65_000,
+    });
+    const spanOps = sanitizeAiOps(
+      [
+        {
+          op: 'append_lines',
+          targetId: 'b_list_2',
+          appendedMd: '- **Daily Problem**: Giữ chuỗi streak đều đặn mỗi ngày.',
+        },
+      ],
+      [twoItemOld],
+      'lec_span',
+      120_000, // 69s > 60s span!
+      135_000,
+    );
+    expect(spanOps.some((o) => o.kind === 'append_lines')).toBe(false);
+    expect(spanOps).toHaveLength(1);
+    expect(spanOps[0]!.kind).toBe('append');
+    if (spanOps[0]!.kind === 'append') {
+      expect(spanOps[0]!.audioStartMs).toBe(120_000);
+      expect(spanOps[0]!.contentMd).toContain('Daily Problem');
+    }
+  });
+
+  it('prunes non-adjacent duplicate h2 sections when redundant while preserving distinct cross-chapter h3 headings', () => {
+    const blocks: NoteBlock[] = [
+      makeBlock({
+        id: 'h2_a',
+        sortKey: 'a01',
+        type: 'h2',
+        contentMd: 'Chiến lược tiếp cận bài tập',
+        audioStartMs: 10_000,
+        audioEndMs: 15_000,
+      }),
+      makeBlock({
+        id: 'b_a1',
+        sortKey: 'a02',
+        type: 'bullet',
+        contentMd: '- **Daily Practice**: Duy trì 1-2 bài LeetCode mỗi ngày để rèn phản xạ intuition thay vì học vẹt.',
+        audioStartMs: 15_000,
+        audioEndMs: 30_000,
+      }),
+      makeBlock({
+        id: 'h2_b',
+        sortKey: 'a03',
+        type: 'h2',
+        contentMd: 'Kỹ thuật giải thuật cốt lõi',
+        audioStartMs: 90_000,
+        audioEndMs: 95_000,
+      }),
+      makeBlock({
+        id: 'b_b1',
+        sortKey: 'a04',
+        type: 'bullet',
+        contentMd: '- **Trie**: Cấu trúc cây tiền tố tối ưu hóa tìm kiếm chuỗi và autocomplete.',
+        audioStartMs: 95_000,
+        audioEndMs: 110_000,
+      }),
+      makeBlock({
+        id: 'h2_dup_bottom',
+        sortKey: 'a05',
+        type: 'h2',
+        contentMd: 'Chiến lược tiếp cận bài tập',
+        audioStartMs: 600_000,
+        audioEndMs: 605_000,
+      }),
+      makeBlock({
+        id: 'b_dup_daily',
+        sortKey: 'a06',
+        type: 'bullet',
+        contentMd: '- **Daily Practice**: Giải đều 1-2 bài LeetCode mỗi ngày để rèn intuition thay vì học vẹt.',
+        audioStartMs: 605_000,
+        audioEndMs: 620_000,
+      }),
+    ];
+
+    const plan = buildDeterministicCleanupPlan(blocks);
+    expect(plan.some((a) => a.kind === 'retract' && a.targetBlockId === 'h2_dup_bottom')).toBe(true);
+    expect(plan.some((a) => a.kind === 'retract' && a.targetBlockId === 'b_dup_daily')).toBe(true);
+  });
+
+  it('weights BLOCKS_SINCE_HEADING by top-level list items, preserves tail bullets in head+tail truncation, and preserves 2/3-level nested indentation across normalizer and dedup', () => {
+    const h2 = makeBlock({
+      id: 'h2_1',
+      sortKey: 'a01',
+      type: 'h2',
+      contentMd: 'Lộ trình DSA',
+      audioStartMs: 0,
+      audioEndMs: 5_000,
+    });
+    const longList = makeBlock({
+      id: 'b_long',
+      sortKey: 'a02',
+      type: 'bullet',
+      contentMd: [
+        '- **Giai đoạn 1**: Bắt đầu với Easy sau kỳ nghỉ Tết 2024 để lấy lại nhịp code hàng ngày.',
+        '- **Giai đoạn 2**: Thực hành HashMap và Sliding Window để giải quyết các bài toán mảng tối ưu.',
+        '- **Giai đoạn 3**: Nâng tỷ lệ lên 50/50 giữa Easy và Medium vào tháng 4-5 năm 2024.',
+        '- **Giai đoạn 4**: Tập trung các bài Medium trọng tâm phỏng vấn tại Google và Amazon.',
+        '- **Giai đoạn 5**: Duy trì Daily Challenge đều đặn để giữ chuỗi streak và tư duy bền bỉ.',
+      ].join('\n'),
+      audioStartMs: 10_000,
+      audioEndMs: 60_000,
+    });
+
+    const ctx = buildLiveUserContext([h2, longList], [], 65_000, 75_000);
+    expect(ctx.userContext).toContain('BLOCKS_SINCE_HEADING: 5');
+    expect(ctx.userContext).toContain('Giai đoạn 1');
+    expect(ctx.userContext).toContain('Giai đoạn 5');
+
+    // Leading-indented nested list normalizer preserves relative 2- and 3-level indentation
+    const indentedNested = [
+      '',
+      '  - **Heap & Stack**: Cấu trúc quản lý thứ tự ưu tiên',
+      '    - **Heap**: Chọn phần tử lớn nhất hoặc nhỏ nhất trong $O(\\log n)$',
+      '      - **Ứng dụng**: Top-K elements và Dijkstra',
+      '    - **Stack**: Duyệt ngoặc hợp lệ và Monotonic Stack',
+      '',
+    ].join('\n');
+    const normalized = normalizeOpContentToAtomicBlocks({
+      type: 'bullet',
+      contentMd: indentedNested,
+    });
+    expect(normalized).toHaveLength(1);
+    expect(normalized[0]!.contentMd.split('\n')).toEqual([
+      '- **Heap & Stack**: Cấu trúc quản lý thứ tự ưu tiên',
+      '  - **Heap**: Chọn phần tử lớn nhất hoặc nhỏ nhất trong $O(\\log n)$',
+      '    - **Ứng dụng**: Top-K elements và Dijkstra',
+      '  - **Stack**: Duyệt ngoặc hợp lệ và Monotonic Stack',
+    ]);
+    expect(parseTopLevelListItems(normalized[0]!.contentMd)).toHaveLength(1);
   });
 });

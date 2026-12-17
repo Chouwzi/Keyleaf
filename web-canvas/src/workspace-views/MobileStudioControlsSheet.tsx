@@ -9,15 +9,13 @@ import type { EditorMode } from '../living-editor';
 import {
   CustomButton,
   CustomDialog,
-  CustomSelect,
   CustomSwitch,
-  CustomTextarea,
   Icon,
   SegmentedControl,
 } from '../ui-primitives';
+import { SessionStyleControls } from './SessionStyleControls';
 import {
   DEFAULT_STUDIO_PREFERENCES,
-  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -38,6 +36,16 @@ export type MobileStudioControlsSheetProps = Readonly<{
   meetingTabAudioHint?: string | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   onToggleStarred?: (lectureId: string) => void;
   onClose: () => void;
   onChangeEditorMode: (mode: EditorMode) => void;
@@ -66,6 +74,12 @@ export function MobileStudioControlsSheet({
   meetingTabAudioHint = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   onToggleStarred,
   onClose,
   onChangeEditorMode,
@@ -185,36 +199,20 @@ export function MobileStudioControlsSheet({
           </div>
         ) : null}
 
-        {onSaveStudioPreferences ? (
-          <div className="flex flex-col gap-2.5">
-            <CustomSelect
-              id="mobile-note-style"
-              label="Note style"
-              value={studioPreferences.summaryStyle}
-              options={NOTE_STYLE_OPTIONS}
-              onChange={(val) =>
-                onSaveStudioPreferences({
-                  ...studioPreferences,
-                  summaryStyle: val as NoteSummaryStyle,
-                })
-              }
-            />
-            {studioPreferences.summaryStyle === 'custom' ? (
-              <CustomTextarea
-                id="mobile-custom-instructions"
-                label="Your instructions"
-                rows={2}
-                placeholder="Write how you want notes summarized in plain words..."
-                value={studioPreferences.customSummaryPrompt}
-                onChange={(e) =>
-                  onSaveStudioPreferences({
-                    ...studioPreferences,
-                    customSummaryPrompt: e.target.value,
-                  })
-                }
-              />
-            ) : null}
-          </div>
+        {onSwitchSessionStyle || onSaveStudioPreferences ? (
+          <SessionStyleControls
+            idPrefix="mobile"
+            lectureId={activeLecture?.id ?? null}
+            isCapturing={isCapturing}
+            studioPreferences={studioPreferences}
+            activeSessionStyle={activeSessionStyle}
+            sessionCustomPrompt={sessionCustomPrompt}
+            liveSwitchPending={liveSwitchPending}
+            styleSwitching={styleSwitching}
+            onSwitchSessionStyle={onSwitchSessionStyle}
+            onApplyLiveStyleNow={onApplyLiveStyleNow}
+            onSaveStudioPreferences={onSaveStudioPreferences}
+          />
         ) : null}
 
         {onToggleMobileShowTimestamps ? (

@@ -18,8 +18,21 @@ import {
   type StatePatch,
   type TelemetryFrame,
 } from './hostLink';
+import type { AiChatBridge } from './aiChatTypes';
 import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
+import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
+import { runMockStudioActionExtraction } from './live-browser/pcStudioArtifacts';
+import {
+  runMockStudioMindmapGeneration,
+  runOfflineMindmapBranchAction,
+} from './live-browser/pcStudioMindmap';
+import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
+import {
+  buildStudioSourceContext,
+  extractPrivacyInfo,
+} from './live-browser/studioSourceContext';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import {
   InMemoryNotebookPersistence,
@@ -55,7 +68,10 @@ export interface InMemoryHostLinkOptions {
   capabilities?: Partial<HostCapabilities>;
   captureSources?: CaptureSourceOption[];
   initialSourceId?: string;
+  studioArtifactsStore?: StudioArtifactsStore;
   clock?: () => number;
+  aiChat?: AiChatBridge;
+  aiChatStreamDelayMs?: number;
 }
 
 const DEFAULT_MOCK_CAPTURE_SOURCES: CaptureSourceOption[] = [
@@ -108,6 +124,10 @@ export class InMemoryHostLink implements HostLink {
   private readonly importedAudioBlobs = new Map<string, Blob>();
   private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
   readonly courseQa: CourseQaBridge;
+  private readonly aiChatEngine: PcAiChatEngine;
+  readonly aiChat: AiChatBridge;
+  readonly studioArtifacts: StudioArtifactsBridge;
+  private readonly studioStore: StudioArtifactsStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -205,6 +225,91 @@ export class InMemoryHostLink implements HostLink {
         return result;
       },
     };
+
+    this.aiChatEngine = new PcAiChatEngine({
+      store: this.store,
+      clock: this.clock,
+      mockMode: true,
+      mockStreamDelayMs: options.aiChatStreamDelayMs,
+    });
+    this.aiChat = options.aiChat ?? this.aiChatEngine;
+
+    this.studioStore =
+      options.studioArtifactsStore ?? new StudioArtifactsStore({ useMemoryOnly: true });
+    this.studioArtifacts = {
+      getScopeSummary: async (scope) => {
+        const counts = await this.studioStore.getScopeCounts(scope, this.clock());
+        const privacy = extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        );
+        return {
+          ...counts,
+          excludedPrivateCount: privacy.excludedPrivateCount,
+          publicBlockCount: privacy.publicBlockCount,
+          privacyUnavailable: privacy.privacyUnavailable,
+        };
+      },
+      getScopePrivacyInfo: (scope) =>
+        extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        ),
+      getScopeNoteBlocks: (scope) => {
+        const ctx = buildStudioSourceContext({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+        });
+        if (!ctx) return [];
+        return ctx.lectures.map((entry) => ({
+          lectureId: entry.lecture.id,
+          lectureTitle: entry.lecture.title,
+          durationMs: entry.lecture.durationMs,
+          audioPath: entry.lecture.audioPath,
+          publicBlocks: entry.publicBlocks,
+        }));
+      },
+      listActionItems: (scope) => this.studioStore.listActionItems(scope),
+      saveActionItem: (item) => this.studioStore.saveActionItem(item),
+      saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
+      deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
+      extractActionItems: async (scope, extractOptions) => {
+        const stored = extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+        const res = runMockStudioActionExtraction({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+          existingItems: stored,
+          userName: extractOptions?.userName ?? null,
+          clock: this.clock,
+        });
+        await this.studioStore.saveActionItems(scope, res.items);
+        return res;
+      },
+      deleteScopeArtifacts: (scopeKind, scopeId) =>
+        this.studioStore.deleteScope(scopeKind, scopeId),
+      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
+      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
+      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
+      generateMindmap: async (scope, genOptions) =>
+        runMockStudioMindmapGeneration({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+          layout: genOptions?.layout,
+          stylePreset: genOptions?.stylePreset,
+          clock: this.clock,
+        }),
+      transformMindmapBranch: async (_scope, doc, nodeId, action) =>
+        runOfflineMindmapBranchAction(doc, nodeId, action, this.clock()),
+    };
   }
 
   start(): void {
@@ -220,6 +325,7 @@ export class InMemoryHostLink implements HostLink {
     this.stopPlaybackTimer();
     this.importedAudioBlobs.clear();
     this.courseQaTurns.clear();
+    this.aiChatEngine.abortAll();
     this.listeners.clear();
   }
 
@@ -319,6 +425,11 @@ export class InMemoryHostLink implements HostLink {
         // Guardrail S3: clear cross-course library history when a course is deleted
         this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const removed = this.store.deleteCourse(frame.payload.courseId);
+        void this.aiChatEngine.handleCourseDeleted(frame.payload.courseId, removed);
+        void this.studioStore.deleteScopes([
+          { scopeKind: 'course', scopeId: frame.payload.courseId },
+          ...removed.map((id) => ({ scopeKind: 'lecture' as const, scopeId: id })),
+        ]);
         for (const id of removed) {
           this.importedAudioBlobs.delete(id);
         }
@@ -373,6 +484,8 @@ export class InMemoryHostLink implements HostLink {
         }
         this.importedAudioBlobs.delete(lecId);
         this.store.deleteLecture(lecId);
+        void this.aiChatEngine.handleLectureDeleted(lecId);
+        void this.studioStore.deleteScope('lecture', lecId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;

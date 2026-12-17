@@ -823,9 +823,12 @@ export function formatScreenCaptureStub(
   payloadOrBlock: ScreenCaptureBlockPayload | Pick<NoteBlock, 'type' | 'codeLang' | 'contentMd'>,
 ): string {
   const parsed = resolveScreenCapturePayloadInput(payloadOrBlock);
+  if (parsed?.redacted) {
+    return `<visual preserved (screen_capture): ${SCREEN_CAPTURE_REDACTED_TITLE}>`;
+  }
   const rawTitle = parsed?.title || 'Captured screen';
   const title = sanitizePromptStubText(rawTitle, SCREEN_CAPTURE_MAX_TITLE_CHARS) || 'Captured screen';
-  const rawSummary = parsed && !parsed.redacted ? parsed.ocrSummary : '';
+  const rawSummary = parsed ? parsed.ocrSummary : '';
   const summary = rawSummary ? sanitizePromptStubText(rawSummary, SCREEN_CAPTURE_MAX_OCR_SUMMARY_CHARS) : '';
   return summary
     ? `<visual preserved (screen_capture): ${title} - ${summary}>`
@@ -842,7 +845,10 @@ export function getScreenCaptureSearchText(
   if (!isScreenCaptureBlock(block)) return '';
   const parsed = parseScreenCapturePayload(block.contentMd);
   if (!parsed) return '';
-  if (parsed.redacted || parsed.ocrSummary.length === 0) {
+  if (parsed.redacted) {
+    return SCREEN_CAPTURE_REDACTED_TITLE;
+  }
+  if (parsed.ocrSummary.length === 0) {
     return parsed.title;
   }
   return `${parsed.title} ${parsed.ocrSummary}`;

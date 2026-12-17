@@ -96,7 +96,8 @@ describe('svgSanitizer', () => {
     expect(res.title).toBe('Supply & Demand Curve');
     expect(res.svgHtml).toContain('viewBox="0 0 400 200"');
     expect(res.svgHtml).toContain('width="100%"');
-    expect(res.svgHtml).toContain('height="auto"');
+    expect(res.svgHtml).toContain('width="100%"');
+    expect(res.svgHtml).not.toContain('height="auto"');
     expect(res.svgHtml).toContain('preserveAspectRatio="xMidYMid meet"');
     expect(res.svgHtml).toContain('role="img"');
     expect(res.svgHtml).toContain('A &amp; B &amp; C');
@@ -364,7 +365,8 @@ describe('chartRenderer', () => {
       expect(res.svgHtml).toContain('<svg');
       expect(res.svgHtml).toContain('viewBox="0 0 680 380"');
       expect(res.svgHtml).toContain('width="100%"');
-      expect(res.svgHtml).toContain('height="auto"');
+      expect(res.svgHtml).toContain('width="100%"');
+    expect(res.svgHtml).not.toContain('height="auto"');
       expect(res.svgHtml).toContain('role="img"');
       expect(res.svgHtml).toMatch(/<svg[^>]*font-family="/);
       // font-family is inherited from root <svg> rather than repeated on every <text>

@@ -28,7 +28,7 @@ function AdminPortalContent({
 }: Readonly<{ initialRoute?: AdminRoutePath; initialTab?: string | null }>) {
   const { mode } = useAdmin();
   const { route, tab, navigate, setTab } = useAdminRouter(initialRoute, initialTab);
-  const [activeDefaultModel, setActiveDefaultModel] = useState('gemini-flash-lite-latest');
+  const [activeDefaultModel, setActiveDefaultModel] = useState('gemini-3.1-flash-lite');
 
   if (mode === 'signed_out') {
     return <LoginPage />;

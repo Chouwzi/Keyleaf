@@ -20,7 +20,7 @@ import {
   parseScreenCapturePayload,
 } from '../shared/screenCapturePayload';
 import { useI18n } from '../i18n';
-import { CustomButton, Icon, SegmentedControl, useToast } from '../ui-primitives';
+import { CustomButton, Icon, SegmentedControl, useToast, type CustomButtonVisualSize } from '../ui-primitives';
 import { useDismissibleDisclosure } from './useDismissibleDisclosure';
 import './notePrivacy.css';
 
@@ -812,13 +812,23 @@ export function NotePrivacyTool({
   );
 }
 
-export function RecordingNotice({ className }: { className?: string } = {}) {
+export function RecordingNotice({
+  className,
+  visualSize,
+  pillClassName,
+}: {
+  className?: string;
+  visualSize?: CustomButtonVisualSize;
+  pillClassName?: string;
+} = {}) {
   const { t } = useI18n();
   const { pushToast } = useToast();
   return (
     <CustomButton
       variant="secondary"
-      size="sm"
+      size={visualSize ? undefined : 'sm'}
+      visualSize={visualSize}
+      pillClassName={pillClassName}
       className={className}
       onClick={async () => {
         try {
@@ -829,7 +839,7 @@ export function RecordingNotice({ className }: { className?: string } = {}) {
         }
       }}
     >
-      {t('notePrivacy.copyRecordingNotice')}
+      <span className="truncate">{t('notePrivacy.copyRecordingNotice')}</span>
     </CustomButton>
   );
 }

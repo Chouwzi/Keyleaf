@@ -27,28 +27,31 @@ import type { AudioCaptureMode } from '../bridge-client/transport';
 import type { AudioStatusPayload, PlaybackProgress } from '../bridge-client/types';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { useI18n, type TranslationKey } from '../i18n';
+import type {
+  AudioRecoveryBatchProgress,
+  AudioRecoveryView,
+} from '../shared/audioRecoveryTypes';
 import type { NoteLanguage } from '../shared/noteLanguage';
 import { collectTaskLines } from '../shared/taskMarkdown';
 import {
   CustomButton,
-  CustomSelect,
-  CustomTextarea,
   FluidDropletOrb,
   Icon,
   Popover,
   SegmentedControl,
   Tooltip,
 } from '../ui-primitives';
+import { StudioRailAudioRecoveryRow } from './AudioRecoveryStrip';
 import { FluidSoundVisualizer } from './FluidSoundVisualizer';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { RecordingNotice, usePrivateNotes } from './NotePrivacyControls';
+import { SessionStyleControls } from './SessionStyleControls';
 import { extractCleanOutlineItems, type OutlineItem } from './studioOutline';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { useRightPaneResize } from './useRightPaneResize';
 import {
   DEFAULT_STUDIO_PREFERENCES,
-  NOTE_STYLE_OPTIONS,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './useStudioPreferences';
@@ -85,6 +88,7 @@ export type DesktopStudioRailProps = Readonly<{
     expanded: boolean;
     onExpandedChange: (open: boolean) => void;
   }) => ReactNode;
+  renderStudioLauncher?: ReactNode;
   externalToolPanel?: 'slides' | 'privacy' | null;
   onExternalToolPanelConsumed?: () => void;
   highlightedBlockId: string | null;
@@ -118,6 +122,16 @@ export type DesktopStudioRailProps = Readonly<{
   pendingCaptureSourceKind?: CaptureSourceKind | null;
   studioPreferences?: StudioPreferences;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   refinementStatus?: RefinementStatus;
   qaTurns?: readonly QaTurn[];
   onAskQuestion?: (lectureId: string, question: string) => Promise<QaTurn[]>;
@@ -143,6 +157,11 @@ export type DesktopStudioRailProps = Readonly<{
   onChangeNoteLanguage?: (language: NoteLanguage) => void;
   quickMarkSlot?: ReactNode;
   scrollContainerRef?: RefObject<HTMLElement | null>;
+  audioRecoveryByBlockId?: Readonly<Record<string, AudioRecoveryView>>;
+  audioRecoveryBatch?: AudioRecoveryBatchProgress | null;
+  onRetryLectureAudioClips?: (lectureId: string) => void;
+  onPauseAudioRecoveryBatch?: () => void;
+  onOpenSettings?: () => void;
 }>;
 
 type StudioVoiceMonitorProps = Readonly<{
@@ -815,10 +834,20 @@ type StudioSessionOptionsPopoverProps = Readonly<{
   refinementStatus?: RefinementStatus;
   refiningKind: 'polish' | 'rebuild' | null;
   studioPreferences: StudioPreferences;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
   isStarred?: boolean;
   noteLanguage?: NoteLanguage;
   onClose: () => void;
   onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
   onChangeNoteLanguage?: (language: NoteLanguage) => void;
   onToggleStarred?: (lectureId: string) => void;
   onPolishLecture?: (lectureId: string) => Promise<boolean>;
@@ -828,58 +857,68 @@ type StudioSessionOptionsPopoverProps = Readonly<{
   onSetRefiningKind: (kind: 'polish' | 'rebuild' | null) => void;
 }>;
 
-function renderSessionPreferencesSection(
-  studioPreferences: StudioPreferences,
-  onSaveStudioPreferences?: (prefs: StudioPreferences) => void,
-  noteLanguage?: NoteLanguage,
-  onChangeNoteLanguage?: (language: NoteLanguage) => void,
-  noteLanguageLabel?: string,
-): ReactNode {
-  if (!onSaveStudioPreferences && !(noteLanguage && onChangeNoteLanguage)) return null;
+function renderSessionPreferencesSection(params: Readonly<{
+  activeLectureId: string;
+  isCapturing: boolean;
+  studioPreferences: StudioPreferences;
+  activeSessionStyle?: NoteSummaryStyle;
+  sessionCustomPrompt?: string;
+  liveSwitchPending?: boolean;
+  styleSwitching?: boolean;
+  onSaveStudioPreferences?: (prefs: StudioPreferences) => void;
+  onSwitchSessionStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    customPrompt?: string,
+  ) => void;
+  onApplyLiveStyleNow?: (lectureId: string) => void;
+  noteLanguage?: NoteLanguage;
+  onChangeNoteLanguage?: (language: NoteLanguage) => void;
+  t: TranslateFn;
+}>): ReactNode {
+  const {
+    activeLectureId,
+    isCapturing,
+    studioPreferences,
+    activeSessionStyle,
+    sessionCustomPrompt,
+    liveSwitchPending = false,
+    styleSwitching = false,
+    onSaveStudioPreferences,
+    onSwitchSessionStyle,
+    onApplyLiveStyleNow,
+    noteLanguage,
+    onChangeNoteLanguage,
+    t,
+  } = params;
+  const hasStyleControl = Boolean(onSwitchSessionStyle || onSaveStudioPreferences);
+  if (!hasStyleControl && !(noteLanguage && onChangeNoteLanguage)) return null;
+
   return (
     <div className="flex flex-col gap-2 pb-1">
-      {onSaveStudioPreferences ? (
-        <>
-          <CustomSelect
-            id="studio-note-style"
-            label="Note style"
-            value={studioPreferences.summaryStyle}
-            options={NOTE_STYLE_OPTIONS}
-            onChange={(val) => {
-              onSaveStudioPreferences({
-                ...studioPreferences,
-                summaryStyle: val as NoteSummaryStyle,
-              });
-            }}
-          />
-          {studioPreferences.summaryStyle === 'custom' ? (
-            <CustomTextarea
-              id="studio-custom-instructions"
-              label="Your instructions"
-              rows={2}
-              className="min-h-[68px] text-[16px] min-[960px]:text-[13px]"
-              placeholder="Write how you want notes summarized in plain words..."
-              value={studioPreferences.customSummaryPrompt}
-              onChange={(e) =>
-                onSaveStudioPreferences({
-                  ...studioPreferences,
-                  customSummaryPrompt: e.target.value,
-                })
-              }
-            />
-          ) : null}
-        </>
+      {hasStyleControl ? (
+        <SessionStyleControls
+          idPrefix="studio"
+          lectureId={activeLectureId}
+          isCapturing={isCapturing}
+          studioPreferences={studioPreferences}
+          activeSessionStyle={activeSessionStyle}
+          sessionCustomPrompt={sessionCustomPrompt}
+          liveSwitchPending={liveSwitchPending}
+          styleSwitching={styleSwitching}
+          onSwitchSessionStyle={onSwitchSessionStyle}
+          onApplyLiveStyleNow={onApplyLiveStyleNow}
+          onSaveStudioPreferences={onSaveStudioPreferences}
+        />
       ) : null}
       {noteLanguage && onChangeNoteLanguage ? (
         <div className="flex flex-col gap-1">
-          {noteLanguageLabel ? (
-            <span
-              className="text-[12px] font-medium"
-              style={{ color: 'var(--text-secondary)' }}
-            >
-              {noteLanguageLabel}
-            </span>
-          ) : null}
+          <span
+            className="text-[12px] font-medium"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            {t('noteLanguage.label')}
+          </span>
           <NoteLanguageSelector
             value={noteLanguage}
             onChange={onChangeNoteLanguage}
@@ -1062,10 +1101,16 @@ function StudioSessionOptionsPopover({
   refinementStatus,
   refiningKind,
   studioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
   isStarred = false,
   noteLanguage,
   onClose,
   onSaveStudioPreferences,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   onChangeNoteLanguage,
   onToggleStarred,
   onPolishLecture,
@@ -1111,13 +1156,21 @@ function StudioSessionOptionsPopover({
             </span>
           </CustomButton>
         ) : null}
-        {renderSessionPreferencesSection(
+        {renderSessionPreferencesSection({
+          activeLectureId: activeLecture.id,
+          isCapturing,
           studioPreferences,
+          activeSessionStyle,
+          sessionCustomPrompt,
+          liveSwitchPending,
+          styleSwitching,
           onSaveStudioPreferences,
+          onSwitchSessionStyle,
+          onApplyLiveStyleNow,
           noteLanguage,
           onChangeNoteLanguage,
-          t('noteLanguage.label'),
-        )}
+          t,
+        })}
         {renderSessionRefinementSection({
           activeLectureId: activeLecture.id,
           isCapturing,
@@ -1512,6 +1565,7 @@ function renderRailQuickActions(params: Readonly<{
   canPlayAudio: boolean;
   isPlayingAudio: boolean;
   onTogglePlayAudio?: (lectureId: string) => void;
+  inlineQuickMarkSlot?: ReactNode;
   fluid: boolean;
   t: TranslateFn;
 }>): ReactNode {
@@ -1523,13 +1577,14 @@ function renderRailQuickActions(params: Readonly<{
     canPlayAudio,
     isPlayingAudio,
     onTogglePlayAudio,
+    inlineQuickMarkSlot,
     fluid,
     t,
   } = params;
-  if (!activeLecture) return null;
-  const showEdit = canEditNotes && Boolean(onToggleEditMode);
-  const showPlay = canPlayAudio && Boolean(onTogglePlayAudio);
-  if (!showEdit && !showPlay) return null;
+  if (!activeLecture && !inlineQuickMarkSlot) return null;
+  const showEdit = Boolean(activeLecture) && canEditNotes && Boolean(onToggleEditMode);
+  const showPlay = Boolean(activeLecture) && canPlayAudio && Boolean(onTogglePlayAudio);
+  if (!showEdit && !showPlay && !inlineQuickMarkSlot) return null;
 
   const isEditing = editorMode === 'edit';
 
@@ -1547,7 +1602,7 @@ function renderRailQuickActions(params: Readonly<{
         >
           <CustomButton
             variant={isEditing ? 'primary' : 'secondary'}
-            visualSize="sm"
+            visualSize="md"
             className="w-full"
             pillClassName="w-full justify-center"
             data-testid="studio-rail-edit-toggle"
@@ -1567,10 +1622,10 @@ function renderRailQuickActions(params: Readonly<{
         </Tooltip>
       ) : null}
 
-      {showPlay && onTogglePlayAudio ? (
+      {showPlay && onTogglePlayAudio && activeLecture ? (
         <CustomButton
           variant="secondary"
-          visualSize="sm"
+          visualSize="md"
           className={showEdit ? 'shrink-0' : 'flex-1'}
           pillClassName={showEdit ? undefined : 'w-full justify-center'}
           data-testid="studio-rail-play-audio"
@@ -1582,6 +1637,15 @@ function renderRailQuickActions(params: Readonly<{
             {isPlayingAudio ? t('desktopStudioRail.pauseAudio') : t('desktopStudioRail.playAudio')}
           </span>
         </CustomButton>
+      ) : null}
+
+      {inlineQuickMarkSlot ? (
+        <div
+          data-testid="studio-rail-quick-mark"
+          className={showEdit || showPlay ? 'shrink-0' : 'ml-auto shrink-0'}
+        >
+          {inlineQuickMarkSlot}
+        </div>
       ) : null}
     </div>
   );
@@ -1601,6 +1665,7 @@ export function DesktopStudioRail({
   taskOverviewSlot,
   renderSlidesTool,
   renderPrivacyTool,
+  renderStudioLauncher,
   externalToolPanel = null,
   onExternalToolPanelConsumed,
   highlightedBlockId,
@@ -1630,6 +1695,12 @@ export function DesktopStudioRail({
   pendingCaptureSourceKind = null,
   studioPreferences = DEFAULT_STUDIO_PREFERENCES,
   onSaveStudioPreferences,
+  activeSessionStyle,
+  sessionCustomPrompt,
+  liveSwitchPending = false,
+  styleSwitching = false,
+  onSwitchSessionStyle,
+  onApplyLiveStyleNow,
   refinementStatus,
   qaTurns = [],
   onAskQuestion,
@@ -1653,6 +1724,11 @@ export function DesktopStudioRail({
   onChangeNoteLanguage,
   quickMarkSlot,
   scrollContainerRef,
+  audioRecoveryByBlockId,
+  audioRecoveryBatch = null,
+  onRetryLectureAudioClips,
+  onPauseAudioRecoveryBatch,
+  onOpenSettings,
 }: DesktopStudioRailProps) {
   const { t } = useI18n();
   const [refiningKind, setRefiningKind] = useState<'polish' | 'rebuild' | null>(null);
@@ -1864,6 +1940,17 @@ export function DesktopStudioRail({
           unsupportedHint: meetingTabAudioFallback?.hint ?? null,
         })}
 
+        {activeLecture && audioRecoveryByBlockId && onRetryLectureAudioClips && onOpenSettings ? (
+          <StudioRailAudioRecoveryRow
+            lectureId={activeLecture.id}
+            recoveryByBlockId={audioRecoveryByBlockId}
+            batch={audioRecoveryBatch}
+            onRetryAll={onRetryLectureAudioClips}
+            onPauseBatch={onPauseAudioRecoveryBatch}
+            onOpenSettings={onOpenSettings}
+          />
+        ) : null}
+
         <div className="flex flex-col gap-2">
           {renderDesktopAudioSourceControl({
             isCapturing,
@@ -1896,14 +1983,17 @@ export function DesktopStudioRail({
           })}
 
           {showRecordingNotice ? (
-            <div className="pt-0.5">
-              <RecordingNotice className="w-full justify-center" />
-            </div>
-          ) : null}
-
-          {!fluid && isCapturing && quickMarkSlot ? (
-            <div data-testid="studio-rail-quick-mark" className="pt-0.5">
-              {quickMarkSlot}
+            <div className="flex items-center gap-2 pt-0.5">
+              <RecordingNotice
+                visualSize="md"
+                className="min-w-0 flex-1 w-full"
+                pillClassName="w-full min-w-0 justify-center px-2.5"
+              />
+              {!fluid && isCapturing && quickMarkSlot ? (
+                <div data-testid="studio-rail-quick-mark" className="shrink-0">
+                  {quickMarkSlot}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1917,6 +2007,10 @@ export function DesktopStudioRail({
         canPlayAudio,
         isPlayingAudio,
         onTogglePlayAudio,
+        inlineQuickMarkSlot:
+          !showRecordingNotice && !fluid && isCapturing && quickMarkSlot
+            ? quickMarkSlot
+            : undefined,
         fluid,
         t,
       })}
@@ -1941,6 +2035,12 @@ export function DesktopStudioRail({
                 onExpandedChange: (open) => setActiveToolPanel(open ? 'privacy' : null),
               })
             : null}
+        </div>
+      ) : null}
+
+      {renderStudioLauncher ? (
+        <div data-testid="studio-launcher-bar" className="shrink-0">
+          {renderStudioLauncher}
         </div>
       ) : null}
 
@@ -2038,10 +2138,16 @@ export function DesktopStudioRail({
           refinementStatus={refinementStatus}
           refiningKind={refiningKind}
           studioPreferences={studioPreferences}
+          activeSessionStyle={activeSessionStyle}
+          sessionCustomPrompt={sessionCustomPrompt}
+          liveSwitchPending={liveSwitchPending}
+          styleSwitching={styleSwitching}
           isStarred={isStarred}
           noteLanguage={noteLanguage}
           onClose={() => setSessionMenuOpen(false)}
           onSaveStudioPreferences={onSaveStudioPreferences}
+          onSwitchSessionStyle={onSwitchSessionStyle}
+          onApplyLiveStyleNow={onApplyLiveStyleNow}
           onChangeNoteLanguage={onChangeNoteLanguage}
           onToggleStarred={onToggleStarred}
           onPolishLecture={onPolishLecture}

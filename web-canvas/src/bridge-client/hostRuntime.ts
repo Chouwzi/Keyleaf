@@ -8,12 +8,19 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import {
+  EMPTY_AUDIO_RECOVERY_SNAPSHOT,
+  type AudioRecoveryBridge,
+  type AudioRecoverySnapshot,
+} from '../shared/audioRecoveryTypes';
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { SmartCaptureStatusSnapshot } from '../shared/screenCapturePayload';
+import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
 import { BrowserLiveHostLink } from './browserLiveHostLink';
 import { TauriHostLink, hasTauriHostLink } from './tauriHostLink';
@@ -36,6 +43,7 @@ import {
   type IntentOp,
   type IntentPayloadForOp,
   type IntentReply,
+  type LectureStyleState,
   type NoteSummaryStyle,
   type PermissionKind,
   type PlaybackProjection,
@@ -43,6 +51,7 @@ import {
   type RunAssistantPayload,
   type SecretPersistenceBridge,
   type StudioPreferencesPatch,
+  type SwitchLectureStyleResult,
   type TelemetryKind,
   type VaultProjection,
   type WriteOnlySecrets,
@@ -96,6 +105,17 @@ export interface HostRuntime {
   ) => Promise<EndpointHealthResult>;
   readonly hasCloudAuth?: () => boolean;
   readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
+  readonly getLectureStyleState?: (lectureId: string) => LectureStyleState;
+  readonly switchLectureStyle?: (
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly applyLiveStyleNow?: (lectureId: string) => Promise<SwitchLectureStyleResult>;
+  readonly refreshCompressedStyleFromSnapshot?: (
+    lectureId: string,
+  ) => Promise<SwitchLectureStyleResult>;
+  readonly subscribeLectureStyleState?: (listener: () => void) => () => void;
   readonly secretPersistence?: SecretPersistenceBridge;
   readonly courseQa?: CourseQaBridge;
   readonly getCloudBaseUrl?: () => string | null;
@@ -108,6 +128,9 @@ export interface HostRuntime {
   readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
   readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
   readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
+  readonly aiChat?: AiChatBridge;
+  readonly studioArtifacts?: StudioArtifactsBridge;
+  readonly audioRecovery?: AudioRecoveryBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -151,6 +174,11 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly testEndpointForMode?: HostRuntime['testEndpointForMode'];
   readonly hasCloudAuth?: HostRuntime['hasCloudAuth'];
   readonly setCaptureStyleOverride?: HostRuntime['setCaptureStyleOverride'];
+  readonly getLectureStyleState?: HostRuntime['getLectureStyleState'];
+  readonly switchLectureStyle?: HostRuntime['switchLectureStyle'];
+  readonly applyLiveStyleNow?: HostRuntime['applyLiveStyleNow'];
+  readonly refreshCompressedStyleFromSnapshot?: HostRuntime['refreshCompressedStyleFromSnapshot'];
+  readonly subscribeLectureStyleState?: HostRuntime['subscribeLectureStyleState'];
   readonly secretPersistence?: HostRuntime['secretPersistence'];
   readonly courseQa?: HostRuntime['courseQa'];
   readonly getCloudBaseUrl?: HostRuntime['getCloudBaseUrl'];
@@ -160,6 +188,9 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly getCloudSyncStatus?: HostRuntime['getCloudSyncStatus'];
   readonly observeCloudSyncStatus?: HostRuntime['observeCloudSyncStatus'];
   readonly observeCloudAuthUnauthorized?: HostRuntime['observeCloudAuthUnauthorized'];
+  readonly aiChat?: HostRuntime['aiChat'];
+  readonly studioArtifacts?: HostRuntime['studioArtifacts'];
+  readonly audioRecovery?: HostRuntime['audioRecovery'];
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -196,6 +227,22 @@ export class DefaultHostRuntime implements HostRuntime {
     if (link.setCaptureStyleOverride) {
       this.setCaptureStyleOverride = link.setCaptureStyleOverride.bind(link);
     }
+    if (link.getLectureStyleState) {
+      this.getLectureStyleState = link.getLectureStyleState.bind(link);
+    }
+    if (link.switchLectureStyle) {
+      this.switchLectureStyle = link.switchLectureStyle.bind(link);
+    }
+    if (link.applyLiveStyleNow) {
+      this.applyLiveStyleNow = link.applyLiveStyleNow.bind(link);
+    }
+    if (link.refreshCompressedStyleFromSnapshot) {
+      this.refreshCompressedStyleFromSnapshot =
+        link.refreshCompressedStyleFromSnapshot.bind(link);
+    }
+    if (link.subscribeLectureStyleState) {
+      this.subscribeLectureStyleState = link.subscribeLectureStyleState.bind(link);
+    }
     if (link.secretPersistence) {
       this.secretPersistence = link.secretPersistence;
     }
@@ -222,6 +269,15 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.observeCloudAuthUnauthorized) {
       this.observeCloudAuthUnauthorized = link.observeCloudAuthUnauthorized.bind(link);
+    }
+    if (link.aiChat) {
+      this.aiChat = link.aiChat;
+    }
+    if (link.studioArtifacts) {
+      this.studioArtifacts = link.studioArtifacts;
+    }
+    if (link.audioRecovery) {
+      this.audioRecovery = link.audioRecovery;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;
@@ -787,5 +843,53 @@ export function useVaultFacet(): VaultFacet {
       ...methods,
     }),
     [state, generation, methods],
+  );
+}
+
+const NOOP_UNSUBSCRIBE = () => () => {};
+const EMPTY_RECOVERY_SNAPSHOT_GETTER = () => EMPTY_AUDIO_RECOVERY_SNAPSHOT;
+
+export interface AudioRecoveryFacet {
+  readonly snapshot: AudioRecoverySnapshot;
+  readonly supported: boolean;
+  getPendingCount: (lectureId?: string | null) => number;
+  retryClip: (lectureId: string, blockId: string) => Promise<boolean>;
+  retryLectureClips: (lectureId: string) => Promise<void>;
+  pauseBatch: () => void;
+  dismissClip: (lectureId: string, blockId: string) => Promise<boolean>;
+}
+
+export function useAudioRecovery(): AudioRecoveryFacet {
+  const runtime = useHostRuntime();
+  const bridge = runtime.audioRecovery;
+
+  const subscribe = useMemo(
+    () => (bridge ? (listener: () => void) => bridge.observe(listener) : NOOP_UNSUBSCRIBE),
+    [bridge],
+  );
+  const getSnapshot = useMemo(
+    () => (bridge ? () => bridge.getSnapshot() : EMPTY_RECOVERY_SNAPSHOT_GETTER),
+    [bridge],
+  );
+
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, EMPTY_RECOVERY_SNAPSHOT_GETTER);
+
+  return useMemo<AudioRecoveryFacet>(
+    () => ({
+      snapshot,
+      supported: Boolean(bridge),
+      getPendingCount: (lectureId?: string | null) =>
+        bridge ? bridge.getPendingRecoveryCount(lectureId) : 0,
+      retryClip: (lectureId: string, blockId: string) =>
+        bridge ? bridge.retryClip(lectureId, blockId) : Promise.resolve(false),
+      retryLectureClips: (lectureId: string) =>
+        bridge ? bridge.retryLectureClips(lectureId) : Promise.resolve(),
+      pauseBatch: () => {
+        bridge?.pauseBatch();
+      },
+      dismissClip: (lectureId: string, blockId: string) =>
+        bridge ? bridge.dismissClip(lectureId, blockId) : Promise.resolve(false),
+    }),
+    [snapshot, bridge],
   );
 }

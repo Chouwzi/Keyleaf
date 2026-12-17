@@ -949,7 +949,8 @@ describe('+ New Lecture capture mode selection flow', () => {
       document.body.querySelector('[data-testid="new-lecture-language-more"]')?.textContent,
     ).toContain('日本語');
 
-    // Clicking Online Meeting while summaryStyle === 'auto' without toggling passes sessionStyleOverride: 'meeting' without overwriting persisted 'auto' (S10)
+    // Clicking Online Meeting while summaryStyle === 'auto' keeps sessionStyleOverride: null
+    // (Auto infers style organically from speech/captions instead of silently hijacking Tab Audio lectures into meeting mode)
     const meetingBtn = document.body.querySelector<HTMLButtonElement>(
       '[data-testid="new-lecture-mode-meeting"]',
     );
@@ -958,10 +959,15 @@ describe('+ New Lecture capture mode selection flow', () => {
     });
     expect(onChangeSummaryStyle).not.toHaveBeenCalled();
     expect(onConfirmStart).toHaveBeenCalledWith('c1', 'meeting_tab', {
-      sessionStyleOverride: 'meeting',
+      sessionStyleOverride: null,
     });
 
-    // Explicitly toggling Study calls onChangeSummaryStyle('study') and clears session override
+    // 1-line expectation subtitle renders cleanly under the Note Style selector
+    expect(
+      document.body.querySelector('[data-testid="new-lecture-style-desc"]')?.textContent,
+    ).toBeTruthy();
+
+    // Explicitly toggling Study Guide calls onChangeSummaryStyle('study') and keeps sessionStyleOverride: null
     const studyBtn = document.body.querySelector<HTMLButtonElement>(
       '[data-testid="new-lecture-style-study"]',
     );

@@ -1,0 +1,134 @@
+/* Scoped Mindmap Studio styles — loaded strictly inside the lazy Mindmap chunk. */
+
+.kl-mindmap-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-radius: 16px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--mm-canvas, var(--bg-canvas));
+  overflow: hidden;
+  user-select: none;
+}
+
+.kl-mindmap-stage .react-flow {
+  background-color: var(--mm-canvas, var(--bg-canvas));
+}
+
+/* Invisible edge-anchored handles: connectors meet the exact card silhouette cleanly. */
+.kl-mindmap-stage .react-flow__handle {
+  width: 1px;
+  height: 1px;
+  min-width: 1px;
+  min-height: 1px;
+  border: 0;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.kl-mindmap-stage .react-flow__node {
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.kl-mindmap-stage .react-flow__node:focus,
+.kl-mindmap-stage .react-flow__node:focus-visible {
+  outline: none;
+}
+
+/* Smooth GPU-composited layout morph when switching between Radial / Logic / Org / Flowchart / Timeline. */
+.kl-mindmap-stage[data-morphing='true'] .react-flow__node:not(.dragging) {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.kl-mindmap-stage .react-flow__node.dragging {
+  opacity: 0.78;
+  cursor: grabbing;
+  z-index: 50;
+}
+
+.kl-mindmap-node-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-family: var(--font-sans);
+  box-sizing: border-box;
+  transition: box-shadow 150ms ease, border-color 150ms ease, background-color 150ms ease;
+}
+
+.kl-mindmap-node-card .katex {
+  font-size: 0.96em;
+}
+
+.kl-mindmap-node-card[data-selected='true'] {
+  box-shadow: 0 0 0 2px var(--mm-focus, var(--accent-text)), 0 6px 18px rgba(15, 23, 42, 0.1);
+}
+
+.kl-mindmap-node-card[data-drop-target='true'] {
+  box-shadow: 0 0 0 2.5px var(--mm-focus, var(--accent-text)), 0 0 0 6px var(--accent-soft-alpha);
+}
+
+.kl-mindmap-stage .react-flow__node:focus-visible .kl-mindmap-node-card {
+  box-shadow: 0 0 0 2px var(--mm-focus, var(--accent-text)), 0 0 0 4px var(--bg-canvas);
+}
+
+.kl-mindmap-inline-input {
+  width: 100%;
+  min-width: 96px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  padding: 0;
+  margin: 0;
+}
+
+/* Prevent iOS WebKit auto-zoom on compact touch inputs (webkit-guardrails.spec.ts). */
+@media (max-width: 959px), (pointer: coarse) {
+  .kl-mindmap-inline-input,
+  .kl-mindmap-popover-input {
+    font-size: 16px !important;
+    line-height: 1.4 !important;
+  }
+}
+
+.kl-mindmap-stage .react-flow__minimap {
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-float);
+  overflow: hidden;
+}
+
+.kl-mindmap-floating-bar {
+  background-color: var(--glass-bg-regular, var(--bg-elevated));
+  border: 1px solid var(--glass-border, var(--border-hairline));
+  box-shadow: var(--shadow-float);
+  -webkit-backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 160%));
+  backdrop-filter: blur(var(--glass-blur, 14px)) saturate(var(--glass-saturate, 160%));
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .kl-mindmap-floating-bar {
+    background-color: var(--glass-bg-opaque, var(--bg-elevated));
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kl-mindmap-stage[data-morphing='true'] .react-flow__node,
+  .kl-mindmap-node-card {
+    transition: none !important;
+  }
+}

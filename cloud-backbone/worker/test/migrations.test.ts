@@ -22,6 +22,7 @@ const EXPECTED_STUDIO_PREF_COLUMNS = [
 
 const SECRET_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: 'Google API key', regex: /AIza[0-9A-Za-z\-_]{35}/ },
+  { name: 'Google AQ API key', regex: /AQ\.[0-9A-Za-z\-_.]{24,}/ },
   { name: 'GitHub PAT', regex: /gh[pousr]_[A-Za-z0-9_]{30,}/ },
   { name: 'AWS Access Key', regex: /AKIA[0-9A-Z]{16}/ },
   { name: 'Private Key block', regex: /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----/ },
@@ -155,8 +156,11 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
       }
     }
     expect(wrangler).toContain('"observability"');
-    expect(wrangler).toContain('"DEFAULT_FAST_MODEL": "gemini-flash-lite-latest"');
-    expect(wrangler).toContain('"DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest"');
+    expect(wrangler).toContain('"fetch_redirect_error"');
+    expect(wrangler).toContain('"placement"');
+    expect(wrangler).toContain('aiplatform.googleapis.com');
+    expect(wrangler).toContain('"DEFAULT_FAST_MODEL": "gemini-3.1-flash-lite"');
+    expect(wrangler).toContain('"DEFAULT_DEEP_MODEL": "gemini-3.1-flash-lite"');
   });
 
   test('0003_admin_models_users_quotas_audit.sql enforces ENABLE + FORCE RLS, 4 policies per table, SECURITY INVOKER only, and gemini-flash-lite-latest seed', async () => {
@@ -332,8 +336,9 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(sql).toContain("'gemini-flash-lite-latest'");
 
     const { SqliteD1TestDatabase } = await import('./d1Harness');
-    const db = await SqliteD1TestDatabase.createMigrated();
+    const db = new SqliteD1TestDatabase();
     try {
+      db.sqlite.exec(rawSql);
       const defModel = await db
         .prepare(`SELECT id, enabled, is_default_fast, is_default_deep FROM ai_models WHERE id = ?`)
         .bind('gemini-flash-lite-latest')
@@ -356,6 +361,94 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
         uniqueBlocked = true;
       }
       expect(uniqueBlocked).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('d1/migrations/0005_single_gemini_3_1_flash_lite.sql removes all other models, adds aiplatform.googleapis.com, recovers NETWORK_ERROR cooldown keys, and is idempotent', async () => {
+    const rawSql0001 = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
+    const rawSql0002 = await readRelativeText('../../d1/migrations/0002_provider_key_pool.sql');
+    const rawSql0003 = await readRelativeText('../../d1/migrations/0003_oauth_identities.sql');
+    const rawSql0004 = await readRelativeText('../../d1/migrations/0004_usage_tokens_and_cache.sql');
+    const rawSql0005 = await readRelativeText('../../d1/migrations/0005_single_gemini_3_1_flash_lite.sql');
+    const sql = rawSql0005.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).not.toMatch(/\bBEGIN\b/i);
+    expect(sql).not.toMatch(/\bCOMMIT\b/i);
+    expect(sql).toContain("DELETE FROM ai_models");
+    expect(sql).toContain("'gemini-3.1-flash-lite'");
+    expect(sql).toContain("'aiplatform.googleapis.com'");
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(rawSql0005)).toBe(false);
+    }
+
+    const { SqliteD1TestDatabase } = await import('./d1Harness');
+    const db = new SqliteD1TestDatabase();
+    try {
+      db.sqlite.exec(rawSql0001);
+      db.sqlite.exec(rawSql0002);
+      db.sqlite.exec(rawSql0003);
+      db.sqlite.exec(rawSql0004);
+
+      // Simulate live D1 state before 0005: NETWORK_ERROR cooldown key + invalid key + legacy models
+      await db
+        .prepare(
+          `INSERT INTO provider_api_keys (
+             id, provider, label, masked_hint, key_fingerprint, encrypted_secret,
+             enabled, status, cooldown_until, consecutive_errors, last_error_code, created_at, updated_at
+           ) VALUES
+             ('k-net-err', 'gemini', 'Vertex', 'AQ.A...SBFA', '${'a'.repeat(64)}', 'v1:iv:ct', 1, 'cooldown', 9999999999999, 7, 'NETWORK_ERROR', 1, 1),
+             ('k-invalid', 'gemini', 'Revoked', 'AIza...0000', '${'b'.repeat(64)}', 'v1:iv:ct', 1, 'invalid', NULL, 2, 'HTTP_401', 1, 1)`,
+        )
+        .run();
+
+      // Apply 0005 twice to guarantee strict idempotency
+      db.sqlite.exec(rawSql0005);
+      db.sqlite.exec(rawSql0005);
+
+      const models = await db
+        .prepare(
+          `SELECT id, display_name, provider, enabled, is_default_fast, is_default_deep, input_cost_per_1m_usd, output_cost_per_1m_usd FROM ai_models`,
+        )
+        .all<Record<string, unknown>>();
+      expect(models.results).toEqual([
+        {
+          id: 'gemini-3.1-flash-lite',
+          display_name: 'Gemini 3.1 Flash-Lite',
+          provider: 'gemini',
+          enabled: 1,
+          is_default_fast: 1,
+          is_default_deep: 1,
+          input_cost_per_1m_usd: 0.25,
+          output_cost_per_1m_usd: 1.5,
+        },
+      ]);
+
+      const cfgRow = await db
+        .prepare(`SELECT allowed_upstream_hosts_json FROM system_config WHERE id = 1`)
+        .first<Record<string, unknown>>();
+      const hosts = JSON.parse(String(cfgRow?.['allowed_upstream_hosts_json'])) as string[];
+      expect(hosts.filter((h) => h === 'aiplatform.googleapis.com')).toHaveLength(1);
+      expect(hosts).toContain('generativelanguage.googleapis.com');
+
+      const netKey = await db
+        .prepare(`SELECT status, cooldown_until, consecutive_errors, last_error_code FROM provider_api_keys WHERE id = 'k-net-err'`)
+        .first<Record<string, unknown>>();
+      expect(netKey).toEqual({
+        status: 'healthy',
+        cooldown_until: null,
+        consecutive_errors: 0,
+        last_error_code: null,
+      });
+
+      const invKey = await db
+        .prepare(`SELECT status, last_error_code FROM provider_api_keys WHERE id = 'k-invalid'`)
+        .first<Record<string, unknown>>();
+      expect(invKey).toEqual({
+        status: 'invalid',
+        last_error_code: 'HTTP_401',
+      });
     } finally {
       db.close();
     }
@@ -595,6 +688,11 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     expect(live).toContain('"!/admin/assets/*"');
     expect(live).toContain('"d1_databases"');
     expect(live).toContain('"observability"');
+    expect(live).toContain('"fetch_redirect_error"');
+    expect(live).toContain('"placement"');
+    expect(live).toContain('aiplatform.googleapis.com');
+    expect(live).toContain('"DEFAULT_FAST_MODEL": "gemini-3.1-flash-lite"');
+    expect(live).toContain('"DEFAULT_DEEP_MODEL": "gemini-3.1-flash-lite"');
     expect(live).not.toContain('"cpu_ms": 30000');
     expect(live).not.toContain('"R2_AUDIO"');
     expect(live).not.toContain('127.0.0.1:5173');

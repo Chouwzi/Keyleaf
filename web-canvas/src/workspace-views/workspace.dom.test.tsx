@@ -3091,20 +3091,36 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
       const quickMarkSlot = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
       expect(quickMarkSlot).not.toBeNull();
-      const quickMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>('button[aria-label="Add quick mark"]');
-      expect(quickMarkBtn).not.toBeNull();
+      const primaryMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-primary"]',
+      );
+      expect(primaryMarkBtn).not.toBeNull();
 
+      // 1-tap instant zero-classification mark adds a callout block immediately
       const blocksBefore = rt.read().document.blocks.length;
-      act(() => quickMarkBtn!.click());
-      const keyPointBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
-        .find((b) => b.textContent?.includes('Key Point'));
-      expect(keyPointBtn).toBeDefined();
       await act(async () => {
-        keyPointBtn!.click();
+        primaryMarkBtn!.click();
         await Promise.resolve();
         await Promise.resolve();
       });
       expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBefore);
+
+      // Optional chevron opens typed-tag popover
+      const tagMenuBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-tag-menu"]',
+      );
+      expect(tagMenuBtn).not.toBeNull();
+      act(() => tagMenuBtn!.click());
+      const needReviewBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Need Review'));
+      expect(needReviewBtn).toBeDefined();
+      const blocksBeforeTag = rt.read().document.blocks.length;
+      await act(async () => {
+        needReviewBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBeforeTag);
     } finally {
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
     }

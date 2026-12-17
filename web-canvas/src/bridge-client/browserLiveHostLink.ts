@@ -14,6 +14,7 @@ import {
   parseMeetStageHeartbeatMessage,
   parseMeetStagePurgeMessage,
 } from './meetStageRelay';
+import type { AudioRecoveryBridge } from '../shared/audioRecoveryTypes';
 import type { FileSummaryProgress } from '../shared/fileSummary';
 import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteFormatting';
 import { readStoredNoteLanguage } from '../shared/noteLanguage';
@@ -51,6 +52,7 @@ import {
   type HostToWebFrame,
   type IntentReply,
   type IntentRequest,
+  type LectureStyleState,
   type NotebookIntentRequest,
   type NoteSummaryStyle,
   type PlaybackIntentRequest,
@@ -58,9 +60,11 @@ import {
   type PlaybackTelemetryPayload,
   type SecretPersistenceBridge,
   type StatePatch,
+  type SwitchLectureStyleResult,
   type VaultIntentRequest,
   type WriteOnlySecrets,
 } from './hostLink';
+import type { AudioRecoveryStore } from './live-browser/audioRecoveryStore';
 import {
   type CaptureActionResult,
   LiveSessionController,
@@ -86,12 +90,17 @@ import {
   readRememberKeysPreference,
   writeRememberKeysPreference,
 } from './live-browser/pcSecretVault';
+import type { AiChatBridge } from './aiChatTypes';
 import {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
   type CourseQaResult,
   type CourseQaTurn,
 } from './courseQaTypes';
+import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
+import type { PcAiChatStore } from './live-browser/pcAiChatStore';
+import type { StudioArtifactsBridge } from './studioArtifactBridge';
+import type { StudioScopeKind } from '../shared/studioArtifactTypes';
 import {
   buildCoursePromptContext,
   buildEmptyCourseQaResult,
@@ -100,6 +109,17 @@ import {
   runLiveCourseQaTurn,
   subscribeCourseQaStream,
 } from './live-browser/pcCourseQa';
+import { runLiveStudioActionExtraction } from './live-browser/pcStudioArtifacts';
+import {
+  runLiveStudioMindmapBranchAction,
+  runLiveStudioMindmapGeneration,
+  type MindmapRunParams,
+} from './live-browser/pcStudioMindmap';
+import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
+import {
+  buildStudioSourceContext,
+  extractPrivacyInfo,
+} from './live-browser/studioSourceContext';
 import { cleanTutorAnswer, runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
 import {
   classifyPipelineError,
@@ -244,8 +264,11 @@ export interface BrowserLiveHostLinkOptions {
   useCloudCookieAuth?: boolean;
   serviceModeStorage?: Storage | null;
   secretVault?: PcSecretVault | null;
+  aiChatStore?: PcAiChatStore;
   rememberKeysStorage?: Storage | null;
   secretSessionStorage?: Storage | null;
+  studioArtifactsStore?: StudioArtifactsStore;
+  audioRecoveryStore?: AudioRecoveryStore;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -304,6 +327,11 @@ export class BrowserLiveHostLink implements HostLink {
   private secretsHydrated = false;
   readonly secretPersistence: SecretPersistenceBridge;
   readonly courseQa: CourseQaBridge;
+  private readonly aiChatEngine: PcAiChatEngine;
+  readonly aiChat: AiChatBridge;
+  readonly studioArtifacts: StudioArtifactsBridge;
+  readonly audioRecovery: AudioRecoveryBridge;
+  private readonly studioStore: StudioArtifactsStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -366,6 +394,123 @@ export class BrowserLiveHostLink implements HostLink {
         this.askCourseQuestion(courseId, question),
     };
 
+    this.studioStore = options.studioArtifactsStore ?? new StudioArtifactsStore();
+    this.studioArtifacts = {
+      getScopeSummary: async (scope) => {
+        const counts = await this.studioStore.getScopeCounts(scope, this.clock());
+        const privacy = extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        );
+        return {
+          ...counts,
+          excludedPrivateCount: privacy.excludedPrivateCount,
+          publicBlockCount: privacy.publicBlockCount,
+          privacyUnavailable: privacy.privacyUnavailable,
+        };
+      },
+      getScopePrivacyInfo: (scope) =>
+        extractPrivacyInfo(
+          buildStudioSourceContext({
+            store: this.store,
+            scopeKind: scope.scopeKind,
+            scopeId: scope.scopeId,
+          }),
+        ),
+      getScopeNoteBlocks: (scope) => {
+        const ctx = buildStudioSourceContext({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+        });
+        if (!ctx) return [];
+        return ctx.lectures.map((entry) => ({
+          lectureId: entry.lecture.id,
+          lectureTitle: entry.lecture.title,
+          durationMs: entry.lecture.durationMs,
+          audioPath: entry.lecture.audioPath,
+          publicBlocks: entry.publicBlocks,
+        }));
+      },
+      listActionItems: (scope) => this.studioStore.listActionItems(scope),
+      saveActionItem: (item) => this.studioStore.saveActionItem(item),
+      saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
+      deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
+      extractActionItems: async (scope, extractOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const stored =
+          extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return {
+            items: [],
+            detectedParticipants: [],
+            privacy: extractPrivacyInfo(null),
+            usedAi: false,
+          };
+        }
+        const res = await runLiveStudioActionExtraction({
+          store: this.store,
+          scopeKind: scope.scopeKind,
+          scopeId: scope.scopeId,
+          aiClient: this.aiClient,
+          hostedBridge: this.hostedBridge,
+          isHostedActive: this.isHostedModeActive(),
+          ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+          onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+          existingItems: stored,
+          userName: extractOptions?.userName ?? null,
+          language: extractOptions?.language ?? readStoredNoteLanguage(),
+          useAi: extractOptions?.useAi ?? true,
+          maskSensitive: extractOptions?.maskSensitive ?? false,
+          clock: this.clock,
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return res;
+        }
+        await this.studioStore.saveActionItems(scope, res.items);
+        return res;
+      },
+      deleteScopeArtifacts: (scopeKind, scopeId) =>
+        this.studioStore.deleteScope(scopeKind, scopeId),
+      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
+      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
+      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
+      generateMindmap: async (scope, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapGeneration({
+          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
+          language: genOptions?.language ?? readStoredNoteLanguage(),
+          useAi: genOptions?.useAi ?? true,
+          maskSensitive: genOptions?.maskSensitive ?? false,
+          layout: genOptions?.layout,
+          stylePreset: genOptions?.stylePreset,
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc: null, privacy: res.privacy, usedAi: false };
+        }
+        return res;
+      },
+      transformMindmapBranch: async (scope, doc, nodeId, action, genOptions) => {
+        const startEpoch = this.studioStore.getScopeEpoch();
+        const res = await runLiveStudioMindmapBranchAction({
+          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
+          language: genOptions?.language ?? readStoredNoteLanguage(),
+          useAi: genOptions?.useAi ?? true,
+          maskSensitive: genOptions?.maskSensitive ?? false,
+          doc,
+          nodeId,
+          action,
+        });
+        if (this.studioStore.getScopeEpoch() !== startEpoch) {
+          return { doc, usedAi: false, changed: false };
+        }
+        return res;
+      },
+    };
+
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.serviceModeStorage = options.serviceModeStorage;
     this.explicitCloudAuthTokenProvider = options.getCloudAuthToken;
@@ -375,6 +520,21 @@ export class BrowserLiveHostLink implements HostLink {
       ? options.cloudSyncClient.baseUrl
       : resolveHostedCloudBaseUrl(options.cloudBaseUrl);
     this.configureCloudClient(resolvedCloudBaseUrl, options.cloudSyncClient ?? null);
+    this.aiChatEngine = new PcAiChatEngine({
+      store: this.store,
+      chatStore: options.aiChatStore,
+      aiClient: this.aiClient,
+      hosted: {
+        isActive: () => this.isHostedModeActive() && this.hostedBridge !== null,
+        getBridge: () => this.hostedBridge,
+        getPreferences: () => this.getEffectiveCapturePreferences(),
+        getRevision: () => this.store.getRevision(),
+        onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+      },
+      ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+      clock: this.clock,
+    });
+    this.aiChat = this.aiChatEngine;
 
     this.player = new PcAudioPlayerController(
       (progress) => {
@@ -382,6 +542,8 @@ export class BrowserLiveHostLink implements HostLink {
       },
       {
         resolveLiveAudio: (lectureId) => this.sessionController.getLiveAudioSegments(lectureId),
+        resolveClipAudio: (lectureId, positionMs) =>
+          this.sessionController.loadClipAudioForPlayback(lectureId, positionMs),
       },
     );
 
@@ -390,6 +552,7 @@ export class BrowserLiveHostLink implements HostLink {
       store: this.store,
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
+      audioRecoveryStore: options.audioRecoveryStore,
       hosted: {
         isActive: () => self.isHostedModeActive(),
         getServiceFingerprintContext: () => {
@@ -397,6 +560,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             serviceMode: active ? 'hosted' : 'personal',
             cloudBaseUrl: active ? self.cloudBaseUrl ?? '' : '',
+            userScope: self.activeCloudUserId ?? '__local__',
           };
         },
         get bridge(): HostedSynthesisBridge {
@@ -455,8 +619,20 @@ export class BrowserLiveHostLink implements HostLink {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
+        onDeleteBookmarkBlock: (lectureId, blockId) => {
+          const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+          if (mutations.length === 0) return false;
+          this.enqueueUserBlockDelete(lectureId, blockId);
+          this.emitNotebookDelta({
+            lectureId,
+            revision: this.store.getRevision(),
+            mutations,
+          });
+          return true;
+        },
       },
     });
+    this.audioRecovery = this.sessionController.audioRecoveryBridge;
   }
 
   private get isSilenced(): boolean {
@@ -471,6 +647,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.disposed = false;
     this.sessionController.markStarted();
     void this.ensureSecretsHydrated();
+    void this.sessionController.hydrateAudioRecovery();
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
         this.unsubscribeMeetingWorkspace?.();
@@ -534,6 +711,8 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator = null;
     this.syncStatusListeners.clear();
     this.authUnauthorizedListeners.clear();
+    this.aiChatEngine.abortAll();
+    this.studioStore.close();
     this.sessionController.dispose();
     this.player.cleanup();
     this.listeners.clear();
@@ -552,6 +731,31 @@ export class BrowserLiveHostLink implements HostLink {
 
   setCaptureStyleOverride(style: NoteSummaryStyle | null): void {
     this.sessionSummaryStyleOverride = style;
+  }
+
+  getLectureStyleState(lectureId: string): LectureStyleState {
+    this.sessionController.hydrateLectureStyleState(lectureId);
+    return this.sessionController.getLectureStyleState(lectureId);
+  }
+
+  switchLectureStyle(
+    lectureId: string,
+    style: NoteSummaryStyle,
+    options?: { customPrompt?: string },
+  ): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.switchLectureStyle(lectureId, style, options);
+  }
+
+  applyLiveStyleNow(lectureId: string): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.applyLiveStyleNow(lectureId);
+  }
+
+  refreshCompressedStyleFromSnapshot(lectureId: string): Promise<SwitchLectureStyleResult> {
+    return this.sessionController.refreshCompressedStyleFromSnapshot(lectureId);
+  }
+
+  subscribeLectureStyleState(listener: () => void): () => void {
+    return this.sessionController.subscribeLectureStyleState(listener);
   }
 
   private getEffectiveCapturePreferences(): StudioCapturePreferences {
@@ -638,8 +842,28 @@ export class BrowserLiveHostLink implements HostLink {
     if (this.disposed) return Promise.resolve();
     if (!authenticated) {
       const hadCloudUser = this.activeCloudUserId !== null;
+      const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
+      this.aiChatEngine.abortAll();
+      if (hadCloudUser) {
+        this.player.reset();
+      }
+      const purgePromise = hadCloudUser
+        ? this.sessionController
+            .handleUserScopeChange({
+              nextUserId: null,
+              isSignOut: true,
+              prevSaveLocalAudioBackup: prevKeepLocalAudio,
+            })
+            .then(() => {
+              if (!this.disposed && this.activeCloudUserId === null) {
+                return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
+              }
+              return undefined;
+            })
+            .catch(() => undefined)
+        : Promise.resolve();
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
         setStarredLecturesUserScope(null);
@@ -647,27 +871,49 @@ export class BrowserLiveHostLink implements HostLink {
         this.store.clearDocumentDataInMemory();
         this.qaUndoSnapshots.clear();
         this.courseQaTurns.clear();
+        this.aiChatEngine.setUserScope(null);
+        this.studioStore.setUserScope(null);
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
       this.emitVaultReset();
       this.notifySyncStatusListeners();
-      return done;
+      return Promise.all([done, purgePromise]).then(() => undefined);
     }
 
+    const prevCloudUserId = this.activeCloudUserId;
     const nextUserId = userId?.trim() || 'default';
-    const userChanged = this.activeCloudUserId !== nextUserId;
+    const userChanged = prevCloudUserId !== nextUserId;
+    const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
     this.cloudSyncActive = true;
     this.activeCloudUserId = nextUserId;
 
     if (userChanged) {
+      this.player.reset();
       setStarredLecturesUserScope(nextUserId);
       setPrivateNotesUserScope(nextUserId);
       this.store.setPersistenceUserScope(nextUserId);
       this.qaUndoSnapshots.clear();
       this.courseQaTurns.clear();
+      this.aiChatEngine.setUserScope(nextUserId);
+      this.studioStore.setUserScope(nextUserId);
+      void this.sessionController
+        .handleUserScopeChange({
+          nextUserId,
+          isSignOut: prevCloudUserId !== null,
+          prevSaveLocalAudioBackup: prevKeepLocalAudio,
+        })
+        .then(() => {
+          if (!this.disposed && this.activeCloudUserId === nextUserId) {
+            return this.sessionController.hydrateAudioRecovery({ pruneOrphans: false });
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
       this.emitNotebookReset();
       this.emitPlaybackReset();
+    } else {
+      this.sessionController.resetPipelineRecoveryState(true);
     }
 
     this.emitVaultReset();
@@ -834,6 +1080,11 @@ export class BrowserLiveHostLink implements HostLink {
         // Guardrail S3: clear library-wide Q&A history when a course is deleted
         this.courseQaTurns.delete(LIBRARY_QA_SCOPE_ID);
         const deletedLectureIds = this.store.deleteCourse(courseId);
+        void this.aiChatEngine.handleCourseDeleted(courseId, deletedLectureIds);
+        void this.studioStore.deleteScopes([
+          { scopeKind: 'course', scopeId: courseId },
+          ...deletedLectureIds.map((id) => ({ scopeKind: 'lecture' as const, scopeId: id })),
+        ]);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
         this.enqueueCourseDelete(courseId, deletedLectureIds);
@@ -847,6 +1098,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.sessionController.hydrateLectureStyleState(frame.payload.lectureId);
         this.emitNotebookReset();
         this.emitPlaybackReset();
         this.replyOk(frame.intentId);
@@ -854,6 +1106,8 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.deleteLecture':
         this.store.deleteLecture(frame.payload.lectureId);
+        void this.aiChatEngine.handleLectureDeleted(frame.payload.lectureId);
+        void this.studioStore.deleteScope('lecture', frame.payload.lectureId);
         this.removeLectureAttachments([frame.payload.lectureId]);
         this.sessionController.cleanupDeletedLecture(frame.payload.lectureId);
         this.enqueueLectureDelete(frame.payload.lectureId);
@@ -880,6 +1134,13 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'notebook.editBlock': {
         const mutations = this.store.applyUserEditBlock(frame.payload);
+        if (mutations.length > 0) {
+          this.sessionController.recordUserBlockEdit(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            'edited_from_ai',
+          );
+        }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
@@ -897,17 +1158,27 @@ export class BrowserLiveHostLink implements HostLink {
           ...frame.payload,
           ...(isRecordingLecture ? { audioStartMs: elapsedMs, audioEndMs: elapsedMs } : {}),
         });
+        for (const mutation of mutations) {
+          if (mutation.type === 'insert') {
+            this.sessionController.recordUserBlockEdit(
+              frame.payload.lectureId,
+              mutation.block.id,
+              'created_by_user',
+            );
+          }
+        }
         this.enqueueBlockDeltasForSync(frame.payload.lectureId, mutations, 'user');
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
       case 'notebook.deleteBlock': {
-        const existing = this.store
-          .getBlocks(frame.payload.lectureId)
-          .find((b) => b.id === frame.payload.blockId);
-        const wasUserLocked = existing?.status === 'user_locked';
-        const cleanup = this.extractScreenCaptureCleanup(existing);
+        const deletedBlock =
+          this.store
+            .getBlocks(frame.payload.lectureId)
+            .find((b) => b.id === frame.payload.blockId) ?? null;
+        const wasUserLocked = deletedBlock?.status === 'user_locked';
+        const cleanup = this.extractScreenCaptureCleanup(deletedBlock ?? undefined);
         if (cleanup) {
           this.sessionController.dismissScreenCapture(
             frame.payload.blockId,
@@ -915,11 +1186,20 @@ export class BrowserLiveHostLink implements HostLink {
             cleanup.entityId,
           );
         }
+        this.sessionController.cleanupDeletedBookmark(
+          frame.payload.lectureId,
+          frame.payload.blockId,
+        );
         const mutations = this.store.applyUserDeleteBlock(
           frame.payload.lectureId,
           frame.payload.blockId,
         );
         if (mutations.length > 0) {
+          this.sessionController.recordUserBlockDelete(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            deletedBlock,
+          );
           this.enqueueUserBlockDelete(frame.payload.lectureId, frame.payload.blockId);
         }
         if (wasUserLocked && mutations.length > 0) {
@@ -1096,7 +1376,11 @@ export class BrowserLiveHostLink implements HostLink {
         return;
 
       case 'vault.updatePreferences': {
+        const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
         const nextPrefs = this.store.updatePreferences(frame.payload);
+        if (prevKeepLocalAudio && !nextPrefs.saveLocalAudioBackup) {
+          void this.sessionController.purgeExpiredAudioRecovery();
+        }
         this.enqueuePreferencesUpdate(nextPrefs);
         this.emit({
           frame: 'state_patch',
@@ -1511,6 +1795,12 @@ export class BrowserLiveHostLink implements HostLink {
         frame.payload.title ?? null,
       );
       if (res.ok) {
+        if (this.sessionSummaryStyleOverride) {
+          this.sessionController.bindInitialSessionStyle(
+            res.lectureId,
+            this.sessionSummaryStyleOverride,
+          );
+        }
         const started = this.store.getLectures().find((l) => l.id === res.lectureId);
         if (started) this.enqueueLectureUpsert(started);
       } else {
@@ -1552,13 +1842,20 @@ export class BrowserLiveHostLink implements HostLink {
   };
 
   private readonly handleWindowOnline = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
-    void this.syncCoordinator.syncNow();
+    if (this.disposed) return;
+    this.sessionController.handleNetworkOnline();
+    if (this.cloudSyncActive && this.syncCoordinator) {
+      void this.syncCoordinator.syncNow();
+    }
   };
 
   private readonly handleVisibilityChange = (): void => {
-    if (this.disposed || !this.cloudSyncActive || !this.syncCoordinator) return;
+    if (this.disposed) return;
     const state = this.win?.document?.visibilityState;
+    if (state === 'visible') {
+      void this.sessionController.purgeExpiredAudioRecovery();
+    }
+    if (!this.cloudSyncActive || !this.syncCoordinator) return;
     if (state === 'visible') {
       void this.syncCoordinator.syncNow();
     } else if (state === 'hidden') {
@@ -2240,6 +2537,20 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator.enqueueOps(ops, immediate);
   }
 
+  private mindmapRunBase(scopeKind: StudioScopeKind, scopeId: string): MindmapRunParams {
+    return {
+      store: this.store,
+      scopeKind,
+      scopeId,
+      aiClient: this.aiClient,
+      hostedBridge: this.hostedBridge,
+      isHostedActive: this.isHostedModeActive(),
+      ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
+      onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+      clock: this.clock,
+    };
+  }
+
   private isHostedModeActive(): boolean {
     if (!this.hostedBridge) return false;
     const settings = this.store.getInternalSettings();
@@ -2296,7 +2607,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'quota_exhausted',
             retryable: false,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: true,
             hostErrorCode: err.hostErrorCode,
@@ -2305,7 +2616,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'rate_limited',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,
@@ -2314,7 +2625,7 @@ export class BrowserLiveHostLink implements HostLink {
           return {
             kind: 'server_overloaded',
             retryable: true,
-            retryAfterMs: null,
+            retryAfterMs: err.retryAfterMs,
             userMessage: err.userMessage,
             openSettingsSuggested: false,
             hostErrorCode: err.hostErrorCode,

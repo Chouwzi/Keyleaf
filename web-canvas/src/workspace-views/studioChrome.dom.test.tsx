@@ -730,14 +730,22 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
     expect(quickMarkControls?.classList.contains('border')).toBe(false);
     expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
-    const quickMarkTrigger = quickMarkControls?.querySelector(
-      '[aria-label="Add quick mark"]',
+    const quickMarkBar = quickMarkControls?.querySelector('[data-testid="quick-mark-bar"]');
+    expect(quickMarkBar?.className).toContain('kl-glass-surface');
+    const primaryBtn = quickMarkControls?.querySelector(
+      '[data-testid="quick-mark-primary"]',
     ) as HTMLButtonElement | null;
-    expect(quickMarkTrigger).not.toBeNull();
-    expect(quickMarkTrigger?.querySelector('svg')).not.toBeNull();
-    expect(quickMarkTrigger?.className).toContain('kl-glass-surface');
-    expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
-    act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
+    expect(primaryBtn).not.toBeNull();
+    expect(primaryBtn?.querySelector('svg')).not.toBeNull();
+    act(() => primaryBtn!.click());
+    expect(onQuickMark).toHaveBeenCalledWith('key-point');
+
+    const tagMenuTrigger = quickMarkControls?.querySelector(
+      '[data-testid="quick-mark-tag-menu"]',
+    ) as HTMLButtonElement | null;
+    expect(tagMenuTrigger).not.toBeNull();
+    expect(el.querySelectorAll('.kl-floating-dock [data-testid="quick-mark-primary"]')).toHaveLength(0);
+    act(() => tagMenuTrigger!.click());
     const keyPointButton = Array.from(document.body.querySelectorAll('button'))
       .find((button) => button.textContent?.includes('Key Point')) as HTMLButtonElement;
     expect(document.body.textContent).toContain('Alt+1');
@@ -745,7 +753,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(keyPointButton.getAttribute('aria-keyshortcuts')).toBe('Alt+1');
     act(() => keyPointButton.click());
     expect(onQuickMark).toHaveBeenCalledWith('key-point');
-    expect(document.activeElement).toBe(quickMarkTrigger);
+    expect(document.activeElement).toBe(tagMenuTrigger);
 
     expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '!', code: 'Digit1' })))
       .toBe('key-point');
@@ -801,7 +809,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
       />,
     );
 
-    const trigger = el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement;
+    const trigger = el.querySelector('[data-testid="quick-mark-tag-menu"]') as HTMLButtonElement;
     expect(trigger).not.toBeNull();
     expect(trigger.className).toContain('bg-transparent');
     expect(trigger.className).not.toContain('bg-[var(--bg-dock)]');

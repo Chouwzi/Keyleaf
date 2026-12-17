@@ -5,6 +5,7 @@ import type {
   BlockType,
   CalloutKind,
   EndpointHealthResult,
+  NoteSummaryStyle,
   StudioPreferences,
 } from '../hostLink';
 import type { QaCitation } from '../transport';
@@ -116,6 +117,7 @@ export interface HostedAskOutput {
   model: string;
   skippedLockedBlockIds: string[];
   fallbackModelUsed: string | null;
+  aborted?: boolean;
 }
 
 export function convertBlocksToCloudContext(
@@ -245,6 +247,8 @@ export function convertCloudMutationsToBlockDeltas(
     nowMs: number;
     defaultAudioStartMs?: number;
     defaultAudioEndMs?: number;
+    style?: NoteSummaryStyle;
+    demoteDegenerateTables?: boolean;
   },
 ): BlockDelta[] {
   if (!Array.isArray(mutations) || mutations.length === 0) {
@@ -273,6 +277,8 @@ export function convertCloudMutationsToBlockDeltas(
       contentMd: baseBlock.contentMd,
       codeLang: baseBlock.codeLang,
       calloutKind: baseBlock.calloutKind,
+      style: options.style,
+      demoteDegenerateTables: options.demoteDegenerateTables === true,
     });
     if (normalized.length === 0) return [];
     return normalized.map((part, idx) => ({
@@ -489,6 +495,8 @@ export class HostedSynthesisBridge {
       nowMs: this.clock(),
       defaultAudioStartMs: input.startMs,
       defaultAudioEndMs: input.endMs,
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
 
     return {
@@ -543,6 +551,8 @@ export class HostedSynthesisBridge {
       protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
 
     const suggestedQuestions = sanitizeSuggestedQuestions(result.suggestedQuestions);
@@ -560,30 +570,74 @@ export class HostedSynthesisBridge {
 
   async askQuestion(input: HostedAskInput): Promise<HostedAskOutput> {
     const model = input.settings.consolidatorModel.trim() || undefined;
+    if (input.signal?.aborted) {
+      return {
+        answerMd: '',
+        citations: [],
+        deltas: [],
+        model: model || DEFAULT_AI_MODEL,
+        skippedLockedBlockIds: [],
+        fallbackModelUsed: null,
+        aborted: true,
+      };
+    }
     const fullTranscript =
       input.recentTranscripts && input.recentTranscripts.length > 0
         ? input.recentTranscripts.join('\n')
         : undefined;
-    const { result, fallbackModelUsed } = await this.runWithModelSelfHeal(
-      'ask',
-      'deep',
-      {
-        lectureId: input.lectureId,
-        model,
-        question: input.question,
-        fullTranscript,
-        courseGlossary: input.courseGlossary,
-        preferences: input.preferences,
-        existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
-      },
-      input.signal,
-    );
+    let result: CloudSynthesisResult;
+    let fallbackModelUsed: string | null;
+    try {
+      const resolved = await this.runWithModelSelfHeal(
+        'ask',
+        'deep',
+        {
+          lectureId: input.lectureId,
+          model,
+          question: input.question,
+          fullTranscript,
+          courseGlossary: input.courseGlossary,
+          preferences: input.preferences,
+          existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
+        },
+        input.signal,
+      );
+      result = resolved.result;
+      fallbackModelUsed = resolved.fallbackModelUsed;
+    } catch (err) {
+      if (input.signal?.aborted) {
+        return {
+          answerMd: '',
+          citations: [],
+          deltas: [],
+          model: model || DEFAULT_AI_MODEL,
+          skippedLockedBlockIds: [],
+          fallbackModelUsed: null,
+          aborted: true,
+        };
+      }
+      throw err;
+    }
+
+    if (input.signal?.aborted) {
+      return {
+        answerMd: typeof result.answerMd === 'string' ? result.answerMd.trim() : '',
+        citations: [],
+        deltas: [],
+        model: result.model || fallbackModelUsed || model || DEFAULT_AI_MODEL,
+        skippedLockedBlockIds: [],
+        fallbackModelUsed,
+        aborted: true,
+      };
+    }
 
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
       protectedBlockIds: input.protectedBlockIds,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
+      style: input.preferences?.summaryStyle,
+      demoteDegenerateTables: true,
     });
     const citations: QaCitation[] = (Array.isArray(result.citations) ? result.citations : [])
       .filter((c): c is NonNullable<typeof c> => Boolean(c && typeof c === 'object' && typeof c.label === 'string'))
@@ -615,6 +669,9 @@ export class HostedSynthesisBridge {
       const result = await this.client.runSynthesis(action, request, signal);
       return { result, fallbackModelUsed: null };
     } catch (err) {
+      if (signal?.aborted) {
+        throw err;
+      }
       if (err instanceof CloudSyncError && err.reason === 'MODEL_NOT_ALLOWED') {
         const catalog = await this.client.listServerModels(signal);
         const fallbackModel =

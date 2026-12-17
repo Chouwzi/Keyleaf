@@ -1,4 +1,5 @@
 import {
+  bindDefaultFetch,
   bytesToHex,
   CloudApiError,
   isValidUuid,
@@ -447,7 +448,7 @@ export function createJwksFetcher(options: JwksFetcherOptions): JwksResolverFn {
   const validatedUrl = validateUpstreamUrl(options.jwksUrl, options.allowedHosts);
   const ttlMs = options.cacheTtlMs ?? 5 * 60 * 1000;
   const minRefreshIntervalMs = options.minRefreshIntervalMs ?? 15_000;
-  const fetchFn = options.fetchFn ?? fetch;
+  const fetchFn = bindDefaultFetch(options.fetchFn);
   const clock = options.clock ?? (() => Date.now());
 
   let cached: { doc: JwksDocument; fetchedAt: number; expiresAt: number } | null = null;

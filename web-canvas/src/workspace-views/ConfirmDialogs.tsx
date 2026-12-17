@@ -6,6 +6,7 @@ export type ConfirmDialogKind =
   | { type: 'delete-lecture'; lectureId: string; title: string }
   | { type: 'delete-lectures'; lectureIds: readonly string[] }
   | { type: 'delete-course'; courseId: string; title: string }
+  | { type: 'sign-out-pending-audio'; pendingCount: number }
   | null;
 
 export interface ConfirmDialogsProps {
@@ -15,6 +16,7 @@ export interface ConfirmDialogsProps {
   onConfirmDeleteLecture: (lectureId: string) => void;
   onConfirmDeleteLectures?: (lectureIds: readonly string[]) => void;
   onConfirmDeleteCourse: (courseId: string) => void;
+  onConfirmSignOut?: () => void;
 }
 
 export function ConfirmDialogs({
@@ -24,6 +26,7 @@ export function ConfirmDialogs({
   onConfirmDeleteLecture,
   onConfirmDeleteLectures,
   onConfirmDeleteCourse,
+  onConfirmSignOut,
 }: ConfirmDialogsProps) {
   const { t } = useI18n();
   if (!dialog) return null;
@@ -69,6 +72,21 @@ export function ConfirmDialogs({
         description={t('confirm.deleteSessionsDesc')}
         cancelLabel={t('common.cancel')}
         confirmLabel={t('confirm.deleteCount', { count })}
+        confirmVariant="danger"
+      />
+    );
+  }
+
+  if (dialog.type === 'sign-out-pending-audio') {
+    return (
+      <CustomAlertDialog
+        open
+        onCancel={onCancel}
+        onConfirm={() => onConfirmSignOut?.()}
+        title={t('confirm.signOutPendingAudioTitle')}
+        description={t('confirm.signOutPendingAudioDesc', { count: dialog.pendingCount })}
+        cancelLabel={t('common.cancel')}
+        confirmLabel={t('common.signOut')}
         confirmVariant="danger"
       />
     );

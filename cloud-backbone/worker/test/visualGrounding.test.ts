@@ -107,14 +107,13 @@ async function loginAdmin(
 describe('Vision Catalog Routing & Magic-Byte / Box Helpers', () => {
   test('resolveVisionModelFromCatalog routes triage vs ground cleanly without altering audio catalog defaults', () => {
     const models = resolveSeedModelsFromEnv({}, FIXED_NOW);
-    const flash25 = models.find((m) => m.id === 'gemini-2.5-flash');
-    expect(flash25?.enabled).toBe(false);
+    expect(models.map((m) => m.id)).toEqual(['gemini-3.1-flash-lite']);
 
     // triage -> active fast Gemini
     const triage = resolveVisionModelFromCatalog(models, 'triage', {
       GEMINI_API_KEY: 'test-gemini-key',
     });
-    expect(triage.id).toBe('gemini-flash-lite-latest');
+    expect(triage.id).toBe('gemini-3.1-flash-lite');
 
     // ground -> default gemini-2.5-flash when Gemini configured
     const groundDefault = resolveVisionModelFromCatalog(models, 'ground', {
@@ -132,7 +131,7 @@ describe('Vision Catalog Routing & Magic-Byte / Box Helpers', () => {
 
     // ground -> falls back to active fast Gemini when Gemini keys are not configured
     const groundFallback = resolveVisionModelFromCatalog(models, 'ground', {});
-    expect(groundFallback.id).toBe('gemini-flash-lite-latest');
+    expect(groundFallback.id).toBe('gemini-3.1-flash-lite');
 
     // throws MODEL_NOT_AVAILABLE when no Gemini model is enabled
     const openaiOnly = models.map((m) => ({ ...m, enabled: m.provider !== 'gemini' }));
@@ -524,11 +523,11 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
         artifactType: string;
       };
       expect(triageBody.mode).toBe('triage');
-      expect(triageBody.model).toBe('gemini-flash-lite-latest');
+      expect(triageBody.model).toBe('gemini-3.1-flash-lite');
       expect(triageBody.isCapturableArtifact).toBe(true);
       expect(triageBody.artifactType).toBe('quiz_poll');
       expect(capturedCalls[2]?.url).toBe(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
       );
       const triageSysText =
         (
@@ -1343,7 +1342,7 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
       const modelsRes = await worker.fetch(new Request('https://api.keyleaf.dev/v1/models'), env);
       expect(modelsRes.status).toBe(200);
       const catalog = (await modelsRes.json()) as { models: Array<{ id: string }> };
-      expect(catalog.models.map((m) => m.id)).toEqual(['gemini-flash-lite-latest']);
+      expect(catalog.models.map((m) => m.id)).toEqual(['gemini-3.1-flash-lite']);
 
       await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/admin/system/config', {

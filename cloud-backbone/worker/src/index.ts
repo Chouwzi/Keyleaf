@@ -67,6 +67,7 @@ import {
 } from './rateLimit';
 import { SupabasePostgrestStorageBackend } from './supabaseStorage';
 import {
+  bindDefaultFetch,
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
@@ -1288,7 +1289,9 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           geminiApiKey: env.GEMINI_API_KEY,
           geminiKeyPool,
           openaiApiKey: env.OPENAI_API_KEY,
-          defaultGeminiModel: resolveDefaultGeminiModel(env.DEFAULT_GEMINI_MODEL),
+          defaultGeminiModel: resolveDefaultGeminiModel(
+            env.DEFAULT_GEMINI_MODEL ?? env.DEFAULT_FAST_MODEL,
+          ),
           fetchFn: deps.fetchFn,
           clock,
         });
@@ -1541,7 +1544,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             isReservedAdminEmail: (email) =>
               isConfiguredAdminIdentity(env, '', email, true) || email === BOOTSTRAP_SYSTEM_EMAIL,
             cookieFallbackSeed: getEphemeralOAuthCookieSeed(),
-            fetchFn: deps.fetchFn ?? fetch,
+            fetchFn: bindDefaultFetch(deps.fetchFn),
             clock,
             googleJwksResolver: googleJwks,
           });

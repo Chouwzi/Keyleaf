@@ -1,4 +1,18 @@
 export * from './types';
+export type {
+  AiChatBridge,
+  AiChatCreateThreadInput,
+  AiChatGroundedSource,
+  AiChatNoteBlockDraft,
+  AiChatScope,
+  AiChatSendMessageOptions,
+  AiChatSendMessageResult,
+  AiChatStreamState,
+  AiChatThinkingPreset,
+  AiChatThread,
+  AiChatTurn,
+  AiChatUpdateThreadPatch,
+} from './aiChatTypes';
 export {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
@@ -7,6 +21,16 @@ export {
   type CourseQaStreamState,
   type CourseQaTurn,
 } from './courseQaTypes';
+export type {
+  MindmapBranchAction,
+  StudioActionExtractOptions,
+  StudioActionExtractResult,
+  StudioArtifactsBridge,
+  StudioMindmapBranchResult,
+  StudioMindmapGenerateOptions,
+  StudioMindmapGenerateResult,
+  StudioScopeNoteEntry,
+} from './studioArtifactBridge';
 export {
   HOST_ERROR_CODES,
   HOST_LINK_DOMAINS,
@@ -94,6 +118,7 @@ export {
   createDefaultHostLink,
   createDefaultHostRuntime,
   createHostRuntime,
+  useAudioRecovery,
   useCaptionTelemetry,
   useCaptureFacet,
   useCaptureTelemetry,
@@ -104,6 +129,7 @@ export {
   usePlaybackFacet,
   usePlaybackTelemetry,
   useVaultFacet,
+  type AudioRecoveryFacet,
   type CaptureFacet,
   type DefaultHostRuntimeOptions,
   type DocumentFacet,
@@ -402,4 +428,7 @@ export type {
   RefinementStatus,
 } from './transport';
 
+export {
+  parseAiAnswerToNoteBlocks,
+} from './live-browser/pcAiChatEngine';
 export { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';

@@ -10,7 +10,7 @@ import {
   writeStarredLectureIds,
 } from '../shared/starredLectures';
 
-export type WorkspaceView = 'lecture' | 'home' | 'course' | 'welcome';
+export type WorkspaceView = 'lecture' | 'home' | 'course' | 'welcome' | 'ai-chat';
 
 export type ProfileProvider = 'guest' | 'email' | 'google' | 'facebook' | 'github';
 
@@ -56,7 +56,13 @@ const VALID_PROVIDERS: ReadonlySet<string> = new Set([
   'github',
 ]);
 
-const VALID_VIEWS: ReadonlySet<string> = new Set(['lecture', 'home', 'course', 'welcome']);
+const VALID_VIEWS: ReadonlySet<string> = new Set([
+  'lecture',
+  'home',
+  'course',
+  'welcome',
+  'ai-chat',
+]);
 const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 function sanitizeStoredText(value: string): string {

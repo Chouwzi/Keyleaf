@@ -346,13 +346,13 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
         defaultDeepModelId: string;
         total: number;
       };
-      expect(listModelsBody.defaultFastModelId).toBe('gemini-flash-lite-latest');
-      expect(listModelsBody.defaultDeepModelId).toBe('gemini-flash-lite-latest');
-      expect(listModelsBody.total).toBeGreaterThanOrEqual(5);
+      expect(listModelsBody.defaultFastModelId).toBe('gemini-3.1-flash-lite');
+      expect(listModelsBody.defaultDeepModelId).toBe('gemini-3.1-flash-lite');
+      expect(listModelsBody.total).toBe(1);
 
       // Cannot disable or delete active default model -> 409 MODEL_IN_USE
       const disableDefaultRes = await worker.fetch(
-        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-flash-lite-latest', {
+        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-3.1-flash-lite', {
           method: 'PATCH',
           headers: {
             Authorization: `Bearer ${adminToken}`,
@@ -368,7 +368,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       );
 
       const deleteDefaultRes = await worker.fetch(
-        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-flash-lite-latest', {
+        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-3.1-flash-lite', {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${adminToken}` },
         }),
@@ -452,9 +452,9 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       expect(testModelBody.ok).toBe(true);
       expect(testModelBody.sampleTokens?.totalTokens).toBe(20);
 
-      // Reassign deep back to gemini-flash-lite-latest, then delete gemini-custom-fast
+      // Reassign deep back to gemini-3.1-flash-lite, then delete gemini-custom-fast
       await worker.fetch(
-        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-flash-lite-latest/set-default', {
+        new Request('https://api.keyleaf.dev/v1/admin/models/gemini-3.1-flash-lite/set-default', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${adminToken}`,
@@ -839,7 +839,7 @@ describe('Worker-Native ES256 Auth, PBKDF2-SHA256, Admin RBAC & Full D1 Admin CR
       };
       expect(overview.range).toBe('7d');
       expect(overview.kpis.totalUsers).toBeGreaterThanOrEqual(2);
-      expect(overview.activeDefaults.fastModelId).toBe('gemini-flash-lite-latest');
+      expect(overview.activeDefaults.fastModelId).toBe('gemini-3.1-flash-lite');
       expect(overview.series.dailyUsage).toHaveLength(7);
       expect(overview.series.storageGrowth).toHaveLength(7);
       expect(overview.series.errorBreakdown.timeline).toHaveLength(7);

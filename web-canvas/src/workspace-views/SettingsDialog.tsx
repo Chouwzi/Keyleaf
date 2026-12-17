@@ -36,6 +36,7 @@ import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
 import { useOptionalCloudSession } from './useCloudSession';
 import {
+  buildLocalizedNoteStyleOptions,
   type CapturePace,
   DEFAULT_STUDIO_PREFERENCES,
   type FinalReviewDepth,
@@ -61,7 +62,7 @@ export type SettingsDialogProps = Readonly<{
   onSetTheme: (theme: AppTheme) => void;
   onRequestPermission: (kind: PermissionKind) => void;
   onOpenAccount?: () => void;
-  onSignOut?: () => void;
+  onSignOut?: () => boolean | void;
   cloudBaseUrl?: string | null;
   hasCloudAuth?: boolean;
   serviceModeStorage?: Storage | null;
@@ -501,7 +502,7 @@ export function SettingsDialog({
   };
 
   const handleSignOutAction = () => {
-    onSignOut?.();
+    if (onSignOut?.() === false) return;
     pushToast({
       kind: 'info',
       title: t('settings.signedOutTitle'),
@@ -509,13 +510,7 @@ export function SettingsDialog({
     });
   };
 
-  const noteStyleOptions = [
-    { value: 'auto', label: t('settings.noteStyleAuto') },
-    { value: 'study', label: t('settings.noteStyleStudy') },
-    { value: 'meeting', label: t('settings.noteStyleMeeting') },
-    { value: 'concise', label: t('settings.noteStyleConcise') },
-    { value: 'custom', label: t('settings.noteStyleCustom') },
-  ];
+  const noteStyleOptions = buildLocalizedNoteStyleOptions(t);
 
   return (
     <CustomDialog

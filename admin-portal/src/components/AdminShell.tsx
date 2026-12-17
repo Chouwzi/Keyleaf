@@ -65,7 +65,7 @@ export interface AdminShellProps {
 export function AdminShell({
   route,
   onNavigate,
-  activeDefaultModel = 'gemini-flash-lite-latest',
+  activeDefaultModel = 'gemini-3.1-flash-lite',
   children,
 }: AdminShellProps) {
   const {
