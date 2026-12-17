@@ -12,6 +12,7 @@ import {
   getOnboardingStepByIndex,
   getStepBodyKey,
 } from './onboardingSteps';
+import { computeSpotlightLayout } from './useTargetGeometry';
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const map = new Map(Object.entries(initial));
@@ -184,5 +185,152 @@ describe('onboardingStorage & onboardingSteps', () => {
         }
       }
     }
+  });
+});
+
+describe('computeSpotlightLayout', () => {
+  const desktopViewport = { width: 1280, height: 800 };
+  const desktopCard = { width: 308, height: 168 };
+
+  it('pads cutout by 8px, clamps within viewport bounds, and computes concentric radius', () => {
+    const centered = computeSpotlightLayout({
+      targetRect: { x: 200, y: 100, width: 140, height: 44 },
+      targetRadiusPx: 14,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(centered.cutout).toEqual({
+      x: 192,
+      y: 92,
+      width: 156,
+      height: 60,
+      radius: 20,
+    });
+
+    const nearCornerAndSmallRadius = computeSpotlightLayout({
+      targetRect: { x: 2, y: 3, width: 80, height: 44 },
+      targetRadiusPx: 4,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(nearCornerAndSmallRadius.cutout).toEqual({
+      x: 0,
+      y: 0,
+      width: 90,
+      height: 55,
+      radius: 16,
+    });
+
+    const pillTargetAtRightEdge = computeSpotlightLayout({
+      targetRect: { x: 1220, y: 760, width: 60, height: 40 },
+      targetRadiusPx: 999,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(pillTargetAtRightEdge.cutout).toEqual({
+      x: 1212,
+      y: 752,
+      width: 68,
+      height: 48,
+      radius: 30,
+    });
+  });
+
+  it('chooses bottom -> top -> right -> left placement on Desktop and clamps card and beak cleanly', () => {
+    // Near top-left -> chooses bottom with 14px gap, clamps cardLeft to 12px margin
+    const topLeft = computeSpotlightLayout({
+      targetRect: { x: 16, y: 20, width: 88, height: 44 },
+      targetRadiusPx: 12,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(topLeft.placement).toBe('bottom');
+    expect(topLeft.cardTop).toBe(topLeft.cutout.y + topLeft.cutout.height + 14);
+    expect(topLeft.cardLeft).toBe(12);
+    expect(topLeft.beakOffset).toBeGreaterThanOrEqual(22);
+    expect(topLeft.beakOffset).toBeLessThanOrEqual(desktopCard.width - 22);
+
+    // Near top-right -> chooses bottom, clamps cardLeft to viewport.width - 12 - cardWidth
+    const topRight = computeSpotlightLayout({
+      targetRect: { x: 1220, y: 20, width: 44, height: 44 },
+      targetRadiusPx: 12,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(topRight.placement).toBe('bottom');
+    expect(topRight.cardLeft).toBe(desktopViewport.width - 12 - desktopCard.width);
+    expect(topRight.beakOffset).toBeGreaterThanOrEqual(22);
+    expect(topRight.beakOffset).toBeLessThanOrEqual(desktopCard.width - 22);
+
+    // Near bottom -> flips to top
+    const nearBottom = computeSpotlightLayout({
+      targetRect: { x: 560, y: 720, width: 160, height: 48 },
+      targetRadiusPx: 12,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(nearBottom.placement).toBe('top');
+    expect(nearBottom.cardTop).toBe(nearBottom.cutout.y - 14 - desktopCard.height);
+    expect(nearBottom.beakOffset).toBeGreaterThanOrEqual(22);
+    expect(nearBottom.beakOffset).toBeLessThanOrEqual(desktopCard.width - 22);
+
+    // Full-height left target -> flips to right
+    const fullHeightLeft = computeSpotlightLayout({
+      targetRect: { x: 20, y: 30, width: 140, height: 740 },
+      targetRadiusPx: 12,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(fullHeightLeft.placement).toBe('right');
+    expect(fullHeightLeft.cardLeft).toBe(fullHeightLeft.cutout.x + fullHeightLeft.cutout.width + 14);
+    expect(fullHeightLeft.beakOffset).toBeGreaterThanOrEqual(22);
+    expect(fullHeightLeft.beakOffset).toBeLessThanOrEqual(desktopCard.height - 22);
+
+    // Full-height right target -> flips to left
+    const fullHeightRight = computeSpotlightLayout({
+      targetRect: { x: 1120, y: 30, width: 140, height: 740 },
+      targetRadiusPx: 12,
+      cardSize: desktopCard,
+      viewport: desktopViewport,
+      isCompact: false,
+    });
+    expect(fullHeightRight.placement).toBe('left');
+    expect(fullHeightRight.cardLeft).toBe(fullHeightRight.cutout.x - 14 - desktopCard.width);
+    expect(fullHeightRight.beakOffset).toBeGreaterThanOrEqual(22);
+    expect(fullHeightRight.beakOffset).toBeLessThanOrEqual(desktopCard.height - 22);
+  });
+
+  it('solves compact mobile bottom collision by docking top when target enters bottom 210px zone', () => {
+    const mobileViewport = { width: 390, height: 844 };
+    const mobileCard = { width: 366, height: 176 };
+
+    const middleTarget = computeSpotlightLayout({
+      targetRect: { x: 120, y: 200, width: 150, height: 44 },
+      targetRadiusPx: 12,
+      cardSize: mobileCard,
+      viewport: mobileViewport,
+      isCompact: true,
+    });
+    expect(middleTarget.mobileDock).toBe('bottom');
+    expect(middleTarget.cardLeft).toBeGreaterThanOrEqual(12);
+    expect(middleTarget.cardLeft + mobileCard.width).toBeLessThanOrEqual(mobileViewport.width - 12);
+
+    const recorderPillTarget = computeSpotlightLayout({
+      targetRect: { x: 140, y: 740, width: 110, height: 56 },
+      targetRadiusPx: 28,
+      cardSize: mobileCard,
+      viewport: mobileViewport,
+      isCompact: true,
+    });
+    expect(recorderPillTarget.mobileDock).toBe('top');
+    expect(recorderPillTarget.cutout.radius).toBe(30);
+    expect(recorderPillTarget.cardTop).toBeLessThan(recorderPillTarget.cutout.y);
   });
 });
