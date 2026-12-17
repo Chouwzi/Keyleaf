@@ -11,10 +11,9 @@ import {
 import { useToast } from '../ui';
 import { validateAdminApiBase } from '../utils/url';
 import { AdminApiClient, AdminApiError, type AdminDataSource } from './adminApiClient';
-import { SampleAdminDataStore } from './sampleDataStore';
 import type { AdminMeResponse } from './types';
 
-export type AdminSessionMode = 'signed_out' | 'live' | 'preview';
+export type AdminSessionMode = 'signed_out' | 'live';
 export type AdminThemePreference = 'system' | 'light' | 'dark';
 
 export interface AdminContextValue {
@@ -28,7 +27,6 @@ export interface AdminContextValue {
   toggleTheme: () => void;
   signInWithPassword: (email: string, password: string, customApiBase?: string) => Promise<void>;
   signInWithCredential: (credential: string, customApiBase?: string) => Promise<void>;
-  enterPreviewMode: () => Promise<void>;
   signOut: () => void;
   refreshNonce: number;
   lastRefreshedAt: string;
@@ -130,11 +128,6 @@ export function AdminProvider({
   modeRef.current = mode;
   const sessionEpochRef = useRef(0);
 
-  const sampleStoreRef = useRef<SampleAdminDataStore | null>(null);
-  if (!sampleStoreRef.current) {
-    sampleStoreRef.current = new SampleAdminDataStore();
-  }
-
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mql = window.matchMedia('(prefers-color-scheme: dark)');
@@ -176,7 +169,6 @@ export function AdminProvider({
     refreshTokenRef.current = null;
     const defaultBase = getDefaultApiBase();
     apiBaseRef.current = defaultBase;
-    sampleStoreRef.current = new SampleAdminDataStore();
     setCredential(null);
     setApiBase(defaultBase);
     setAdminUser(null);
@@ -262,16 +254,15 @@ export function AdminProvider({
 
   const client: AdminDataSource = useMemo(() => {
     if (dataSourceOverride) return dataSourceOverride;
-    if (mode === 'preview') return sampleStoreRef.current!;
     return liveClient;
-  }, [dataSourceOverride, liveClient, mode]);
+  }, [dataSourceOverride, liveClient]);
 
   useEffect(() => {
     let cancelled = false;
     const epoch = sessionEpochRef.current;
 
-    if (initialMode === 'preview') {
-      void client
+    if (initialMode === 'live' && mode === 'live' && !adminUser && dataSourceOverride) {
+      void dataSourceOverride
         .getMe()
         .then((me) => {
           if (!cancelled && epoch === sessionEpochRef.current) {
@@ -306,7 +297,7 @@ export function AdminProvider({
     return () => {
       cancelled = true;
     };
-  }, [client, credential, initialMode, liveClient, mode]);
+  }, [adminUser, credential, dataSourceOverride, initialMode, liveClient, mode]);
 
   const commitLiveSession = useCallback(
     (
@@ -371,16 +362,6 @@ export function AdminProvider({
     [apiBase, commitLiveSession, fetchImpl],
   );
 
-  const enterPreviewMode = useCallback(async () => {
-    sessionEpochRef.current += 1;
-    const epoch = sessionEpochRef.current;
-    const me = await sampleStoreRef.current!.getMe();
-    if (epoch !== sessionEpochRef.current) return;
-    setAdminUser(me);
-    setMode('preview');
-    setLastRefreshedAt(new Date().toISOString());
-  }, []);
-
   const triggerRefresh = useCallback(() => {
     setRefreshNonce((n) => n + 1);
     setLastRefreshedAt(new Date().toISOString());
@@ -398,7 +379,6 @@ export function AdminProvider({
       toggleTheme,
       signInWithPassword,
       signInWithCredential,
-      enterPreviewMode,
       signOut,
       refreshNonce,
       lastRefreshedAt,
@@ -408,7 +388,6 @@ export function AdminProvider({
       adminUser,
       apiBase,
       client,
-      enterPreviewMode,
       lastRefreshedAt,
       mode,
       refreshNonce,

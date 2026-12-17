@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
+import { SampleAdminDataStore } from './api/sampleDataStore';
 import type { AdminRoutePath } from './api/types';
 import { flushMicrotasks, mountTestPortal, unmountTestPortal } from './testHelpers';
 
@@ -31,10 +32,14 @@ function collectSourceFiles(dir: string): string[] {
 }
 
 async function mountApp(
-  mode: 'signed_out' | 'preview',
+  mode: 'signed_out' | 'live',
   route: AdminRoutePath = '/',
 ): Promise<HTMLElement> {
-  return mountTestPortal({ initialMode: mode, initialRoute: route });
+  return mountTestPortal({
+    initialMode: mode,
+    initialRoute: route,
+    dataSourceOverride: mode === 'live' ? new SampleAdminDataStore() : undefined,
+  });
 }
 
 const unmountApp = unmountTestPortal;
@@ -108,12 +113,14 @@ describe('admin-portal mechanical UX invariants', () => {
   it('Login screen and every authenticated page render zero banned jargon, zero emojis, and zero native HTML title= attributes', async () => {
     const loginEl = await mountApp('signed_out');
     assertNoBannedCopy(loginEl.textContent ?? '', 'LoginPage');
+    expect(loginEl.textContent).not.toMatch(/Preview with Sample Data|Preview Mode/i);
     expect(loginEl.querySelectorAll('[title]').length, 'LoginPage native title=').toBe(0);
     unmountApp();
 
     const routes: AdminRoutePath[] = ['/', '/usage', '/models', '/users', '/content', '/system'];
     for (const route of routes) {
-      const el = await mountApp('preview', route);
+      const el = await mountApp('live', route);
+      expect(el.textContent).not.toContain('Preview Mode');
       assertNoBannedCopy(el.textContent ?? '', `Route ${route}`);
       expect(el.querySelectorAll('[title]').length, `Route ${route} native title=`).toBe(0);
 
