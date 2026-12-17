@@ -152,6 +152,7 @@ import {
 import { WelcomeSignInView } from './WelcomeSignInView';
 import { PostSessionStudioView } from './studio/PostSessionStudioView';
 import { StudioLauncherPopover } from './studio/StudioLauncherPopover';
+import { OnboardingSpotlightOverlay, useOnboardingGuide } from './onboarding';
 
 function deriveShortCourseCode(title: string): string {
   const words = title
@@ -3066,6 +3067,32 @@ function WorkspaceShellInner() {
       setCourseDialogOpen(true);
     },
   });
+  const hasOpenWorkspaceOverlay =
+    courseDialogOpen ||
+    newLecturePrompt !== null ||
+    settingsOpen ||
+    globalSearchOpen ||
+    exportModalOpen ||
+    confirmDialog !== null ||
+    fileSummaryLecture !== null ||
+    sidebarOpen ||
+    studioControlsOpen ||
+    studioRailSheetOpen ||
+    mobileAskSheetOpen ||
+    desktopAskOpen ||
+    homeAskOpen ||
+    courseAskCourseId !== null;
+  const onboarding = useOnboardingGuide({
+    hydrated: doc.hydrated,
+    cloudSyncing: cloudSession.syncStatus?.status === 'syncing',
+    authBlocked: cloudSession.authBootstrapping || cloudSession.requiresAuthGate,
+    activeView,
+    courseCount: doc.state.courses.length,
+    lectureCount: doc.state.lectures.length,
+    isCapturing,
+    hasOpenWorkspaceOverlay,
+    onOpenSettingsAfterComplete: () => setSettingsOpen(true),
+  });
   const editorHasVisualBlocks =
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const isActiveLectureCapturing =
@@ -5055,6 +5082,7 @@ function WorkspaceShellInner() {
           openWelcomeView();
         }}
         onSignOut={handleRequestSignOut}
+        onReplayOnboarding={onboarding.replayGuide}
       />
 
       <ConfirmDialogs
@@ -5098,6 +5126,12 @@ function WorkspaceShellInner() {
             description: title,
           });
         }}
+      />
+
+      <OnboardingSpotlightOverlay
+        controller={onboarding}
+        theme={vault.state.theme}
+        isCompact={isCompact}
       />
 
       <ToastViewport isCompact={isCompact} />
