@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type ReactNode,
@@ -19,6 +20,12 @@ import type { SmartCaptureStatusSnapshot } from '../shared/screenCapturePayload'
 import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
+import {
+  createEmptyLectureHistoryState,
+  type DocumentHistoryBridge,
+  type HistoryStepResult,
+  type LectureHistoryState,
+} from './documentHistoryTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { AndroidHostLink, hasAndroidHostLink } from './androidHostLink';
@@ -131,6 +138,7 @@ export interface HostRuntime {
   readonly aiChat?: AiChatBridge;
   readonly studioArtifacts?: StudioArtifactsBridge;
   readonly audioRecovery?: AudioRecoveryBridge;
+  readonly documentHistory?: DocumentHistoryBridge;
   read(): ProjectionSnapshot;
   observe(listener: () => void): () => void;
   observeDomain(domain: HostDomain, listener: () => void): () => void;
@@ -191,6 +199,7 @@ export class DefaultHostRuntime implements HostRuntime {
   readonly aiChat?: HostRuntime['aiChat'];
   readonly studioArtifacts?: HostRuntime['studioArtifacts'];
   readonly audioRecovery?: HostRuntime['audioRecovery'];
+  readonly documentHistory?: HostRuntime['documentHistory'];
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -278,6 +287,9 @@ export class DefaultHostRuntime implements HostRuntime {
     }
     if (link.audioRecovery) {
       this.audioRecovery = link.audioRecovery;
+    }
+    if (link.documentHistory) {
+      this.documentHistory = link.documentHistory;
     }
     this.core = new ProjectionCore(options);
     let seq = 0;
@@ -891,5 +903,78 @@ export function useAudioRecovery(): AudioRecoveryFacet {
         bridge ? bridge.dismissClip(lectureId, blockId) : Promise.resolve(false),
     }),
     [snapshot, bridge],
+  );
+}
+
+export interface DocumentHistoryFacet {
+  readonly state: LectureHistoryState;
+  readonly supported: boolean;
+  undo: () => Promise<HistoryStepResult>;
+  redo: () => Promise<HistoryStepResult>;
+}
+
+const EMPTY_HISTORY_BY_ID = new Map<string, LectureHistoryState>();
+
+function getStableEmptyHistory(lectureId: string): LectureHistoryState {
+  const key = lectureId || '__none__';
+  let cached = EMPTY_HISTORY_BY_ID.get(key);
+  if (!cached) {
+    cached = createEmptyLectureHistoryState(lectureId);
+    if (EMPTY_HISTORY_BY_ID.size > 64) EMPTY_HISTORY_BY_ID.clear();
+    EMPTY_HISTORY_BY_ID.set(key, cached);
+  }
+  return cached;
+}
+
+export function useDocumentHistory(lectureId: string | null): DocumentHistoryFacet {
+  const runtime = useHostRuntime();
+  const bridge = runtime.documentHistory;
+  const targetId = lectureId ?? '';
+  const cachedRef = useRef<LectureHistoryState | null>(null);
+
+  const subscribe = useMemo(
+    () => (bridge ? (listener: () => void) => bridge.subscribe(listener) : NOOP_UNSUBSCRIBE),
+    [bridge],
+  );
+  const getSnapshot = useMemo(() => {
+    if (!bridge || !targetId) {
+      return () => getStableEmptyHistory(targetId);
+    }
+    return () => {
+      const next = bridge.getState(targetId);
+      const prev = cachedRef.current;
+      if (
+        prev &&
+        prev.lectureId === next.lectureId &&
+        prev.canUndo === next.canUndo &&
+        prev.canRedo === next.canRedo &&
+        prev.undoCount === next.undoCount &&
+        prev.redoCount === next.redoCount &&
+        prev.lastUndoLabel === next.lastUndoLabel &&
+        prev.lastRedoLabel === next.lastRedoLabel
+      ) {
+        return prev;
+      }
+      cachedRef.current = next;
+      return next;
+    };
+  }, [bridge, targetId]);
+
+  const state = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    () => getStableEmptyHistory(targetId),
+  );
+
+  return useMemo<DocumentHistoryFacet>(
+    () => ({
+      state,
+      supported: Boolean(bridge),
+      undo: () =>
+        bridge && targetId ? bridge.undo(targetId) : Promise.resolve({ ok: false }),
+      redo: () =>
+        bridge && targetId ? bridge.redo(targetId) : Promise.resolve({ ok: false }),
+    }),
+    [bridge, state, targetId],
   );
 }

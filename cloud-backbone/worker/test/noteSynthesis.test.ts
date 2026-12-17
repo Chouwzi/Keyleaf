@@ -2298,4 +2298,100 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       remainingCallouts.map((m) => (m.type === 'insert' ? m.block.id : '')),
     ).toEqual(['c1', 'c4']);
   });
+
+  test('Hosted action:ask uses interactive co-editor prompt, forwards priorTurns, parses retract aliases, unlocks user_locked ONLY on explicit edit/delete, and drops rogue inserts on pure delete', async () => {
+    let capturedSystem = '';
+    let capturedUserPayload: Record<string, unknown> | null = null;
+    let mockResponseMutations: unknown[] = [];
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          system_instruction?: { parts?: Array<{ text?: string }> };
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        capturedSystem = body.system_instruction?.parts?.[0]?.text ?? '';
+        const rawUserText = body.contents?.[0]?.parts?.[0]?.text ?? '{}';
+        capturedUserPayload = JSON.parse(rawUserText) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: '',
+                        answerMd: 'Đã xóa phần ví dụ về Node.',
+                        citations: [],
+                        mutations: mockResponseMutations,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const blocks = [
+      { id: 'b-title', sortKey: 'a0', type: 'h1' as const, contentMd: 'Cấu trúc dữ liệu', status: 'stable' as const },
+      { id: 'b-node', sortKey: 'a1', type: 'h2' as const, contentMd: 'Ví dụ về Node', status: 'user_locked' as const },
+      {
+        id: 'b-cap',
+        sortKey: 'a2',
+        type: 'code' as const,
+        codeLang: 'screen_capture',
+        contentMd: '{"assetId":"cap1"}',
+        status: 'stable' as const,
+      },
+    ];
+
+    // 1. Explicit delete request unlocks user_locked (while keeping screen_capture locked)
+    // and accepts `retractedBlockId` / `delete_block` aliases on retract mutations.
+    mockResponseMutations = [
+      { type: 'retract', retractedBlockId: 'b-node', reason: 'user requested deletion' },
+      { type: 'delete_block', target_id: 'b-cap', reason: 'should stay blocked' },
+    ];
+    const delRes = await module.synthesize({
+      action: 'ask',
+      lectureId: 'lec-1',
+      question: 'Hãy xóa ví dụ về node',
+      priorTurns: [
+        { role: 'user', contentMd: 'Thêm ví dụ về Node' },
+        { role: 'assistant', contentMd: 'Đã thêm ví dụ về Node.', editSummary: 'Updated 2 note sections' },
+      ],
+      existingBlocks: blocks,
+    });
+
+    expect(capturedSystem).toContain('DELETING NOTES');
+    expect(capturedSystem).not.toContain('Study Guide live capture');
+    expect(Array.isArray(capturedUserPayload?.['priorTurns'])).toBe(true);
+    expect(delRes.mutations).toHaveLength(1);
+    expect(delRes.mutations[0]?.type).toBe('retract');
+    if (delRes.mutations[0]?.type === 'retract') {
+      expect(delRes.mutations[0].blockId).toBe('b-node');
+    }
+    expect(delRes.skippedLockedBlockIds).toEqual(['b-cap']);
+
+    // 2. Pure delete request drops rogue insert-only hallucinations
+    mockResponseMutations = [
+      {
+        type: 'insert',
+        afterBlockId: 'b-node',
+        block: { id: 'b-rogue', type: 'paragraph', contentMd: 'Ví dụ về Node trong Linked List...' },
+      },
+    ];
+    const rogueRes = await module.synthesize({
+      action: 'ask',
+      lectureId: 'lec-1',
+      question: 'Xóa "Ví dụ về Node trong Cấu trúc dữ liệu: Value và Next"',
+      existingBlocks: blocks,
+    });
+    expect(rogueRes.mutations).toHaveLength(0);
+  });
 });

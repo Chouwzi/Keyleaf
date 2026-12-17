@@ -25,6 +25,10 @@ import { ToolbarExtras } from './ToolbarExtras';
 export interface EditFormattingBarProps {
   editor: Editor | null;
   onFinishEditing?: () => void;
+  canDocumentUndo?: boolean;
+  canDocumentRedo?: boolean;
+  onDocumentUndo?: () => void;
+  onDocumentRedo?: () => void;
   orientation?: 'inline' | 'vertical' | 'floating';
   popoverPlacement?: 'bottom' | 'top' | 'left' | 'right';
   popoverOffsetPx?: number;
@@ -50,6 +54,10 @@ const DEFAULT_CUSTOM_HIGHLIGHT_HEX = '#5823CD';
 export function EditFormattingBar({
   editor,
   onFinishEditing,
+  canDocumentUndo = false,
+  canDocumentRedo = false,
+  onDocumentUndo,
+  onDocumentRedo,
   orientation = 'inline',
   popoverPlacement,
   popoverOffsetPx,
@@ -244,6 +252,28 @@ export function EditFormattingBar({
 
   const canIndent = canIndentListSelection(editor);
   const canOutdent = canOutdentListSelection(editor);
+  const canEditorUndo = editor.can().undo();
+  const canEditorRedo = editor.can().redo();
+  const canUndo = canEditorUndo || canDocumentUndo;
+  const canRedo = canEditorRedo || canDocumentRedo;
+
+  const handleUndoClick = () => {
+    setBrushMode(false);
+    if (editor.can().undo()) {
+      editor.chain().focus().undo().run();
+    } else if (canDocumentUndo && onDocumentUndo) {
+      onDocumentUndo();
+    }
+  };
+
+  const handleRedoClick = () => {
+    setBrushMode(false);
+    if (editor.can().redo()) {
+      editor.chain().focus().redo().run();
+    } else if (canDocumentRedo && onDocumentRedo) {
+      onDocumentRedo();
+    }
+  };
 
   const preventFocusLoss = (event: MouseEvent<HTMLButtonElement>) => {
     event.preventDefault();
@@ -290,6 +320,44 @@ export function EditFormattingBar({
     >
       <div className="vn-edit-toolbar-shell">
         <div className={groupClassName}>
+        <Tooltip
+          content={`${t('toolbar.undo')} - ${t('toolbar.undo.tip')}`}
+          placement={resolvedTooltipPlacement}
+          disabled={!canUndo}
+        >
+          <CustomButton
+            variant="icon"
+            data-testid="edit-toolbar-undo"
+            aria-label={t('toolbar.undo')}
+            disabled={!canUndo}
+            className="vn-edit-toolbar-btn"
+            onMouseDown={preventFocusLoss}
+            onClick={handleUndoClick}
+          >
+            <Icon name="undo" size={16} />
+          </CustomButton>
+        </Tooltip>
+
+        <Tooltip
+          content={`${t('toolbar.redo')} - ${t('toolbar.redo.tip')}`}
+          placement={resolvedTooltipPlacement}
+          disabled={!canRedo}
+        >
+          <CustomButton
+            variant="icon"
+            data-testid="edit-toolbar-redo"
+            aria-label={t('toolbar.redo')}
+            disabled={!canRedo}
+            className="vn-edit-toolbar-btn"
+            onMouseDown={preventFocusLoss}
+            onClick={handleRedoClick}
+          >
+            <Icon name="redo" size={16} />
+          </CustomButton>
+        </Tooltip>
+
+        <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+
         <Tooltip content="Heading 2" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"

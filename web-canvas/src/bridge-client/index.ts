@@ -14,6 +14,13 @@ export type {
   AiChatUpdateThreadPatch,
 } from './aiChatTypes';
 export {
+  createEmptyLectureHistoryState,
+  type DocumentHistoryBridge,
+  type DocumentHistorySource,
+  type HistoryStepResult,
+  type LectureHistoryState,
+} from './documentHistoryTypes';
+export {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
   type CourseQaCitation,
@@ -123,6 +130,7 @@ export {
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
+  useDocumentHistory,
   useHostCapabilities,
   useHostRuntime,
   useOptionalHostRuntime,
@@ -133,6 +141,7 @@ export {
   type CaptureFacet,
   type DefaultHostRuntimeOptions,
   type DocumentFacet,
+  type DocumentHistoryFacet,
   type HostRuntime,
   type HostRuntimeProviderProps,
   type PlaybackFacet,

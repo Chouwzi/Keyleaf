@@ -461,12 +461,19 @@ export function prepareInsertBlock(
   op: SyncOpInput,
   existing: NoteBlockRecord | null,
   updatedAt: number,
-): { error: SyncOpResult } | { block: NoteBlockRecord; triggerRebalance: boolean } {
+):
+  | { error: SyncOpResult }
+  | { block: NoteBlockRecord; triggerRebalance: boolean; reviveRetracted: boolean } {
   const sortKey = op.payload.sortKey;
   if (typeof sortKey !== 'string' || !isValidKey(sortKey)) {
     return { error: makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_SORT_KEY') };
   }
-  if (existing) {
+  const canReviveRetracted =
+    existing !== null &&
+    existing.status === 'retracted' &&
+    existing.lectureId === op.lectureId &&
+    op.actor === 'user';
+  if (existing && !canReviveRetracted) {
     return {
       error: makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', existing.revision),
     };
@@ -477,8 +484,12 @@ export function prepareInsertBlock(
   if (op.actor === 'ai_synthesis' && status === 'user_locked') {
     status = 'draft';
   }
+  if (canReviveRetracted && status === 'retracted') {
+    status = 'user_locked';
+  }
   const audioStartMs = op.payload.audioStartMs ?? 0;
   const audioEndMs = op.payload.audioEndMs ?? audioStartMs;
+  const nextRevision = canReviveRetracted && existing ? existing.revision + 1 : 1;
   return {
     block: {
       id: op.entityId,
@@ -493,10 +504,11 @@ export function prepareInsertBlock(
       audioEndMs,
       status,
       supersededBy: null,
-      revision: 1,
+      revision: nextRevision,
       updatedAt,
     },
     triggerRebalance: sortKey.length > SERVER_REBALANCE_THRESHOLD,
+    reviveRetracted: canReviveRetracted,
   };
 }
 

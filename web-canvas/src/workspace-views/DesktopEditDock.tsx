@@ -16,6 +16,10 @@ export interface DesktopEditDockProps {
   isEditing: boolean;
   studioRailOpen: boolean;
   onFinishEditing: () => void;
+  canDocumentUndo?: boolean;
+  canDocumentRedo?: boolean;
+  onDocumentUndo?: () => void;
+  onDocumentRedo?: () => void;
   pill: Omit<
     RecorderPillProps,
     | 'open'
@@ -44,6 +48,10 @@ export function DesktopEditDock({
   isEditing,
   studioRailOpen,
   onFinishEditing,
+  canDocumentUndo = false,
+  canDocumentRedo = false,
+  onDocumentUndo,
+  onDocumentRedo,
   pill,
   askOpen,
   onAskOpenChange,
@@ -193,6 +201,10 @@ export function DesktopEditDock({
             popoverOffsetPx={showRecorderPill ? 76 : 12}
             onPopoverOpenChange={setFormattingPopoverOpen}
             onFinishEditing={onFinishEditing}
+            canDocumentUndo={canDocumentUndo}
+            canDocumentRedo={canDocumentRedo}
+            onDocumentUndo={onDocumentUndo}
+            onDocumentRedo={onDocumentRedo}
             finishEditingLabel={t('toolbar.finishEditing')}
             finishEditingTestId="desktop-edit-done"
           />

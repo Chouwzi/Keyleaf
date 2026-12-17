@@ -12,6 +12,12 @@ export interface LivingEditorProps {
   lectureId: string | null;
   revision: number;
   hydrateGeneration?: number;
+  /** Incremented by explicit document-level Undo/Redo so TipTap syncs immediately even in edit mode. */
+  forceSyncNonce?: number;
+  canDocumentUndo?: boolean;
+  canDocumentRedo?: boolean;
+  onDocumentUndo?: () => void;
+  onDocumentRedo?: () => void;
   blocks: NoteBlock[];
   pendingPatch?: ApplyPatchOpsPayload | null;
   attachEditor?: (sink: EditorProjectionSink) => EditorAttachmentHandle;

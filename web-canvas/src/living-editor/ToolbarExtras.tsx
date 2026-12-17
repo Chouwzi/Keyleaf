@@ -294,14 +294,6 @@ export function ToolbarExtras({
           <Glyph d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1" />
         </Tool>
       </span>
-      <Tool name={t('toolbar.undo')} tip={t('toolbar.undo.tip')} tooltipPlacement={tooltipPlacement} disabled={!editor.can().undo()}
-        onClick={() => editor.chain().focus().undo().run()}>
-        <Glyph d="M9 7L4 12l5 5M4 12h10a6 6 0 0 1 6 6" />
-      </Tool>
-      <Tool name={t('toolbar.redo')} tip={t('toolbar.redo.tip')} tooltipPlacement={tooltipPlacement} disabled={!editor.can().redo()}
-        onClick={() => editor.chain().focus().redo().run()}>
-        <Glyph d="M15 7l5 5-5 5M20 12H10a6 6 0 0 0-6 6" />
-      </Tool>
 
       <Popover open={panel === 'size'} onClose={close} anchorRef={sizeRef} placement={popoverPlacement} offsetPx={popoverOffsetPx} showArrow={showPopoverArrow} ariaLabel={t('toolbar.fontSizes')}>
         <div className="flex flex-col items-start gap-1">

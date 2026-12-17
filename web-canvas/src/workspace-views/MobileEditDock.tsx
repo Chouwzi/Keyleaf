@@ -4,6 +4,10 @@ import { EditFormattingBar, type LivingEditorInstance } from '../living-editor';
 export interface MobileEditDockProps {
   editor: LivingEditorInstance | null;
   onFinishEditing: () => void;
+  canDocumentUndo?: boolean;
+  canDocumentRedo?: boolean;
+  onDocumentUndo?: () => void;
+  onDocumentRedo?: () => void;
   shellRef?: Ref<HTMLDivElement>;
   lifted?: boolean;
 }
@@ -11,6 +15,10 @@ export interface MobileEditDockProps {
 export function MobileEditDock({
   editor,
   onFinishEditing,
+  canDocumentUndo = false,
+  canDocumentRedo = false,
+  onDocumentUndo,
+  onDocumentRedo,
   shellRef,
   lifted = false,
 }: MobileEditDockProps) {
@@ -31,6 +39,10 @@ export function MobileEditDock({
           orientation="floating"
           popoverPlacement="top"
           onFinishEditing={onFinishEditing}
+          canDocumentUndo={canDocumentUndo}
+          canDocumentRedo={canDocumentRedo}
+          onDocumentUndo={onDocumentUndo}
+          onDocumentRedo={onDocumentRedo}
         />
       </div>
     </div>

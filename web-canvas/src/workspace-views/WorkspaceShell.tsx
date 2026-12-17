@@ -18,6 +18,7 @@ import {
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
+  useDocumentHistory,
   useHostCapabilities,
   useHostRuntime,
   useOptionalHostRuntime,
@@ -360,6 +361,8 @@ function WorkspaceShellInner() {
   const capabilities = useHostCapabilities();
   const { preferences, savePreferences } = useStudioPreferences();
   const audioRecovery = useAudioRecovery();
+  const docHistory = useDocumentHistory(doc.state.activeLectureId);
+  const [editorForceSyncNonce, setEditorForceSyncNonce] = useState(0);
   const cloudSession = useCloudSession(runtime);
   const { profile: userProfile, saveProfile, signOutToGuest } = cloudSession;
   const { starredIds, isStarred, toggleStarred } = useStarredLectures();
@@ -1047,7 +1050,55 @@ function WorkspaceShellInner() {
     setSessionFindOpen(false);
   }, [activeView, doc.state.activeLectureId]);
 
-  // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F opens In-Session Find Bar
+  const handleDocumentUndo = useCallback(async () => {
+    const res = await docHistory.undo();
+    if (res.ok) {
+      setEditorForceSyncNonce((n) => n + 1);
+      pushToast({
+        id: 'history-feedback',
+        kind: 'info',
+        title: t('history.undoneToast'),
+      });
+    }
+  }, [docHistory, pushToast, t]);
+
+  const handleDocumentRedo = useCallback(async () => {
+    const res = await docHistory.redo();
+    if (res.ok) {
+      setEditorForceSyncNonce((n) => n + 1);
+      pushToast({
+        id: 'history-feedback',
+        kind: 'info',
+        title: t('history.redoneToast'),
+      });
+    }
+  }, [docHistory, pushToast, t]);
+
+  const handleDeleteBlockWithUndo = useCallback(
+    async (lectureId: string, blockId: string) => {
+      const reply = await doc.deleteBlock(lectureId, blockId);
+      if (reply.ok) {
+        pushToast({
+          id: 'block-deleted',
+          kind: 'info',
+          title: t('history.sectionDeleted'),
+          ...(docHistory.supported
+            ? {
+                action: {
+                  label: t('history.undo'),
+                  onClick: () => {
+                    void handleDocumentUndo();
+                  },
+                },
+              }
+            : {}),
+        });
+      }
+    },
+    [doc, docHistory.supported, handleDocumentUndo, pushToast, t],
+  );
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K Global Search, Ctrl/Cmd+F Find, Ctrl/Cmd+Shift+E Edit, Ctrl/Cmd+Z/Y Undo/Redo
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
@@ -1088,6 +1139,47 @@ function WorkspaceShellInner() {
         return;
       }
 
+      if (
+        (key === 'z' || key === 'y') &&
+        !event.altKey &&
+        activeView === 'lecture' &&
+        lectureMode === 'notes' &&
+        doc.state.activeLectureId
+      ) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+          return;
+        }
+        const target = event.target as HTMLElement | null;
+        if (target) {
+          const tag = target.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+            return;
+          }
+          if (target.isContentEditable && !target.closest('.ProseMirror')) {
+            return;
+          }
+        }
+        const isRedo = key === 'y' || (key === 'z' && event.shiftKey);
+        if (isRedo) {
+          if (editorMode === 'edit' && activeEditor && !activeEditor.isDestroyed && activeEditor.can().redo()) {
+            return;
+          }
+          if (docHistory.state.canRedo) {
+            event.preventDefault();
+            void handleDocumentRedo();
+          }
+        } else {
+          if (editorMode === 'edit' && activeEditor && !activeEditor.isDestroyed && activeEditor.can().undo()) {
+            return;
+          }
+          if (docHistory.state.canUndo) {
+            event.preventDefault();
+            void handleDocumentUndo();
+          }
+        }
+        return;
+      }
+
       if (key === 'e' && event.shiftKey && !event.altKey && activeView === 'lecture') {
         if (!doc.state.activeLectureId) return;
         if (capture.state.captureState === 'FINALIZING' || pendingCaptureOp !== null) return;
@@ -1111,12 +1203,18 @@ function WorkspaceShellInner() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    activeEditor,
     activeView,
     capture.state.captureState,
     doc,
+    docHistory.state.canRedo,
+    docHistory.state.canUndo,
     editorMode,
     globalSearchOpen,
     handleChangeEditorMode,
+    handleDocumentRedo,
+    handleDocumentUndo,
+    lectureMode,
     openSessionFind,
     pendingCaptureOp,
     runtime,
@@ -1401,13 +1499,26 @@ function WorkspaceShellInner() {
   const handleUndoQaEdit = useCallback(
     (lectureId: string, actionId: string): boolean => {
       void doc.runAssistant({ action: 'undoQa', lectureId, actionId }).then((reply) => {
-        if (reply.ok) {
-          handleChangeEditorMode('live');
+        const undone =
+          reply.ok && (reply.data as { undone?: boolean } | undefined)?.undone === true;
+        if (undone) {
+          setEditorForceSyncNonce((n) => n + 1);
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('lectureAssistantPanel.restored'),
+          });
+        } else {
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('history.unavailableUndo'),
+          });
         }
       });
       return true;
     },
-    [doc, handleChangeEditorMode],
+    [doc, pushToast, t],
   );
 
   const handleClearQa = useCallback(
@@ -3293,6 +3404,10 @@ function WorkspaceShellInner() {
       canPlayAudio={canPlayActiveSession}
       isPlayingAudio={showPlayer}
       isFindOpen={sessionFindOpen}
+      canUndo={docHistory.state.canUndo}
+      canRedo={docHistory.state.canRedo}
+      onUndo={() => void handleDocumentUndo()}
+      onRedo={() => void handleDocumentRedo()}
       studioMode={isLectureStudioActive ? 'studio' : 'notes'}
       showStudioSwitch={canOpenLectureStudio}
       onChangeStudioMode={handleChangeLectureMode}
@@ -3431,6 +3546,55 @@ function WorkspaceShellInner() {
                 <span>{privateNoteCount}</span>
               </span>
             </button>
+          ) : null}
+
+          {!isEditing && (docHistory.state.canUndo || docHistory.state.canRedo) ? (
+            <div
+              data-testid="mobile-history-controls"
+              role="group"
+              aria-label={`${t('history.undo')} / ${t('history.redo')}`}
+              className="inline-flex shrink-0 items-center"
+            >
+              <button
+                type="button"
+                data-testid="mobile-undo-btn"
+                aria-label={t('history.undo')}
+                disabled={!docHistory.state.canUndo}
+                onClick={() => void handleDocumentUndo()}
+                className="kl-hit-target-btn group -mr-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span
+                  className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-l-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-hairline)',
+                    borderRight: 0,
+                  }}
+                >
+                  <Icon name="undo" size={13} />
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="mobile-redo-btn"
+                aria-label={t('history.redo')}
+                disabled={!docHistory.state.canRedo}
+                onClick={() => void handleDocumentRedo()}
+                className="kl-hit-target-btn group -ml-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span
+                  className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-r-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <Icon name="redo" size={13} />
+                </span>
+              </button>
+            </div>
           ) : null}
 
           {canEditActiveLectureNotes && !isEditing ? (
@@ -3866,6 +4030,10 @@ function WorkspaceShellInner() {
                 onOpenCourseDetail={openCourseDetail}
                 onSelectCourse={(courseId) => void doc.selectCourse(courseId)}
                 onSelectLecture={handleSelectLecture}
+                onStartLecture={handleStartLecture}
+                onNewBlankNote={handleCreateBlankNote}
+                onImportAudioFile={(courseId, file) => void handleImportAudioFile(courseId, file)}
+                isCapturing={isCapturing}
                 onRenameLecture={handleRenameLecture}
                 onDeleteLecture={(lecture) =>
                   setConfirmDialog({
@@ -4256,6 +4424,11 @@ function WorkspaceShellInner() {
                           lectureId={doc.state.activeLectureId}
                           revision={doc.state.revision}
                           hydrateGeneration={doc.generation}
+                          forceSyncNonce={editorForceSyncNonce}
+                          canDocumentUndo={docHistory.state.canUndo}
+                          canDocumentRedo={docHistory.state.canRedo}
+                          onDocumentUndo={() => void handleDocumentUndo()}
+                          onDocumentRedo={() => void handleDocumentRedo()}
                           blocks={doc.state.blocks}
                           attachEditor={doc.attachEditor}
                           observePlaybackTelemetry={playback.observeTelemetry}
@@ -4285,7 +4458,9 @@ function WorkspaceShellInner() {
                           onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                           onTogglePlayPause={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
                           onEditBlock={(input) => void doc.editBlock(input)}
-                          onDeleteBlock={(lectureId, blockId) => void doc.deleteBlock(lectureId, blockId)}
+                          onDeleteBlock={(lectureId, blockId) =>
+                            void handleDeleteBlockWithUndo(lectureId, blockId)
+                          }
                           onDismissCapture={(input) => void handleDismissScreenCapture(input)}
                           onCreateBlock={async (input, replaceBlockId) => {
                             const reply = replaceBlockId
@@ -4339,6 +4514,10 @@ function WorkspaceShellInner() {
                   isEditing={editorMode === 'edit' && canEditActiveLectureNotes}
                   studioRailOpen={studioRailOpen}
                   onFinishEditing={() => handleChangeEditorMode('live')}
+                  canDocumentUndo={docHistory.state.canUndo}
+                  canDocumentRedo={docHistory.state.canRedo}
+                  onDocumentUndo={() => void handleDocumentUndo()}
+                  onDocumentRedo={() => void handleDocumentRedo()}
                   pill={{
                     theme: vault.state.theme,
                     audioStatus: dockAudioStatus,
@@ -4419,6 +4598,10 @@ function WorkspaceShellInner() {
                   <MobileEditDock
                     editor={activeEditor}
                     onFinishEditing={() => handleChangeEditorMode('live')}
+                    canDocumentUndo={docHistory.state.canUndo}
+                    canDocumentRedo={docHistory.state.canRedo}
+                    onDocumentUndo={() => void handleDocumentUndo()}
+                    onDocumentRedo={() => void handleDocumentRedo()}
                     shellRef={mobileEditDockRef}
                     lifted={showPlayer}
                   />
