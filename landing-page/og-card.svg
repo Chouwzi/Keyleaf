@@ -1,52 +1,25 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Keyleaf: Living notes for lectures and meetings">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="Keyleaf: Nghe trọn vẹn. Ghi chú tự thành hình.">
   <title>Keyleaf</title>
-  <rect width="1200" height="630" fill="#F5F7FA" />
-  <rect x="44" y="44" width="1112" height="542" rx="28" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="2" />
+  <rect width="1200" height="630" fill="#F8FAFC" />
+  <rect x="48" y="48" width="1104" height="534" rx="24" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
 
   <!-- Brand mark and wordmark -->
-  <g transform="translate(88, 92) scale(0.095)">
+  <g transform="translate(104, 108) scale(0.088)">
     <path fill="#2563EB" d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
   </g>
-  <text x="150" y="128" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif" font-size="30" font-weight="600" fill="#0F172A" letter-spacing="-0.5">Keyleaf</text>
+  <text x="164" y="140" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="28" font-weight="500" fill="#0F172A" letter-spacing="-0.5">Keyleaf</text>
 
-  <!-- Left editorial message -->
-  <text x="88" y="242" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif" font-size="52" font-weight="600" fill="#0F172A" letter-spacing="-1.2">Nghe trọn vẹn.</text>
-  <text x="88" y="308" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif" font-size="52" font-weight="600" fill="#2563EB" letter-spacing="-1.2">Ghi chú tự thành hình.</text>
+  <!-- Monumental Pure Typographic Headline -->
+  <text x="104" y="268" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="68" font-weight="500" fill="#0F172A" letter-spacing="-2">Nghe trọn vẹn.</text>
+  <text x="104" y="346" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="68" font-weight="500" fill="#0F172A" letter-spacing="-2">Ghi chú tự thành hình.</text>
 
-  <text x="88" y="376" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="400" fill="#475569">Biến bài giảng và cuộc họp trực tiếp thành ghi chú</text>
-  <text x="88" y="410" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="400" fill="#475569">có công thức toán, sơ đồ, mốc âm thanh và khối tự khóa.</text>
+  <!-- Calm Editorial Subtitle -->
+  <text x="104" y="416" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="24" font-weight="400" fill="#475569">Sổ tay ghi chú trực tiếp song ngữ Việt và Anh cho bài giảng và cuộc họp.</text>
 
-  <!-- Quiet platform row -->
-  <rect x="88" y="468" width="212" height="44" rx="12" fill="#2563EB" />
-  <text x="194" y="497" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="600" fill="#FFFFFF">Local-first · Cloud Pro</text>
-  <text x="322" y="497" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="500" fill="#526074">Web · Desktop · Android · iOS</text>
-
-  <!-- Right mini Living Lecture Sheet -->
-  <rect x="708" y="96" width="404" height="438" rx="20" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5" />
-  <rect x="728" y="116" width="128" height="30" rx="15" fill="#FEF2F2" />
-  <circle cx="746" cy="131" r="5" fill="#DC2626" />
-  <text x="760" y="136" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="13" font-weight="600" fill="#B91C1C">Đang nghe</text>
-  <text x="1090" y="136" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="13" font-weight="500" fill="#526074">04:12</text>
-
-  <!-- Structured block -->
-  <rect x="728" y="164" width="364" height="106" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" />
-  <text x="748" y="194" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="16" font-weight="600" fill="#0F172A">Định lý Thợ (Master Theorem)</text>
-  <text x="1074" y="194" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="12" font-weight="500" fill="#1D4ED8">[04:12]</text>
-  <rect x="748" y="210" width="324" height="42" rx="10" fill="#F5F7FA" />
-  <text x="910" y="237" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="16" font-weight="500" fill="#0F172A">T(n) = 2T(n/2) + O(n) = O(n log n)</text>
-
-  <!-- Protected edit block -->
-  <rect x="728" y="288" width="364" height="106" rx="14" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.5" />
-  <rect x="748" y="304" width="124" height="24" rx="8" fill="#FFFFFF" />
-  <text x="760" y="320" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="12" font-weight="600" fill="#047857">Bạn đã khóa</text>
-  <text x="1074" y="320" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="12" font-weight="500" fill="#047857">[04:48]</text>
-  <text x="748" y="352" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="14" font-weight="400" fill="#0F172A">Ôn kỹ Trường hợp 2 cho bài kiểm tra giữa kỳ.</text>
-  <text x="748" y="375" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="13" font-weight="500" fill="#047857">AI luôn giữ nguyên phần bạn tự sửa.</text>
-
-  <!-- Mini Q&A pill -->
-  <rect x="728" y="412" width="364" height="100" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" />
-  <text x="748" y="440" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="13" font-weight="600" fill="#1D4ED8">Hỏi bài giảng</text>
-  <text x="748" y="466" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="14" font-weight="500" fill="#0F172A">Khi nào Merge Sort đạt O(n log n)?</text>
-  <text x="748" y="492" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif" font-size="13" font-weight="400" fill="#475569">Ở mọi trường hợp, dẫn chứng tại [04:12].</text>
+  <!-- Hairline Rule & Factual Bottom Ledger -->
+  <line x1="104" y1="470" x2="1096" y2="470" stroke="#E2E8F0" stroke-width="1.5" />
+  <text x="104" y="518" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="500" fill="#1D4ED8">Tài khoản miễn phí $0</text>
+  <text x="368" y="518" font-family="'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="400" fill="#475569">Tự động lưu và đồng bộ trên máy chủ Keyleaf</text>
+  <text x="1096" y="518" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, monospace" font-size="18" font-weight="500" fill="#526074">keyleaf.app</text>
 </svg>
