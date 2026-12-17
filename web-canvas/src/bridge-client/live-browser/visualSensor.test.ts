@@ -1836,8 +1836,10 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     expect(l2Frames[0]).toEqual({ mimeType: 'image/jpeg', byte0: 0xff });
   });
 
-  it('bootstraps static track_processor streams via ImageCapture.grabFrame(), supports captureFrameNow(), and degrades to video_canvas_fallback if processor fails', async () => {
-    let nowMs = 1_000;
+  function stubStaticDisplayTrackEnv(): {
+    trackState: MediaStreamTrack;
+    SilentProcessor: TrackProcessorCtor;
+  } {
     const trackState = {
       readyState: 'live' as const,
       muted: false,
@@ -1845,24 +1847,8 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
       getSettings: () => ({ displaySurface: 'window' as const }),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
-    };
-
-    const closedBitmaps: number[] = [];
-    let grabSeq = 0;
-    class FakeImageCapture {
-      constructor(public readonly track: MediaStreamTrack) {}
-      async grabFrame() {
-        const id = ++grabSeq;
-        return {
-          width: 1280,
-          height: 720,
-          close: () => {
-            closedBitmaps.push(id);
-          },
-        };
-      }
-    }
-    class SimpleOffscreenCanvas {
+    } as unknown as MediaStreamTrack;
+    class MockWebpOffscreenCanvas {
       width: number;
       height: number;
       constructor(w: number, h: number) {
@@ -1886,21 +1872,40 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
         return { type: 'image/webp', arrayBuffer: async () => webp.buffer };
       }
     }
-    vi.stubGlobal('ImageCapture', FakeImageCapture);
-    vi.stubGlobal('OffscreenCanvas', SimpleOffscreenCanvas);
-
-    // 1. Static MediaStreamTrackProcessor emits 0 VideoFrames -> first clock tick bootstraps frame #1 via ImageCapture
+    vi.stubGlobal('OffscreenCanvas', MockWebpOffscreenCanvas);
     const SilentProcessor: TrackProcessorCtor = class {
       readonly readable = new ReadableStream<VideoFrameLike>({
         start() {
-          // Never enqueues a frame (simulates static WGC window after late attachment)
+          // Simulates static WGC track emitting 0 VideoFrames
         },
       });
     };
+    return { trackState, SilentProcessor };
+  }
+
+  it('bootstraps static track_processor streams via ImageCapture.grabFrame(), supports captureFrameNow(), and degrades to video_canvas_fallback if processor fails', async () => {
+    let nowMs = 1_000;
+    const { trackState, SilentProcessor } = stubStaticDisplayTrackEnv();
+    const closedBitmaps: number[] = [];
+    let grabSeq = 0;
+    class FakeImageCapture {
+      constructor(public readonly track: MediaStreamTrack) {}
+      async grabFrame() {
+        const id = ++grabSeq;
+        return {
+          width: 1280,
+          height: 720,
+          close: () => {
+            closedBitmaps.push(id);
+          },
+        };
+      }
+    }
+    vi.stubGlobal('ImageCapture', FakeImageCapture);
 
     const frames: Array<{ width: number; height: number; displaySurface: string }> = [];
     const sampler = new BrowserVideoFrameSampler({
-      track: trackState as unknown as MediaStreamTrack,
+      track: trackState,
       clock: () => nowMs,
       trackProcessorCtor: SilentProcessor,
       onFrame: (f) => {
@@ -1939,7 +1944,7 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     };
     const fallbackFrames: number[] = [];
     const recoveringSampler = new BrowserVideoFrameSampler({
-      track: trackState as unknown as MediaStreamTrack,
+      track: trackState,
       clock: () => nowMs,
       trackProcessorCtor: FailingProcessor,
       fallbackCaptureFrame: async (_track, ts) => ({
@@ -1962,14 +1967,7 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
 
   it('never hangs when ImageCapture.grabFrame() stalls indefinitely: prefers warm <video>, bounds grabFrame timeout, and closes late bitmaps', async () => {
     const nowMs = 2_000;
-    const trackState = {
-      readyState: 'live' as const,
-      muted: false,
-      label: 'Phone screen',
-      getSettings: () => ({ displaySurface: 'window' as const }),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    };
+    const { trackState, SilentProcessor } = stubStaticDisplayTrackEnv();
 
     let resolveHangingGrab!: (bitmap: { width: number; height: number; close: () => void }) => void;
     let lateBitmapClosed = false;
@@ -1981,44 +1979,11 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
         });
       }
     }
-    class SimpleOffscreenCanvas {
-      width: number;
-      height: number;
-      constructor(w: number, h: number) {
-        this.width = w;
-        this.height = h;
-      }
-      getContext() {
-        return {
-          drawImage: vi.fn(),
-          getImageData: (_x: number, _y: number, w: number, h: number) => ({
-            data: new Uint8ClampedArray(w * h * 4).fill(180),
-            width: w,
-            height: h,
-          }),
-        };
-      }
-      async convertToBlob() {
-        const webp = new Uint8Array([
-          0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
-        ]);
-        return { type: 'image/webp', arrayBuffer: async () => webp.buffer };
-      }
-    }
     vi.stubGlobal('ImageCapture', HangingImageCapture);
-    vi.stubGlobal('OffscreenCanvas', SimpleOffscreenCanvas);
-
-    const SilentProcessor: TrackProcessorCtor = class {
-      readonly readable = new ReadableStream<VideoFrameLike>({
-        start() {
-          // Simulates static WGC track emitting 0 VideoFrames
-        },
-      });
-    };
 
     // 1. Even with a hanging ImageCapture.grabFrame() and unready <video>, captureFrameNow resolves cleanly within grabFrameTimeoutMs!
     const sampler = new BrowserVideoFrameSampler({
-      track: trackState as unknown as MediaStreamTrack,
+      track: trackState,
       clock: () => nowMs,
       trackProcessorCtor: SilentProcessor,
       grabFrameTimeoutMs: 40,

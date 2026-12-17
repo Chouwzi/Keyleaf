@@ -601,6 +601,28 @@ test('upgrades real IDB v1 to v2, preserves v1 attachments, renders [Problem | S
   expect(pageErrors).toEqual([]);
 });
 
+async function startLiveMeetingCapture(page: Page): Promise<void> {
+  await page.goto('/?live=1');
+  const meetingRadio = page.getByRole('radio', { name: 'Online meeting' }).filter({ visible: true }).first();
+  if (await meetingRadio.isVisible().catch(() => false)) {
+    await meetingRadio.click();
+    await expect(meetingRadio).toHaveAttribute('aria-checked', 'true');
+  }
+  const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
+  await startBtn.click();
+
+  const modeDialog = page.getByRole('dialog');
+  if (await modeDialog.isVisible().catch(() => false)) {
+    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
+    if (await meetingOption.count()) {
+      await meetingOption.click();
+    } else {
+      await modeDialog.getByText(/Online meeting/i).first().click();
+    }
+    await modeDialog.getByRole('button', { name: /Start/i }).click();
+  }
+}
+
 test('drives real canvas.captureStream(5) + AudioContext through getDisplayMedia, validates Snap Now a11y/reduced-motion, and intercepts outbound WebP vision calls', async ({
   page,
   browserName,
@@ -828,30 +850,7 @@ test('drives real canvas.captureStream(5) + AudioContext through getDisplayMedia
     { notebookKey: NOTEBOOK_KEY, secretsKey: SECRETS_KEY, serviceModeKey: SERVICE_MODE_KEY },
   );
 
-  await page.goto('/?live=1');
-
-  // Select Online meeting source in Studio Rail before clicking Start Lecture
-  const meetingRadio = page.getByRole('radio', { name: 'Online meeting' }).filter({ visible: true }).first();
-  if (await meetingRadio.isVisible().catch(() => false)) {
-    await meetingRadio.click();
-    await expect(meetingRadio).toHaveAttribute('aria-checked', 'true');
-  }
-
-  // Start Meeting Mode capture
-  const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
-  await startBtn.click();
-
-  // If the New Lecture capture mode dialog appears, select Online meeting and confirm
-  const modeDialog = page.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
-    if (await meetingOption.count()) {
-      await meetingOption.click();
-    } else {
-      await modeDialog.getByText(/Online meeting/i).first().click();
-    }
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  await startLiveMeetingCapture(page);
 
   // Verify SmartCaptureToolbarButton ("Snap Now") renders cleanly in Meeting Mode
   const toolbar = page.locator('[data-smart-capture-toolbar="true"]');
@@ -2597,149 +2596,83 @@ test('never hangs in Capturing screen / Snapping on a static display track with 
   await page.route('**/v1beta/models/**', handleAiRoute);
   await page.route('**/chat/completions', handleAiRoute);
 
-  await page.addInitScript(
-    ({ notebookKey, secretsKey, serviceModeKey }) => {
-      localStorage.setItem(serviceModeKey, 'personal');
-      sessionStorage.setItem(
-        secretsKey,
-        JSON.stringify({ apiKey: 'test-e2e-static-key', cfAccessClientSecret: '' }),
-      );
-      if (!localStorage.getItem(notebookKey)) {
-        localStorage.setItem(
-          notebookKey,
-          JSON.stringify({
-            revision: 1,
-            courses: [
-              {
-                id: 'course_static',
-                title: 'Physics 101',
-                glossaryHint: '',
-                colorHex: '#2563eb',
-                createdAt: 1,
-                updatedAt: 1,
-              },
-            ],
-            lectures: [],
-            activeCourseId: 'course_static',
-            activeLectureId: null,
-            blocksByLecture: {},
-            settings: {
-              baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-              liveModel: 'gemini-3.1-flash-lite',
-              consolidatorModel: 'gemini-3.1-flash-lite',
-            },
-          }),
-        );
+  await seedCleanExtTestEnv(page, { courseTitle: 'Physics 101' });
+  await page.addInitScript(() => {
+    // Reproduce exact Windows Chrome static WGC track trap:
+    // 1) MediaStreamTrackProcessor emits 0 VideoFrames
+    // 2) ImageCapture.grabFrame() hangs forever
+    // Only the warm hidden <video> element pipeline can yield the static frame!
+    (window as unknown as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor = class {
+      readonly readable = new ReadableStream({
+        start() {
+          // Never enqueues a VideoFrame
+        },
+      });
+    };
+    (window as unknown as { ImageCapture?: unknown }).ImageCapture = class {
+      grabFrame() {
+        return new Promise(() => undefined); // Never resolves!
       }
+    };
 
-      // Reproduce exact Windows Chrome static WGC track trap:
-      // 1) MediaStreamTrackProcessor emits 0 VideoFrames
-      // 2) ImageCapture.grabFrame() hangs forever
-      // Only the warm hidden <video> element pipeline can yield the static frame!
-      (window as unknown as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor = class {
-        readonly readable = new ReadableStream({
-          start() {
-            // Never enqueues a VideoFrame
-          },
-        });
+    const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getDisplayMedia = async () => {
+      const audioStream = await origGetUserMedia({ audio: true });
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d')!;
+      const drawStaticSlide = (heading: string, formula: string, bg: string, barColor: string) => {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+        ctx.fillStyle = bg === '#0f172a' ? '#f8fafc' : '#0f172a';
+        ctx.font = 'bold 44px sans-serif';
+        ctx.fillText(heading, 90, 160);
+        ctx.font = '32px monospace';
+        ctx.fillText(formula, 90, 260);
+        ctx.fillStyle = barColor;
+        ctx.fillRect(90, 340, 720, 14);
       };
-      (window as unknown as { ImageCapture?: unknown }).ImageCapture = class {
-        grabFrame() {
-          return new Promise(() => undefined); // Never resolves!
-        }
+      const videoStream = canvas.captureStream(0);
+      const videoTrack = videoStream.getVideoTracks()[0]! as MediaStreamTrack & {
+        requestFrame?: () => void;
       };
-
-      const makeAudioTrack = async () => {
-        const audioCtx = new AudioContext();
-        await audioCtx.resume();
-        const dest = audioCtx.createMediaStreamDestination();
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.frequency.value = 180;
-        gain.gain.value = 0.04;
-        osc.connect(gain);
-        gain.connect(dest);
-        osc.start();
-        return dest.stream.getAudioTracks()[0]!;
+      const pushStaticFrame = () => {
+        videoTrack.requestFrame?.();
       };
-
-      navigator.mediaDevices.getUserMedia = async () => new MediaStream([await makeAudioTrack()]);
-
-      navigator.mediaDevices.getDisplayMedia = async () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 1280;
-        canvas.height = 720;
-        const ctx = canvas.getContext('2d')!;
-        const drawStaticSlide = (heading: string, formula: string, bg: string, barColor: string) => {
-          ctx.fillStyle = bg;
-          ctx.fillRect(0, 0, 1280, 720);
-          ctx.fillStyle = bg === '#0f172a' ? '#f8fafc' : '#0f172a';
-          ctx.font = 'bold 44px sans-serif';
-          ctx.fillText(heading, 90, 160);
-          ctx.font = '32px monospace';
-          ctx.fillText(formula, 90, 260);
-          ctx.fillStyle = barColor;
-          ctx.fillRect(90, 340, 720, 14);
-        };
-        const videoStream = canvas.captureStream(0);
-        const videoTrack = videoStream.getVideoTracks()[0]! as MediaStreamTrack & {
-          requestFrame?: () => void;
-        };
-        const pushStaticFrame = () => {
-          videoTrack.requestFrame?.();
-        };
+      drawStaticSlide(
+        'Question 4: Static Phone Screen Capture',
+        'F = m * a   |   v(t) = v0 + a*t',
+        '#0f172a',
+        '#38bdf8',
+      );
+      pushStaticFrame();
+      (window as unknown as { __drawSecondStaticSlide?: () => void }).__drawSecondStaticSlide = () => {
         drawStaticSlide(
-          'Question 4: Static Phone Screen Capture',
-          'F = m * a   |   v(t) = v0 + a*t',
-          '#0f172a',
-          '#38bdf8',
+          'Question 5: Energy Conservation',
+          'E = 1/2 m*v^2 + m*g*h',
+          '#ffffff',
+          '#dc2626',
         );
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(90, 420, 520, 180);
         pushStaticFrame();
-        (window as unknown as { __drawSecondStaticSlide?: () => void }).__drawSecondStaticSlide = () => {
-          drawStaticSlide(
-            'Question 5: Energy Conservation',
-            'E = 1/2 m*v^2 + m*g*h',
-            '#ffffff',
-            '#dc2626',
-          );
-          ctx.fillStyle = '#0f172a';
-          ctx.fillRect(90, 420, 520, 180);
-          pushStaticFrame();
-        };
-        const origGetSettings = videoTrack.getSettings.bind(videoTrack);
-        videoTrack.getSettings = () =>
-          ({
-            ...origGetSettings(),
-            width: 1280,
-            height: 720,
-            displaySurface: 'window',
-          }) as MediaTrackSettings;
-        Object.defineProperty(videoTrack, 'label', { value: 'Phone screen', configurable: true });
-        return new MediaStream([videoTrack, await makeAudioTrack()]);
       };
-    },
-    { notebookKey: NOTEBOOK_KEY, secretsKey: SECRETS_KEY, serviceModeKey: SERVICE_MODE_KEY },
-  );
+      const origGetSettings = videoTrack.getSettings.bind(videoTrack);
+      videoTrack.getSettings = () =>
+        ({
+          ...origGetSettings(),
+          width: 1280,
+          height: 720,
+          displaySurface: 'window',
+        }) as MediaTrackSettings;
+      Object.defineProperty(videoTrack, 'label', { value: 'Phone screen', configurable: true });
+      return new MediaStream([videoTrack, ...audioStream.getAudioTracks()]);
+    };
+  });
 
   try {
-    await page.goto('/?live=1');
-    const meetingRadio = page.getByRole('radio', { name: 'Online meeting' }).filter({ visible: true }).first();
-    if (await meetingRadio.isVisible().catch(() => false)) {
-      await meetingRadio.click();
-    }
-    const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
-    await startBtn.click();
-
-    const modeDialog = page.getByRole('dialog');
-    if (await modeDialog.isVisible().catch(() => false)) {
-      const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
-      if (await meetingOption.count()) {
-        await meetingOption.click();
-      } else {
-        await modeDialog.getByText(/Online meeting/i).first().click();
-      }
-      await modeDialog.getByRole('button', { name: /Start/i }).click();
-    }
+    await startLiveMeetingCapture(page);
 
     const toolbar = page.locator('[data-smart-capture-toolbar="true"]');
     await expect(toolbar).toBeVisible({ timeout: 8_000 });
