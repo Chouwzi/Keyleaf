@@ -25,7 +25,6 @@ export function LoginPage() {
     setThemePreference,
     signInWithPassword,
     signInWithCredential,
-    enterPreviewMode,
   } = useAdmin();
 
   const [authMode, setAuthMode] = useState<AuthMode>('password');
@@ -69,7 +68,7 @@ export function LoginPage() {
       if (err instanceof AdminApiError || err instanceof AdminValidationError) {
         setErrorMessage(err.message);
       } else {
-        setErrorMessage('Could not verify administrator sign-in. Try again or open Preview Mode.');
+        setErrorMessage('Could not verify administrator sign-in. Check your credentials and try again.');
       }
     } finally {
       setSubmitting(false);
@@ -244,20 +243,6 @@ export function LoginPage() {
               </div>
             ) : null}
           </div>
-        </div>
-
-        {/* Quiet sample-data evaluation option outside the primary card */}
-        <div className="mt-4 flex items-center justify-center">
-          <CustomButton
-            variant="ghost"
-            visualSize="sm"
-            onClick={() => {
-              void enterPreviewMode();
-            }}
-          >
-            <Icon name="play" size={14} />
-            <span>Preview with Sample Data</span>
-          </CustomButton>
         </div>
       </main>
     </div>

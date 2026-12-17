@@ -69,7 +69,6 @@ export function AdminShell({
   children,
 }: AdminShellProps) {
   const {
-    mode,
     adminUser,
     theme,
     themePreference,
@@ -229,11 +228,7 @@ export function AdminShell({
             showWordmark={!collapsed}
             subtitle={!collapsed ? 'Operations Studio' : undefined}
           />
-          {!collapsed ? (
-            <Badge tone={mode === 'preview' ? 'warning' : 'accent'}>
-              {mode === 'preview' ? 'Preview' : 'Admin'}
-            </Badge>
-          ) : null}
+          {!collapsed ? <Badge tone="accent">Admin</Badge> : null}
         </div>
 
         {renderNavLinks(collapsed)}
@@ -312,9 +307,7 @@ export function AdminShell({
                     {adminUser?.email ?? 'admin@keyleaf.dev'}
                   </div>
                 </div>
-                <Badge tone={mode === 'preview' ? 'warning' : 'accent'}>
-                  {mode === 'preview' ? 'Preview' : 'Admin'}
-                </Badge>
+                <Badge tone="accent">Admin</Badge>
               </div>
               <div className="flex items-center justify-between gap-1">
                 <CustomButton variant="ghost" visualSize="sm" onClick={toggleTheme}>
@@ -369,17 +362,10 @@ export function AdminShell({
           </div>
 
           <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
-            {mode === 'preview' ? (
-              <Badge tone="warning" dot>
-                <span className="sm:hidden">Preview</span>
-                <span className="hidden sm:inline">Preview Mode</span>
-              </Badge>
-            ) : (
-              <Badge tone="success" dot>
-                <span className="sm:hidden">Online</span>
-                <span className="hidden sm:inline">Server Online</span>
-              </Badge>
-            )}
+            <Badge tone="success" dot>
+              <span className="sm:hidden">Online</span>
+              <span className="hidden sm:inline">Server Online</span>
+            </Badge>
 
             <span className="hidden xl:inline-flex">
               <CustomTooltip
@@ -462,9 +448,7 @@ export function AdminShell({
                       <span className="truncate text-[13.5px] font-semibold" style={{ color: 'var(--text-primary)' }}>
                         {adminUser?.displayName ?? 'Keyleaf Operator'}
                       </span>
-                      <Badge tone={mode === 'preview' ? 'warning' : 'accent'}>
-                        {mode === 'preview' ? 'Preview' : 'Admin'}
-                      </Badge>
+                      <Badge tone="accent">Admin</Badge>
                     </div>
                     <div className="mt-0.5 truncate text-[12px]" style={{ color: 'var(--text-secondary)' }}>
                       {adminUser?.email ?? 'admin@keyleaf.dev'}

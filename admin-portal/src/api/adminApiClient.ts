@@ -1304,7 +1304,7 @@ export class AdminApiClient implements AdminDataSource {
       throw new AdminApiError(
         0,
         'NETWORK_UNREACHABLE',
-        'Could not reach the Keyleaf server. Check the server address or try Preview Mode.',
+        'Could not reach the Keyleaf server. Check the server address and try again.',
       );
     }
 
