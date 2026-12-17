@@ -5,7 +5,7 @@
   "version": "1.5.0",
   "minimum_chrome_version": "140",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4cadbmDOAJtH000lgX6bWVC0j969GPRv77WI5dEvp5WGdqYzxsK/ZVCzJ9c2mPtmt5SXdAOVfMOy67epdjn4fgpjHjDVyz2hwC+DC/1wdsWhYMlxKmTNQz/FTh/XEq1qSZ0+NgzqLhnnhIFUrMwEs0O44UW2TiOPu1uLT90wGvYBitjJwvlTg0tbpI7Zh3IjStKfojXqOXXEJiZkYHR/DdWNjy/OWJA6bpEG3ZfeIC+YhQy4HIgTZDGOy2bVh26mVhnHesR4nixGOWf+6wWD712RqRGGoEULE8hvlBtetbgqfLb+K1NwYE33QIl0OqyEe+KU29LWrDrS2ahw3RXn4QIDAQAB",
-  "description": "Take notes alongside Google Meet, Zoom Web, and Microsoft Teams Web, with speaker captions and optional meeting audio.",
+  "description": "Take notes alongside Google Meet, Zoom Web, Microsoft Teams Web, and YouTube, with live captions and optional meeting audio.",
   "permissions": [
     "sidePanel",
     "storage",
@@ -18,6 +18,8 @@
     "https://teams.microsoft.com/*",
     "https://teams.live.com/*",
     "https://teams.cloud.microsoft/*",
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
     "http://127.0.0.1:5173/*",
     "http://localhost:5173/*"
   ],

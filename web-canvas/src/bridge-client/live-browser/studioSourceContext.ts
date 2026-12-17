@@ -6,6 +6,7 @@ import {
   parseStudyRecapFromBlocks,
 } from '../../shared/noteFormatting';
 import { filterPrivateNotesForExport, reviewNotePrivacy } from '../../shared/notePrivacy';
+import { formatScreenCaptureStub, isScreenCaptureBlock } from '../../shared/screenCapturePayload';
 import type { StudioScopeKind, StudioScopePrivacyInfo } from '../../shared/studioArtifactTypes';
 import type { Course, Lecture, NoteBlock } from '../types';
 import type {
@@ -58,6 +59,9 @@ function formatShortDate(timestampMs: number): string {
 }
 
 function formatBlockBody(block: NoteBlock): string {
+  if (isScreenCaptureBlock(block)) {
+    return formatScreenCaptureStub(block);
+  }
   const trimmed = block.contentMd.trim();
   const visualKind = getVisualBlockKind(block);
   if (visualKind !== null && trimmed.length > MAX_VISUAL_INLINE_CHARS) {

@@ -59,6 +59,13 @@ import {
   isTabAudioUnsupportedNotice,
 } from '../shared/browserCaptureSupport';
 import { STUDY_RECAP_PROMPT, toSafeExportFilename } from '../shared/noteFormatting';
+import { deleteScreenCaptureAssets } from '../shared/lectureVisualStorage';
+import {
+  DEFAULT_SMART_CAPTURE_STATUS,
+  isScreenCaptureBlock,
+  parseScreenCapturePayload,
+  type SmartCaptureStatusSnapshot,
+} from '../shared/screenCapturePayload';
 import { useNoteLanguage } from '../shared/noteLanguage';
 import { clearPrivateNotes, parsePrivateNoteSettings, privateBlockIds, readPrivateNoteSnapshot, readPrivateSearchMarkers } from '../shared/notePrivacy';
 import type { ArtifactSourceRef, StudioScopeSummary } from '../shared/studioArtifactTypes';
@@ -119,6 +126,7 @@ import { sanitizePlainError } from './plainErrors';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
+import { SmartCaptureToolbarButton, isSnapNowShortcut } from './SmartCaptureToolbarButton';
 import { formatLectureShortMeta } from './lectureDisplay';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
@@ -542,6 +550,13 @@ function WorkspaceShellInner() {
     lectureId: string | null;
     hasBlocks: boolean;
   }>({ lectureId: null, hasBlocks: false });
+  const [smartCaptureStatus, setSmartCaptureStatus] = useState<SmartCaptureStatusSnapshot>(
+    () => runtime.getSmartCaptureStatus?.() ?? DEFAULT_SMART_CAPTURE_STATUS,
+  );
+  const knownCaptureBlocksRef = useRef<{ lectureId: string | null; ids: Set<string> }>({
+    lectureId: null,
+    ids: new Set(),
+  });
 
   const shellRootRef = useRef<HTMLDivElement | null>(null);
   const lecturePaneRef = useRef<HTMLElement | null>(null);
@@ -2587,7 +2602,160 @@ function WorkspaceShellInner() {
     setConfirmDialog(null);
   }, []);
 
+  useEffect(() => {
+    const initial = runtime.getSmartCaptureStatus?.();
+    if (initial) {
+      setSmartCaptureStatus(initial);
+    }
+    const unsub = runtime.subscribeSmartCaptureStatus?.((next) => {
+      setSmartCaptureStatus(next);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [runtime]);
+
   const isCapturing = capture.state.captureState !== 'IDLE';
+  const isMeetingCaptureActive =
+    (capture.state.captureState === 'RECORDING' || capture.state.captureState === 'PAUSED') &&
+    (activeCaptureSource?.kind === 'meeting' || smartCaptureStatus.available);
+
+  const handleDismissScreenCapture = useCallback(
+    async (input: {
+      lectureId: string;
+      blockId: string;
+      dHash: string;
+      entityId: string;
+      assetRefs?: string[];
+    }) => {
+      const wasLocked = runtime
+        .read()
+        .document.blocks.some(
+          (block) => block.id === input.blockId && block.status === 'user_locked',
+        );
+      if (runtime.dismissScreenCapture) {
+        await runtime.dismissScreenCapture(
+          input.lectureId,
+          input.blockId,
+          input.dHash,
+          input.entityId,
+        );
+      } else {
+        await doc.deleteBlock(input.lectureId, input.blockId);
+        if (input.assetRefs && input.assetRefs.length > 0) {
+          await deleteScreenCaptureAssets(input.assetRefs).catch(() => {});
+        }
+      }
+      // ProjectionCore filters delta retracts on user_locked blocks; resync projection if still present.
+      if (
+        wasLocked &&
+        runtime.read().document.activeLectureId === input.lectureId &&
+        runtime.read().document.blocks.some((block) => block.id === input.blockId)
+      ) {
+        await doc.selectLecture(input.lectureId);
+      }
+      pushToast({
+        kind: 'info',
+        title: 'Capture removed',
+      });
+    },
+    [doc, pushToast, runtime],
+  );
+
+  const handleSnapMeetingScreen = useCallback(async (): Promise<boolean> => {
+    const targetLectureId = capture.state.lectureId ?? doc.state.activeLectureId ?? undefined;
+    if (!runtime.triggerManualScreenCapture) {
+      return false;
+    }
+    try {
+      const committed = await runtime.triggerManualScreenCapture(targetLectureId);
+      if (!committed) {
+        pushToast({
+          kind: 'info',
+          title: 'No screen image ready to capture',
+        });
+      }
+      return committed;
+    } catch {
+      pushToast({
+        kind: 'error',
+        title: 'Could not capture screen right now',
+      });
+      return false;
+    }
+  }, [capture.state.lectureId, doc.state.activeLectureId, pushToast, runtime]);
+
+  const handleToggleSmartCapturePaused = useCallback(
+    (paused: boolean) => {
+      runtime.setSmartCapturePaused?.(paused);
+    },
+    [runtime],
+  );
+
+  useEffect(() => {
+    if (activeView !== 'lecture' || !isMeetingCaptureActive) return;
+    const handleSnapKeyDown = (event: KeyboardEvent) => {
+      if (
+        !isSnapNowShortcut(event) ||
+        document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void handleSnapMeetingScreen();
+    };
+    window.addEventListener('keydown', handleSnapKeyDown);
+    return () => window.removeEventListener('keydown', handleSnapKeyDown);
+  }, [activeView, handleSnapMeetingScreen, isMeetingCaptureActive]);
+
+  useEffect(() => {
+    const currentLectureId = doc.state.activeLectureId;
+    const captureBlocks = doc.state.blocks.filter(
+      (block) => block.status !== 'retracted' && isScreenCaptureBlock(block),
+    );
+    if (knownCaptureBlocksRef.current.lectureId !== currentLectureId) {
+      knownCaptureBlocksRef.current = {
+        lectureId: currentLectureId,
+        ids: new Set(captureBlocks.map((block) => block.id)),
+      };
+      return;
+    }
+    const knownIds = knownCaptureBlocksRef.current.ids;
+    for (const block of captureBlocks) {
+      if (knownIds.has(block.id)) continue;
+      knownIds.add(block.id);
+      if (!isMeetingCaptureActive) continue;
+      const payload = parseScreenCapturePayload(block.contentMd);
+      const latestRev = payload?.revisions[payload.revisions.length - 1];
+      if (!payload || !latestRev) continue;
+      const assetRefs = payload.revisions.flatMap((rev) =>
+        rev.fullStageAssetRef ? [rev.cropAssetRef, rev.fullStageAssetRef] : [rev.cropAssetRef],
+      );
+      pushToast({
+        id: `screen-capture-${block.id}`,
+        kind: 'info',
+        title: `Captured: ${payload.title}`,
+        action: {
+          label: 'Undo',
+          onClick: () => {
+            void handleDismissScreenCapture({
+              lectureId: block.lectureId,
+              blockId: block.id,
+              dHash: latestRev.dHash,
+              entityId: payload.entityId,
+              assetRefs,
+            });
+          },
+        },
+      });
+    }
+  }, [
+    doc.state.activeLectureId,
+    doc.state.blocks,
+    handleDismissScreenCapture,
+    isMeetingCaptureActive,
+    pushToast,
+  ]);
   const showRecordingNotice = isCapturing || capture.state.captureSources.some(
     (source) => source.id === capture.state.activeSourceId && source.kind === 'meeting',
   );
@@ -3811,6 +3979,19 @@ function WorkspaceShellInner() {
                 activeLectureId={doc.state.activeLectureId}
               />
 
+              {isMeetingCaptureActive && (
+                <SmartCaptureToolbarButton
+                  status={smartCaptureStatus}
+                  pipelineWired={
+                    typeof runtime.triggerManualScreenCapture === 'function'
+                  }
+                  onSnapNow={handleSnapMeetingScreen}
+                  onTogglePause={
+                    runtime.setSmartCapturePaused && handleToggleSmartCapturePaused
+                  }
+                />
+              )}
+
               {isCompact && canOpenLectureStudio ? (
                 <div
                   data-testid="mobile-lecture-mode-bar"
@@ -4103,6 +4284,8 @@ function WorkspaceShellInner() {
                           onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                           onTogglePlayPause={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
                           onEditBlock={(input) => void doc.editBlock(input)}
+                          onDeleteBlock={(lectureId, blockId) => void doc.deleteBlock(lectureId, blockId)}
+                          onDismissCapture={(input) => void handleDismissScreenCapture(input)}
                           onCreateBlock={async (input, replaceBlockId) => {
                             const reply = replaceBlockId
                               ? await doc.editBlock({

@@ -1,5 +1,6 @@
 import type { CreateModelInput, PatchModelInput } from './modelCatalog';
 import {
+  AI_USAGE_ACTIONS,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
   type AccessMode,
   type AdminAuditLogRow,
@@ -518,12 +519,7 @@ export function paginateArray<T>(
   };
 }
 
-export const CANONICAL_USAGE_ACTIONS: readonly AdminUsageActionKey[] = [
-  'chunk_synthesis',
-  'ask',
-  'polish',
-  'rebuild',
-];
+export const CANONICAL_USAGE_ACTIONS: readonly AdminUsageActionKey[] = AI_USAGE_ACTIONS;
 
 export function computeCacheHitRatePct(
   promptHits: number,

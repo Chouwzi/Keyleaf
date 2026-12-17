@@ -263,6 +263,45 @@ describe('Supabase Migrations & Cloudflare Config Static Security Verification',
     }
   });
 
+  test('0005_visual_grounding_usage_action.sql idempotently updates usage_events_action_check with visual_grounding while preserving all 7 existing actions', async () => {
+    const rawSql = await readRelativeText(
+      '../../supabase/migrations/0005_visual_grounding_usage_action.sql',
+    );
+    const sql = rawSql.replace(/--[^\r\n]*/g, '');
+
+    expect(sql).toMatch(/\bBEGIN\s*;/i);
+    expect(sql).toMatch(/\bCOMMIT\s*;/i);
+    expect(sql).not.toMatch(/SECURITY\s+DEFINER/i);
+    expect(sql).not.toMatch(/\bGRANT\b/i);
+    expect(sql).toMatch(
+      /ALTER\s+TABLE\s+public\.usage_events[\s\S]*?DROP\s+CONSTRAINT\s+IF\s+EXISTS\s+usage_events_action_check\s*;/i,
+    );
+    expect(sql).toMatch(
+      /ALTER\s+TABLE\s+public\.usage_events[\s\S]*?ADD\s+CONSTRAINT\s+usage_events_action_check[\s\S]*?CHECK\s*\([\s\S]*?\)\s*NOT\s+VALID\s*;/i,
+    );
+    expect(sql).toMatch(
+      /ALTER\s+TABLE\s+public\.usage_events[\s\S]*?VALIDATE\s+CONSTRAINT\s+usage_events_action_check\s*;/i,
+    );
+
+    const expectedActions = [
+      'chunk_synthesis',
+      'ask',
+      'polish',
+      'rebuild',
+      'visual_grounding',
+      'sync',
+      'audio_upload',
+      'byok_session',
+    ] as const;
+    for (const action of expectedActions) {
+      expect(sql).toContain(`'${action}'`);
+    }
+
+    for (const pattern of SECRET_PATTERNS) {
+      expect(pattern.regex.test(rawSql)).toBe(false);
+    }
+  });
+
   test('d1/migrations/0001_keyleaf_d1_schema.sql defines all 14 base tables, partial unique default indexes, avoids explicit BEGIN/COMMIT, and seeds gemini-flash-lite-latest cleanly in SQLite', async () => {
     const rawSql = await readRelativeText('../../d1/migrations/0001_keyleaf_d1_schema.sql');
     const sql = rawSql.replace(/--[^\r\n]*/g, '');

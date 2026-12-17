@@ -4,6 +4,7 @@ import {
   stripInlineFormatting,
 } from '../../shared/noteFormatting';
 import { filterPrivateNotesForExport } from '../../shared/notePrivacy';
+import { formatScreenCaptureStub, isScreenCaptureBlock } from '../../shared/screenCapturePayload';
 import type { AiChatGroundedSource, AiChatScope } from '../aiChatTypes';
 import { foldVietnameseText } from '../notebookStore';
 import type { Course, Lecture, NoteBlock } from '../types';
@@ -207,6 +208,9 @@ function formatShortLectureDate(timestampMs: number): string {
 }
 
 function formatBlockBodyForPrompt(block: NoteBlock): string {
+  if (isScreenCaptureBlock(block)) {
+    return formatScreenCaptureStub(block);
+  }
   const trimmed = block.contentMd.trim();
   const visualKind = getVisualBlockKind(block);
   if (visualKind !== null && trimmed.length > MAX_VISUAL_INLINE_CHARS) {

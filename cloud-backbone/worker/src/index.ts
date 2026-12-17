@@ -30,6 +30,7 @@ import {
   buildPublicModelCatalogResponse,
   estimateDetailedUsageCostUsd,
   resolveSynthesisModelFromCatalog,
+  resolveVisionModelFromCatalog,
 } from './modelCatalog';
 import {
   DEFAULT_GEMINI_MODEL,
@@ -59,6 +60,7 @@ import {
 } from './r2Audio';
 import {
   enforceAudioStorageQuota,
+  enforceEdgeRateLimit,
   enforceRateLimit,
   extractClientIp,
   type RateLimitGroup,
@@ -84,6 +86,9 @@ import {
   type ExecutionContextLike,
   type RuntimeCacheStatsSnapshot,
   type StoredUserRecord,
+  type SystemConfigRecord,
+  type VisualGroundingRequestInput,
+  type VisualGroundingResult,
   type WorkerEnv,
 } from './types';
 
@@ -96,6 +101,9 @@ const CACHEABLE_SYNTHESIS_ACTIONS: ReadonlySet<string> = new Set<CacheableSynthe
   'polish',
   'rebuild',
 ]);
+const MAX_VISUAL_GROUNDING_BODY_BYTES = 3 * 1024 * 1024; // 3 MiB cap for up to 3x600 KiB vision frames + metadata
+const MAX_VISION_IN_FLIGHT_PER_USER = 2;
+const ESTIMATED_VISION_TOKENS_PER_CALL = 1000;
 const DEFAULT_LOCAL_AUTH_ISSUER = 'https://auth.keyleaf.local/v1/auth';
 const ACCESS_TOKEN_TTL_SECONDS = 3600; // 1 hour
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
@@ -453,6 +461,225 @@ function isAdminFromVerifiedClaims(claims: VerifiedSupabaseClaims): boolean {
   return false;
 }
 
+interface VisionInFlightState {
+  inFlight: number;
+  reservedTokens: number;
+}
+
+function acquireVisionInFlightSlot(
+  tracker: Map<string, VisionInFlightState>,
+  user: StoredUserRecord,
+): void {
+  const state = tracker.get(user.id) ?? { inFlight: 0, reservedTokens: 0 };
+  if (state.inFlight >= MAX_VISION_IN_FLIGHT_PER_USER) {
+    throw new CloudApiError(429, 'RATE_LIMITED', undefined, 5);
+  }
+  if (
+    user.monthlyTokenLimit >= 0 &&
+    user.monthlyTokensUsed + state.reservedTokens >= user.monthlyTokenLimit
+  ) {
+    throw new CloudApiError(429, 'QUOTA_EXCEEDED');
+  }
+  tracker.set(user.id, {
+    inFlight: state.inFlight + 1,
+    reservedTokens: state.reservedTokens + ESTIMATED_VISION_TOKENS_PER_CALL,
+  });
+}
+
+function releaseVisionInFlightSlot(
+  tracker: Map<string, VisionInFlightState>,
+  userId: string,
+): void {
+  const state = tracker.get(userId);
+  if (!state) return;
+  const nextInFlight = state.inFlight - 1;
+  if (nextInFlight <= 0) {
+    tracker.delete(userId);
+    return;
+  }
+  tracker.set(userId, {
+    inFlight: nextInFlight,
+    reservedTokens: Math.max(0, state.reservedTokens - ESTIMATED_VISION_TOKENS_PER_CALL),
+  });
+}
+
+async function recordVisualGroundingAccounting(params: {
+  adminStore: ControlPlaneStore;
+  userId: string;
+  requestId: string;
+  method: string;
+  route: string;
+  startedAt: number;
+  doneMs: number;
+  resolvedModel: ReturnType<typeof resolveVisionModelFromCatalog>;
+  visualResult: VisualGroundingResult;
+  logSink?: (line: string) => void;
+}): Promise<void> {
+  const { adminStore, userId, visualResult, resolvedModel, doneMs } = params;
+  const inputTokens = visualResult.usage?.inputTokens ?? 0;
+  const outputTokens = visualResult.usage?.outputTokens ?? 0;
+  const totalTokens = visualResult.usage?.totalTokens ?? inputTokens + outputTokens;
+  const detailedCost = estimateDetailedUsageCostUsd(resolvedModel, {
+    inputTokens,
+    outputTokens,
+    provider: visualResult.provider,
+  });
+
+  const settled = await Promise.allSettled([
+    adminStore.recordUsageEvent({
+      userId,
+      lectureId: visualResult.lectureId,
+      action: 'visual_grounding',
+      provider: visualResult.provider,
+      modelId: visualResult.model,
+      clientMode: 'hosted',
+      statusCode: 200,
+      latencyMs: visualResult.usage?.latencyMs ?? Math.max(0, doneMs - params.startedAt),
+      inputTokens,
+      outputTokens,
+      estimatedCostUsd: detailedCost.netCostUsd,
+      grossCostUsd: detailedCost.grossCostUsd,
+      costSavedUsd: detailedCost.costSavedUsd,
+      audioBytes: 0,
+      createdAt: doneMs,
+    }),
+    // Vision calls never increment monthlyRequestsUsed (dedicated rl:vis:* buckets + token metering only).
+    adminStore.recordUserUsage(userId, {
+      requests: 0,
+      tokens: totalTokens,
+      nowMs: doneMs,
+    }),
+  ]);
+
+  const failureCodes = ['USAGE_EVENT_WRITE_FAILED', 'USER_USAGE_WRITE_FAILED'] as const;
+  for (let i = 0; i < settled.length; i += 1) {
+    if (settled[i]?.status === 'rejected') {
+      logStructuredRequest(
+        {
+          requestId: params.requestId,
+          method: params.method,
+          route: params.route,
+          status: 200,
+          durationMs: Math.max(0, doneMs - params.startedAt),
+          userId,
+          action: 'visual_grounding',
+          model: resolvedModel.id,
+          errorCode: failureCodes[i]!,
+          timestampMs: doneMs,
+        },
+        params.logSink,
+      );
+    }
+  }
+}
+
+async function handleVisualGroundingRequest(params: {
+  request: Request;
+  env: WorkerEnv;
+  adminStore: ControlPlaneStore;
+  sysConfig: SystemConfigRecord;
+  userId: string;
+  clientIp: string;
+  requestId: string;
+  rawPath: string;
+  startedAt: number;
+  maxSynthesisBytes: number;
+  clock: () => number;
+  logSink?: (line: string) => void;
+  visionInFlightByUser: Map<string, VisionInFlightState>;
+  buildSynthesisModule: (store: ControlPlaneStore) => NoteSynthesisModule;
+  onResolvedModel: (modelId: string) => void;
+}): Promise<Response> {
+  const { request, env, adminStore, sysConfig, userId, clientIp, clock } = params;
+
+  // Enforce Cloudflare native edge limiter (user + IP keys) BEFORE any D1 reads/writes.
+  await enforceEdgeRateLimit({
+    group: 'vision',
+    userId,
+    clientIp,
+    cfRateLimiter: env.RATE_LIMITER,
+  });
+
+  const nowMs = clock();
+  const visionUser = await adminStore.rolloverUserQuotaIfDue(userId, nowMs);
+  if (!visionUser) {
+    throw new CloudApiError(401, 'AUTH_REQUIRED');
+  }
+  if (visionUser.status === 'suspended') {
+    throw new CloudApiError(403, 'USER_SUSPENDED');
+  }
+  if (
+    visionUser.monthlyTokenLimit >= 0 &&
+    visionUser.monthlyTokensUsed >= visionUser.monthlyTokenLimit
+  ) {
+    throw new CloudApiError(429, 'QUOTA_EXCEEDED');
+  }
+
+  // Acquire per-user concurrency + estimated token reservation slot before D1 bucket writes / Gemini.
+  acquireVisionInFlightSlot(params.visionInFlightByUser, visionUser);
+  try {
+    // Dedicated vision rate-limit buckets (`rl:vis:1m|1h|30d`) routed through shared rateLimit.ts.
+    await enforceRateLimit({
+      group: 'vision',
+      userId,
+      clientIp,
+      store: adminStore,
+      rateLimits: sysConfig.rateLimits,
+      nowMs,
+    });
+
+    const maxVisionBodyBytes = Math.min(params.maxSynthesisBytes, MAX_VISUAL_GROUNDING_BODY_BYTES);
+    const body = await readJsonBody(request, maxVisionBodyBytes);
+
+    // Never accept arbitrary client-controlled upstream URLs on the public HTTP route.
+    if (body['upstreamUrl'] !== undefined) {
+      throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+    }
+
+    const rawMode = body['mode'];
+    if (rawMode !== 'triage' && rawMode !== 'ground') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+
+    const catalogModels = await adminStore.listModels({ includeUsageStats: false });
+    const dbGeminiKeys = await adminStore.listProviderKeys('gemini');
+    const hasDbGeminiKey = dbGeminiKeys.some((k) => k.enabled && k.status !== 'invalid');
+    const resolvedVisionModel = resolveVisionModelFromCatalog(catalogModels, rawMode, env, {
+      geminiConfigured: hasDbGeminiKey,
+    });
+    params.onResolvedModel(resolvedVisionModel.id);
+
+    const synthesisModule = params.buildSynthesisModule(adminStore);
+    const visualInput: VisualGroundingRequestInput = {
+      lectureId: typeof body['lectureId'] === 'string' ? body['lectureId'] : '',
+      mode: rawMode,
+      model: resolvedVisionModel.id,
+      frames: body['frames'] as VisualGroundingRequestInput['frames'],
+      cue: body['cue'] as VisualGroundingRequestInput['cue'],
+      activeEntities: body['activeEntities'] as VisualGroundingRequestInput['activeEntities'],
+      pointerHintBox2d: body['pointerHintBox2d'] as VisualGroundingRequestInput['pointerHintBox2d'],
+    };
+
+    const visualResult = await synthesisModule.groundVisual(visualInput);
+    await recordVisualGroundingAccounting({
+      adminStore,
+      userId,
+      requestId: params.requestId,
+      method: request.method,
+      route: params.rawPath,
+      startedAt: params.startedAt,
+      doneMs: clock(),
+      resolvedModel: resolvedVisionModel,
+      visualResult,
+      logSink: params.logSink,
+    });
+
+    return jsonResponse(visualResult, 200);
+  } finally {
+    releaseVisionInFlightSlot(params.visionInFlightByUser, userId);
+  }
+}
+
 function scheduleBackground(ctx: ExecutionContextLike | undefined, work: Promise<unknown>): void {
   if (ctx && typeof ctx.waitUntil === 'function') {
     ctx.waitUntil(work.catch(() => undefined));
@@ -483,6 +710,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
   let ephemeralOAuthCookieSeed: string | null = null;
   const getEphemeralOAuthCookieSeed = (): string =>
     (ephemeralOAuthCookieSeed ??= crypto.randomUUID());
+  const visionInFlightByUser = new Map<string, VisionInFlightState>();
   let cachedLocalSigningKey: Promise<Es256SigningKeyBundle> | null = null;
   let cachedPrivateJwkSource: string | undefined;
 
@@ -1794,6 +2022,29 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             );
           }
 
+          if (action === 'visual_grounding') {
+            const visionRes = await handleVisualGroundingRequest({
+              request,
+              env,
+              adminStore,
+              sysConfig,
+              userId,
+              clientIp,
+              requestId,
+              rawPath,
+              startedAt,
+              maxSynthesisBytes,
+              clock,
+              logSink: deps.logSink,
+              visionInFlightByUser,
+              buildSynthesisModule,
+              onResolvedModel: (modelId) => {
+                logModel = modelId;
+              },
+            });
+            return finalize(visionRes);
+          }
+
           await applyLimit('synthesis', userId, adminStore);
 
           const body = await readJsonBody(request, maxSynthesisBytes);
@@ -1811,6 +2062,12 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             (!body['preferences'] ||
               typeof body['preferences'] !== 'object' ||
               Array.isArray(body['preferences']))
+          ) {
+            throw new CloudApiError(400, 'INVALID_REQUEST');
+          }
+          if (
+            body['enableVisualCues'] !== undefined &&
+            typeof body['enableVisualCues'] !== 'boolean'
           ) {
             throw new CloudApiError(400, 'INVALID_REQUEST');
           }
@@ -1863,6 +2120,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             question: body['question'] as string | undefined,
             courseGlossary: body['courseGlossary'] as string | undefined,
             preferences: body['preferences'] as SynthesisRequestInput['preferences'],
+            enableVisualCues: body['enableVisualCues'] as boolean | undefined,
             existingBlocks:
               body['existingBlocks'] === undefined
                 ? []

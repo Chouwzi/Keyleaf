@@ -14,6 +14,11 @@ import {
   setPrivateNotesBatch,
 } from '../shared/notePrivacy';
 import { getVisualBlockKind } from '../shared/noteFormatting';
+import {
+  extractScreenCaptureTitle,
+  isScreenCaptureBlock,
+  parseScreenCapturePayload,
+} from '../shared/screenCapturePayload';
 import { useI18n } from '../i18n';
 import { CustomButton, Icon, SegmentedControl, useToast, type CustomButtonVisualSize } from '../ui-primitives';
 import { useDismissibleDisclosure } from './useDismissibleDisclosure';
@@ -103,6 +108,14 @@ export function formatPrivacyBlockPreview(
   index: number,
   audioClipLabel = 'Audio clip',
 ): string {
+  if (isScreenCaptureBlock(block)) {
+    const payload = parseScreenCapturePayload(block.contentMd);
+    if (payload?.redacted) {
+      return extractScreenCaptureTitle(payload);
+    }
+    const title = extractScreenCaptureTitle(payload ?? block);
+    return `Screen capture: ${title}`;
+  }
   if (block.type === 'audio_bookmark') {
     const cleaned = block.contentMd.trim().replaceAll('—', ' - ').replace(/\s+/g, ' ').trim();
     const label = !cleaned || LEGACY_AUDIO_CLIP_RE.test(cleaned) ? audioClipLabel : cleaned;

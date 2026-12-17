@@ -15,6 +15,7 @@ import {
 } from '../shared/audioRecoveryTypes';
 import type { LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
+import type { SmartCaptureStatusSnapshot } from '../shared/screenCapturePayload';
 import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
@@ -82,6 +83,18 @@ export interface HostRuntime {
    */
   readonly assistantEditsNotes: boolean;
   readonly addLectureVisualNote?: VisualNoteWriter;
+  readonly triggerManualScreenCapture?: (lectureId?: string) => Promise<boolean>;
+  readonly setSmartCapturePaused?: (paused: boolean) => void;
+  readonly dismissScreenCapture?: (
+    lectureId: string,
+    blockId: string,
+    dHash: string,
+    entityId?: string,
+  ) => Promise<void>;
+  readonly getSmartCaptureStatus?: () => SmartCaptureStatusSnapshot;
+  readonly subscribeSmartCaptureStatus?: (
+    listener: (status: SmartCaptureStatusSnapshot) => void,
+  ) => () => void;
   readonly probePersonalModels?: (
     overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
     signal?: AbortSignal,
@@ -149,45 +162,35 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 }
 
 export class DefaultHostRuntime implements HostRuntime {
-  readonly importLectureFile?: LectureFileImporter;
-  readonly assistantEditsNotes: boolean;
-  readonly addLectureVisualNote?: VisualNoteWriter;
-  readonly probePersonalModels?: (
-    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
-    signal?: AbortSignal,
-  ) => Promise<ProbePersonalModelsResult>;
-  readonly testEndpointForMode?: (
-    overrides: { config?: EndpointConfigPatch; writeOnlySecrets?: WriteOnlySecrets },
-    serviceMode?: AiServiceMode,
-  ) => Promise<EndpointHealthResult>;
-  readonly hasCloudAuth?: () => boolean;
-  readonly setCaptureStyleOverride?: (style: NoteSummaryStyle | null) => void;
-  readonly getLectureStyleState?: (lectureId: string) => LectureStyleState;
-  readonly switchLectureStyle?: (
-    lectureId: string,
-    style: NoteSummaryStyle,
-    options?: { customPrompt?: string },
-  ) => Promise<SwitchLectureStyleResult>;
-  readonly applyLiveStyleNow?: (lectureId: string) => Promise<SwitchLectureStyleResult>;
-  readonly refreshCompressedStyleFromSnapshot?: (
-    lectureId: string,
-  ) => Promise<SwitchLectureStyleResult>;
-  readonly subscribeLectureStyleState?: (listener: () => void) => () => void;
-  readonly secretPersistence?: SecretPersistenceBridge;
-  readonly courseQa?: CourseQaBridge;
-  readonly getCloudBaseUrl?: () => string | null;
-  readonly setCloudBaseUrl?: (nextUrl: string | null) => void;
-  readonly notifyCloudAuthChanged?: (
-    authenticated: boolean,
-    userId?: string | null,
-  ) => void | Promise<void>;
-  readonly triggerCloudSync?: () => Promise<void>;
-  readonly getCloudSyncStatus?: () => CloudSyncStatusSnapshot;
-  readonly observeCloudSyncStatus?: (listener: () => void) => () => void;
-  readonly observeCloudAuthUnauthorized?: (listener: () => void) => () => void;
-  readonly aiChat?: AiChatBridge;
-  readonly studioArtifacts?: StudioArtifactsBridge;
-  readonly audioRecovery?: AudioRecoveryBridge;
+  readonly importLectureFile?: HostRuntime['importLectureFile'];
+  readonly assistantEditsNotes: HostRuntime['assistantEditsNotes'];
+  readonly addLectureVisualNote?: HostRuntime['addLectureVisualNote'];
+  readonly triggerManualScreenCapture?: HostRuntime['triggerManualScreenCapture'];
+  readonly setSmartCapturePaused?: HostRuntime['setSmartCapturePaused'];
+  readonly dismissScreenCapture?: HostRuntime['dismissScreenCapture'];
+  readonly getSmartCaptureStatus?: HostRuntime['getSmartCaptureStatus'];
+  readonly subscribeSmartCaptureStatus?: HostRuntime['subscribeSmartCaptureStatus'];
+  readonly probePersonalModels?: HostRuntime['probePersonalModels'];
+  readonly testEndpointForMode?: HostRuntime['testEndpointForMode'];
+  readonly hasCloudAuth?: HostRuntime['hasCloudAuth'];
+  readonly setCaptureStyleOverride?: HostRuntime['setCaptureStyleOverride'];
+  readonly getLectureStyleState?: HostRuntime['getLectureStyleState'];
+  readonly switchLectureStyle?: HostRuntime['switchLectureStyle'];
+  readonly applyLiveStyleNow?: HostRuntime['applyLiveStyleNow'];
+  readonly refreshCompressedStyleFromSnapshot?: HostRuntime['refreshCompressedStyleFromSnapshot'];
+  readonly subscribeLectureStyleState?: HostRuntime['subscribeLectureStyleState'];
+  readonly secretPersistence?: HostRuntime['secretPersistence'];
+  readonly courseQa?: HostRuntime['courseQa'];
+  readonly getCloudBaseUrl?: HostRuntime['getCloudBaseUrl'];
+  readonly setCloudBaseUrl?: HostRuntime['setCloudBaseUrl'];
+  readonly notifyCloudAuthChanged?: HostRuntime['notifyCloudAuthChanged'];
+  readonly triggerCloudSync?: HostRuntime['triggerCloudSync'];
+  readonly getCloudSyncStatus?: HostRuntime['getCloudSyncStatus'];
+  readonly observeCloudSyncStatus?: HostRuntime['observeCloudSyncStatus'];
+  readonly observeCloudAuthUnauthorized?: HostRuntime['observeCloudAuthUnauthorized'];
+  readonly aiChat?: HostRuntime['aiChat'];
+  readonly studioArtifacts?: HostRuntime['studioArtifacts'];
+  readonly audioRecovery?: HostRuntime['audioRecovery'];
   private readonly link: HostLink;
   private readonly core: ProjectionCore;
   private readonly generateIntentId: () => string;
@@ -206,6 +209,11 @@ export class DefaultHostRuntime implements HostRuntime {
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
       this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
+      this.triggerManualScreenCapture = link.triggerManualScreenCapture.bind(link);
+      this.setSmartCapturePaused = link.setSmartCapturePaused.bind(link);
+      this.dismissScreenCapture = link.dismissScreenCapture.bind(link);
+      this.getSmartCaptureStatus = link.getSmartCaptureStatus.bind(link);
+      this.subscribeSmartCaptureStatus = link.subscribeSmartCaptureStatus.bind(link);
     }
     if (link.probePersonalModels) {
       this.probePersonalModels = link.probePersonalModels.bind(link);

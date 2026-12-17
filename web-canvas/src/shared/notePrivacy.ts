@@ -1,4 +1,9 @@
 import type { BlockDelta, NoteBlock } from '../bridge-client/types';
+import {
+  isScreenCaptureBlock,
+  parseScreenCapturePayload,
+  serializeScreenCapturePayload,
+} from './screenCapturePayload';
 
 export const PRIVATE_NOTES_CHANGED = 'keyleaf-private-notes-changed';
 const keyPrefix = 'keyleaf:private-notes:v1:';
@@ -373,6 +378,41 @@ export function redactNoteText(text: string) {
   return { text: cleaned, emails, phones };
 }
 
+function containsPrivateAside(text: string): boolean {
+  return privatePhrase.test(text.normalize('NFC').replace(markdownEmphasis, ''));
+}
+
+function reviewScreenCaptureBlockPrivacy(
+  block: NoteBlock,
+  mask: boolean,
+): { blocks: NoteBlock[]; asides: number; phones: number; emails: number } {
+  const payload = parseScreenCapturePayload(block.contentMd);
+  if (!payload) {
+    return { blocks: [block], asides: 0, phones: 0, emails: 0 };
+  }
+  if (payload.redacted) {
+    return { blocks: [block], asides: 0, phones: 0, emails: 0 };
+  }
+  if (containsPrivateAside(payload.title) || containsPrivateAside(payload.ocrSummary)) {
+    return { blocks: mask ? [] : [block], asides: 1, phones: 0, emails: 0 };
+  }
+  const cleanedTitle = redactNoteText(payload.title);
+  const cleanedOcr = redactNoteText(payload.ocrSummary);
+  const phones = cleanedTitle.phones + cleanedOcr.phones;
+  const emails = cleanedTitle.emails + cleanedOcr.emails;
+  const changed =
+    cleanedTitle.text !== payload.title || cleanedOcr.text !== payload.ocrSummary;
+  if (!mask || !changed) {
+    return { blocks: [block], asides: 0, phones, emails };
+  }
+  const serialized = serializeScreenCapturePayload({
+    ...payload,
+    title: cleanedTitle.text || 'Captured screen',
+    ocrSummary: cleanedOcr.text,
+  });
+  return { blocks: [{ ...block, contentMd: serialized }], asides: 0, phones, emails };
+}
+
 export function reviewNotePrivacy(blocks: readonly NoteBlock[], ids: ReadonlySet<string>, mask: boolean) {
   let privateCount = 0;
   let asides = 0;
@@ -381,7 +421,14 @@ export function reviewNotePrivacy(blocks: readonly NoteBlock[], ids: ReadonlySet
   const publicBlocks = blocks.flatMap((block) => {
     if (block.status === 'retracted') return [];
     if (ids.has(block.id)) { privateCount += 1; return []; }
-    if (privatePhrase.test(block.contentMd.normalize('NFC').replace(markdownEmphasis, ''))) {
+    if (isScreenCaptureBlock(block)) {
+      const reviewed = reviewScreenCaptureBlockPrivacy(block, mask);
+      asides += reviewed.asides;
+      phones += reviewed.phones;
+      emails += reviewed.emails;
+      return reviewed.blocks;
+    }
+    if (containsPrivateAside(block.contentMd)) {
       asides += 1;
       return mask ? [] : [block];
     }

@@ -283,6 +283,16 @@
     let posTop = 16;
     let posRight = 16;
     let statusHintTimer = null;
+    let lastStageSignature = '';
+
+    const stageController = globalThis.__KeyleafStageCapture?.createStageCaptureController({
+      provider: 'meet',
+      chromeApi,
+      doc: document,
+      win: window,
+      getCallCode: () => extractMeetCallCode(window.location.pathname, document),
+      onStageStatusChange: () => syncSessionVisibility(),
+    }) ?? null;
 
     const root = document.createElement('aside');
     root.id = ROOT_ID;
@@ -432,12 +442,21 @@
     openBtn.addEventListener('click', () => {
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      const inCallNow = hasJoinedCall(document, captionsActive && captionEvidence);
+      const stageState = inCallNow && stageController
+        ? stageController.pollStatusNow()
+        : { presenting: false, adPlaying: false, stageSource: 'none', stageDimensions: null };
       sendRuntimeMessage(
         {
           type: 'OPEN_SIDE_PANEL',
-          inCall: hasJoinedCall(document, captionsActive && captionEvidence),
+          provider: 'meet',
+          inCall: inCallNow,
           callCode,
           callTitle,
+          presenting: stageState.presenting,
+          adPlaying: false,
+          stageSource: stageState.stageSource,
+          stageDimensions: stageState.stageDimensions,
         },
         (res) => {
           if (res && res.ok) {
@@ -540,14 +559,28 @@
       }
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      const wasJoinedCall = joinedCall;
       joinedCall = active && hasJoinedCall(document, captionsActive && captionEvidence);
+      if (wasJoinedCall && !joinedCall) {
+        stageController?.bumpEpochAndPurge('session_ended', 90_000, { includeProbe: false });
+      }
+      stageController?.setInCall(joinedCall, { videoId: callCode });
+      const stageState = joinedCall && stageController
+        ? stageController.pollStatusNow()
+        : { presenting: false, adPlaying: false, stageSource: 'none', stageDimensions: null };
+      lastStageSignature = JSON.stringify(stageState);
       sendRuntimeMessage(
         {
           type: 'MEET_CALL_STATUS',
+          provider: 'meet',
           inCall: joinedCall,
           captionsEnabled: captionsActive,
           callCode,
           callTitle,
+          presenting: stageState.presenting,
+          adPlaying: false,
+          stageSource: stageState.stageSource,
+          stageDimensions: stageState.stageDimensions,
         },
         (res) => {
           if (res && res.panelOpened && !panelOpenedInSession) {
@@ -555,6 +588,9 @@
             openBtn.textContent = 'Open Keyleaf';
             openBtn.setAttribute('aria-label', 'Open Keyleaf in side panel');
             renderSubstatus();
+          }
+          if (typeof res?.stageCaptureEnabled === 'boolean') {
+            stageController?.setEnabled(res.stageCaptureEnabled);
           }
         },
       );
@@ -636,14 +672,26 @@
         syncSessionVisibility();
       } else if (!root.hidden && joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
         syncSessionVisibility();
+      } else if (joinedCall && stageController) {
+        const nextStageSig = JSON.stringify(stageController.pollStatusNow());
+        if (nextStageSig !== lastStageSignature) {
+          syncSessionVisibility();
+        }
       }
     }, 1200);
 
     window.addEventListener('popstate', syncSessionVisibility);
     document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSessionVisibility(); });
+    window.addEventListener('pagehide', (event) => {
+      if (event.persisted) return;
+      stageController?.destroy();
+    });
     chromeApi?.runtime?.onMessage?.addListener((message, sender) => {
-      if (message?.type === 'REFRESH_MEET_CALL_STATUS' && sender.id === chromeApi.runtime.id && !sender.tab) {
+      if (sender?.id !== chromeApi?.runtime?.id || sender?.tab) return;
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS') {
         syncSessionVisibility();
+      } else if (message?.type === 'STAGE_CAPTURE_CONTROL') {
+        stageController?.setEnabled(message.enabled === true);
       }
     });
     applyPosition(posTop, posRight);

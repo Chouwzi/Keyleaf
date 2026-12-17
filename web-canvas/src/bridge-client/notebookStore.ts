@@ -6,6 +6,7 @@ import {
 } from '../shared/fractionalIndex';
 import { decodeMarkdownText, escapeMarkdownText } from '../shared/markdownText';
 import { formatLectureMarkdown } from '../shared/noteFormatting';
+import { getScreenCaptureSearchText, isScreenCaptureBlock } from '../shared/screenCapturePayload';
 import { hasTaskLine } from '../shared/taskMarkdown';
 import {
   applyRemotePrivateNoteSettings,
@@ -1137,6 +1138,16 @@ export class NotebookStore {
 
       let matchedBlockInLecture = false;
       for (const block of blocks) {
+        if (isScreenCaptureBlock(block)) {
+          const captureText = getScreenCaptureSearchText(block);
+          if (captureText && foldVietnameseText(captureText).includes(q)) {
+            matchedBlockInLecture = true;
+            hits.push(
+              toSearchHit(lec, course, block, buildSearchSnippet(captureText), hits.length + 1),
+            );
+          }
+          continue;
+        }
         if (foldVietnameseText(decodeMarkdownText(block.contentMd)).includes(q)) {
           matchedBlockInLecture = true;
           hits.push(toSearchHit(lec, course, block, buildSearchSnippet(block.contentMd), hits.length + 1));
@@ -1144,8 +1155,13 @@ export class NotebookStore {
       }
 
       if (titleMatched && !matchedBlockInLecture) {
-        const snippet = buildSearchSnippet(blocks[0]?.contentMd ?? escapeMarkdownText(lec.title));
-        hits.push(toSearchHit(lec, course, blocks[0], snippet, hits.length + 1));
+        const firstBlock = blocks[0];
+        const firstText =
+          firstBlock && isScreenCaptureBlock(firstBlock)
+            ? getScreenCaptureSearchText(firstBlock) || escapeMarkdownText(lec.title)
+            : (firstBlock?.contentMd ?? escapeMarkdownText(lec.title));
+        const snippet = buildSearchSnippet(firstText);
+        hits.push(toSearchHit(lec, course, firstBlock, snippet, hits.length + 1));
       }
     }
 
@@ -1159,6 +1175,7 @@ export class NotebookStore {
     for (const lecture of this.state.lectures) {
       const course = this.state.courses.find((candidate) => candidate.id === lecture.courseId);
       for (const block of this.getActiveBlocks(lecture.id)) {
+        if (isScreenCaptureBlock(block)) continue;
         if (hasTaskLine(block.contentMd, block.type)) {
           candidates.push({ block, lecture, course });
         }

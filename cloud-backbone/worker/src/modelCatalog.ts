@@ -3,6 +3,7 @@ import {
   CLOUD_BACKBONE_VERSION,
   CloudApiError,
   isValidModelId,
+  maskSecretHint,
   VALID_MODEL_PROVIDERS,
   type AdminModelRecord,
   type ModelProvider,
@@ -10,11 +11,13 @@ import {
   type ModelTier,
   type PublicModelCatalogResponse,
   type PublicModelDescriptor,
+  type VisualGroundingMode,
   type WorkerEnv,
 } from './types';
 
-const DEFAULT_FAST_MODEL_ID = 'gemini-3.1-flash-lite';
-const DEFAULT_DEEP_MODEL_ID = 'gemini-3.1-flash-lite';
+export const DEFAULT_FAST_MODEL_ID = 'gemini-3.1-flash-lite';
+export const DEFAULT_DEEP_MODEL_ID = 'gemini-3.1-flash-lite';
+export const DEFAULT_VISION_GROUND_MODEL_ID = 'gemini-2.5-flash';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -642,6 +645,82 @@ export function estimateDetailedUsageCostUsd(
   const netCostUsd = roundMicroUsd(Math.min(grossRaw, netRaw));
   const costSavedUsd = roundMicroUsd(Math.max(0, grossCostUsd - netCostUsd));
   return { grossCostUsd, netCostUsd, costSavedUsd };
+}
+
+function isGeminiConfiguredInEnv(env: Partial<WorkerEnv> | undefined): boolean {
+  if (!env) return false;
+  if (maskSecretHint(env.GEMINI_API_KEY).secretConfigured) return true;
+  const rawPool = env.GEMINI_API_KEYS?.trim() ?? '';
+  return rawPool.length > 0 && !rawPool.startsWith('REPLACE_WITH_');
+}
+
+/**
+ * Resolves the Gemini model for `/v1/synthesis/visual_grounding` without altering
+ * `AdminModelRecord`, `ModelRole`, or the public audio model catalog.
+ */
+export function resolveVisionModelFromCatalog(
+  models: readonly AdminModelRecord[],
+  mode: VisualGroundingMode,
+  env?: Partial<WorkerEnv>,
+  options?: { geminiConfigured?: boolean },
+): AdminModelRecord {
+  const sorted = sortModelsByPriority(models);
+  const enabledGemini = sorted.filter((m) => m.enabled && m.provider === 'gemini');
+  const activeFastGemini =
+    enabledGemini.find((m) => m.isDefaultFast) ??
+    enabledGemini.find((m) => m.roles.includes('fast')) ??
+    enabledGemini[0];
+
+  if (!activeFastGemini) {
+    throw new CloudApiError(400, 'MODEL_NOT_AVAILABLE');
+  }
+
+  if (mode === 'triage') {
+    return activeFastGemini;
+  }
+
+  const geminiConfigured =
+    options?.geminiConfigured === true || isGeminiConfiguredInEnv(env);
+  if (!geminiConfigured) {
+    return activeFastGemini;
+  }
+
+  const envVision = env?.DEFAULT_VISION_MODEL?.trim();
+  const targetId =
+    envVision && isValidModelId(envVision)
+      ? envVision
+      : DEFAULT_VISION_GROUND_MODEL_ID;
+
+  const matched = models.find((m) => m.id === targetId && m.provider === 'gemini');
+  if (matched) {
+    return matched;
+  }
+
+  const seedMatched = DEFAULT_SEED_MODEL_TUPLES.find(
+    (tuple) => tuple[0] === targetId && tuple[2] === 'gemini',
+  );
+  if (seedMatched) {
+    return {
+      ...activeFastGemini,
+      id: targetId,
+      displayName: seedMatched[1],
+      provider: 'gemini',
+      tier: seedMatched[3],
+      inputCostPer1mUsd: seedMatched[10],
+      outputCostPer1mUsd: seedMatched[11],
+    };
+  }
+
+  const defaultVisionCatalog = models.find(
+    (m) => m.id === DEFAULT_VISION_GROUND_MODEL_ID && m.provider === 'gemini',
+  );
+  const pricingSource = defaultVisionCatalog ?? activeFastGemini;
+
+  return {
+    ...pricingSource,
+    id: targetId,
+    provider: 'gemini',
+  };
 }
 
 export function estimateUsageCostUsd(

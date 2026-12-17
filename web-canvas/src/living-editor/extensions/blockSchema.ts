@@ -104,6 +104,7 @@ export const BLOCK_SCHEMA_TYPES = [
   'audioBookmark',
   'tableBlock',
   'visualBlock',
+  'screenCaptureBlock',
 ] as const;
 
 export interface BlockSchemaOptions {

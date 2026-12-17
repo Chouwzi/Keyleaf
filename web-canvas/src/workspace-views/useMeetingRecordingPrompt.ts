@@ -19,8 +19,17 @@ export function readMeetingNotice(event: Pick<MessageEvent, 'origin' | 'data'>, 
     const status = objectValue(data.callStatus);
     if (!status || typeof status.inCall !== 'boolean') return null;
     if (!status.inCall) return { inCall: false } as const;
-    const code = typeof status.callCode === 'string' ? status.callCode.trim().slice(0, 40) : '';
-    const provider = status.provider === 'teams' || status.provider === 'zoom' ? status.provider : 'meet';
+    let rawCode = '';
+    if (typeof status.callCode === 'string' && status.callCode.trim()) {
+      rawCode = status.callCode;
+    } else if (typeof status.videoId === 'string') {
+      rawCode = status.videoId;
+    }
+    const code = rawCode.trim().slice(0, 40);
+    const provider =
+      status.provider === 'teams' || status.provider === 'zoom' || status.provider === 'youtube'
+        ? status.provider
+        : 'meet';
     return { inCall: true, key: code ? `${provider}:${code}` : provider } as const;
   }
 
@@ -28,7 +37,11 @@ export function readMeetingNotice(event: Pick<MessageEvent, 'origin' | 'data'>, 
   if (!parseMeetCaptionMessage(event, allowed)) return null;
   const line = objectValue(data.line) ?? data;
   const code = typeof line.callCode === 'string' ? line.callCode.trim().slice(0, 40) : '';
-  return { inCall: true, key: code ? `meet:${code}` : 'meet', fromCaption: true } as const;
+  const provider =
+    line.provider === 'teams' || line.provider === 'zoom' || line.provider === 'youtube'
+      ? line.provider
+      : 'meet';
+  return { inCall: true, key: code ? `${provider}:${code}` : provider, fromCaption: true } as const;
 }
 
 interface RecordingPromptOptions {
@@ -56,8 +69,12 @@ export function useMeetingRecordingPrompt({ enabled, ready, courseId, sourceId, 
     recordCurrent.current = () => onRecord(courseId, sourceId);
     if (shown.current === key) return;
     shown.current = key;
+    const title =
+      key === 'youtube' || key.startsWith('youtube:')
+        ? 'YouTube video opened'
+        : 'Online meeting joined';
     pushToast({
-      id: TOAST_ID, kind: 'info', title: 'Online meeting joined', durationMs: 12_000,
+      id: TOAST_ID, kind: 'info', title, durationMs: 12_000,
       action: { label: 'Record', onClick: () => {
         if (currentMeeting.current === key) recordCurrent.current?.();
       } },

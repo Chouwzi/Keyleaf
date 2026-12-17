@@ -16,6 +16,20 @@ it('accepts valid meeting notices and the existing extension caption relay from 
   const read = (data: unknown, origin = PINNED_MEET_EXTENSION_ORIGIN) => readMeetingNotice({ origin, data }, allowed);
   expect(read(status(true))).toEqual({ inCall: true, key: 'zoom:meeting-1' });
   expect(read(status(false))).toEqual({ inCall: false });
+  expect(
+    read({
+      source,
+      type: 'MEET_CALL_STATUS',
+      callStatus: { inCall: true, provider: 'youtube', callCode: 'dQw4w9WgXcQ' },
+    }),
+  ).toEqual({ inCall: true, key: 'youtube:dQw4w9WgXcQ' });
+  expect(
+    read({
+      source,
+      type: 'MEET_CALL_STATUS',
+      callStatus: { inCall: true, provider: 'youtube', videoId: 'abc123XYZ99' },
+    }),
+  ).toEqual({ inCall: true, key: 'youtube:abc123XYZ99' });
   expect(read(status(true), 'https://example.test')).toBeNull();
   expect(read({ source, type: 'MEET_CALL_STATUS', callStatus: { inCall: 'true' } })).toBeNull();
   expect(read({ source, type: 'MEET_CAPTION_LINE', line: { text: 'Hello', callCode: 'abc' } }))
@@ -70,6 +84,19 @@ it('offers one recording action for a trusted meeting and only starts capture af
     render(true);
     expect(recordButton()).toBeDefined();
     send(status(false));
+    expect(recordButton()).toBeUndefined();
+    send({
+      source,
+      type: 'MEET_CALL_STATUS',
+      callStatus: { inCall: true, provider: 'youtube', callCode: 'ytVid012345' },
+    });
+    expect(document.body.textContent).toContain('YouTube video opened');
+    expect(recordButton()).toBeDefined();
+    send({
+      source,
+      type: 'MEET_CALL_STATUS',
+      callStatus: { inCall: false, provider: 'youtube' },
+    });
     expect(recordButton()).toBeUndefined();
   } finally {
     act(() => root.unmount());

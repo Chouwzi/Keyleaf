@@ -717,7 +717,13 @@ export function normalizeErrorLogRow(raw: Record<string, unknown>): AdminErrorLo
 }
 
 function normalizeUsageAction(raw: unknown): UsageActionKind {
-  if (raw === 'ask' || raw === 'polish' || raw === 'rebuild' || raw === 'chunk_synthesis') {
+  if (
+    raw === 'ask' ||
+    raw === 'polish' ||
+    raw === 'rebuild' ||
+    raw === 'chunk_synthesis' ||
+    raw === 'visual_grounding'
+  ) {
     return raw;
   }
   return 'chunk_synthesis';
