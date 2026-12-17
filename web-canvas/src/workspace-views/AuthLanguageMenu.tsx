@@ -147,6 +147,7 @@ export function AuthLanguageMenu({ compact = false }: AuthLanguageMenuProps) {
         <div
           id={menuId}
           role="menu"
+          tabIndex={-1}
           aria-label={t('auth.languageLabel')}
           data-testid="auth-language-popover"
           onKeyDown={handleMenuKeyDown}
