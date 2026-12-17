@@ -88,7 +88,7 @@ export async function withGeminiUploadedFile<T>(
         'X-Goog-Upload-Header-Content-Length': String(file.size),
         'X-Goog-Upload-Header-Content-Type': mimeType,
       },
-      body: JSON.stringify({ file: { display_name: label === 'PDF' ? 'Keyleaf slide PDF' : 'Keyleaf ' + label } }),
+      body: JSON.stringify({ file: { display_name: 'Keyleaf ' + label } }),
       redirect: 'error',
       signal,
     });

@@ -6,9 +6,9 @@ import {
   type ChangeEvent,
   type ReactNode,
 } from 'react';
-import { sanitizeImportedAudioFilename } from '../bridge-client/audioImportValidation';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { useI18n } from '../i18n';
+import { AUDIO_VIDEO_IMPORT_ACCEPT } from '../shared/fileSummary';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   CustomButton,
@@ -271,11 +271,6 @@ export function HomeView({
       onNewCourse();
       return;
     }
-    pushToast({
-      kind: 'info',
-      title: t('home.importingAudio'),
-      description: sanitizeImportedAudioFilename(file.name),
-    });
     onImportAudioFile(targetCourseId, file);
   };
 
@@ -335,8 +330,8 @@ export function HomeView({
       {!onOpenFileImport ? <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*,.mp4,.webm"
-        aria-label="Import audio or video file"
+        accept={AUDIO_VIDEO_IMPORT_ACCEPT}
+        aria-label={t('fileImport.inputCourse')}
         data-testid="home-import-audio-input"
         style={{ display: 'none' }}
         onChange={handleFileChange}

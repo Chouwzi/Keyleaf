@@ -6,6 +6,7 @@ import { createHostRuntime } from '../hostRuntime';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import { CloudSyncClient } from '../pwa/cloudSyncClient';
 import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
+import { AudioRecoveryScheduler } from './audioRecoveryScheduler';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
 import { LiveNoteSynthesisEngine } from './pcAiPipeline';
@@ -1644,6 +1645,46 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     } finally {
       manualCanFinish.resolve();
       releaseFirst();
+      runtime.dispose();
+    }
+  });
+
+  it('waits for recovery after Stop before rebuilding an imported file', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Imports', colorHex: '#2563eb' });
+    const recovery = makeDeferred<{ processed: number; remaining: number }>();
+    const drain = vi.spyOn(AudioRecoveryScheduler.prototype, 'drainBeforeFinalReview')
+      .mockReturnValue(recovery.promise);
+    const complete = vi.fn(async () => makeDraftResponse('Imported audio', ['Note from the queued file.']));
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: createStubAudioHarness().audioSessionFactory,
+      aiClient: makeStubAiClient(complete),
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((frame) => frames.push(frame));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    try {
+      expect((await runtime.submit('capture.start', { courseId: course.id, title: 'Recording' })).ok).toBe(true);
+      const recording = store.getLectures().find((lecture) => lecture.status === 'RECORDING')!;
+      expect((await runtime.submit('capture.stop', { lectureId: recording.id })).ok).toBe(true);
+      await vi.waitFor(() => expect(drain).toHaveBeenCalledTimes(1));
+      // Stop already replied. Recovery is still running before Final Review takes the consolidation lock.
+      await link.importCourseFile(course.id, new File(['media'], 'queued.wav', { type: 'audio/wav' }),
+        new AbortController().signal);
+      const imported = store.getLectures().find((lecture) => lecture.title === 'queued')!;
+      audioBlobIdsToClean.push(imported.id, recording.id);
+      expect(complete).not.toHaveBeenCalled();
+      expect(store.getBlocks(imported.id)).toEqual([]);
+      recovery.resolve({ processed: 0, remaining: 0 });
+      await vi.waitFor(() => expect(store.getBlocks(imported.id).map(({ contentMd }) => contentMd).join(' '))
+        .toContain('Note from the queued file.'), { timeout: 5_000 });
+      expect(frames.some((frame) =>
+        frame.frame === 'intent_res' && !frame.ok && frame.error.code === 'CONFLICT')).toBe(false);
+    } finally {
+      recovery.resolve({ processed: 0, remaining: 0 });
       runtime.dispose();
     }
   });

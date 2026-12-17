@@ -7,6 +7,7 @@ import { Icon } from './Icon';
 export interface CustomDialogProps {
   open: boolean;
   onClose: () => void;
+  closeLabel?: string;
   title: string;
   description?: string;
   subheader?: ReactNode;
@@ -21,6 +22,7 @@ export interface CustomDialogProps {
 export function CustomDialog({
   open,
   onClose,
+  closeLabel = 'Close',
   title,
   description,
   subheader,
@@ -153,7 +155,7 @@ export function CustomDialog({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close"
+            aria-label={closeLabel}
             className="group -my-1.5 -mr-2 inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent p-0"
             style={{ color: 'var(--text-secondary)' }}
           >

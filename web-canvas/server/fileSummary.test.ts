@@ -108,7 +108,7 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('sends large slide decks as uploaded PDFs and names PDFs in upload errors', { timeout: 15_000 }, async () => {
+  it.each(['vocabulary', 'summary'] as const)('streams large PDFs for %s', { timeout: 15_000 }, async (task) => {
     const uri = 'https://generativelanguage.googleapis.com/v1beta/files/slide-deck';
     const upstream = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, {
@@ -122,19 +122,47 @@ describe('file summary middleware', () => {
     const body = Buffer.alloc(14 * 1024 * 1024 + 1);
     const send = () => fetch(url, {
       method: 'POST',
-      headers: { ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'vocabulary' },
+      headers: task === 'vocabulary' ? { ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': task } : PDF_HEADERS,
       body,
     });
     const result = await send();
     expect(result.status).toBe(200);
     expect(await result.json()).toEqual(summary);
     const [start, , generate, remove] = upstream.mock.calls;
-    expect(JSON.parse(String(start?.[1]?.body))).toEqual({ file: { display_name: 'Keyleaf slide PDF' } });
+    expect(JSON.parse(String(start?.[1]?.body))).toEqual({ file: { display_name: 'Keyleaf PDF' } });
     expect(JSON.parse(String(generate?.[1]?.body)).input[1]).toEqual({ type: 'document', mime_type: 'application/pdf', uri });
     expect(remove?.[1]?.method).toBe('DELETE');
     const failed = await send();
     expect(failed.status).toBe(422);
     expect(await failed.json()).toEqual({ error: 'Gemini could not read this PDF. Try another copy.' });
+  });
+
+  it('streams chunked PDFs with no declared size through the Files API', async () => {
+    const uri = 'https://generativelanguage.googleapis.com/v1beta/files/chunked-pdf';
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, {
+        headers: { 'X-Goog-Upload-URL': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=chunked&upload_protocol=resumable' },
+      }))
+      .mockResolvedValueOnce(Response.json({ file: { name: 'files/chunked-pdf', state: 'ACTIVE' } }))
+      .mockResolvedValueOnce(completedSummary())
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const url = await listen(upstream);
+    const response = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
+      const req = request(url, { method: 'POST', headers: { ...PDF_HEADERS, 'Transfer-Encoding': 'chunked' } }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += String(chunk); });
+        res.on('end', () => resolve({ status: res.statusCode, body }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.write('PDF ');
+      req.end('test');
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body)).toEqual(summary);
+    expect(JSON.parse(String(upstream.mock.calls[2]?.[1]?.body)).input[1])
+      .toEqual({ type: 'document', mime_type: 'application/pdf', uri });
+    expect(upstream.mock.calls[3]?.[1]?.method).toBe('DELETE');
   });
 
   it('rejects a third active summary and accepts files again when work finishes', async () => {

@@ -169,7 +169,7 @@ export function createFileSummaryMiddleware(
     const size = Number(req.headers['content-length']);
     const unknownSize = !Number.isSafeInteger(size);
     const useFileUpload = (media.word || media.type === 'audio') && (unknownSize || size > MAX_INLINE_SUMMARY_BYTES)
-      || Boolean(task && isPdf && (unknownSize || size > 14 * 1024 * 1024));
+      || (isPdf && (unknownSize || size > 14 * 1024 * 1024));
     const preparationTimeout = AbortSignal.timeout(30 * 60_000);
     const preparationSignal = AbortSignal.any([disconnect.signal, preparationTimeout]);
     let summaryTimeout: AbortSignal | undefined;

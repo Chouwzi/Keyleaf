@@ -79,6 +79,9 @@ const fileFormats = new Map<string, FileFormat>([
 ]);
 
 export const SUMMARY_FILE_ACCEPT = [...fileFormats.keys()].map((ext) => `.${ext}`).join(',');
+export const AUDIO_VIDEO_IMPORT_ACCEPT = ['audio/*', ...Array.from(fileFormats)
+  .filter(([, format]) => format.type === 'audio' || format.type === 'video')
+  .map(([extension]) => `.${extension}`)].join(',');
 
 export function summaryFileExtension(name: string): string {
   const dot = name.lastIndexOf('.');

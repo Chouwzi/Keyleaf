@@ -59,7 +59,7 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it.each(['loadedmetadata', 'error', 'abort'] as const)(
+  it.each(['loadedmetadata', 'unknownDuration', 'error', 'abort'] as const)(
     'reads large audio through media metadata and cleans up after %s',
     async (event) => {
       const audio = document.createElement('audio');
@@ -70,7 +70,7 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
       const load = vi.spyOn(audio, 'load').mockImplementation(() => {});
       vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:keyleaf-test');
       const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-      Object.defineProperty(audio, 'duration', { value: 242.3 });
+      Object.defineProperty(audio, 'duration', { value: event === 'unknownDuration' ? Infinity : 242.3 });
       const decode = vi.fn();
       vi.stubGlobal('AudioContext', class { decodeAudioData = decode; });
 
@@ -84,20 +84,25 @@ describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
       const notices = vi.fn();
       link.subscribe(notices);
       const controller = new AbortController();
-      const file = makeFakeOversizedAudioFile('recording.m4a', 'audio/mp4', MAX_IMPORT_AUDIO_BYTES);
+      const file = event === 'unknownDuration'
+        ? makeFakeOversizedAudioFile('recording.webm', 'audio/webm', MAX_IMPORT_AUDIO_BYTES)
+        : makeFakeOversizedAudioFile('recording.m4a', 'audio/mp4', MAX_IMPORT_AUDIO_BYTES);
       try {
         const pending = link.importAudioFile(course.id, file, controller.signal);
         expect(audio.preload).toBe('metadata');
         if (event === 'abort') controller.abort();
-        else audio.dispatchEvent(new Event(event));
+        else audio.dispatchEvent(new Event(event === 'unknownDuration' ? 'loadedmetadata' : event));
         const id = await pending;
         expect(decode).not.toHaveBeenCalled();
         expect(load).toHaveBeenCalledOnce();
         expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:keyleaf-test');
         expect(audio.hasAttribute('src')).toBe(false);
-        if (event === 'loadedmetadata') {
+        if (event === 'loadedmetadata' || event === 'unknownDuration') {
           expect(id).toBeTruthy();
-          expect(store.getLectures()).toEqual([expect.objectContaining({ id, durationMs: 242_300, status: 'COMPLETED' })]);
+          expect(store.getLectures()).toEqual([expect.objectContaining({
+            id, durationMs: event === 'unknownDuration' ? 0 : 242_300, audioPath: file.name, status: 'COMPLETED',
+          })]);
+          expect(await link.getAudioBlob(id!)).toBeTruthy();
           expect(notices).toHaveBeenCalledWith(expect.objectContaining({
             error: expect.objectContaining({
               userMessage: 'Audio saved. Split audio into files of 50 MB or less to rebuild notes.',

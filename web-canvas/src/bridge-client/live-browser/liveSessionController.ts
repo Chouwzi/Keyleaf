@@ -344,7 +344,7 @@ function probeLargeAudioMetadata(file: File, signal: AbortSignal): Promise<numbe
     signal.addEventListener('abort', cancel, { once: true });
     audio.onloadedmetadata = () => {
       const duration = Math.round(audio.duration * 1000);
-      finish(Number.isSafeInteger(duration) && duration > 0 ? duration : null);
+      finish(Number.isSafeInteger(duration) && duration > 0 ? duration : 0);
     };
     audio.onerror = cancel;
     audio.preload = 'metadata';
@@ -401,6 +401,7 @@ export class LiveSessionController {
   };
 
   private activeStopFinalize: Promise<void> | null = null;
+  private readonly activePostStopWork = new Set<Promise<void>>();
   private activeStopLectureId: string | null = null;
 
   private chunkQueue: QueuedAudioChunk[] = [];
@@ -1153,6 +1154,7 @@ export class LiveSessionController {
   dispose(): void {
     this.disposed = true;
     this.fileImports.abort();
+    this.activePostStopWork.clear();
     this.smartCapture.dispose();
     this.sleeper.cancel();
     this.recovery.reset();
@@ -1784,7 +1786,8 @@ export class LiveSessionController {
       this.importedAudioRebuilds = this.importedAudioRebuilds
         .then(async () => {
           while (!lifetime.aborted) {
-            const activeWork = this.activeStopFinalize ?? this.activeConsolidation;
+            const activeWork = this.activeStopFinalize ?? this.activePostStopWork.values().next().value
+              ?? this.activeConsolidation;
             if (!activeWork) break;
             await activeWork.catch(() => undefined);
           }
@@ -1981,6 +1984,7 @@ export class LiveSessionController {
     const segIndex = this.activeSegmentIndex;
     const baseOffset = this.activeSegmentBaseOffsetMs;
     const session = this.activeSession;
+    const stopLifetime = this.fileImports.signal;
     const stopToken = this.getLectureConsolidationToken(lectureId);
     const hadAudibleSpeechBeforeStop = this.activeSegmentHadAudibleSpeech;
     const hadCaptionHintBeforeStop = this.activeSegmentHadCaptionHint;
@@ -2030,11 +2034,18 @@ export class LiveSessionController {
       !discardAudio &&
       !noSpeechDetected &&
       !this.disposed &&
+      !stopLifetime.aborted &&
       this.recordingLectureId !== lectureId &&
       this.getLectureConsolidationToken(lectureId) === stopToken &&
       this.store.getLectures().some((l) => l.id === lectureId)
     ) {
-      await this.runPostStopConsolidation(lectureId, stopToken);
+      const work = Promise.resolve().then(() => this.runPostStopConsolidation(lectureId, stopToken, stopLifetime));
+      this.activePostStopWork.add(work);
+      try {
+        await work;
+      } finally {
+        this.activePostStopWork.delete(work);
+      }
     }
   }
 
@@ -2978,22 +2989,24 @@ export class LiveSessionController {
   private async runPostStopConsolidation(
     lectureId: string,
     expectedToken: number,
+    lifetime: AbortSignal,
   ): Promise<void> {
-    if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+    const isCancelled = () => lifetime.aborted || this.isPostStopCancelled(lectureId, expectedToken);
+    if (isCancelled()) return;
 
     if (this.drainingQueue || this.chunkQueue.length > 0) {
       this.setRefinementStatus(lectureId, 'finishing_audio', 'Finishing last audio...', 20);
       await this.drainChunkQueue();
-      if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+      if (isCancelled()) return;
     }
 
     while (this.activeConsolidation) {
       await this.activeConsolidation;
-      if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+      if (isCancelled()) return;
     }
 
     if (
-      this.isPostStopCancelled(lectureId, expectedToken) ||
+      isCancelled() ||
       this.consolidating ||
       this.drainingQueue ||
       this.recordingLectureId !== null ||
@@ -3016,7 +3029,7 @@ export class LiveSessionController {
 
     // Trigger T4: bounded <= 12s pre-Master-Review drain so recovered clips enter Final Review
     await this.audioRecoveryScheduler.drainBeforeFinalReview(lectureId, RECOVERY_STOP_DRAIN_CAP_MS);
-    if (this.isPostStopCancelled(lectureId, expectedToken)) {
+    if (isCancelled()) {
       if (
         !this.disposed &&
         this.refinementLectureId === lectureId &&
