@@ -1835,4 +1835,128 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     expect(requestedTypes).toEqual(['image/webp', 'image/jpeg']);
     expect(l2Frames[0]).toEqual({ mimeType: 'image/jpeg', byte0: 0xff });
   });
+
+  it('bootstraps static track_processor streams via ImageCapture.grabFrame(), supports captureFrameNow(), and degrades to video_canvas_fallback if processor fails', async () => {
+    let nowMs = 1_000;
+    const trackState = {
+      readyState: 'live' as const,
+      muted: false,
+      label: 'Phone screen',
+      getSettings: () => ({ displaySurface: 'window' as const }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const closedBitmaps: number[] = [];
+    let grabSeq = 0;
+    class FakeImageCapture {
+      constructor(public readonly track: MediaStreamTrack) {}
+      async grabFrame() {
+        const id = ++grabSeq;
+        return {
+          width: 1280,
+          height: 720,
+          close: () => {
+            closedBitmaps.push(id);
+          },
+        };
+      }
+    }
+    class SimpleOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          drawImage: vi.fn(),
+          getImageData: (_x: number, _y: number, w: number, h: number) => ({
+            data: new Uint8ClampedArray(w * h * 4).fill(180),
+            width: w,
+            height: h,
+          }),
+        };
+      }
+      async convertToBlob() {
+        const webp = new Uint8Array([
+          0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+        ]);
+        return { type: 'image/webp', arrayBuffer: async () => webp.buffer };
+      }
+    }
+    vi.stubGlobal('ImageCapture', FakeImageCapture);
+    vi.stubGlobal('OffscreenCanvas', SimpleOffscreenCanvas);
+
+    // 1. Static MediaStreamTrackProcessor emits 0 VideoFrames -> first clock tick bootstraps frame #1 via ImageCapture
+    const SilentProcessor: TrackProcessorCtor = class {
+      readonly readable = new ReadableStream<VideoFrameLike>({
+        start() {
+          // Never enqueues a frame (simulates static WGC window after late attachment)
+        },
+      });
+    };
+
+    const frames: Array<{ width: number; height: number; displaySurface: string }> = [];
+    const sampler = new BrowserVideoFrameSampler({
+      track: trackState as unknown as MediaStreamTrack,
+      clock: () => nowMs,
+      trackProcessorCtor: SilentProcessor,
+      onFrame: (f) => {
+        frames.push({ width: f.width, height: f.height, displaySurface: f.displaySurface });
+      },
+    });
+    sampler.start();
+    expect(sampler.getMetrics().mode).toBe('track_processor');
+
+    await sampler.triggerClockTick();
+    expect(frames).toHaveLength(1);
+    expect(frames[0]).toEqual({ width: 1280, height: 720, displaySurface: 'window' });
+    expect(closedBitmaps).toEqual([1]);
+
+    // Subsequent clock tick does NOT spam bootstrap once seeded
+    nowMs += 500;
+    await sampler.triggerClockTick();
+    expect(frames).toHaveLength(1);
+
+    // Explicit captureFrameNow() grabs a fresh snapshot on demand and closes bitmap
+    nowMs += 500;
+    const onDemand = await sampler.captureFrameNow();
+    expect(onDemand).not.toBeNull();
+    expect(onDemand?.width).toBe(1280);
+    expect(onDemand?.displaySurface).toBe('window');
+    expect(closedBitmaps).toEqual([1, 2]);
+    await sampler.stop();
+
+    // 2. Failing MediaStreamTrackProcessor degrades automatically to video_canvas_fallback
+    const FailingProcessor: TrackProcessorCtor = class {
+      readonly readable = new ReadableStream<VideoFrameLike>({
+        pull(controller) {
+          controller.error(new Error('decoder stalled'));
+        },
+      });
+    };
+    const fallbackFrames: number[] = [];
+    const recoveringSampler = new BrowserVideoFrameSampler({
+      track: trackState as unknown as MediaStreamTrack,
+      clock: () => nowMs,
+      trackProcessorCtor: FailingProcessor,
+      fallbackCaptureFrame: async (_track, ts) => ({
+        capturedAtMs: ts,
+        width: 320,
+        height: 180,
+        rgba: new Uint8ClampedArray(320 * 180 * 4).fill(200),
+      }),
+      onFrame: (f) => {
+        fallbackFrames.push(f.capturedAtMs);
+      },
+    });
+    recoveringSampler.start();
+    await vi.waitFor(() => expect(recoveringSampler.getMetrics().mode).toBe('video_canvas_fallback'));
+    nowMs += 500;
+    await recoveringSampler.triggerClockTick();
+    expect(fallbackFrames).toEqual([nowMs]);
+    await recoveringSampler.stop();
+  });
 });

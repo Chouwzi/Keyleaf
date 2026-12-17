@@ -2096,6 +2096,108 @@ describe('SmartCaptureOrchestrator real pipeline integration', () => {
     expect(buildLiveSystemPrompt('', undefined, { enableVisualCues: false })).not.toContain('VISUAL_CUES');
     expect(buildLiveSystemPrompt('', undefined, { enableVisualCues: true })).toContain('VISUAL_CUES');
     expect(new VisualRingBuffer().getMetrics().ringBytes).toBe(0);
+
+    // 4. Gemini 3.1 (native + Vertex Express + OpenAI-compat) uses thinkingLevel:'minimal' and retries camelCase 400
+    const g3Requests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    let g3FailOnce = true;
+    const g3Client = new PcAiClient({
+      fetchImpl: vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const headers: Record<string, string> = {};
+        if (init?.headers instanceof Headers) {
+          init.headers.forEach((v, k) => {
+            headers[k.toLowerCase()] = v;
+          });
+        } else if (init?.headers && !Array.isArray(init.headers)) {
+          for (const [k, v] of Object.entries(init.headers)) {
+            if (typeof v === 'string') headers[k.toLowerCase()] = v;
+          }
+        }
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        g3Requests.push({ url, headers, body });
+
+        if (g3FailOnce) {
+          g3FailOnce = false;
+          return new Response(
+            JSON.stringify({
+              error: { message: 'Unknown name "thinkingLevel" at generation_config' },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        const payloadJson = JSON.stringify({
+          selected_frame_index: 0,
+          is_capturable_artifact: true,
+          visual_adds_value: true,
+          artifact_type: 'question_exercise',
+          entity_action: 'create_new',
+          canonical_label: 'Gemini 3.1 Q1',
+          content_state: 'prompt',
+          stage_box_2d: [0, 0, 1000, 1000],
+          target_box_2d: [100, 100, 700, 900],
+          visible_items_count: 1,
+          ocr_summary: 'Question 1',
+          needs_zoom_refine: false,
+          confidence: 0.92,
+        });
+        if (url.includes(':generateContent')) {
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: payloadJson }] } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: payloadJson } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    });
+
+    await g3Client.completeVisualGrounding(
+      {
+        ...createDefaultPcSettings(),
+        baseUrl: 'https://aiplatform.googleapis.com/v1/publishers/google',
+        apiKey: 'AQ.vertex-express-test',
+        liveModel: 'gemini-3.1-flash-lite',
+        thinkingEffortMode: 'high',
+      },
+      {
+        lectureId: 'lec_g3_vertex',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 3_000, bytes: webp }],
+      },
+    );
+    expect(g3Requests).toHaveLength(2);
+    expect(g3Requests[0]!.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+    expect(g3Requests[0]!.headers['x-goog-api-key']).toBe('AQ.vertex-express-test');
+    expect((g3Requests[0]!.body.generationConfig as Record<string, unknown>).thinkingConfig).toEqual({
+      thinkingLevel: 'minimal',
+    });
+    expect(
+      (g3Requests[1]!.body.generationConfig as Record<string, unknown>).thinkingConfig,
+    ).toBeUndefined();
+
+    g3Requests.length = 0;
+    await g3Client.completeVisualGrounding(
+      {
+        ...createDefaultPcSettings(),
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: 'AIza-test-key',
+        liveModel: 'gemini-3.1-flash-lite',
+        thinkingEffortMode: 'high',
+      },
+      {
+        lectureId: 'lec_g3_openai',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 4_000, bytes: webp }],
+      },
+    );
+    expect(g3Requests[0]!.body.extra_body).toEqual({
+      google: { thinking_config: { thinking_level: 'minimal' } },
+    });
   });
 
   it('wires Hosted synthesis visualCues -> HostedSynthesisBridge.visualGrounding through LiveSessionController and deletes block on BrowserLiveHostLink.dismissScreenCapture', async () => {
@@ -3913,5 +4015,118 @@ describe('SmartCaptureOrchestrator real pipeline integration', () => {
     }
 
     hostLink.dispose();
+  });
+
+  it('grabs an on-demand frame for Snap Now on a static screen and gracefully commits full-frame capture if VLM fails or returns none_noise', async () => {
+    let nowMs = 10_000;
+    const clock = () => nowMs;
+    const { store, lectureId } = createTestStore(clock);
+    const assetStore = createInMemoryAssetStore();
+    const slide1 = makeRichSlide(33);
+    const slide2 = makeRichSlide(44);
+    let mode: 'vlm_error' | 'vlm_none_noise' = 'vlm_error';
+    let onDemandCalls = 0;
+
+    const fakeTrack = {
+      readyState: 'live',
+      muted: false,
+      label: 'Phone screen',
+      getSettings: () => ({ displaySurface: 'window' as const }),
+    } as unknown as MediaStreamTrack;
+
+    const orchestrator = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: assetStore,
+      clock,
+      samplerFactory: () => ({
+        start: () => undefined,
+        stop: () => undefined,
+        getMetrics: () => ({
+          mode: 'track_processor',
+          videoFramesReceived: 0,
+          videoFramesClosed: 0,
+          displaySurface: 'window',
+          trackLabel: 'Phone screen',
+          surfaceSwitchCount: 0,
+          tickCount: 0,
+          lockHeld: false,
+        }),
+        captureFrameNow: async () => {
+          onDemandCalls += 1;
+          const src = onDemandCalls === 1 ? slide1 : slide2;
+          return {
+            capturedAtMs: nowMs,
+            width: 320,
+            height: 180,
+            rgba: src.rgba,
+            displaySurface: 'window',
+          };
+        },
+      }),
+      groundVisual: async () => {
+        if (mode === 'vlm_error') {
+          throw new Error('HTTP 502 SYNTHESIS_UNAVAILABLE');
+        }
+        return makeDefaultGroundResult({
+          isCapturableArtifact: false,
+          visualAddsValue: false,
+          artifactType: 'none_noise',
+          canonicalLabel: 'noise',
+          confidence: 0.2,
+        });
+      },
+    });
+
+    // 1. Static screen has 0 frames in ringBuffer -> Snap Now grabs on-demand frame & falls back cleanly on VLM 502!
+    orchestrator.startSession({
+      lectureId,
+      track: fakeTrack,
+      displaySurface: 'window',
+      trackLabel: 'Phone screen',
+    });
+    expect(orchestrator.ringBuffer.getLatestFrame()).toBeNull();
+
+    const firstOk = await orchestrator.triggerManualCapture(lectureId);
+    expect(firstOk).toBe(true);
+    expect(onDemandCalls).toBe(1);
+    const blocksAfterFirst = store.getActiveBlocks(lectureId).filter(isScreenCaptureBlock);
+    expect(blocksAfterFirst).toHaveLength(1);
+    const firstPayload = parseScreenCapturePayload(blocksAfterFirst[0]!.contentMd)!;
+    expect(firstPayload.title).toBe('Captured screen');
+    expect(firstPayload.artifactType).toBe('slide_summary');
+    expect(firstPayload.revisions[0]!.stageBox2d).toEqual([0, 0, 1000, 1000]);
+    expect(firstPayload.revisions[0]!.targetBox2d).toEqual([0, 0, 1000, 1000]);
+
+    // 2. When VLM succeeds but classifies screen as none_noise / visualAddsValue=false, explicit Snap Now STILL commits!
+    mode = 'vlm_none_noise';
+    nowMs += 5_000;
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_manual_noise',
+      capturedAtMs: nowMs,
+      width: 320,
+      height: 180,
+      rgba: slide2.rgba,
+      displaySurface: 'window',
+    });
+    const secondOk = await orchestrator.triggerManualCapture(lectureId);
+    expect(secondOk).toBe(true);
+    const blocksAfterSecond = store.getActiveBlocks(lectureId).filter(isScreenCaptureBlock);
+    expect(blocksAfterSecond).toHaveLength(2);
+    const secondPayload = parseScreenCapturePayload(blocksAfterSecond[1]!.contentMd)!;
+    expect(secondPayload.title).toBe('Captured screen');
+
+    // 3. Even if matched block was user_locked earlier, explicit Snap Now creates a fresh block instead of returning false!
+    store.applyUserEditBlock({
+      lectureId,
+      blockId: blocksAfterSecond[1]!.id,
+      contentMd: blocksAfterSecond[1]!.contentMd,
+    });
+    nowMs += 5_000;
+    const thirdOk = await orchestrator.triggerManualCapture(lectureId);
+    expect(thirdOk).toBe(true);
+    expect(store.getActiveBlocks(lectureId).filter(isScreenCaptureBlock)).toHaveLength(3);
+
+    orchestrator.dispose();
   });
 });

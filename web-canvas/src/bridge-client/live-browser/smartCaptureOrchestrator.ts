@@ -264,6 +264,7 @@ export interface BrowserVideoFrameSamplerLike {
   start(): void;
   stop(): void;
   getMetrics(): BrowserVideoFrameSamplerMetrics;
+  captureFrameNow?(): Promise<SampledVideoFrame | null>;
 }
 
 export interface SmartCaptureOrchestratorOptions {
@@ -1823,16 +1824,56 @@ export class SmartCaptureOrchestrator {
    * Works even on `displaySurface === 'monitor'` or while paused, and NEVER
    * re-enables automatic Stage 1A/1B capture!
    */
-  triggerManualCapture(lectureId?: string): Promise<boolean> {
+  async triggerManualCapture(lectureId?: string): Promise<boolean> {
     if (this.disposed || !this.activeLectureId) {
-      return Promise.resolve(false);
+      return false;
     }
     if (lectureId && lectureId !== this.activeLectureId) {
-      return Promise.resolve(false);
+      return false;
     }
-    const latestFrame = this.ringBuffer.getLatestFrame();
+    let latestFrame = this.ringBuffer.getLatestFrame();
+    const samplerMetrics = this.sampler?.getMetrics();
+    const shouldGrabOnDemand =
+      Boolean(this.sampler?.captureFrameNow) &&
+      (latestFrame === null ||
+        (this.activeVisualSource !== 'isolated_stage' &&
+          samplerMetrics?.mode === 'track_processor' &&
+          samplerMetrics.videoFramesReceived === 0));
+    if (shouldGrabOnDemand && this.sampler?.captureFrameNow) {
+      const gen = this.sessionGeneration;
+      let snapped: SampledVideoFrame | null = null;
+      try {
+        snapped = await this.sampler.captureFrameNow();
+      } catch {
+        snapped = null;
+      }
+      if (
+        this.disposed ||
+        this.sessionGeneration !== gen ||
+        !this.activeLectureId ||
+        (lectureId && lectureId !== this.activeLectureId)
+      ) {
+        return false;
+      }
+      if (snapped) {
+        this.handleObservedDisplaySurface(snapped.displaySurface);
+        this.ingestVideoFrame({
+          capturedAtMs: snapped.capturedAtMs,
+          width: snapped.width,
+          height: snapped.height,
+          rgba: snapped.rgba,
+          sensorWidth: snapped.sensorWidth,
+          sensorHeight: snapped.sensorHeight,
+          encodedBytes: snapped.encodedBytes,
+          mimeType: snapped.mimeType,
+          sourceKind: 'display_media',
+          displaySurface: snapped.displaySurface,
+        });
+        latestFrame = this.ringBuffer.getLatestFrame();
+      }
+    }
     if (!latestFrame) {
-      return Promise.resolve(false);
+      return false;
     }
     const timelineNow = this.nowTimelineMs();
     const targetLectureId = this.activeLectureId;
@@ -3322,21 +3363,33 @@ export class SmartCaptureOrchestrator {
       },
       ticket,
     );
-    if (!initialGroundRes || this.isTicketStale(ticket)) return false;
+    if (this.isTicketStale(ticket) || ticket.controller.signal.aborted) return false;
 
-    if (
+    const needsManualFallback =
+      !initialGroundRes ||
       !initialGroundRes.isCapturableArtifact ||
       !initialGroundRes.visualAddsValue ||
-      initialGroundRes.artifactType === 'none_noise'
-    ) {
-      this.emitDiagnostic('visual_adds_value_false', {
-        timestampMs: this.clock(),
-        frameId: liveCandidates[initialGroundRes.selectedFrameIndex]?.frameId,
-      });
-      return false;
-    }
+      initialGroundRes.artifactType === 'none_noise';
 
-    const chosenIdx = Math.max(0, Math.min(liveCandidates.length - 1, initialGroundRes.selectedFrameIndex));
+    let resolvedGroundRes = initialGroundRes;
+    if (needsManualFallback) {
+      if (ticket.origin !== 'manual') {
+        if (initialGroundRes) {
+          this.emitDiagnostic('visual_adds_value_false', {
+            timestampMs: this.clock(),
+            frameId: liveCandidates[initialGroundRes.selectedFrameIndex]?.frameId,
+          });
+        }
+        return false;
+      }
+      resolvedGroundRes = this.buildManualFallbackGroundResult(
+        liveCandidates.length - 1,
+        initialGroundRes,
+      );
+    }
+    if (!resolvedGroundRes) return false;
+
+    const chosenIdx = Math.max(0, Math.min(liveCandidates.length - 1, resolvedGroundRes.selectedFrameIndex));
     const chosenFrame = liveCandidates[chosenIdx]!;
     if (this.ringBuffer.getFrame(chosenFrame.frameId) === null) {
       this.emitDiagnostic('privacy_purged', {
@@ -3347,21 +3400,21 @@ export class SmartCaptureOrchestrator {
     }
 
     const stageBox: ScreenCaptureBox2d =
-      normalizeBox2d(initialGroundRes.stageBox2d) ?? [
+      normalizeBox2d(resolvedGroundRes.stageBox2d) ?? [
         FULL_STAGE_BOX_2D[0],
         FULL_STAGE_BOX_2D[1],
         FULL_STAGE_BOX_2D[2],
         FULL_STAGE_BOX_2D[3],
       ];
     const initialTargetBox: ScreenCaptureBox2d =
-      normalizeBox2d(initialGroundRes.targetBox2d) ?? [...stageBox];
+      normalizeBox2d(resolvedGroundRes.targetBox2d) ?? [...stageBox];
 
     const refined = await this.runOptionalZoomRefine({
       ticket,
       chosenFrame,
       stageBox,
       targetBox: initialTargetBox,
-      groundRes: initialGroundRes,
+      groundRes: resolvedGroundRes,
       cueInput,
       activeEntitiesForVlm,
       pointerHintBox2d,
@@ -3370,7 +3423,7 @@ export class SmartCaptureOrchestrator {
     const { groundRes, targetBox } = refined;
 
     const now = this.clock();
-    const matchedEntity = this.resolveMatchedEntity(ticket, groundRes, chosenFrame);
+    let matchedEntity = this.resolveMatchedEntity(ticket, groundRes, chosenFrame);
     if (!this.passesAntiSpamGates({ ticket, matchedEntity, groundRes, chosenFrame, targetBox, now })) {
       return false;
     }
@@ -3379,20 +3432,25 @@ export class SmartCaptureOrchestrator {
     if (matchedEntity) {
       const liveBeforeStage = this.store
         .getBlocks(ticket.lectureId)
-        .find((b) => b.id === matchedEntity.blockId);
+        .find((b) => b.id === matchedEntity!.blockId);
       if (
         !liveBeforeStage ||
         liveBeforeStage.status === 'user_locked' ||
         liveBeforeStage.status === 'retracted'
       ) {
-        this.emitDiagnostic('user_locked_cas_skip', {
-          timestampMs: now,
-          entityId: matchedEntity.entityId,
-          detail: 'locked_before_stage',
-        });
-        return false;
+        if (ticket.origin === 'manual') {
+          matchedEntity = null;
+        } else {
+          this.emitDiagnostic('user_locked_cas_skip', {
+            timestampMs: now,
+            entityId: matchedEntity.entityId,
+            detail: 'locked_before_stage',
+          });
+          return false;
+        }
+      } else {
+        expectedRevision = liveBeforeStage.revision;
       }
-      expectedRevision = liveBeforeStage.revision;
     }
 
     return this.stageAndCommitCapture({
@@ -3405,6 +3463,41 @@ export class SmartCaptureOrchestrator {
       targetBox,
       now,
     });
+  }
+
+  private buildManualFallbackGroundResult(
+    selectedFrameIndex: number,
+    initialGroundRes: SmartCaptureGroundingResult | null,
+  ): SmartCaptureGroundingResult {
+    const fallbackStageBox: ScreenCaptureBox2d =
+      (initialGroundRes && normalizeBox2d(initialGroundRes.stageBox2d)) ?? [
+        FULL_STAGE_BOX_2D[0],
+        FULL_STAGE_BOX_2D[1],
+        FULL_STAGE_BOX_2D[2],
+        FULL_STAGE_BOX_2D[3],
+      ];
+    const rawLabel = initialGroundRes?.canonicalLabel?.trim() ?? '';
+    const canonicalLabel =
+      rawLabel.length > 0 && !/^(?:none|noise|webcam|empty|blank|none_noise)$/i.test(rawLabel)
+        ? rawLabel
+        : 'Captured screen';
+    return {
+      selectedFrameIndex,
+      isCapturableArtifact: true,
+      visualAddsValue: true,
+      artifactType: 'slide_summary',
+      entityAction: 'create_new',
+      matchedEntityId: null,
+      canonicalLabel,
+      contentState: 'reference',
+      stageBox2d: fallbackStageBox,
+      targetBox2d: [...fallbackStageBox],
+      visibleItemsCount: 1,
+      multiItemDisambiguation: null,
+      ocrSummary: initialGroundRes?.ocrSummary?.trim() ?? '',
+      needsZoomRefine: false,
+      confidence: 1,
+    };
   }
 
   private commitNewCaptureSynchronously(params: {

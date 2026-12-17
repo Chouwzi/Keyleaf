@@ -2643,9 +2643,45 @@ function buildVisualGroundingSystemText(mode: VisualGroundingMode): string {
   ].join('\n');
 }
 
+const NON_RETRYABLE_VISUAL_400_HINTS = new Set([
+  'key_invalid',
+  'key_blocked',
+  'auth_type_unsupported',
+  'service_disabled',
+  'location_unsupported',
+  'billing_or_quota_precondition',
+  'model_not_found',
+  'surface_mismatch',
+]);
+
+function resolveGeminiVisionThinkingConfig(model: string): Record<string, unknown> | null {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  if (/^gemini-3(?:[.-]|$)/.test(normalized)) {
+    return { thinkingLevel: 'minimal' };
+  }
+  if (/^gemini-2\.5(?:[.-]|$)/.test(normalized)) {
+    return { thinkingBudget: 0 };
+  }
+  return null;
+}
+
+function isRetryableVisualConfigRejection(
+  status?: number,
+  diagnostic?: GeminiErrorDiagnostic,
+): boolean {
+  if (status !== 400) {
+    return false;
+  }
+  if (diagnostic?.hint && NON_RETRYABLE_VISUAL_400_HINTS.has(diagnostic.hint)) {
+    return false;
+  }
+  return true;
+}
+
 function buildVisualGroundingPrompt(
   validated: ValidatedVisualGroundingInput,
   frames: readonly ValidatedVisualFrame[],
+  options?: { includeThinkingConfig?: boolean; includeResponseSchema?: boolean },
 ): Record<string, unknown> {
   const systemText = buildVisualGroundingSystemText(validated.mode);
   const promptContext = {
@@ -2669,17 +2705,27 @@ function buildVisualGroundingPrompt(
       },
     });
   }
+  const thinkingConfig =
+    options?.includeThinkingConfig === false
+      ? null
+      : resolveGeminiVisionThinkingConfig(validated.model);
+  const includeResponseSchema = options?.includeResponseSchema !== false;
+
   return {
     system_instruction: { parts: [{ text: systemText }] },
     contents: [{ role: 'user', parts }],
     generationConfig: {
       temperature: 0.1,
       responseMimeType: 'application/json',
-      responseSchema:
-        validated.mode === 'triage'
-          ? VISUAL_TRIAGE_RESPONSE_SCHEMA
-          : VISUAL_GROUNDING_RESPONSE_SCHEMA,
-      thinkingConfig: { thinkingBudget: 0 },
+      ...(includeResponseSchema
+        ? {
+            responseSchema:
+              validated.mode === 'triage'
+                ? VISUAL_TRIAGE_RESPONSE_SCHEMA
+                : VISUAL_GROUNDING_RESPONSE_SCHEMA,
+          }
+        : {}),
+      ...(thinkingConfig ? { thinkingConfig } : {}),
     },
   };
 }
@@ -3834,9 +3880,10 @@ export class NoteSynthesisModule {
   /**
    * Executes hosted vision triage or grounding (`POST /v1/synthesis/visual_grounding`).
    * Validates 1-3 WebP/JPEG frames (<= 600 KiB each) with strict magic-byte checks,
-   * routes to Gemini native REST with `thinkingConfig: { thinkingBudget: 0 }`, `temperature: 0.1`,
-   * and strict `responseSchema`, sanitizes/clamps `box_2d` coordinates, and drops
-   * `visual_adds_value === false` to `none_noise`.
+   * routes to Gemini native REST with model-aware thinkingConfig (`thinkingLevel: 'minimal'` on
+   * Gemini 3.x, `thinkingBudget: 0` on Gemini 2.5), `temperature: 0.1`, and strict `responseSchema`
+   * (with safe HTTP 400 fallback stripping rejected optional config fields), sanitizes/clamps
+   * `box_2d` coordinates, and drops `visual_adds_value === false` to `none_noise`.
    */
   async groundVisual(input: VisualGroundingRequestInput): Promise<VisualGroundingResult> {
     const startedAt = this.clock();
@@ -3845,20 +3892,56 @@ export class NoteSynthesisModule {
     // Validate SSRF allowlist BEFORE decoding any frame bytes.
     const upstreamUrl = this.resolveUpstreamUrl('gemini', validated.model, input.upstreamUrl, false);
     const validatedFrames = validateVisualFrames(input.frames);
-    const requestPayload = buildVisualGroundingPrompt(validated, validatedFrames);
+    let includeThinkingConfig = resolveGeminiVisionThinkingConfig(validated.model) !== null;
+    let includeResponseSchema = true;
+    let response: Response | null = null;
 
-    const response = await this.fetchGeminiUpstream({
-      model: validated.model,
-      stream: false,
-      overrideUrl: input.upstreamUrl !== undefined ? upstreamUrl : undefined,
-      init: {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+    let lastFailure:
+      | { exhausted?: boolean; retryAfterSeconds?: number; unconfigured?: boolean }
+      | null = null;
+
+    for (let attemptIdx = 0; attemptIdx < 3; attemptIdx += 1) {
+      const requestPayload = buildVisualGroundingPrompt(validated, validatedFrames, {
+        includeThinkingConfig,
+        includeResponseSchema,
+      });
+      const attempt = await this.tryFetchGeminiUpstream({
+        model: validated.model,
+        stream: false,
+        overrideUrl: input.upstreamUrl !== undefined ? upstreamUrl : undefined,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(requestPayload),
         },
-        body: JSON.stringify(requestPayload),
-      },
-    });
+      });
+      if (attempt.ok) {
+        response = attempt.response;
+        break;
+      }
+      lastFailure = attempt;
+      if (!isRetryableVisualConfigRejection(attempt.status, attempt.diagnostic)) {
+        break;
+      }
+      if (includeThinkingConfig) {
+        includeThinkingConfig = false;
+        continue;
+      }
+      if (includeResponseSchema) {
+        includeResponseSchema = false;
+        continue;
+      }
+      break;
+    }
+
+    if (!response) {
+      if (lastFailure?.exhausted && lastFailure.retryAfterSeconds !== undefined) {
+        throw new CloudApiError(503, 'KEY_POOL_EXHAUSTED', undefined, lastFailure.retryAfterSeconds);
+      }
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
 
     const body = (await this.readBoundedUpstreamJson(response)) as GeminiJsonResponseBody;
     const geminiUsage = extractGeminiUsageMetadata(body);
@@ -4308,12 +4391,22 @@ export class NoteSynthesisModule {
     return parsed as Record<string, unknown>;
   }
 
-  private async fetchGeminiUpstream(params: {
+  private async tryFetchGeminiUpstream(params: {
     model: string;
     stream: boolean;
     overrideUrl?: URL;
     init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
-  }): Promise<Response> {
+  }): Promise<
+    | { ok: true; response: Response }
+    | {
+        ok: false;
+        status?: number;
+        diagnostic?: GeminiErrorDiagnostic;
+        exhausted?: boolean;
+        retryAfterSeconds?: number;
+        unconfigured?: boolean;
+      }
+  > {
     const { model, stream, overrideUrl, init } = params;
     if (this.geminiKeyPool) {
       const rotated = await this.geminiKeyPool.executeWithRotation<Response>(
@@ -4341,15 +4434,24 @@ export class NoteSynthesisModule {
               ok: false,
               status: attempt.status,
               retryAfterHeader: attempt.retryAfterHeader,
+              diagnostic: attempt.diagnostic,
             };
           }
           return { ok: true, status: attempt.response.status, value: attempt.response };
         },
+        { throwOnFailure: false },
       );
       if (!rotated.ok) {
-        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+        return {
+          ok: false,
+          status: rotated.lastStatus ?? undefined,
+          diagnostic: rotated.lastDiagnostic,
+          exhausted: rotated.exhausted,
+          retryAfterSeconds: rotated.retryAfterSeconds,
+          unconfigured: rotated.unconfigured,
+        };
       }
-      return rotated.value;
+      return { ok: true, response: rotated.value };
     }
 
     const headers: Record<string, string> = { ...init.headers };
@@ -4375,15 +4477,35 @@ export class NoteSynthesisModule {
         }),
       });
       if (!attempt.ok) {
-        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+        return {
+          ok: false,
+          status: attempt.status,
+          diagnostic: attempt.diagnostic,
+        };
       }
-      return attempt.response;
+      return { ok: true, response: attempt.response };
     } catch (err) {
       if (err instanceof CloudApiError) {
         throw err;
       }
+      return { ok: false };
+    }
+  }
+
+  private async fetchGeminiUpstream(params: {
+    model: string;
+    stream: boolean;
+    overrideUrl?: URL;
+    init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
+  }): Promise<Response> {
+    const attempt = await this.tryFetchGeminiUpstream(params);
+    if (!attempt.ok) {
+      if (attempt.exhausted && attempt.retryAfterSeconds !== undefined) {
+        throw new CloudApiError(503, 'KEY_POOL_EXHAUSTED', undefined, attempt.retryAfterSeconds);
+      }
       throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
     }
+    return attempt.response;
   }
 
   private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {

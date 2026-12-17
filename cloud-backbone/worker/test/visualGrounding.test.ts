@@ -115,11 +115,11 @@ describe('Vision Catalog Routing & Magic-Byte / Box Helpers', () => {
     });
     expect(triage.id).toBe('gemini-3.1-flash-lite');
 
-    // ground -> default gemini-2.5-flash when Gemini configured
+    // ground -> defaults to active catalog Gemini (gemini-3.1-flash-lite) when Gemini configured
     const groundDefault = resolveVisionModelFromCatalog(models, 'ground', {
       GEMINI_API_KEY: 'test-gemini-key',
     });
-    expect(groundDefault.id).toBe('gemini-2.5-flash');
+    expect(groundDefault.id).toBe('gemini-3.1-flash-lite');
     expect(groundDefault.provider).toBe('gemini');
 
     // ground -> env.DEFAULT_VISION_MODEL override
@@ -403,7 +403,7 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
         confidence: number;
       };
       expect(groundBody.action).toBe('visual_grounding');
-      expect(groundBody.model).toBe('gemini-2.5-flash');
+      expect(groundBody.model).toBe('gemini-3.1-flash-lite');
       expect(groundBody.selectedFrameIndex).toBe(1);
       expect(groundBody.visualAddsValue).toBe(true);
       expect(groundBody.isCapturableArtifact).toBe(true);
@@ -418,11 +418,11 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
       expect(groundBody.ocrSummary).toBe('Solve x^2 - 5x + 6 = 0; roots x = 2, x = 3.');
       expect(groundBody.confidence).toBe(0.91);
 
-      // Verify exact Gemini native REST contract: host pin, redirect:error, thinkingBudget:0, temperature:0.1, strict responseSchema
+      // Verify exact Gemini native REST contract: host pin, redirect:error, Gemini 3 thinkingLevel:'minimal', temperature:0.1, strict responseSchema
       expect(capturedCalls).toHaveLength(1);
       const call0 = capturedCalls[0]!;
       expect(call0.url).toBe(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
       );
       expect(call0.redirect).toBe('error');
       const groundSysText =
@@ -437,12 +437,12 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
       const genCfg = call0.body['generationConfig'] as {
         temperature: number;
         responseMimeType: string;
-        thinkingConfig: { thinkingBudget: number };
+        thinkingConfig: { thinkingLevel?: string; thinkingBudget?: number };
         responseSchema: { properties: Record<string, unknown> };
       };
       expect(genCfg.temperature).toBe(0.1);
       expect(genCfg.responseMimeType).toBe('application/json');
-      expect(genCfg.thinkingConfig).toEqual({ thinkingBudget: 0 });
+      expect(genCfg.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
       for (const field of [
         'selected_frame_index',
         'visual_adds_value',
@@ -538,6 +538,11 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
       expect(triageSysText).toContain('YouTube');
       expect(triageSysText.toLowerCase()).toContain('ad');
       expect(triageSysText.toLowerCase()).toContain('comment');
+
+      const triageGenCfg = capturedCalls[2]?.body['generationConfig'] as
+        | { thinkingConfig?: { thinkingLevel?: string; thinkingBudget?: number } }
+        | undefined;
+      expect(triageGenCfg?.thinkingConfig).toEqual({ thinkingLevel: 'minimal' });
 
       // 7. Zero raw frame bytes or API keys leaked into logs
       const allLogs = loggedLines.join('\n');
@@ -2194,11 +2199,13 @@ describe('Security Hardening Regressions (HIGH-1, HIGH-2, MEDIUM-1..3)', () => {
       expect(overview.kpis.totalTokens).toBe(12_000);
       expect(overview.kpis.estimatedAiCostUsd).toBeGreaterThan(0);
       expect(overview.series.modeShare.hostedRequests).toBe(1);
-      const flash25Row = overview.series.usageByModel.find((m) => m.modelId === 'gemini-2.5-flash');
-      expect(flash25Row).toBeDefined();
-      expect(flash25Row?.requests).toBe(1);
-      expect(flash25Row?.totalTokens).toBe(12_000);
-      expect(flash25Row?.estimatedCostUsd).toBeGreaterThan(0);
+      const visionModelRow = overview.series.usageByModel.find(
+        (m) => m.modelId === 'gemini-3.1-flash-lite',
+      );
+      expect(visionModelRow).toBeDefined();
+      expect(visionModelRow?.requests).toBe(1);
+      expect(visionModelRow?.totalTokens).toBe(12_000);
+      expect(visionModelRow?.estimatedCostUsd).toBeGreaterThan(0);
 
       // Verify /v1/admin/usage/summary, /v1/admin/usage/users, and /v1/admin/usage/users/:id include visual_grounding in D1
       const usageSummaryRes = await worker.fetch(
@@ -2323,7 +2330,8 @@ describe('Security Hardening Regressions (HIGH-1, HIGH-2, MEDIUM-1..3)', () => {
       expect(memOverview.kpis.estimatedAiCostUsd).toBeGreaterThan(0);
       expect(memOverview.series.modeShare.hostedRequests).toBe(1);
       expect(
-        memOverview.series.usageByModel.find((m) => m.modelId === 'gemini-2.5-flash')?.requests,
+        memOverview.series.usageByModel.find((m) => m.modelId === 'gemini-3.1-flash-lite')
+          ?.requests,
       ).toBe(1);
 
       const memUsageSummary = await memAdmin.getUsageSummary('24h', {
@@ -2340,6 +2348,171 @@ describe('Security Hardening Regressions (HIGH-1, HIGH-2, MEDIUM-1..3)', () => {
       expect(
         memUsageDetail?.byAction.find((a) => a.action === 'visual_grounding')?.requests,
       ).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('uses model-aware thinkingConfig (gemini-3 thinkingLevel minimal vs gemini-2.5 thinkingBudget 0) and retries 400 field rejections cleanly', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const seenPayloads: Array<{ url: string; generationConfig: Record<string, unknown> }> = [];
+    let failCount = 0;
+    let rejectKind: 'thinking' | 'thinking_and_schema' | 'key_invalid' | 'none' = 'none';
+
+    const worker = createCloudBackboneWorker({
+      clock: () => FIXED_NOW,
+      logSink: () => {},
+      fetchFn: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          generationConfig?: Record<string, unknown>;
+        };
+        seenPayloads.push({
+          url: String(input),
+          generationConfig: parsed.generationConfig ?? {},
+        });
+
+        if (rejectKind === 'key_invalid') {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'API key not valid. Please pass a valid API key.',
+                status: 'INVALID_ARGUMENT',
+                details: [{ reason: 'API_KEY_INVALID' }],
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (rejectKind === 'thinking' && failCount === 0) {
+          failCount += 1;
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: 400,
+                message: 'Invalid value at generation_config.thinking_config',
+                status: 'INVALID_ARGUMENT',
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        if (rejectKind === 'thinking_and_schema' && failCount < 2) {
+          failCount += 1;
+          const msg =
+            failCount === 1
+              ? 'Unknown name "thinkingConfig" at generation_config'
+              : 'Unknown name "responseSchema" at generation_config';
+          return new Response(
+            JSON.stringify({
+              error: { code: 400, message: msg, status: 'INVALID_ARGUMENT' },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        selected_frame_index: 0,
+                        is_capturable_artifact: true,
+                        visual_adds_value: true,
+                        artifact_type: 'question_exercise',
+                        entity_action: 'create_new',
+                        matched_entity_id: null,
+                        canonical_label: 'Question 2',
+                        content_state: 'prompt',
+                        stage_box_2d: [0, 0, 1000, 1000],
+                        target_box_2d: [100, 100, 600, 800],
+                        visible_items_count: 1,
+                        multi_item_disambiguation: null,
+                        ocr_summary: 'Question 2 text',
+                        needs_zoom_refine: false,
+                        confidence: 0.9,
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 80, totalTokenCount: 280 },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    try {
+      const privateJwkJson = await generateTestEs256PrivateJwkJson('vis-kid-retry');
+      const baseEnv: WorkerEnv = {
+        DB: db,
+        AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+        AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+        GEMINI_API_KEY: 'test-gemini-vision-secret',
+      };
+      const user = await registerUser(worker, baseEnv, 'vision-31-retry@keyleaf.dev');
+      const webpB64 = encodeBase64(buildValidWebpBytes(128));
+
+      const callGround = (envOverride: Partial<WorkerEnv> = {}) =>
+        worker.fetch(
+          new Request('https://api.keyleaf.dev/v1/synthesis/visual_grounding', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${user.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              lectureId: 'lec-retry-1',
+              mode: 'ground',
+              frames: [{ mimeType: 'image/webp', base64: webpB64, capturedAtMs: 1000 }],
+            }),
+          }),
+          { ...baseEnv, ...envOverride },
+        );
+
+      // 1. DEFAULT_VISION_MODEL=gemini-2.5-flash keeps thinkingBudget: 0
+      const res25 = await callGround({ DEFAULT_VISION_MODEL: 'gemini-2.5-flash' });
+      expect(res25.status).toBe(200);
+      expect(seenPayloads[0]?.url).toContain('/models/gemini-2.5-flash:generateContent');
+      expect(seenPayloads[0]?.generationConfig['thinkingConfig']).toEqual({ thinkingBudget: 0 });
+
+      // 2. Default gemini-3.1-flash-lite sends thinkingLevel: 'minimal' and retries without thinkingConfig on 400
+      seenPayloads.length = 0;
+      failCount = 0;
+      rejectKind = 'thinking';
+      const resRetryThinking = await callGround();
+      expect(resRetryThinking.status).toBe(200);
+      expect(seenPayloads).toHaveLength(2);
+      expect(seenPayloads[0]?.generationConfig['thinkingConfig']).toEqual({
+        thinkingLevel: 'minimal',
+      });
+      expect(seenPayloads[1]?.generationConfig['thinkingConfig']).toBeUndefined();
+      expect(seenPayloads[1]?.generationConfig['responseSchema']).toBeDefined();
+
+      // 3. Sequential 400 on thinkingConfig then responseSchema strips both cleanly and succeeds
+      seenPayloads.length = 0;
+      failCount = 0;
+      rejectKind = 'thinking_and_schema';
+      const resRetryBoth = await callGround();
+      expect(resRetryBoth.status).toBe(200);
+      expect(seenPayloads).toHaveLength(3);
+      expect(seenPayloads[2]?.generationConfig['thinkingConfig']).toBeUndefined();
+      expect(seenPayloads[2]?.generationConfig['responseSchema']).toBeUndefined();
+
+      // 4. Auth/key-invalid 400 MUST NOT retry with degraded payload
+      seenPayloads.length = 0;
+      failCount = 0;
+      rejectKind = 'key_invalid';
+      const resKeyErr = await callGround();
+      expect(resKeyErr.status).toBe(502);
+      expect(seenPayloads).toHaveLength(1);
     } finally {
       db.close();
     }
