@@ -1,6 +1,6 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-import { TextSelection } from '@tiptap/pm/state';
+import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
@@ -53,6 +53,31 @@ import {
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
+
+function replaceEditorContentWithoutHistory(
+  targetEditor: Editor,
+  nextBlocks: NoteBlock[],
+  resetHistory = false,
+): void {
+  const pmDoc = targetEditor.state.schema.nodeFromJSON(noteBlocksToDoc(nextBlocks));
+  if (resetHistory) {
+    const freshState = EditorState.create({
+      doc: pmDoc,
+      schema: targetEditor.state.schema,
+      plugins: targetEditor.state.plugins,
+    });
+    targetEditor.view.updateState(freshState);
+    targetEditor.view.dispatch(
+      targetEditor.state.tr.setMeta('preventUpdate', true).setMeta('addToHistory', false),
+    );
+    return;
+  }
+  const tr = targetEditor.state.tr
+    .replaceWith(0, targetEditor.state.doc.content.size, pmDoc.content)
+    .setMeta('preventUpdate', true)
+    .setMeta('addToHistory', false);
+  targetEditor.view.dispatch(tr);
+}
 
 type SlashMenuContext = Readonly<{
   anchorPos: number;
@@ -315,6 +340,11 @@ function mergeBlocksPreservingLocked(
 export function LivingEditor({
   lectureId,
   hydrateGeneration,
+  forceSyncNonce = 0,
+  canDocumentUndo = false,
+  canDocumentRedo = false,
+  onDocumentUndo,
+  onDocumentRedo,
   blocks,
   pendingPatch = null,
   attachEditor,
@@ -858,13 +888,13 @@ export function LivingEditor({
       Boolean(scrollAnchorRef.current && !scrollAnchorRef.current.isPinned());
     if (preserveUnpinnedSameLecture && scrollAnchorRef.current) {
       const hydrateSnap = scrollAnchorRef.current.captureViewportAnchor();
-      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(targetEditor, merged, false);
       if (hydrateSnap) {
         scrollAnchorRef.current.restoreViewportAnchor(hydrateSnap);
         scrollAnchorRef.current.schedulePostPortalAnchorRestore(hydrateSnap);
       }
     } else {
-      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(targetEditor, merged, false);
     }
     syncVisualBlocks(targetEditor);
     const hasHighlightTarget = Boolean(
@@ -1351,7 +1381,7 @@ export function LivingEditor({
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
-      editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(editor, blocks, true);
       scrollAnchorRef.current?.resetPinned(true);
       if (restoreAnchorBlockId || hasHighlightedTarget) {
         scrollAnchorRef.current?.refreshObservedBlocks();
@@ -1418,6 +1448,26 @@ export function LivingEditor({
     }
     syncVisualBlocks(editor);
   }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, restoreAnchorBlockId, highlightedBlockId]);
+
+  const lastForceSyncNonceRef = useRef(forceSyncNonce);
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    if (forceSyncNonce === lastForceSyncNonceRef.current) return;
+    lastForceSyncNonceRef.current = forceSyncNonce;
+    editSync.clearPendingEdits();
+    resetLivePipelineState(true);
+    pendingHydrateSyncRef.current = false;
+    hydratedLectureRef.current = lectureId;
+    hydratedGenRef.current = hydrateGeneration;
+    blocksSignatureRef.current = computeBlocksSignature(lectureId, blocksRef.current);
+    const snap = scrollAnchorRef.current?.captureViewportAnchor();
+    replaceEditorContentWithoutHistory(editor, blocksRef.current, true);
+    if (snap && scrollAnchorRef.current) {
+      scrollAnchorRef.current.restoreViewportAnchor(snap);
+      scrollAnchorRef.current.schedulePostPortalAnchorRestore(snap);
+    }
+    syncVisualBlocks(editor);
+  }, [editor, editSync, forceSyncNonce, hydrateGeneration, lectureId, blocks]);
 
   // Restore saved scroll anchor independently so StrictMode remounts re-schedule cleanly
   useEffect(() => {
@@ -2177,7 +2227,14 @@ export function LivingEditor({
         </div>
       ) : null}
       {mode === 'edit' && !hideInlineToolbar ? (
-        <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
+        <EditFormattingBar
+          editor={editor}
+          onFinishEditing={onFinishEditing}
+          canDocumentUndo={canDocumentUndo}
+          canDocumentRedo={canDocumentRedo}
+          onDocumentUndo={onDocumentUndo}
+          onDocumentRedo={onDocumentRedo}
+        />
       ) : null}
       <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">

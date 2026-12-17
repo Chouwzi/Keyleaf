@@ -1370,8 +1370,16 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
     const rawLang = obj.code_lang ?? obj.lang;
 
     const baseTargetId =
-      String(obj.target_id ?? obj.targetBlockId ?? obj.block_id ?? obj.blockId ?? obj.id ?? '').trim() ||
-      undefined;
+      String(
+        obj.target_id ??
+          obj.targetBlockId ??
+          obj.block_id ??
+          obj.blockId ??
+          obj.retractedBlockId ??
+          obj.retracted_block_id ??
+          obj.id ??
+          '',
+      ).trim() || undefined;
     const targetId =
       baseTargetId ??
       (op === 'append_lines'

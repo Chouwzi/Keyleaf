@@ -1,7 +1,7 @@
 import { useI18n } from '../i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Course, Lecture } from '../bridge-client/types';
-import { CustomButton, Icon, Popover } from '../ui-primitives';
+import { CustomButton, Icon, Popover, Tooltip } from '../ui-primitives';
 import { formatLectureShortMeta } from './lectureDisplay';
 
 const SIDEBAR_WIDTH = 288;
@@ -20,6 +20,10 @@ export type SessionSidebarProps = Readonly<{
   onOpenCourseDetail?: (courseId: string) => void;
   onSelectCourse?: (courseId: string) => void;
   onSelectLecture: (lectureId: string) => void;
+  onStartLecture?: (courseId: string) => void;
+  onNewBlankNote?: (courseId: string) => void;
+  onImportAudioFile?: (courseId: string, file: File) => void;
+  isCapturing?: boolean;
   onRenameLecture: (lectureId: string, title: string) => void;
   onDeleteLecture: (lecture: Lecture) => void;
   onDeleteLectures: (lectures: readonly Lecture[]) => void;
@@ -42,18 +46,25 @@ export function SessionSidebar({
   onOpenCourseDetail,
   onSelectCourse,
   onSelectLecture,
+  onStartLecture,
+  onNewBlankNote,
+  onImportAudioFile,
+  isCapturing = false,
   onRenameLecture,
   onDeleteLecture,
   onDeleteLectures,
 }: SessionSidebarProps) {
   const { t } = useI18n();
   const [menuLectureId, setMenuLectureId] = useState<string | null>(null);
+  const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [otherCoursesOpen, setOtherCoursesOpen] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set());
   const menuAnchorRef = useRef<HTMLButtonElement | null>(null);
+  const newSessionBtnRef = useRef<HTMLButtonElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const openButtonRef = useRef<HTMLButtonElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -88,6 +99,7 @@ export function SessionSidebar({
     setSelectedIds(new Set());
     setRenamingId(null);
     setMenuLectureId(null);
+    setNewSessionOpen(false);
   }, [course?.id, open]);
 
   useEffect(() => {
@@ -234,14 +246,140 @@ export function SessionSidebar({
                     </span>
                   </span>
                 )}
-                <CustomButton
-                  variant="icon"
-                  aria-label={t('sessionSidebar.closeSidebar')}
-                  className="cursor-pointer hover:!bg-[var(--bg-hover)]"
-                  onClick={onToggle}
-                >
-                  <Icon name="sidebar-toggle" size={18} />
-                </CustomButton>
+                <div className="flex shrink-0 items-center">
+                  {course && (onStartLecture || onNewBlankNote || onImportAudioFile) ? (
+                    <>
+                      <Tooltip
+                        content={t('sessionSidebar.newSession')}
+                        placement="bottom"
+                        disabled={newSessionOpen}
+                      >
+                        <CustomButton
+                          ref={newSessionBtnRef}
+                          variant="icon"
+                          data-testid="sidebar-new-session"
+                          aria-label={t('sessionSidebar.newSession')}
+                          aria-haspopup={
+                            onNewBlankNote || onImportAudioFile ? 'menu' : undefined
+                          }
+                          aria-expanded={
+                            onNewBlankNote || onImportAudioFile ? newSessionOpen : undefined
+                          }
+                          className="cursor-pointer hover:!bg-[var(--bg-hover)]"
+                          onClick={() => {
+                            if (onNewBlankNote || onImportAudioFile) {
+                              setNewSessionOpen((prev) => !prev);
+                            } else if (onStartLecture && !isCapturing) {
+                              onStartLecture(course.id);
+                            }
+                          }}
+                        >
+                          <Icon name="plus" size={17} />
+                        </CustomButton>
+                      </Tooltip>
+                      {onNewBlankNote || onImportAudioFile ? (
+                        <Popover
+                          open={newSessionOpen}
+                          onClose={() => setNewSessionOpen(false)}
+                          anchorRef={newSessionBtnRef}
+                          align="end"
+                          placement="bottom"
+                          ariaLabel={t('sessionSidebar.newSession')}
+                          className="w-[210px] p-1.5"
+                        >
+                          <div className="flex flex-col gap-0.5" role="menu">
+                            {onStartLecture ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="sidebar-new-record-session"
+                                disabled={isCapturing}
+                                onClick={() => {
+                                  setNewSessionOpen(false);
+                                  onStartLecture(course.id);
+                                }}
+                                className="flex min-h-[44px] w-full cursor-pointer items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                <Icon
+                                  name="mic"
+                                  size={15}
+                                  style={{ color: 'var(--accent-text)' }}
+                                />
+                                <span>{t('sessionSidebar.recordSession')}</span>
+                              </button>
+                            ) : null}
+                            {onNewBlankNote ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="sidebar-new-blank-note"
+                                onClick={() => {
+                                  setNewSessionOpen(false);
+                                  onNewBlankNote(course.id);
+                                }}
+                                className="flex min-h-[44px] w-full cursor-pointer items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                <Icon
+                                  name="file-text"
+                                  size={15}
+                                  style={{ color: 'var(--text-secondary)' }}
+                                />
+                                <span>{t('sessionSidebar.newBlankNote')}</span>
+                              </button>
+                            ) : null}
+                            {onImportAudioFile ? (
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="sidebar-import-audio"
+                                onClick={() => {
+                                  setNewSessionOpen(false);
+                                  audioInputRef.current?.click();
+                                }}
+                                className="flex min-h-[44px] w-full cursor-pointer items-center gap-2.5 rounded-lg border-0 bg-transparent px-2.5 text-left text-[13px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                                style={{ color: 'var(--text-primary)' }}
+                              >
+                                <Icon
+                                  name="upload"
+                                  size={15}
+                                  style={{ color: 'var(--text-secondary)' }}
+                                />
+                                <span>{t('sessionSidebar.importAudio')}</span>
+                              </button>
+                            ) : null}
+                          </div>
+                        </Popover>
+                      ) : null}
+                      {onImportAudioFile ? (
+                        <input
+                          ref={audioInputRef}
+                          type="file"
+                          accept="audio/*,.mp3,.m4a,.wav,.ogg,.webm,.aac,.flac"
+                          className="sr-only"
+                          tabIndex={-1}
+                          aria-hidden="true"
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = '';
+                            if (file && course) {
+                              onImportAudioFile(course.id, file);
+                            }
+                          }}
+                        />
+                      ) : null}
+                    </>
+                  ) : null}
+                  <CustomButton
+                    variant="icon"
+                    aria-label={t('sessionSidebar.closeSidebar')}
+                    className="cursor-pointer hover:!bg-[var(--bg-hover)]"
+                    onClick={onToggle}
+                  >
+                    <Icon name="sidebar-toggle" size={18} />
+                  </CustomButton>
+                </div>
               </>
             )}
           </div>

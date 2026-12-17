@@ -20,6 +20,8 @@ import {
 } from './hostLink';
 import type { AiChatBridge } from './aiChatTypes';
 import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
+import type { DocumentHistoryBridge } from './documentHistoryTypes';
+import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
@@ -127,7 +129,9 @@ export class InMemoryHostLink implements HostLink {
   private readonly aiChatEngine: PcAiChatEngine;
   readonly aiChat: AiChatBridge;
   readonly studioArtifacts: StudioArtifactsBridge;
+  readonly documentHistory: DocumentHistoryBridge;
   private readonly studioStore: StudioArtifactsStore;
+  private readonly historyStore: DocumentHistoryStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -236,6 +240,63 @@ export class InMemoryHostLink implements HostLink {
 
     this.studioStore =
       options.studioArtifactsStore ?? new StudioArtifactsStore({ useMemoryOnly: true });
+    this.historyStore = new DocumentHistoryStore({ useMemoryOnly: true, clock: this.clock });
+    this.documentHistory = {
+      getState: (lectureId) => this.historyStore.getStateSync(lectureId),
+      subscribe: (listener) => this.historyStore.subscribe(listener),
+      undo: async (lectureId) => {
+        const current = this.store.getBlocks(lectureId);
+        const entry = await this.historyStore.popUndo(lectureId, current);
+        if (!entry) return { ok: false };
+        const nextRev = this.store.getRevision() + 1;
+        this.store.setBlocks(
+          lectureId,
+          entry.beforeBlocks.map((b) => ({ ...b, revision: nextRev })),
+        );
+        if (entry.qaActionId) {
+          this.qaUndoSnapshots.delete(`${lectureId}:${entry.qaActionId}`);
+          const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
+            t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
+              ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
+              : t,
+          );
+          this.store.setQaTurns(lectureId, updatedTurns);
+        }
+        this.emitNotebookReset();
+        return {
+          ok: true,
+          label: entry.label,
+          source: entry.source,
+          restoredBlockCount: entry.beforeBlocks.length,
+        };
+      },
+      redo: async (lectureId) => {
+        const current = this.store.getBlocks(lectureId);
+        const entry = await this.historyStore.popRedo(lectureId, current);
+        if (!entry) return { ok: false };
+        const nextRev = this.store.getRevision() + 1;
+        this.store.setBlocks(
+          lectureId,
+          entry.afterBlocks.map((b) => ({ ...b, revision: nextRev })),
+        );
+        if (entry.qaActionId) {
+          this.qaUndoSnapshots.set(`${lectureId}:${entry.qaActionId}`, entry.beforeBlocks.map((b) => ({ ...b })));
+          const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
+            t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
+              ? { ...t, appliedEdit: { ...t.appliedEdit, undone: false } }
+              : t,
+          );
+          this.store.setQaTurns(lectureId, updatedTurns);
+        }
+        this.emitNotebookReset();
+        return {
+          ok: true,
+          label: entry.label,
+          source: entry.source,
+          restoredBlockCount: entry.afterBlocks.length,
+        };
+      },
+    };
     this.studioArtifacts = {
       getScopeSummary: async (scope) => {
         const counts = await this.studioStore.getScopeCounts(scope, this.clock());
@@ -486,6 +547,7 @@ export class InMemoryHostLink implements HostLink {
         this.store.deleteLecture(lecId);
         void this.aiChatEngine.handleLectureDeleted(lecId);
         void this.studioStore.deleteScope('lecture', lecId);
+        void this.historyStore.deleteLecture(lecId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;
@@ -507,8 +569,17 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'notebook.editBlock': {
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         const mutations = this.store.applyUserEditBlock(frame.payload);
         if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_edit',
+            label: 'Edited section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+            coalesceBlockId: frame.payload.blockId,
+          });
           this.emitNotebookDelta({
             lectureId: frame.payload.lectureId,
             revision: this.store.getRevision(),
@@ -520,12 +591,20 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'notebook.createBlock': {
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         const mutations = this.store.applyUserCreateBlock({
           ...frame.payload,
           audioStartMs: this.elapsedMs,
           audioEndMs: this.elapsedMs + 2000,
         });
         if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_create',
+            label: 'Added section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+          });
           this.emitNotebookDelta({
             lectureId: frame.payload.lectureId,
             revision: this.store.getRevision(),
@@ -537,11 +616,19 @@ export class InMemoryHostLink implements HostLink {
       }
 
       case 'notebook.deleteBlock': {
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         const mutations = this.store.applyUserDeleteBlock(
           frame.payload.lectureId,
           frame.payload.blockId,
         );
         if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_delete',
+            label: 'Deleted section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+          });
           this.emitNotebookDelta({
             lectureId: frame.payload.lectureId,
             revision: this.store.getRevision(),
@@ -945,12 +1032,13 @@ export class InMemoryHostLink implements HostLink {
       case 'ask': {
         const existing = this.store.getQaTurns(p.lectureId);
         const lecture = this.store.getLectures().find((l) => l.id === p.lectureId);
+        const beforeBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
         let blocksMutated = false;
         const nextTurns = appendMockLectureQaTurn(
           existing,
           p.lectureId,
           lecture?.title ?? 'Current Session',
-          this.store.getBlocks(p.lectureId),
+          beforeBlocks,
           p.question,
           {
             undoSnapshots: this.qaUndoSnapshots,
@@ -962,6 +1050,15 @@ export class InMemoryHostLink implements HostLink {
         );
         this.store.setQaTurns(p.lectureId, nextTurns);
         if (blocksMutated) {
+          const appliedEdit = nextTurns.at(-1)?.appliedEdit;
+          this.historyStore.recordMutation({
+            lectureId: p.lectureId,
+            source: appliedEdit?.summary.startsWith('Deleted') ? 'ai_delete' : 'ai_edit',
+            label: appliedEdit?.summary ?? 'AI edit',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(p.lectureId),
+            qaActionId: appliedEdit?.actionId ?? null,
+          });
           this.emitNotebookReset();
         } else {
           this.emitNotebookDelta({ qaTurns: nextTurns });
@@ -976,7 +1073,9 @@ export class InMemoryHostLink implements HostLink {
           this.replyOk(frame.intentId, { undone: false, qaTurns: this.store.getQaTurns(p.lectureId) });
           return;
         }
+        const beforeUndoBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
         this.qaUndoSnapshots.delete(key);
+        void this.historyStore.undoByQaActionId(p.lectureId, p.actionId, beforeUndoBlocks);
         const nextRev = this.store.getRevision() + 1;
         this.store.setBlocks(
           p.lectureId,

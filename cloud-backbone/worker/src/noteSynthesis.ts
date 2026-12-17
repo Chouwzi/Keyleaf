@@ -120,6 +120,12 @@ export interface SynthesisContextBlock {
   revision?: number;
 }
 
+export interface SynthesisPriorTurn {
+  role: 'user' | 'assistant';
+  contentMd: string;
+  editSummary?: string | null;
+}
+
 export interface SynthesisRequestInput {
   action: SynthesisAction;
   lectureId: string;
@@ -131,6 +137,7 @@ export interface SynthesisRequestInput {
   transcriptHint?: string;
   fullTranscript?: string;
   question?: string;
+  priorTurns?: readonly SynthesisPriorTurn[];
   courseGlossary?: string;
   preferences?: Partial<StudioPreferences>;
   enableVisualCues?: boolean;
@@ -1141,6 +1148,37 @@ function buildWorkerMeetingLocalizationNote(
   return `Localize the three meeting section headings (Decisions / Action Items / Needs Clarification) to ${targetName} while keeping the exact same 3-section plain "h2" structure without "##".`;
 }
 
+const WORKER_DELETE_VERB_RE =
+  /(?:^|[\s,.;:!?()[\]"'“”])(?:xóa|xoá|bỏ\s+đi|gỡ\s+bỏ|loại\s+bỏ|delete|remove|erase|drop)(?=$|[\s,.;:!?()[\]"'“”])/iu;
+const WORKER_EXPLICIT_EDIT_VERB_RE =
+  /(?:^|[\s,.;:!?()[\]"'“”])(?:xóa|xoá|bỏ\s+đi|gỡ\s+bỏ|loại\s+bỏ|sửa|chỉnh\s+sửa|viết\s+lại|rút\s+gọn|tóm\s+gọn|dịch|thay\s+bằng|đổi\s+thành|delete|remove|erase|drop|edit|rewrite|shorten|translate|replace\s+with|reformat)(?=$|[\s,.;:!?()[\]"'“”])/iu;
+const WORKER_DELETE_COMPOUND_EDIT_RE =
+  /(?:^|[\s,.;:!?()[\]"'“”])(?:thêm|viết\s+lại|tạo\s+mới|thay\s+bằng|đổi\s+thành|bổ\s+sung|dịch|add|insert|rewrite|replace\s+with|translate|create)(?=$|[\s,.;:!?()[\]"'“”])/iu;
+
+function stripQuotedAskSegments(question: string): string {
+  return question
+    .trim()
+    .normalize('NFC')
+    .replaceAll(/"[^"]{0,2000}"/g, ' ')
+    .replaceAll(/“[^”]{0,2000}”/g, ' ');
+}
+
+function isWorkerPureDeleteAskQuestion(question: string | undefined): boolean {
+  if (!question) return false;
+  const withoutQuotes = stripQuotedAskSegments(question);
+  if (!withoutQuotes) return false;
+  return (
+    WORKER_DELETE_VERB_RE.test(withoutQuotes) &&
+    !WORKER_DELETE_COMPOUND_EDIT_RE.test(withoutQuotes)
+  );
+}
+
+function isWorkerExplicitEditOrDeleteAskQuestion(question: string | undefined): boolean {
+  if (!question) return false;
+  const withoutQuotes = stripQuotedAskSegments(question);
+  return withoutQuotes.length > 0 && WORKER_EXPLICIT_EDIT_VERB_RE.test(withoutQuotes);
+}
+
 function buildSystemInstruction(
   action: SynthesisAction,
   lockedBlockIds: readonly string[],
@@ -1162,6 +1200,29 @@ function buildSystemInstruction(
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
       : 'No user-locked blocks.';
 
+  if (action === 'ask') {
+    const askLockedNote =
+      lockedBlockIds.length > 0
+        ? `READ_ONLY_CAPTURE_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
+        : 'No read-only capture blocks.';
+    const askLines = [
+      'Keyleaf interactive note assistant and co-editor (action: ask).',
+      UNTRUSTED_SYNTHESIS_DATA_BOUNDARY,
+      'You can BOTH answer questions about the lecture/meeting notes AND directly edit, rewrite, translate, add, or delete blocks in existingBlocks when the user asks.',
+      'Rules:',
+      '1. Reply in the same language the user used (Vietnamese or English). Keep answers direct, accurate, and grounded in existingBlocks, fullTranscript, and priorTurns.',
+      '2. Q&A ONLY (no request to modify or delete notes): write a clear Markdown answer in answerMd (headings, 2-space indented sub-bullets, inline $...$ / display $$...$$ math) and return mutations:[].',
+      '3. EDITING NOTES (translate, shorten, expand, rewrite, add examples/sections): emit exact mutations and a concise confirmation in answerMd. Never prefix heading contentMd with #.',
+      '4. DELETING NOTES (CRITICAL — e.g. "xóa", "xoá", "bỏ", "gỡ", "loại bỏ", "delete", "remove", "drop"): when the user asks to delete content — even if they quote or paste the exact text to identify what to remove — NEVER explain, rewrite, expand, or insert new blocks! Emit ONLY {"type":"retract","blockId":"<exact existing block id>","reason":"user requested deletion"} for EVERY matching block in existingBlocks (include BOTH the section heading AND all child paragraphs, bullets, code, or math blocks under that heading until the next heading of the same or higher level). Keep answerMd to 1-2 short confirmation sentences. If no matching block exists in existingBlocks, return mutations:[] and honestly state it was not found — NEVER claim it was deleted when mutations is empty.',
+      '5. MUTATION FIELD MAP (strict): retract -> {"type":"retract","blockId":"<exact id>","reason":"..."} | update -> {"type":"update","block":{"id":"<exact id>","type":"...","contentMd":"..."}} | insert -> {"type":"insert","afterBlockId":"<exact id or null>","block":{"id":"<new unique id>","type":"...","contentMd":"..."}} | replace -> {"type":"replace","retractedBlockId":"<exact id>","replacement":{"id":"<new unique id>","type":"...","contentMd":"..."}}.',
+      '6. CITATIONS: prefer short [MM:SS] timestamps when known, or concise section labels (<= 28 chars).',
+      askLockedNote,
+      'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
+      glossary ? `Course vocabulary: ${glossary}` : '',
+    ];
+    return askLines.filter((line) => line.length > 0).join('\n');
+  }
+
   let actionNote: string;
   if (action === 'polish' || action === 'rebuild') {
     const reviewShape =
@@ -1171,9 +1232,6 @@ function buildSystemInstruction(
           ? `Synthesize ONE outcome-bucketed Meeting Note (<=25 blocks total, retracting superseded drafts) grouping settled decisions, owned action items, and open clarifications. ${WORKER_MEETING_HEDGE_RULE}`
           : 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into cohesive h2 chapters following Style below, use causal prose + 2-space indented sub-bullets, emit GFM tables ONLY for >=3 parallel items with concise cells, merge adjacent fragmented numbered blocks, deduplicate paraphrased blocks, and retract YouTube/housekeeping spam.';
     actionNote = `${reviewShape} Never insert rewrites without retracting superseded originals; if existingBlocks already match Style cleanly without redundancy, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).`;
-  } else if (action === 'ask') {
-    actionNote =
-      'Format answerMd with clear headings, 2-space indented sub-bullets, and continuous numbering.';
   } else {
     actionNote =
       style === 'meeting'
@@ -1967,15 +2025,34 @@ export function sanitizeAiMutations(
         continue;
       }
       expandNormalizedBlockMutation({ type: 'update', block }, mutations, antiSlopOpts);
-    } else if (kind === 'retract') {
-      if (!isValidEntityId(candidate['blockId'])) continue;
-      if (lockedBlockIds.has(candidate['blockId'])) {
-        skippedLocked.add(candidate['blockId']);
+    } else if (
+      kind === 'retract' ||
+      kind === 'retract_block' ||
+      kind === 'delete' ||
+      kind === 'delete_block' ||
+      kind === 'remove' ||
+      kind === 'remove_block'
+    ) {
+      const nestedBlock =
+        candidate['block'] && typeof candidate['block'] === 'object' && !Array.isArray(candidate['block'])
+          ? (candidate['block'] as Record<string, unknown>)
+          : null;
+      const resolvedRetractId = [
+        candidate['blockId'],
+        candidate['retractedBlockId'],
+        candidate['targetId'],
+        candidate['target_id'],
+        candidate['block_id'],
+        nestedBlock?.['id'],
+      ].find((val): val is string => isValidEntityId(val));
+      if (!resolvedRetractId) continue;
+      if (lockedBlockIds.has(resolvedRetractId)) {
+        skippedLocked.add(resolvedRetractId);
         continue;
       }
       mutations.push({
         type: 'retract',
-        blockId: candidate['blockId'],
+        blockId: resolvedRetractId,
         reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
         supersededBy: isValidEntityId(candidate['supersededBy']) ? candidate['supersededBy'] : null,
       });
@@ -3161,9 +3238,18 @@ export class NoteSynthesisModule {
     // Validate SSRF allowlist BEFORE decoding audio or calling any external transport.
     const upstreamUrl = this.resolveUpstreamUrl(provider, model, input.upstreamUrl, stream);
 
+    // Protect user_locked blocks across background synthesis, polish, rebuild, and read-only Q&A
+    // (defense against prompt injection in lecture transcripts). Unlock user_locked ONLY when the
+    // user directly issues an explicit edit/delete command in `ask` (while keeping screen_capture locked).
+    const allowAskUserLocked =
+      input.action === 'ask' && isWorkerExplicitEditOrDeleteAskQuestion(input.question);
     const lockedBlockIds = new Set<string>(
       existingBlocks
-        .filter((block) => block.status === 'user_locked' || isScreenCaptureBlock(block))
+        .filter((block) =>
+          allowAskUserLocked
+            ? isScreenCaptureBlock(block)
+            : block.status === 'user_locked' || isScreenCaptureBlock(block),
+        )
         .map((block) => block.id),
     );
 
@@ -3202,10 +3288,31 @@ export class NoteSynthesisModule {
 
     const { outline, blocksSinceHeading } = computeOutlineAndHeadingCadence(existingBlocks);
 
+    const sanitizedPriorTurns =
+      input.action === 'ask' && Array.isArray(input.priorTurns)
+        ? input.priorTurns
+            .slice(-6)
+            .filter(
+              (turn): turn is SynthesisPriorTurn =>
+                Boolean(turn) &&
+                (turn.role === 'user' || turn.role === 'assistant') &&
+                typeof turn.contentMd === 'string' &&
+                turn.contentMd.trim().length > 0,
+            )
+            .map((turn) => ({
+              role: turn.role,
+              contentMd: sanitizePromptSegment(turn.contentMd, 1200),
+              ...(typeof turn.editSummary === 'string' && turn.editSummary.trim().length > 0
+                ? { editSummary: sanitizePromptSegment(turn.editSummary, 160) }
+                : {}),
+            }))
+        : [];
+
     const contextPayload = {
       action: input.action,
       lectureId: input.lectureId,
       question: input.question ?? null,
+      ...(sanitizedPriorTurns.length > 0 ? { priorTurns: sanitizedPriorTurns } : {}),
       transcriptHint: input.transcriptHint ?? null,
       fullTranscript: input.fullTranscript ?? null,
       outline,
@@ -3218,7 +3325,7 @@ export class NoteSynthesisModule {
           type: b.type,
           codeLang: b.codeLang ?? null,
           status: b.status,
-          readOnly: b.status === 'user_locked' || isCapture,
+          readOnly: allowAskUserLocked ? isCapture : b.status === 'user_locked' || isCapture,
           contentMd: isCapture ? formatScreenCaptureReadOnlyStub(b.contentMd) : b.contentMd,
         };
       }),
@@ -3257,7 +3364,7 @@ export class NoteSynthesisModule {
     audioBytes: number;
   }): SynthesisResult {
     const parsed = extractJsonObject(params.rawModelText);
-    const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
+    const sanitized = sanitizeAiMutations(
       parsed['mutations'],
       params.lockedBlockIds,
       {
@@ -3265,6 +3372,15 @@ export class NoteSynthesisModule {
         enforceAntiSlop: true,
       },
     );
+    const isPureDeleteAsk =
+      params.input.action === 'ask' && isWorkerPureDeleteAskQuestion(params.input.question);
+    const mutations =
+      isPureDeleteAsk &&
+      sanitized.mutations.length > 0 &&
+      sanitized.mutations.every((m) => m.type === 'insert')
+        ? []
+        : sanitized.mutations;
+    const { skippedLockedBlockIds, absorbedBlockIdMap } = sanitized;
 
     const verbatimTranscript =
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';

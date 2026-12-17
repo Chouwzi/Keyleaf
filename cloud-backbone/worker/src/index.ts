@@ -2108,6 +2108,10 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
 
           const synthesisModule = buildSynthesisModule(adminStore);
 
+          const rawPriorTurns = action === 'ask' && Array.isArray(body['priorTurns'])
+            ? (body['priorTurns'] as SynthesisRequestInput['priorTurns'])
+            : undefined;
+
           const synthesisInput: SynthesisRequestInput = {
             action: action as SynthesisAction,
             lectureId: typeof body['lectureId'] === 'string' ? body['lectureId'] : '',
@@ -2118,6 +2122,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             transcriptHint: body['transcriptHint'] as string | undefined,
             fullTranscript: body['fullTranscript'] as string | undefined,
             question: body['question'] as string | undefined,
+            ...(rawPriorTurns && rawPriorTurns.length > 0 ? { priorTurns: rawPriorTurns } : {}),
             courseGlossary: body['courseGlossary'] as string | undefined,
             preferences: body['preferences'] as SynthesisRequestInput['preferences'],
             enableVisualCues: body['enableVisualCues'] as boolean | undefined,

@@ -1031,12 +1031,19 @@ export class NotebookStore {
   }
 
   /**
-   * Apply incoming block deltas while strictly preserving `user_locked` blocks.
+   * Apply incoming block deltas while strictly preserving `user_locked` blocks
+   * unless `allowUserLocked` is explicitly enabled for a direct user-commanded Ask AI edit.
    */
-  applyBlockDeltas(lectureId: string, deltas: readonly BlockDelta[]): BlockDelta[] {
+  applyBlockDeltas(
+    lectureId: string,
+    deltas: readonly BlockDelta[],
+    options?: { allowUserLocked?: boolean },
+  ): BlockDelta[] {
     if (deltas.length === 0) return [];
     const current = [...this.getBlocks(lectureId)];
-    const lockedIds = new Set(current.filter((b) => b.status === 'user_locked').map((b) => b.id));
+    const lockedIds = options?.allowUserLocked
+      ? new Set<string>()
+      : new Set(current.filter((b) => b.status === 'user_locked').map((b) => b.id));
     const applied: BlockDelta[] = [];
 
     for (const delta of deltas) {

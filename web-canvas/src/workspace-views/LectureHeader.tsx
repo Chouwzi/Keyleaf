@@ -54,6 +54,10 @@ export type LectureHeaderProps = Readonly<{
   canPlayAudio?: boolean;
   isPlayingAudio?: boolean;
   isFindOpen?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   studioMode?: 'notes' | 'studio';
   showStudioSwitch?: boolean;
   onChangeStudioMode?: (mode: 'notes' | 'studio') => void;
@@ -492,6 +496,10 @@ export function LectureHeader({
   canPlayAudio = false,
   isPlayingAudio = false,
   isFindOpen = false,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
   studioMode = 'notes',
   showStudioSwitch = false,
   onChangeStudioMode,
@@ -771,6 +779,63 @@ export function LectureHeader({
                 <span>{privateCount}</span>
               </span>
             </button>
+          ) : null}
+          {!isStudioMode &&
+          !isEditing &&
+          activeLecture !== null &&
+          (canUndo || canRedo) &&
+          onUndo &&
+          onRedo ? (
+            <div
+              data-testid="lecture-history-controls"
+              role="group"
+              aria-label={`${t('history.undo')} / ${t('history.redo')}`}
+              className="inline-flex shrink-0 items-center"
+            >
+              <Tooltip content={t('history.undoTooltip')} placement="bottom" disabled={!canUndo}>
+                <button
+                  type="button"
+                  data-testid="lecture-undo-btn"
+                  aria-label={t('history.undo')}
+                  disabled={!canUndo}
+                  onClick={onUndo}
+                  className="kl-hit-target-btn group -mr-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <span
+                    className="inline-flex h-[30px] w-[32px] items-center justify-center rounded-l-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                    style={{
+                      backgroundColor: 'var(--bg-subtle)',
+                      color: 'var(--text-primary)',
+                      border: '1px solid var(--border-hairline)',
+                      borderRight: 0,
+                    }}
+                  >
+                    <Icon name="undo" size={14} />
+                  </span>
+                </button>
+              </Tooltip>
+              <Tooltip content={t('history.redoTooltip')} placement="bottom" disabled={!canRedo}>
+                <button
+                  type="button"
+                  data-testid="lecture-redo-btn"
+                  aria-label={t('history.redo')}
+                  disabled={!canRedo}
+                  onClick={onRedo}
+                  className="kl-hit-target-btn group -ml-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <span
+                    className="inline-flex h-[30px] w-[32px] items-center justify-center rounded-r-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                    style={{
+                      backgroundColor: 'var(--bg-subtle)',
+                      color: 'var(--text-primary)',
+                      border: '1px solid var(--border-hairline)',
+                    }}
+                  >
+                    <Icon name="redo" size={14} />
+                  </span>
+                </button>
+              </Tooltip>
+            </div>
           ) : null}
           {!isStudioMode && !isCapturing && activeLecture !== null && onOpenFindInNote ? (
             <Tooltip content={t('sessionFind.triggerTooltip')} placement="bottom">

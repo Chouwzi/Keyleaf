@@ -580,6 +580,12 @@ export interface CloudSynthesisContextBlock {
   revision?: number;
 }
 
+export interface CloudSynthesisPriorTurn {
+  role: 'user' | 'assistant';
+  contentMd: string;
+  editSummary?: string | null;
+}
+
 export interface CloudSynthesisRequest {
   lectureId: string;
   provider?: CloudSynthesisProvider;
@@ -591,6 +597,7 @@ export interface CloudSynthesisRequest {
   transcriptHint?: string;
   fullTranscript?: string;
   question?: string;
+  priorTurns?: readonly CloudSynthesisPriorTurn[];
   courseGlossary?: string;
   preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   existingBlocks: readonly CloudSynthesisContextBlock[];
@@ -1920,6 +1927,9 @@ export class CloudSyncClient {
       transcriptHint: request.transcriptHint,
       fullTranscript: request.fullTranscript,
       question: request.question,
+      ...(request.priorTurns && request.priorTurns.length > 0
+        ? { priorTurns: request.priorTurns }
+        : {}),
       courseGlossary: request.courseGlossary,
       preferences: request.preferences,
       existingBlocks: request.existingBlocks.map((block) => ({
