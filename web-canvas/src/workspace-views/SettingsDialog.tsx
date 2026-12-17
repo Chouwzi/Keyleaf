@@ -34,6 +34,7 @@ import { useI18n, type Language } from '../i18n';
 import { useNoteLanguage, type NoteLanguage } from '../shared/noteLanguage';
 import { NoteLanguageSelector } from './NoteLanguageSelector';
 import { NoteServerSettingsSection } from './NoteServerSettingsSection';
+import { PwaSettingsInstallSection } from './PwaInstallControl';
 import { useOptionalCloudSession } from './useCloudSession';
 import {
   buildLocalizedNoteStyleOptions,
@@ -812,6 +813,8 @@ export function SettingsDialog({
               />
             </div>
           </div>
+
+          <PwaSettingsInstallSection />
         </section>
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />

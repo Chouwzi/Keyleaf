@@ -1,12 +1,11 @@
 /* Keyleaf Static-Shell Service Worker
- * Security invariant: caches ONLY same-origin static shell assets.
- * NEVER caches /v1/*, /__ai_proxy, Authorization-bearing requests, Range/audio requests,
- * non-GET requests, cross-origin requests, or private/no-store responses.
+ * Security invariant: caches ONLY same-origin static shell assets within scope.
+ * NEVER caches /v1/*, /auth/*, /__ai_proxy, Authorization-bearing requests, Range/audio requests,
+ * query-string responses, non-GET requests, cross-origin requests, or private/no-store responses.
  */
 'use strict';
 
-const CACHE_NAME = 'keyleaf-shell-v1';
-const SHELL_ASSETS = ['/', '/index.html', '/manifest.webmanifest', '/favicon.svg'];
+const CACHE_NAME = 'keyleaf-shell-v2';
 const STATIC_ASSET_EXTENSIONS = [
   '.js',
   '.mjs',
@@ -20,6 +19,7 @@ const STATIC_ASSET_EXTENSIONS = [
   '.wasm',
   '.webmanifest',
 ];
+const SAFE_SHORTCUT_QUERIES = new Set(['?action=new-lecture', '?action=library']);
 
 function decodePathnameSafely(pathname) {
   try {
@@ -46,15 +46,20 @@ function isSensitiveApiPath(pathname) {
     if (
       path === '/v1' ||
       path.startsWith('/v1/') ||
+      path.includes('/v1/') ||
+      path.endsWith('/v1') ||
       path === '/auth' ||
       path.startsWith('/auth/') ||
+      path.includes('/auth/') ||
+      path.endsWith('/auth') ||
       path === '/__ai_proxy' ||
       path.startsWith('/__ai_proxy/') ||
-      path.includes('/v1/') ||
       path.includes('/__ai_proxy') ||
+      path.endsWith('.ogg') ||
       path.includes('..') ||
       path.includes('\\') ||
-      path.includes('\0')
+      path.includes('\0') ||
+      path.includes('//')
     ) {
       return true;
     }
@@ -62,14 +67,75 @@ function isSensitiveApiPath(pathname) {
   return false;
 }
 
+function resolveBasePath() {
+  const fallbackUrl = new URL('./', self.location.href);
+  let fallbackPath = fallbackUrl.pathname || '/';
+  if (!fallbackPath.endsWith('/')) {
+    fallbackPath += '/';
+  }
+
+  const rawScope =
+    self.registration && typeof self.registration.scope === 'string'
+      ? self.registration.scope
+      : fallbackUrl.href;
+  let scopeUrl;
+  try {
+    scopeUrl = new URL(rawScope, fallbackUrl.href);
+  } catch {
+    return fallbackPath;
+  }
+
+  if (
+    scopeUrl.origin !== self.location.origin ||
+    scopeUrl.username !== '' ||
+    scopeUrl.password !== '' ||
+    isSensitiveApiPath(scopeUrl.pathname)
+  ) {
+    return fallbackPath;
+  }
+
+  let pathname = scopeUrl.pathname || '/';
+  if (!pathname.endsWith('/')) {
+    pathname += '/';
+  }
+  if (!pathname.startsWith(fallbackPath)) {
+    return fallbackPath;
+  }
+  return pathname;
+}
+
+const BASE_PATH = resolveBasePath();
+const INDEX_URL = `${BASE_PATH}index.html`;
+const ASSETS_PREFIX = `${BASE_PATH}assets/`;
+const ICONS_PREFIX = `${BASE_PATH}icons/`;
+const SHELL_ASSETS = [
+  BASE_PATH,
+  INDEX_URL,
+  `${BASE_PATH}manifest.webmanifest`,
+  `${BASE_PATH}favicon.svg`,
+  `${BASE_PATH}icons/icon-192.png`,
+  `${BASE_PATH}icons/apple-touch-icon-180.png`,
+];
+
+function isShellEntryPath(pathname) {
+  return pathname === BASE_PATH || pathname === INDEX_URL;
+}
+
+function isSafeShortcutNavigation(url) {
+  return isShellEntryPath(url.pathname) && SAFE_SHORTCUT_QUERIES.has(url.search);
+}
+
 function isCacheableStaticUrl(url) {
   if (url.search !== '') {
+    return false;
+  }
+  if (!url.pathname.startsWith(BASE_PATH)) {
     return false;
   }
   if (SHELL_ASSETS.includes(url.pathname)) {
     return true;
   }
-  if (!url.pathname.startsWith('/assets/')) {
+  if (!url.pathname.startsWith(ASSETS_PREFIX) && !url.pathname.startsWith(ICONS_PREFIX)) {
     return false;
   }
   const lower = url.pathname.toLowerCase();
@@ -109,12 +175,12 @@ function shouldBypassCache(request, selfOrigin) {
   if (isSensitiveApiPath(url.pathname)) {
     return true;
   }
-  if (url.pathname.toLowerCase().endsWith('.ogg')) {
+  if (!url.pathname.startsWith(BASE_PATH)) {
     return true;
   }
 
   if (request.mode === 'navigate') {
-    return url.search !== '';
+    return url.search !== '' && !isSafeShortcutNavigation(url);
   }
 
   return !isCacheableStaticUrl(url);
@@ -149,6 +215,38 @@ function isResponseSafeToCache(response) {
   return true;
 }
 
+function isTrustedWindowClient(client) {
+  if (!client || typeof client !== 'object') {
+    return false;
+  }
+  if (client.type !== 'window') {
+    return false;
+  }
+  if (
+    typeof client.frameType === 'string' &&
+    client.frameType !== 'top-level' &&
+    client.frameType !== 'auxiliary'
+  ) {
+    return false;
+  }
+  if (typeof client.url !== 'string' || client.url === '') {
+    return false;
+  }
+  let clientUrl;
+  try {
+    clientUrl = new URL(client.url);
+  } catch {
+    return false;
+  }
+  if (clientUrl.origin !== self.location.origin) {
+    return false;
+  }
+  if (isSensitiveApiPath(clientUrl.pathname)) {
+    return false;
+  }
+  return clientUrl.pathname.startsWith(BASE_PATH);
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
@@ -161,9 +259,39 @@ self.addEventListener('install', (event) => {
               .catch(() => undefined),
           ),
         ),
-      )
-      .then(() => self.skipWaiting()),
+      ),
   );
+});
+
+self.addEventListener('message', (event) => {
+  if (!event || !event.data || typeof event.data !== 'object' || event.data.type !== 'SKIP_WAITING') {
+    return;
+  }
+  if (typeof event.origin === 'string' && event.origin !== '' && event.origin !== self.location.origin) {
+    return;
+  }
+  if (!isTrustedWindowClient(event.source)) {
+    return;
+  }
+  if (
+    self.clients &&
+    typeof self.clients.get === 'function' &&
+    typeof event.source.id === 'string' &&
+    event.source.id !== ''
+  ) {
+    const verification = self.clients
+      .get(event.source.id)
+      .then((verifiedClient) => (isTrustedWindowClient(verifiedClient) ? self.skipWaiting() : undefined))
+      .catch(() => undefined);
+    if (typeof event.waitUntil === 'function') {
+      event.waitUntil(verification);
+    }
+    return;
+  }
+  const skipPromise = Promise.resolve(self.skipWaiting()).catch(() => undefined);
+  if (typeof event.waitUntil === 'function') {
+    event.waitUntil(skipPromise);
+  }
 });
 
 self.addEventListener('activate', (event) => {
@@ -185,30 +313,33 @@ self.addEventListener('fetch', (event) => {
 
   if (request.mode === 'navigate') {
     const navUrl = new URL(request.url);
-    const isShellEntry = navUrl.pathname === '/' || navUrl.pathname === '/index.html';
+    const isCleanShellEntry = isShellEntryPath(navUrl.pathname) && navUrl.search === '';
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (isShellEntry && isResponseSafeToCache(response)) {
+          if (isCleanShellEntry && isResponseSafeToCache(response)) {
             const copy = response.clone();
             event.waitUntil(
               caches
                 .open(CACHE_NAME)
-                .then((cache) => cache.put('/index.html', copy))
+                .then((cache) => cache.put(INDEX_URL, copy))
                 .catch(() => undefined),
             );
           }
           return response;
         })
         .catch(() =>
-          caches.match('/index.html').then(
-            (cached) =>
-              cached ||
-              new Response('Offline', {
-                status: 503,
-                headers: { 'Content-Type': 'text/plain; charset=utf-8' },
-              }),
-          ),
+          caches
+            .match(INDEX_URL)
+            .then((cached) => cached || caches.match(BASE_PATH))
+            .then(
+              (cached) =>
+                cached ||
+                new Response('Offline', {
+                  status: 503,
+                  headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+                }),
+            ),
         ),
     );
     return;
