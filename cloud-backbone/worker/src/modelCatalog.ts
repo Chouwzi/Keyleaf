@@ -17,7 +17,7 @@ import {
 
 export const DEFAULT_FAST_MODEL_ID = 'gemini-3.1-flash-lite';
 export const DEFAULT_DEEP_MODEL_ID = 'gemini-3.1-flash-lite';
-export const DEFAULT_VISION_GROUND_MODEL_ID = 'gemini-2.5-flash';
+export const DEFAULT_VISION_GROUND_MODEL_ID = 'gemini-3.1-flash-lite';
 
 const VALID_TIERS: ReadonlySet<string> = new Set<ModelTier>(['fast', 'balanced', 'deep']);
 const VALID_ROLES: ReadonlySet<string> = new Set<ModelRole>(['fast', 'deep']);
@@ -686,10 +686,11 @@ export function resolveVisionModelFromCatalog(
   }
 
   const envVision = env?.DEFAULT_VISION_MODEL?.trim();
-  const targetId =
-    envVision && isValidModelId(envVision)
-      ? envVision
-      : DEFAULT_VISION_GROUND_MODEL_ID;
+  if (!envVision || !isValidModelId(envVision)) {
+    const enabledDefaultVision = enabledGemini.find((m) => m.id === DEFAULT_VISION_GROUND_MODEL_ID);
+    return enabledDefaultVision ?? activeFastGemini;
+  }
+  const targetId = envVision;
 
   const matched = models.find((m) => m.id === targetId && m.provider === 'gemini');
   if (matched) {

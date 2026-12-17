@@ -714,6 +714,7 @@ export class BrowserVideoFrameSampler {
   private fallbackCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
   private sensorCanvas: OffscreenCanvas | HTMLCanvasElement | null = null;
   private fallbackBusy = false;
+  private bootstrapCaptured = false;
 
   private readonly handleTrackMute = (): void => {
     if (this.stopped) return;
@@ -804,6 +805,7 @@ export class BrowserVideoFrameSampler {
     this.currentLabel = nextLabel;
     this.currentSurface = nextSurface;
     this.surfaceSwitchCount += 1;
+    this.bootstrapCaptured = false;
 
     const nowMs = this.clock();
     const purgedFrameIds = this.ringBuffer
@@ -878,6 +880,32 @@ export class BrowserVideoFrameSampler {
       } finally {
         this.fallbackBusy = false;
       }
+    } else if (
+      this.mode === 'track_processor' &&
+      this.videoFramesReceived === 0 &&
+      !this.bootstrapCaptured &&
+      trackLive &&
+      !trackMuted &&
+      !this.fallbackBusy
+    ) {
+      this.fallbackBusy = true;
+      const switchEpoch = this.surfaceSwitchCount;
+      try {
+        const sampled = await this.captureFrameNow();
+        if (
+          sampled &&
+          !this.stopped &&
+          this.surfaceSwitchCount === switchEpoch &&
+          !this.track.muted
+        ) {
+          this.bootstrapCaptured = true;
+          await this.onFrame?.(sampled);
+        }
+      } catch (err) {
+        this.onError?.(err);
+      } finally {
+        this.fallbackBusy = false;
+      }
     }
 
     try {
@@ -905,6 +933,117 @@ export class BrowserVideoFrameSampler {
     const height = Math.max(1, Math.round(rawH * scale));
 
     return this.drawSourceToSampledFrame(frame as unknown as CanvasImageSource, width, height, capturedAtMs);
+  }
+
+  private async grabFrameViaImageCapture(
+    capturedAtMs: number,
+  ): Promise<Omit<SampledVideoFrame, 'displaySurface'> | null> {
+    const ImageCaptureCtor = (
+      globalThis as unknown as {
+        ImageCapture?: new (
+          track: MediaStreamTrack,
+        ) => { grabFrame?: () => Promise<ImageBitmap> };
+      }
+    ).ImageCapture;
+    if (typeof ImageCaptureCtor !== 'function') {
+      return null;
+    }
+    let bitmap: ImageBitmap | null = null;
+    try {
+      const capturer = new ImageCaptureCtor(this.track);
+      if (typeof capturer.grabFrame !== 'function') {
+        return null;
+      }
+      bitmap = await capturer.grabFrame();
+      if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
+        return null;
+      }
+      const scale = Math.min(
+        1,
+        this.maxCaptureWidth / bitmap.width,
+        this.maxCaptureHeight / bitmap.height,
+      );
+      const width = Math.max(1, Math.round(bitmap.width * scale));
+      const height = Math.max(1, Math.round(bitmap.height * scale));
+      return await this.drawSourceToSampledFrame(bitmap, width, height, capturedAtMs);
+    } catch {
+      return null;
+    } finally {
+      try {
+        bitmap?.close();
+      } catch {
+        // Ignore ImageBitmap close errors
+      }
+    }
+  }
+
+  private async waitForFallbackVideoReady(timeoutMs = 350): Promise<HTMLVideoElement | null> {
+    if (!this.fallbackVideoEl) {
+      this.setupFallbackVideoElement();
+    }
+    const video = this.fallbackVideoEl;
+    if (!video) return null;
+    if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) {
+      return video;
+    }
+    if (typeof video.addEventListener !== 'function') {
+      return null;
+    }
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        video.removeEventListener('loadeddata', finish);
+        video.removeEventListener('canplay', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, timeoutMs);
+      video.addEventListener('loadeddata', finish, { once: true });
+      video.addEventListener('canplay', finish, { once: true });
+    });
+    return video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0 ? video : null;
+  }
+
+  /**
+   * Grabs a single frame on demand from the live display track even when
+   * compositor-damage streams (`MediaStreamTrackProcessor`) have emitted 0 frames
+   * on a static shared window/tab/monitor.
+   */
+  async captureFrameNow(): Promise<SampledVideoFrame | null> {
+    if (this.stopped || this.track.readyState !== 'live' || this.track.muted) {
+      return null;
+    }
+    const switchEpoch = this.surfaceSwitchCount;
+    const frameSurface = this.currentSurface;
+    const capturedAtMs = this.clock();
+
+    let sampled: Omit<SampledVideoFrame, 'displaySurface'> | null = null;
+    if (this.fallbackCaptureFrame) {
+      sampled = await this.fallbackCaptureFrame(this.track, capturedAtMs);
+    }
+    if (!sampled) {
+      sampled = await this.grabFrameViaImageCapture(capturedAtMs);
+    }
+    if (!sampled) {
+      const readyVideo = await this.waitForFallbackVideoReady();
+      if (readyVideo) {
+        sampled = await this.captureFallbackFrame(capturedAtMs);
+      }
+    }
+    if (
+      !sampled ||
+      this.stopped ||
+      this.surfaceSwitchCount !== switchEpoch ||
+      this.track.muted
+    ) {
+      return null;
+    }
+    return {
+      ...sampled,
+      displaySurface: frameSurface,
+    };
   }
 
   private async captureFallbackFrame(
@@ -1059,6 +1198,10 @@ export class BrowserVideoFrameSampler {
         if (done || !frame) break;
 
         this.videoFramesReceived += 1;
+        this.bootstrapCaptured = true;
+        if (this.mode === 'track_processor' && this.fallbackVideoEl) {
+          this.teardownFallbackVideoElement();
+        }
         try {
           if (!this.stopped && !this.track.muted) {
             const switchEpoch = this.surfaceSwitchCount;
@@ -1099,7 +1242,22 @@ export class BrowserVideoFrameSampler {
       } catch {
         // Ignore release errors
       }
+      if (!this.stopped && this.mode === 'track_processor' && this.track.readyState === 'live') {
+        this.mode = 'video_canvas_fallback';
+        this.setupFallbackVideoElement();
+      }
     }
+  }
+
+  private teardownFallbackVideoElement(): void {
+    if (!this.fallbackVideoEl) return;
+    try {
+      this.fallbackVideoEl.pause?.();
+      this.fallbackVideoEl.srcObject = null;
+    } catch {
+      // Ignore video element cleanup errors
+    }
+    this.fallbackVideoEl = null;
   }
 
   private setupFallbackVideoElement(): void {
@@ -1202,15 +1360,7 @@ export class BrowserVideoFrameSampler {
       this.readerLoopPromise = null;
     }
 
-    if (this.fallbackVideoEl) {
-      try {
-        this.fallbackVideoEl.pause?.();
-        this.fallbackVideoEl.srcObject = null;
-      } catch {
-        // Ignore video element cleanup errors
-      }
-      this.fallbackVideoEl = null;
-    }
+    this.teardownFallbackVideoElement();
     this.fallbackCanvas = null;
     this.sensorCanvas = null;
 

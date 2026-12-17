@@ -2469,9 +2469,11 @@ test('executes real stage-capture.js, youtube-content.js, and sidepanel.js in Ch
   await expect(frame.getByText('Notice how eigenvalues determine matrices')).toBeVisible();
 
   // 5. Snap Now -> real VLM interception -> real ScreenCaptureBlockNode + real IDB WebP commit!
+  // Stage 1B silent visual auto-capture may already have fired (triage + ground) on the settled slide,
+  // so verify >= 1 vision call instead of racing the 1.5s settle timer.
   await page.waitForTimeout(250);
   await toolbar.getByRole('button', { name: 'Snap Now' }).click();
-  await expect.poll(() => visionCalls, { timeout: 10_000 }).toBe(1);
+  await expect.poll(() => visionCalls, { timeout: 10_000 }).toBeGreaterThanOrEqual(1);
   expect(lastVisionWebpBytes).toBeGreaterThan(200);
   expect(lastVisionWebpBytes).toBeLessThanOrEqual(600 * 1024);
 
