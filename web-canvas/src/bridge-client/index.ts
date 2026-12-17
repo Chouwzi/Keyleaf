@@ -33,9 +33,17 @@ export type {
   StudioActionExtractOptions,
   StudioActionExtractResult,
   StudioArtifactsBridge,
+  StudioFlashcardGenerateOptions,
+  StudioFlashcardGenerateResult,
   StudioMindmapBranchResult,
   StudioMindmapGenerateOptions,
   StudioMindmapGenerateResult,
+  StudioQuizGenerateOptions,
+  StudioQuizGenerateResult,
+  StudioReportGenerateOptions,
+  StudioReportGenerateResult,
+  StudioReportSectionRegenOptions,
+  StudioReportSectionRegenResult,
   StudioScopeNoteEntry,
 } from './studioArtifactBridge';
 export {

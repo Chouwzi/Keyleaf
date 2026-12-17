@@ -3,7 +3,13 @@ import type {
   MindmapDocument,
   MindmapLayout,
   MindmapStylePreset,
+  QuizDifficulty,
+  ReportCustomization,
+  ReportTemplateId,
   StudioActionItem,
+  StudioFlashcardDeck,
+  StudioQuizSet,
+  StudioReportDocument,
   StudioScopeKind,
   StudioScopePrivacyInfo,
   StudioScopeRef,
@@ -66,6 +72,35 @@ export interface StudioArtifactsBridge {
     action: MindmapBranchAction,
     options?: StudioMindmapGenerateOptions,
   ): Promise<StudioMindmapBranchResult>;
+  // Practice & Recall Studio (Step 4)
+  listQuizzes(scope: StudioScopeRef): Promise<StudioQuizSet[]>;
+  saveQuiz(quiz: StudioQuizSet): Promise<StudioQuizSet>;
+  deleteQuiz(id: string, scope?: StudioScopeRef): Promise<void>;
+  generateQuiz(
+    scope: StudioScopeRef,
+    options?: StudioQuizGenerateOptions,
+  ): Promise<StudioQuizGenerateResult>;
+  listFlashcardDecks(scope: StudioScopeRef): Promise<StudioFlashcardDeck[]>;
+  saveFlashcardDeck(deck: StudioFlashcardDeck): Promise<StudioFlashcardDeck>;
+  deleteFlashcardDeck(id: string, scope?: StudioScopeRef): Promise<void>;
+  generateFlashcards(
+    scope: StudioScopeRef,
+    options?: StudioFlashcardGenerateOptions,
+  ): Promise<StudioFlashcardGenerateResult>;
+  // Report Studio (Step 5)
+  listReports(scope: StudioScopeRef): Promise<StudioReportDocument[]>;
+  saveReport(doc: StudioReportDocument): Promise<StudioReportDocument>;
+  deleteReport(id: string, scope?: StudioScopeRef): Promise<void>;
+  generateReport(
+    scope: StudioScopeRef,
+    options: StudioReportGenerateOptions,
+  ): Promise<StudioReportGenerateResult>;
+  regenerateReportSection(
+    scope: StudioScopeRef,
+    doc: StudioReportDocument,
+    sectionId: string,
+    options?: StudioReportSectionRegenOptions,
+  ): Promise<StudioReportSectionRegenResult>;
 }
 
 export type MindmapBranchAction = 'expand' | 'simplify' | 'flowchart';
@@ -89,6 +124,64 @@ export interface StudioMindmapGenerateResult {
 
 export interface StudioMindmapBranchResult {
   doc: MindmapDocument;
+  usedAi: boolean;
+  changed: boolean;
+  fallbackReason?: string;
+}
+
+export interface StudioQuizGenerateOptions {
+  difficulty?: QuizDifficulty;
+  questionCount?: number;
+  language?: NoteLanguage;
+  useAi?: boolean;
+  maskSensitive?: boolean;
+}
+
+export interface StudioQuizGenerateResult {
+  quiz: StudioQuizSet | null;
+  privacy: StudioScopePrivacyInfo;
+  usedAi: boolean;
+  fallbackReason?: string;
+}
+
+export interface StudioFlashcardGenerateOptions {
+  cardCount?: number;
+  language?: NoteLanguage;
+  useAi?: boolean;
+  maskSensitive?: boolean;
+  existingDeck?: StudioFlashcardDeck | null;
+}
+
+export interface StudioFlashcardGenerateResult {
+  deck: StudioFlashcardDeck | null;
+  privacy: StudioScopePrivacyInfo;
+  usedAi: boolean;
+  fallbackReason?: string;
+}
+
+export interface StudioReportGenerateOptions {
+  templateId: ReportTemplateId;
+  customization: ReportCustomization;
+  existingDoc?: StudioReportDocument | null;
+  useAi?: boolean;
+  maskSensitive?: boolean;
+}
+
+export interface StudioReportGenerateResult {
+  report: StudioReportDocument | null;
+  privacy: StudioScopePrivacyInfo;
+  usedAi: boolean;
+  fallbackReason?: string;
+}
+
+export interface StudioReportSectionRegenOptions {
+  instruction?: string;
+  useAi?: boolean;
+  maskSensitive?: boolean;
+}
+
+export interface StudioReportSectionRegenResult {
+  report: StudioReportDocument;
   usedAi: boolean;
   changed: boolean;
   fallbackReason?: string;

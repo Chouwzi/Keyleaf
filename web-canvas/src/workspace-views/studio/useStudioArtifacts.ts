@@ -582,6 +582,18 @@ export function useStudioArtifacts({
     [onCreateBlock],
   );
 
+  const refreshSummary = useCallback(async (): Promise<void> => {
+    if (!scopeKind || !scopeId || !studioArtifacts) return;
+    const startEpoch = activeScopeEpochRef.current;
+    try {
+      const fullSummary = await studioArtifacts.getScopeSummary({ scopeKind, scopeId });
+      if (activeScopeEpochRef.current !== startEpoch) return;
+      setSummary(fullSummary);
+    } catch {
+      // Preserve last known summary if refresh fails transiently.
+    }
+  }, [scopeId, scopeKind, studioArtifacts]);
+
   const getPublicBlocksForLecture = useCallback(
     (lectureId: string): readonly NoteBlock[] => {
       const entries = resolveScopeLectureInputs();
@@ -598,6 +610,7 @@ export function useStudioArtifacts({
     privacy,
     loading,
     extracting,
+    refreshSummary,
     extractFromNotes,
     addManualItem,
     updateItem,

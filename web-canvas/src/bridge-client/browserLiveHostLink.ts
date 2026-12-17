@@ -108,8 +108,34 @@ import {
 } from './courseQaTypes';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { PcAiChatStore } from './live-browser/pcAiChatStore';
-import type { StudioArtifactsBridge } from './studioArtifactBridge';
-import type { StudioScopeKind } from '../shared/studioArtifactTypes';
+import type {
+  MindmapBranchAction,
+  StudioActionExtractOptions,
+  StudioActionExtractResult,
+  StudioArtifactsBridge,
+  StudioFlashcardGenerateOptions,
+  StudioFlashcardGenerateResult,
+  StudioMindmapBranchResult,
+  StudioMindmapGenerateOptions,
+  StudioMindmapGenerateResult,
+  StudioQuizGenerateOptions,
+  StudioQuizGenerateResult,
+  StudioReportGenerateOptions,
+  StudioReportGenerateResult,
+  StudioReportSectionRegenOptions,
+  StudioReportSectionRegenResult,
+} from './studioArtifactBridge';
+import { mergeFlashcardDeckWithLatest } from '../shared/studioPracticeEngine';
+import {
+  mergeRegeneratedSectionIntoLatest,
+  mergeReportDocWithLatestLocks,
+} from '../shared/studioReportEngine';
+import type {
+  MindmapDocument,
+  StudioReportDocument,
+  StudioScopeKind,
+  StudioScopeRef,
+} from '../shared/studioArtifactTypes';
 import {
   buildCoursePromptContext,
   buildEmptyCourseQaResult,
@@ -122,13 +148,22 @@ import { runLiveStudioActionExtraction } from './live-browser/pcStudioArtifacts'
 import {
   runLiveStudioMindmapBranchAction,
   runLiveStudioMindmapGeneration,
-  type MindmapRunParams,
 } from './live-browser/pcStudioMindmap';
+import {
+  runLiveStudioFlashcardGeneration,
+  runLiveStudioQuizGeneration,
+} from './live-browser/pcStudioPractice';
+import {
+  runLiveStudioReportGeneration,
+  runLiveStudioReportSectionRegen,
+} from './live-browser/pcStudioReport';
 import type { SmartCaptureOrchestrator } from './live-browser/smartCaptureOrchestrator';
 import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
-  buildStudioSourceContext,
   extractPrivacyInfo,
+  readStudioScopeNoteBlocks,
+  readStudioScopePrivacyInfo,
+  readStudioScopeSummary,
 } from './live-browser/studioSourceContext';
 import {
   cleanTutorAnswer,
@@ -156,6 +191,30 @@ import {
 import { HostedSynthesisBridge } from './pwa/hostedSynthesisBridge';
 import type { QaTurn } from './transport';
 import { isPlainObject, type Course, type Lecture, type NoteBlock } from './types';
+
+interface StudioScopeWriteGuard {
+  epoch: number;
+  generation: number;
+  privacySignature: string;
+  excludedPrivateCount: number;
+}
+
+function pickMatchingOrLatestArtifact<T extends { id: string; updatedAt: number }>(
+  records: readonly T[],
+  preferredId: string,
+): T | null {
+  if (records.length === 0) return null;
+  const exact = records.find((item) => item.id === preferredId);
+  if (exact) return exact;
+  let latest = records[0]!;
+  for (let i = 1; i < records.length; i += 1) {
+    const candidate = records[i]!;
+    if (candidate.updatedAt >= latest.updatedAt) {
+      latest = candidate;
+    }
+  }
+  return latest;
+}
 
 export const PINNED_MEET_EXTENSION_ID = 'cpdncineeejjkjfdemcaedklicmohkcl';
 export const PINNED_MEET_EXTENSION_ORIGIN = `chrome-extension://${PINNED_MEET_EXTENSION_ID}`;
@@ -423,121 +482,7 @@ export class BrowserLiveHostLink implements HostLink {
       undo: (lectureId) => this.undoDocumentStep(lectureId),
       redo: (lectureId) => this.redoDocumentStep(lectureId),
     };
-    this.studioArtifacts = {
-      getScopeSummary: async (scope) => {
-        const counts = await this.studioStore.getScopeCounts(scope, this.clock());
-        const privacy = extractPrivacyInfo(
-          buildStudioSourceContext({
-            store: this.store,
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-          }),
-        );
-        return {
-          ...counts,
-          excludedPrivateCount: privacy.excludedPrivateCount,
-          publicBlockCount: privacy.publicBlockCount,
-          privacyUnavailable: privacy.privacyUnavailable,
-        };
-      },
-      getScopePrivacyInfo: (scope) =>
-        extractPrivacyInfo(
-          buildStudioSourceContext({
-            store: this.store,
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-          }),
-        ),
-      getScopeNoteBlocks: (scope) => {
-        const ctx = buildStudioSourceContext({
-          store: this.store,
-          scopeKind: scope.scopeKind,
-          scopeId: scope.scopeId,
-        });
-        if (!ctx) return [];
-        return ctx.lectures.map((entry) => ({
-          lectureId: entry.lecture.id,
-          lectureTitle: entry.lecture.title,
-          durationMs: entry.lecture.durationMs,
-          audioPath: entry.lecture.audioPath,
-          publicBlocks: entry.publicBlocks,
-        }));
-      },
-      listActionItems: (scope) => this.studioStore.listActionItems(scope),
-      saveActionItem: (item) => this.studioStore.saveActionItem(item),
-      saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
-      deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
-      extractActionItems: async (scope, extractOptions) => {
-        const startEpoch = this.studioStore.getScopeEpoch();
-        const stored =
-          extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
-        if (this.studioStore.getScopeEpoch() !== startEpoch) {
-          return {
-            items: [],
-            detectedParticipants: [],
-            privacy: extractPrivacyInfo(null),
-            usedAi: false,
-          };
-        }
-        const res = await runLiveStudioActionExtraction({
-          store: this.store,
-          scopeKind: scope.scopeKind,
-          scopeId: scope.scopeId,
-          aiClient: this.aiClient,
-          hostedBridge: this.hostedBridge,
-          isHostedActive: this.isHostedModeActive(),
-          ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
-          onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
-          existingItems: stored,
-          userName: extractOptions?.userName ?? null,
-          language: extractOptions?.language ?? readStoredNoteLanguage(),
-          useAi: extractOptions?.useAi ?? true,
-          maskSensitive: extractOptions?.maskSensitive ?? false,
-          clock: this.clock,
-        });
-        if (this.studioStore.getScopeEpoch() !== startEpoch) {
-          return res;
-        }
-        await this.studioStore.saveActionItems(scope, res.items);
-        return res;
-      },
-      deleteScopeArtifacts: (scopeKind, scopeId) =>
-        this.studioStore.deleteScope(scopeKind, scopeId),
-      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
-      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
-      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
-      generateMindmap: async (scope, genOptions) => {
-        const startEpoch = this.studioStore.getScopeEpoch();
-        const res = await runLiveStudioMindmapGeneration({
-          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
-          language: genOptions?.language ?? readStoredNoteLanguage(),
-          useAi: genOptions?.useAi ?? true,
-          maskSensitive: genOptions?.maskSensitive ?? false,
-          layout: genOptions?.layout,
-          stylePreset: genOptions?.stylePreset,
-        });
-        if (this.studioStore.getScopeEpoch() !== startEpoch) {
-          return { doc: null, privacy: res.privacy, usedAi: false };
-        }
-        return res;
-      },
-      transformMindmapBranch: async (scope, doc, nodeId, action, genOptions) => {
-        const startEpoch = this.studioStore.getScopeEpoch();
-        const res = await runLiveStudioMindmapBranchAction({
-          ...this.mindmapRunBase(scope.scopeKind, scope.scopeId),
-          language: genOptions?.language ?? readStoredNoteLanguage(),
-          useAi: genOptions?.useAi ?? true,
-          maskSensitive: genOptions?.maskSensitive ?? false,
-          doc,
-          nodeId,
-          action,
-        });
-        if (this.studioStore.getScopeEpoch() !== startEpoch) {
-          return { doc, usedAi: false, changed: false };
-        }
-        return res;
-      },
-    };
+    this.studioArtifacts = this.createStudioArtifactsBridge();
 
     this.aiClient = options.aiClient ?? new PcAiClient();
     this.serviceModeStorage = options.serviceModeStorage;
@@ -575,8 +520,13 @@ export class BrowserLiveHostLink implements HostLink {
       },
     );
 
+    this.sessionController = this.createSessionController(options);
+    this.audioRecovery = this.sessionController.audioRecoveryBridge;
+  }
+
+  private createSessionController(options: BrowserLiveHostLinkOptions): LiveSessionController {
     const self = this;
-    this.sessionController = new LiveSessionController({
+    return new LiveSessionController({
       store: this.store,
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
@@ -584,24 +534,9 @@ export class BrowserLiveHostLink implements HostLink {
       smartCaptureOrchestrator: options.smartCaptureOrchestrator,
       hosted: {
         isActive: () => self.isHostedModeActive(),
-        getServiceFingerprintContext: () => {
-          const active = self.isHostedModeActive();
-          return {
-            serviceMode: active ? 'hosted' : 'personal',
-            cloudBaseUrl: active ? self.cloudBaseUrl ?? '' : '',
-            userScope: self.activeCloudUserId ?? '__local__',
-          };
-        },
+        getServiceFingerprintContext: () => self.buildServiceFingerprintContext(),
         get bridge(): HostedSynthesisBridge {
-          if (!self.hostedBridge) {
-            throw new CloudSyncError({
-              status: 0,
-              hostErrorCode: 'VALIDATION_ERROR',
-              reason: 'INVALID_SERVER_ADDRESS',
-              userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
-            });
-          }
-          return self.hostedBridge;
+          return self.requireHostedBridge();
         },
         onFallbackModel: (slot, model) => self.syncHostedFallbackModel(slot, model),
         classifyError: (err) => self.classifyHostedOrPipelineError(err),
@@ -631,10 +566,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
         },
         onLectureLifecycleChanged: (lectureId, immediate = true) => {
-          const changed = this.store.getLectures().find((l) => l.id === lectureId);
-          if (changed) {
-            this.enqueueLectureUpsert(changed, immediate);
-          }
+          this.syncLectureLifecycle(lectureId, immediate);
         },
         onLiveCaption: (lectureId, text, timestampMs) => {
           this.emit({
@@ -654,20 +586,341 @@ export class BrowserLiveHostLink implements HostLink {
           this.captureNoticeSeq += 1;
           this.replyError(`capture_notice_${this.captureNoticeSeq}`, code, userMessage);
         },
-        onDeleteBookmarkBlock: (lectureId, blockId) => {
-          const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
-          if (mutations.length === 0) return false;
-          this.enqueueUserBlockDelete(lectureId, blockId);
-          this.emitNotebookDelta({
-            lectureId,
-            revision: this.store.getRevision(),
-            mutations,
-          });
-          return true;
-        },
+        onDeleteBookmarkBlock: (lectureId, blockId) =>
+          this.deleteBookmarkBlockFromSession(lectureId, blockId),
       },
     });
-    this.audioRecovery = this.sessionController.audioRecoveryBridge;
+  }
+
+  private buildServiceFingerprintContext() {
+    const active = this.isHostedModeActive();
+    return {
+      serviceMode: active ? ('hosted' as const) : ('personal' as const),
+      cloudBaseUrl: active ? (this.cloudBaseUrl ?? '') : '',
+      userScope: this.activeCloudUserId ?? '__local__',
+    };
+  }
+
+  private requireHostedBridge(): HostedSynthesisBridge {
+    if (!this.hostedBridge) {
+      throw new CloudSyncError({
+        status: 0,
+        hostErrorCode: 'VALIDATION_ERROR',
+        reason: 'INVALID_SERVER_ADDRESS',
+        userMessage: CLOUD_SYNC_USER_MESSAGES.INVALID_SERVER_ADDRESS,
+      });
+    }
+    return this.hostedBridge;
+  }
+
+  private syncLectureLifecycle(lectureId: string, immediate: boolean): void {
+    const changed = this.store.getLectures().find((l) => l.id === lectureId);
+    if (changed) {
+      this.enqueueLectureUpsert(changed, immediate);
+    }
+  }
+
+  private deleteBookmarkBlockFromSession(lectureId: string, blockId: string): boolean {
+    const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
+    if (mutations.length === 0) return false;
+    this.enqueueUserBlockDelete(lectureId, blockId);
+    this.emitNotebookDelta({
+      lectureId,
+      revision: this.store.getRevision(),
+      mutations,
+    });
+    return true;
+  }
+
+  private createStudioArtifactsBridge(): StudioArtifactsBridge {
+    return {
+      getScopeSummary: (scope) =>
+        readStudioScopeSummary(
+          this.store,
+          (ref, now) => this.studioStore.getScopeCounts(ref, now),
+          scope,
+          this.clock(),
+        ),
+      getScopePrivacyInfo: (scope) => readStudioScopePrivacyInfo(this.store, scope),
+      getScopeNoteBlocks: (scope) => readStudioScopeNoteBlocks(this.store, scope),
+      listActionItems: (scope) => this.studioStore.listActionItems(scope),
+      saveActionItem: (item) => this.studioStore.saveActionItem(item),
+      saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
+      deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
+      extractActionItems: (scope, extractOptions) =>
+        this.extractStudioActionItems(scope, extractOptions),
+      deleteScopeArtifacts: (scopeKind, scopeId) =>
+        this.studioStore.deleteScope(scopeKind, scopeId),
+      listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
+      saveMindmap: (doc) => this.studioStore.saveMindmap(doc),
+      deleteMindmap: (id, scope) => this.studioStore.deleteMindmap(id, scope),
+      generateMindmap: (scope, genOptions) => this.generateStudioMindmap(scope, genOptions),
+      transformMindmapBranch: (scope, doc, nodeId, action, genOptions) =>
+        this.transformStudioMindmapBranch(scope, doc, nodeId, action, genOptions),
+      listQuizzes: (scope) => this.studioStore.listQuizzes(scope),
+      saveQuiz: (quiz) => this.studioStore.saveQuiz(quiz),
+      deleteQuiz: (id, scope) => this.studioStore.deleteQuiz(id, scope),
+      generateQuiz: (scope, genOptions) => this.generateStudioQuiz(scope, genOptions),
+      listFlashcardDecks: (scope) => this.studioStore.listFlashcardDecks(scope),
+      saveFlashcardDeck: (deck) => this.studioStore.saveFlashcardDeck(deck),
+      deleteFlashcardDeck: (id, scope) => this.studioStore.deleteFlashcardDeck(id, scope),
+      generateFlashcards: (scope, genOptions) =>
+        this.generateStudioFlashcards(scope, genOptions),
+      listReports: (scope) => this.studioStore.listReports(scope),
+      saveReport: (doc) => this.studioStore.saveReport(doc),
+      deleteReport: (id, scope) => this.studioStore.deleteReport(id, scope),
+      generateReport: (scope, genOptions) => this.generateStudioReport(scope, genOptions),
+      regenerateReportSection: (scope, doc, sectionId, regenOptions) =>
+        this.regenerateStudioReportSection(scope, doc, sectionId, regenOptions),
+    };
+  }
+
+  private studioScopeExists(scope: StudioScopeRef): boolean {
+    if (scope.scopeKind === 'lecture') {
+      return this.store.getLectures().some((l) => l.id === scope.scopeId);
+    }
+    return this.store.getCourses().some((c) => c.id === scope.scopeId);
+  }
+
+  private captureStudioScopeGuard(scope: StudioScopeRef): StudioScopeWriteGuard {
+    const privacy = readStudioScopePrivacyInfo(this.store, scope);
+    return {
+      epoch: this.studioStore.getScopeEpoch(),
+      generation: this.studioStore.getScopeGeneration(scope),
+      privacySignature: privacy.sourceSignature,
+      excludedPrivateCount: privacy.excludedPrivateCount,
+    };
+  }
+
+  private isStudioScopeActive(scope: StudioScopeRef, guard: StudioScopeWriteGuard): boolean {
+    return (
+      this.studioStore.getScopeEpoch() === guard.epoch &&
+      this.studioStore.getScopeGeneration(scope) === guard.generation
+    );
+  }
+
+  private isStudioScopeGuardValid(
+    scope: StudioScopeRef,
+    guard: StudioScopeWriteGuard,
+  ): boolean {
+    if (!this.isStudioScopeActive(scope, guard)) return false;
+    if (!this.studioScopeExists(scope)) return false;
+    const currentPrivacy = readStudioScopePrivacyInfo(this.store, scope);
+    if (currentPrivacy.privacyUnavailable) return false;
+    if (currentPrivacy.sourceSignature !== guard.privacySignature) return false;
+    return currentPrivacy.excludedPrivateCount <= guard.excludedPrivateCount;
+  }
+
+  private async extractStudioActionItems(
+    scope: StudioScopeRef,
+    extractOptions?: StudioActionExtractOptions,
+  ): Promise<StudioActionExtractResult> {
+    const guard = this.captureStudioScopeGuard(scope);
+    const stored =
+      extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+    if (!this.isStudioScopeActive(scope, guard)) {
+      return {
+        items: [],
+        detectedParticipants: [],
+        privacy: extractPrivacyInfo(null),
+        usedAi: false,
+      };
+    }
+    const res = await runLiveStudioActionExtraction({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      existingItems: stored,
+      userName: extractOptions?.userName ?? null,
+      language: extractOptions?.language ?? readStoredNoteLanguage(),
+      useAi: extractOptions?.useAi ?? true,
+      maskSensitive: extractOptions?.maskSensitive ?? false,
+    });
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return {
+        items: [],
+        detectedParticipants: [],
+        privacy: res.privacy,
+        usedAi: false,
+      };
+    }
+    await this.studioStore.saveActionItems(scope, res.items, guard.generation);
+    return res;
+  }
+
+  private async generateStudioMindmap(
+    scope: StudioScopeRef,
+    genOptions?: StudioMindmapGenerateOptions,
+  ): Promise<StudioMindmapGenerateResult> {
+    const startEpoch = this.studioStore.getScopeEpoch();
+    const res = await runLiveStudioMindmapGeneration({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      language: genOptions?.language ?? readStoredNoteLanguage(),
+      useAi: genOptions?.useAi ?? true,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+      layout: genOptions?.layout,
+      stylePreset: genOptions?.stylePreset,
+    });
+    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+      return { doc: null, privacy: res.privacy, usedAi: false };
+    }
+    return res;
+  }
+
+  private async transformStudioMindmapBranch(
+    scope: StudioScopeRef,
+    doc: MindmapDocument,
+    nodeId: string,
+    action: MindmapBranchAction,
+    genOptions?: StudioMindmapGenerateOptions,
+  ): Promise<StudioMindmapBranchResult> {
+    const startEpoch = this.studioStore.getScopeEpoch();
+    const res = await runLiveStudioMindmapBranchAction({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      language: genOptions?.language ?? readStoredNoteLanguage(),
+      useAi: genOptions?.useAi ?? true,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+      doc,
+      nodeId,
+      action,
+    });
+    if (this.studioStore.getScopeEpoch() !== startEpoch) {
+      return { doc, usedAi: false, changed: false };
+    }
+    return res;
+  }
+
+  private async generateStudioQuiz(
+    scope: StudioScopeRef,
+    genOptions?: StudioQuizGenerateOptions,
+  ): Promise<StudioQuizGenerateResult> {
+    const guard = this.captureStudioScopeGuard(scope);
+    const res = await runLiveStudioQuizGeneration({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      difficulty: genOptions?.difficulty,
+      questionCount: genOptions?.questionCount,
+      language: genOptions?.language ?? readStoredNoteLanguage(),
+      useAi: genOptions?.useAi ?? true,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+    });
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { quiz: null, privacy: res.privacy, usedAi: false };
+    }
+    if (res.quiz) {
+      await this.studioStore.replaceScopeQuizzes(scope, [res.quiz], guard.generation);
+    }
+    return res;
+  }
+
+  private async generateStudioFlashcards(
+    scope: StudioScopeRef,
+    genOptions?: StudioFlashcardGenerateOptions,
+  ): Promise<StudioFlashcardGenerateResult> {
+    const guard = this.captureStudioScopeGuard(scope);
+    const existingDeck =
+      genOptions?.existingDeck ??
+      (await this.studioStore.listFlashcardDecks(scope))[0] ??
+      null;
+    if (!this.isStudioScopeActive(scope, guard)) {
+      return { deck: null, privacy: extractPrivacyInfo(null), usedAi: false };
+    }
+    const res = await runLiveStudioFlashcardGeneration({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      cardCount: genOptions?.cardCount,
+      language: genOptions?.language ?? readStoredNoteLanguage(),
+      useAi: genOptions?.useAi ?? true,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+      existingDeck,
+    });
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { deck: null, privacy: res.privacy, usedAi: false };
+    }
+    if (!res.deck) {
+      return res;
+    }
+    const latestDecks = await this.studioStore.listFlashcardDecks(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { deck: null, privacy: res.privacy, usedAi: false };
+    }
+    const latestDeck = pickMatchingOrLatestArtifact(latestDecks, res.deck.id);
+    const mergedDeck = mergeFlashcardDeckWithLatest(res.deck, latestDeck);
+    await this.studioStore.saveFlashcardDeck(mergedDeck, guard.generation);
+    return { ...res, deck: mergedDeck };
+  }
+
+  private async generateStudioReport(
+    scope: StudioScopeRef,
+    genOptions: StudioReportGenerateOptions,
+  ): Promise<StudioReportGenerateResult> {
+    const guard = this.captureStudioScopeGuard(scope);
+    const actionItems = await this.studioStore.listActionItems(scope);
+    if (!this.isStudioScopeActive(scope, guard)) {
+      return { report: null, privacy: extractPrivacyInfo(null), usedAi: false };
+    }
+    const res = await runLiveStudioReportGeneration({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      templateId: genOptions.templateId,
+      customization: genOptions.customization,
+      existingDoc: genOptions.existingDoc ?? null,
+      actionItems,
+      useAi: genOptions.useAi ?? true,
+      maskSensitive: genOptions.maskSensitive ?? false,
+    });
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: null, privacy: res.privacy, usedAi: false };
+    }
+    if (!res.report) {
+      return res;
+    }
+    const latestReports = await this.studioStore.listReports(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: null, privacy: res.privacy, usedAi: false };
+    }
+    const latestReport = pickMatchingOrLatestArtifact(latestReports, res.report.id);
+    const mergedReport = mergeReportDocWithLatestLocks(res.report, latestReport);
+    await this.studioStore.saveReport(mergedReport, guard.generation);
+    return { ...res, report: mergedReport };
+  }
+
+  private async regenerateStudioReportSection(
+    scope: StudioScopeRef,
+    doc: StudioReportDocument,
+    sectionId: string,
+    regenOptions?: StudioReportSectionRegenOptions,
+  ): Promise<StudioReportSectionRegenResult> {
+    const guard = this.captureStudioScopeGuard(scope);
+    const actionItems = await this.studioStore.listActionItems(scope);
+    if (!this.isStudioScopeActive(scope, guard)) {
+      return { report: doc, usedAi: false, changed: false };
+    }
+    const res = await runLiveStudioReportSectionRegen({
+      ...this.studioAiRunBase(scope.scopeKind, scope.scopeId),
+      doc,
+      sectionId,
+      instruction: regenOptions?.instruction,
+      actionItems,
+      useAi: regenOptions?.useAi ?? true,
+      maskSensitive: regenOptions?.maskSensitive ?? false,
+    });
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: doc, usedAi: false, changed: false };
+    }
+    if (!res.changed) {
+      return res;
+    }
+    const latestReports = await this.studioStore.listReports(scope);
+    if (!this.isStudioScopeGuardValid(scope, guard)) {
+      return { report: doc, usedAi: false, changed: false };
+    }
+    const latestReport = pickMatchingOrLatestArtifact(latestReports, doc.id);
+    const mergedReport = latestReport
+      ? mergeRegeneratedSectionIntoLatest(latestReport, res.report, sectionId)
+      : res.report;
+    const targetLockedInLatest =
+      latestReport?.sections.some((s) => s.id === sectionId && s.lockedByUser) ?? false;
+    if (latestReport && (mergedReport === latestReport || targetLockedInLatest)) {
+      return { ...res, report: mergedReport, changed: false };
+    }
+    await this.studioStore.saveReport(mergedReport, guard.generation);
+    return { ...res, report: mergedReport };
   }
 
   private get isSilenced(): boolean {
@@ -2929,7 +3182,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator.enqueueOps(ops, immediate);
   }
 
-  private mindmapRunBase(scopeKind: StudioScopeKind, scopeId: string): MindmapRunParams {
+  private studioAiRunBase(scopeKind: StudioScopeKind, scopeId: string) {
     return {
       store: this.store,
       scopeKind,
@@ -2938,7 +3191,8 @@ export class BrowserLiveHostLink implements HostLink {
       hostedBridge: this.hostedBridge,
       isHostedActive: this.isHostedModeActive(),
       ensureSecretsHydrated: () => this.ensureSecretsHydrated(),
-      onFallbackModel: (slot, model) => this.syncHostedFallbackModel(slot, model),
+      onFallbackModel: (slot: 'fast' | 'deep', model: string | null) =>
+        this.syncHostedFallbackModel(slot, model),
       clock: this.clock,
     };
   }

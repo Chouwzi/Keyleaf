@@ -25,7 +25,7 @@ import {
 } from './hostLink';
 import type { AiChatBridge } from './aiChatTypes';
 import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
-import type { DocumentHistoryBridge } from './documentHistoryTypes';
+import type { DocumentHistoryBridge, HistoryStepResult } from './documentHistoryTypes';
 import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
 import {
   applyLectureAutoTitleUpdate,
@@ -34,17 +34,39 @@ import {
   type AutoTitleRecord,
 } from './live-browser/lectureAutoTitle';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
-import type { StudioArtifactsBridge } from './studioArtifactBridge';
+import type {
+  StudioActionExtractOptions,
+  StudioActionExtractResult,
+  StudioArtifactsBridge,
+  StudioFlashcardGenerateOptions,
+  StudioFlashcardGenerateResult,
+  StudioQuizGenerateOptions,
+  StudioQuizGenerateResult,
+  StudioReportGenerateOptions,
+  StudioReportGenerateResult,
+  StudioReportSectionRegenOptions,
+  StudioReportSectionRegenResult,
+} from './studioArtifactBridge';
+import type { StudioReportDocument, StudioScopeRef } from '../shared/studioArtifactTypes';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
 import { runMockStudioActionExtraction } from './live-browser/pcStudioArtifacts';
 import {
   runMockStudioMindmapGeneration,
   runOfflineMindmapBranchAction,
 } from './live-browser/pcStudioMindmap';
+import {
+  runMockStudioFlashcardGeneration,
+  runMockStudioQuizGeneration,
+} from './live-browser/pcStudioPractice';
+import {
+  runMockStudioReportGeneration,
+  runMockStudioReportSectionRegen,
+} from './live-browser/pcStudioReport';
 import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
-  buildStudioSourceContext,
-  extractPrivacyInfo,
+  readStudioScopeNoteBlocks,
+  readStudioScopePrivacyInfo,
+  readStudioScopeSummary,
 } from './live-browser/studioSourceContext';
 import { appendMockLectureQaTurn } from './live-browser/pcTutorChat';
 import {
@@ -254,119 +276,87 @@ export class InMemoryHostLink implements HostLink {
     this.studioStore =
       options.studioArtifactsStore ?? new StudioArtifactsStore({ useMemoryOnly: true });
     this.historyStore = new DocumentHistoryStore({ useMemoryOnly: true, clock: this.clock });
-    this.documentHistory = {
+    this.documentHistory = this.createDocumentHistoryBridge();
+    this.studioArtifacts = this.createStudioArtifactsBridge();
+  }
+
+  private createDocumentHistoryBridge(): DocumentHistoryBridge {
+    return {
       getState: (lectureId) => this.historyStore.getStateSync(lectureId),
       subscribe: (listener) => this.historyStore.subscribe(listener),
-      undo: async (lectureId) => {
-        const current = this.store.getBlocks(lectureId);
-        const entry = await this.historyStore.popUndo(lectureId, current);
-        if (!entry) return { ok: false };
-        const nextRev = this.store.getRevision() + 1;
-        this.store.setBlocks(
-          lectureId,
-          entry.beforeBlocks.map((b) => ({ ...b, revision: nextRev })),
-        );
-        if (entry.qaActionId) {
-          this.qaUndoSnapshots.delete(`${lectureId}:${entry.qaActionId}`);
-          const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
-            t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
-              ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
-              : t,
-          );
-          this.store.setQaTurns(lectureId, updatedTurns);
-        }
-        this.emitNotebookReset();
-        return {
-          ok: true,
-          label: entry.label,
-          source: entry.source,
-          restoredBlockCount: entry.beforeBlocks.length,
-        };
-      },
-      redo: async (lectureId) => {
-        const current = this.store.getBlocks(lectureId);
-        const entry = await this.historyStore.popRedo(lectureId, current);
-        if (!entry) return { ok: false };
-        const nextRev = this.store.getRevision() + 1;
-        this.store.setBlocks(
-          lectureId,
-          entry.afterBlocks.map((b) => ({ ...b, revision: nextRev })),
-        );
-        if (entry.qaActionId) {
-          this.qaUndoSnapshots.set(`${lectureId}:${entry.qaActionId}`, entry.beforeBlocks.map((b) => ({ ...b })));
-          const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
-            t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
-              ? { ...t, appliedEdit: { ...t.appliedEdit, undone: false } }
-              : t,
-          );
-          this.store.setQaTurns(lectureId, updatedTurns);
-        }
-        this.emitNotebookReset();
-        return {
-          ok: true,
-          label: entry.label,
-          source: entry.source,
-          restoredBlockCount: entry.afterBlocks.length,
-        };
-      },
+      undo: (lectureId) => this.applyDocumentHistoryStep(lectureId, 'undo'),
+      redo: (lectureId) => this.applyDocumentHistoryStep(lectureId, 'redo'),
     };
-    this.studioArtifacts = {
-      getScopeSummary: async (scope) => {
-        const counts = await this.studioStore.getScopeCounts(scope, this.clock());
-        const privacy = extractPrivacyInfo(
-          buildStudioSourceContext({
-            store: this.store,
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-          }),
-        );
-        return {
-          ...counts,
-          excludedPrivateCount: privacy.excludedPrivateCount,
-          publicBlockCount: privacy.publicBlockCount,
-          privacyUnavailable: privacy.privacyUnavailable,
-        };
-      },
-      getScopePrivacyInfo: (scope) =>
-        extractPrivacyInfo(
-          buildStudioSourceContext({
-            store: this.store,
-            scopeKind: scope.scopeKind,
-            scopeId: scope.scopeId,
-          }),
+  }
+
+  private async applyDocumentHistoryStep(
+    lectureId: string,
+    direction: 'undo' | 'redo',
+  ): Promise<HistoryStepResult> {
+    const current = this.store.getBlocks(lectureId);
+    const entry =
+      direction === 'undo'
+        ? await this.historyStore.popUndo(lectureId, current)
+        : await this.historyStore.popRedo(lectureId, current);
+    if (!entry) return { ok: false };
+    const nextRev = this.store.getRevision() + 1;
+    const restoredBlocks = direction === 'undo' ? entry.beforeBlocks : entry.afterBlocks;
+    this.store.setBlocks(
+      lectureId,
+      restoredBlocks.map((b) => ({ ...b, revision: nextRev })),
+    );
+    if (entry.qaActionId) {
+      this.syncQaHistorySnapshot(lectureId, entry.qaActionId, entry.beforeBlocks, direction === 'undo');
+    }
+    this.emitNotebookReset();
+    return {
+      ok: true,
+      label: entry.label,
+      source: entry.source,
+      restoredBlockCount: restoredBlocks.length,
+    };
+  }
+
+  private syncQaHistorySnapshot(
+    lectureId: string,
+    qaActionId: string,
+    beforeBlocks: readonly NoteBlock[],
+    undone: boolean,
+  ): void {
+    const snapKey = `${lectureId}:${qaActionId}`;
+    if (undone) {
+      this.qaUndoSnapshots.delete(snapKey);
+    } else {
+      this.qaUndoSnapshots.set(
+        snapKey,
+        beforeBlocks.map((b) => ({ ...b })),
+      );
+    }
+    const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
+      t.appliedEdit && t.appliedEdit.actionId === qaActionId
+        ? { ...t, appliedEdit: { ...t.appliedEdit, undone } }
+        : t,
+    );
+    this.store.setQaTurns(lectureId, updatedTurns);
+  }
+
+  private createStudioArtifactsBridge(): StudioArtifactsBridge {
+    return {
+      getScopeSummary: (scope) =>
+        readStudioScopeSummary(
+          this.store,
+          (ref, now) => this.studioStore.getScopeCounts(ref, now),
+          scope,
+          this.clock(),
         ),
-      getScopeNoteBlocks: (scope) => {
-        const ctx = buildStudioSourceContext({
-          store: this.store,
-          scopeKind: scope.scopeKind,
-          scopeId: scope.scopeId,
-        });
-        if (!ctx) return [];
-        return ctx.lectures.map((entry) => ({
-          lectureId: entry.lecture.id,
-          lectureTitle: entry.lecture.title,
-          durationMs: entry.lecture.durationMs,
-          audioPath: entry.lecture.audioPath,
-          publicBlocks: entry.publicBlocks,
-        }));
-      },
+      getScopePrivacyInfo: (scope) => readStudioScopePrivacyInfo(this.store, scope),
+      getScopeNoteBlocks: (scope) => readStudioScopeNoteBlocks(this.store, scope),
       listActionItems: (scope) => this.studioStore.listActionItems(scope),
       saveActionItem: (item) => this.studioStore.saveActionItem(item),
       saveActionItems: (scope, items) => this.studioStore.saveActionItems(scope, items),
       deleteActionItem: (id, scope) => this.studioStore.deleteActionItem(id, scope),
-      extractActionItems: async (scope, extractOptions) => {
-        const stored = extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
-        const res = runMockStudioActionExtraction({
-          store: this.store,
-          scopeKind: scope.scopeKind,
-          scopeId: scope.scopeId,
-          existingItems: stored,
-          userName: extractOptions?.userName ?? null,
-          clock: this.clock,
-        });
-        await this.studioStore.saveActionItems(scope, res.items);
-        return res;
-      },
+      extractActionItems: (scope, extractOptions) =>
+        this.extractMockStudioActionItems(scope, extractOptions),
       deleteScopeArtifacts: (scopeKind, scopeId) =>
         this.studioStore.deleteScope(scopeKind, scopeId),
       listMindmaps: (scope) => this.studioStore.listMindmaps(scope),
@@ -383,7 +373,130 @@ export class InMemoryHostLink implements HostLink {
         }),
       transformMindmapBranch: async (_scope, doc, nodeId, action) =>
         runOfflineMindmapBranchAction(doc, nodeId, action, this.clock()),
+      listQuizzes: (scope) => this.studioStore.listQuizzes(scope),
+      saveQuiz: (quiz) => this.studioStore.saveQuiz(quiz),
+      deleteQuiz: (id, scope) => this.studioStore.deleteQuiz(id, scope),
+      generateQuiz: (scope, genOptions) => this.generateMockStudioQuiz(scope, genOptions),
+      listFlashcardDecks: (scope) => this.studioStore.listFlashcardDecks(scope),
+      saveFlashcardDeck: (deck) => this.studioStore.saveFlashcardDeck(deck),
+      deleteFlashcardDeck: (id, scope) => this.studioStore.deleteFlashcardDeck(id, scope),
+      generateFlashcards: (scope, genOptions) =>
+        this.generateMockStudioFlashcards(scope, genOptions),
+      listReports: (scope) => this.studioStore.listReports(scope),
+      saveReport: (doc) => this.studioStore.saveReport(doc),
+      deleteReport: (id, scope) => this.studioStore.deleteReport(id, scope),
+      generateReport: (scope, genOptions) => this.generateMockStudioReport(scope, genOptions),
+      regenerateReportSection: (scope, doc, sectionId, regenOptions) =>
+        this.regenerateMockStudioReportSection(scope, doc, sectionId, regenOptions),
     };
+  }
+
+  private async extractMockStudioActionItems(
+    scope: StudioScopeRef,
+    extractOptions?: StudioActionExtractOptions,
+  ): Promise<StudioActionExtractResult> {
+    const stored =
+      extractOptions?.existingItems ?? (await this.studioStore.listActionItems(scope));
+    const res = runMockStudioActionExtraction({
+      store: this.store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+      existingItems: stored,
+      userName: extractOptions?.userName ?? null,
+      clock: this.clock,
+    });
+    await this.studioStore.saveActionItems(scope, res.items);
+    return res;
+  }
+
+  private async generateMockStudioQuiz(
+    scope: StudioScopeRef,
+    genOptions?: StudioQuizGenerateOptions,
+  ): Promise<StudioQuizGenerateResult> {
+    const res = runMockStudioQuizGeneration({
+      store: this.store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+      difficulty: genOptions?.difficulty,
+      questionCount: genOptions?.questionCount,
+      language: genOptions?.language,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+      clock: this.clock,
+    });
+    if (res.quiz) {
+      await this.studioStore.replaceScopeQuizzes(scope, [res.quiz]);
+    }
+    return res;
+  }
+
+  private async generateMockStudioFlashcards(
+    scope: StudioScopeRef,
+    genOptions?: StudioFlashcardGenerateOptions,
+  ): Promise<StudioFlashcardGenerateResult> {
+    const existingDeck =
+      genOptions?.existingDeck ??
+      (await this.studioStore.listFlashcardDecks(scope))[0] ??
+      null;
+    const res = runMockStudioFlashcardGeneration({
+      store: this.store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+      cardCount: genOptions?.cardCount,
+      language: genOptions?.language,
+      maskSensitive: genOptions?.maskSensitive ?? false,
+      existingDeck,
+      clock: this.clock,
+    });
+    if (res.deck) {
+      await this.studioStore.saveFlashcardDeck(res.deck);
+    }
+    return res;
+  }
+
+  private async generateMockStudioReport(
+    scope: StudioScopeRef,
+    genOptions: StudioReportGenerateOptions,
+  ): Promise<StudioReportGenerateResult> {
+    const actionItems = await this.studioStore.listActionItems(scope);
+    const res = runMockStudioReportGeneration({
+      store: this.store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+      templateId: genOptions.templateId,
+      customization: genOptions.customization,
+      existingDoc: genOptions.existingDoc ?? null,
+      actionItems,
+      maskSensitive: genOptions.maskSensitive ?? false,
+      clock: this.clock,
+    });
+    if (res.report) {
+      await this.studioStore.saveReport(res.report);
+    }
+    return res;
+  }
+
+  private async regenerateMockStudioReportSection(
+    scope: StudioScopeRef,
+    doc: StudioReportDocument,
+    sectionId: string,
+    regenOptions?: StudioReportSectionRegenOptions,
+  ): Promise<StudioReportSectionRegenResult> {
+    const actionItems = await this.studioStore.listActionItems(scope);
+    const res = runMockStudioReportSectionRegen({
+      store: this.store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+      doc,
+      sectionId,
+      instruction: regenOptions?.instruction,
+      maskSensitive: regenOptions?.maskSensitive ?? false,
+      actionItems,
+      clock: this.clock,
+    });
+    if (res.changed) {
+      await this.studioStore.saveReport(res.report);
+    }
+    return res;
   }
 
   start(): void {

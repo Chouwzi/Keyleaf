@@ -2849,3 +2849,50 @@ export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRe
     needsReviewMarks: bookmarks.filter((mark) => mark.needsReview),
   };
 }
+
+/**
+ * Triggers a client-side file download from a text payload with deferred
+ * `URL.revokeObjectURL` cleanup so Safari/Chromium complete the save cleanly.
+ */
+export function downloadBlobFile(
+  content: string,
+  mimeType: string,
+  filename: string,
+): { ok: boolean; filename: string } {
+  const safeFilename = filename.replace(/[\\/]/g, '_').trim() || 'export.txt';
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof Blob === 'undefined'
+  ) {
+    return { ok: false, filename: safeFilename };
+  }
+  let url: string | null = null;
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = safeFilename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    return { ok: true, filename: safeFilename };
+  } catch {
+    return { ok: false, filename: safeFilename };
+  } finally {
+    if (url) {
+      const toRevoke = url;
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL?.(toRevoke);
+        } catch {
+          // Ignore revocation errors during teardown
+        }
+      }, 1000);
+    }
+  }
+}
