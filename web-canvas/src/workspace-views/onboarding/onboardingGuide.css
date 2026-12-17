@@ -386,10 +386,14 @@
   margin-top: -13px;
   border-radius: 9999px;
   border: 2px solid var(--accent);
-  background-color: var(--accent-soft-alpha);
+  background-color: rgba(37, 99, 235, 0.16);
   pointer-events: none;
   will-change: transform, opacity;
   animation: kl-ghost-ripple-expand 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+[data-theme="dark"] .kl-ghost-ripple {
+  background-color: rgba(96, 165, 250, 0.22);
 }
 
 .kl-touch-cue {
@@ -411,10 +415,15 @@
   border-radius: 9999px;
   box-sizing: border-box;
   border: 2px solid var(--accent);
-  background-color: var(--accent-soft-alpha);
-  box-shadow: 0 0 0 3px var(--accent-soft-alpha);
+  background-color: rgba(37, 99, 235, 0.16);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
   pointer-events: none;
   will-change: transform, opacity;
+}
+
+[data-theme="dark"] .kl-touch-cue-ring {
+  background-color: rgba(96, 165, 250, 0.22);
+  box-shadow: 0 0 0 3px rgba(96, 165, 250, 0.18);
 }
 
 .kl-touch-cue-ring-pressing {
@@ -441,10 +450,13 @@
     border: 1.5px solid var(--border-strong);
   }
 
-  .kl-onboarding-beak {
+  .kl-onboarding-beak,
+  .kl-onboarding-card[data-placement] .kl-onboarding-beak,
+  .kl-onboarding-beak[data-placement] {
     background-color: var(--glass-bg-opaque);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
+    border-width: 1.5px;
     border-color: var(--border-strong);
   }
 }

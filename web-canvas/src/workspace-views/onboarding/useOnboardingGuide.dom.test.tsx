@@ -437,6 +437,57 @@ describe('useOnboardingGuide', () => {
     hook.rerender(makeBaseOptions());
     expect(hook.current.phase).toBe('idle');
   });
+
+  it('ignores out-of-order triggerStepAction calls and suspends invite while pwa-install-banner is visible', async () => {
+    const onOpenSettingsAfterComplete = vi.fn();
+    const hook = mountGuideHook(makeBaseOptions({ onOpenSettingsAfterComplete }));
+    expect(hook.current.phase).toBe('invite');
+    expect(hook.current.suspended).toBe(false);
+
+    const pwaBanner = document.createElement('div');
+    pwaBanner.setAttribute('data-testid', 'pwa-install-banner');
+    act(() => {
+      document.body.appendChild(pwaBanner);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(hook.current.suspended).toBe(true);
+
+    act(() => {
+      pwaBanner.remove();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(hook.current.suspended).toBe(false);
+
+    act(() => {
+      hook.current.startTour();
+    });
+    expect(hook.current.stepIndex).toBe(0);
+
+    // Out-of-order clicks on Step 1 must not complete or jump ahead
+    act(() => {
+      hook.current.triggerStepAction('open-settings');
+      hook.current.triggerStepAction('studio-ai');
+      hook.current.triggerStepAction('start-lecture');
+    });
+    expect(hook.current.phase).toBe('active');
+    expect(hook.current.stepIndex).toBe(0);
+    expect(onOpenSettingsAfterComplete).not.toHaveBeenCalled();
+
+    // Advance cleanly to Step 3 and verify clicking Step 1 does not regress backward
+    act(() => {
+      hook.current.advanceStep();
+      hook.current.advanceStep();
+    });
+    expect(hook.current.stepIndex).toBe(2);
+    act(() => {
+      hook.current.triggerStepAction('create-course');
+    });
+    expect(hook.current.stepIndex).toBe(2);
+  });
 });
 
 describe('useTargetGeometry DOM integration', () => {

@@ -64,6 +64,17 @@ function hasOpenDomDialog(): boolean {
   return false;
 }
 
+function hasVisiblePwaBanner(): boolean {
+  if (typeof document === 'undefined' || !document.body) {
+    return false;
+  }
+  const banner = document.body.querySelector('[data-testid="pwa-install-banner"]');
+  if (!banner) {
+    return false;
+  }
+  return banner.getAttribute('aria-hidden') !== 'true' && !banner.hasAttribute('hidden');
+}
+
 function isReducedMotionPreferred(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
@@ -93,6 +104,7 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   const [stepIndex, setStepIndex] = useState<number>(0);
   const [practiceState, setPracticeState] = useState<PracticeStageState>(INITIAL_PRACTICE_STATE);
   const [domDialogOpen, setDomDialogOpen] = useState<boolean>(false);
+  const [pwaBannerOpen, setPwaBannerOpen] = useState<boolean>(false);
 
   const phaseRef = useRef<OnboardingPhase>('idle');
   const stepIndexRef = useRef<number>(0);
@@ -182,25 +194,27 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   useEffect(() => {
     if (phase !== 'invite' || typeof document === 'undefined' || !document.body) {
       setDomDialogOpen(false);
+      setPwaBannerOpen(false);
       return;
     }
 
-    const syncDialogState = () => {
+    const syncDomOverlayState = () => {
       setDomDialogOpen(hasOpenDomDialog());
+      setPwaBannerOpen(hasVisiblePwaBanner());
     };
 
-    syncDialogState();
+    syncDomOverlayState();
 
     if (typeof MutationObserver === 'undefined') {
       return;
     }
 
-    const observer = new MutationObserver(syncDialogState);
+    const observer = new MutationObserver(syncDomOverlayState);
     observer.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['role', 'hidden', 'aria-hidden'],
+      attributeFilter: ['role', 'hidden', 'aria-hidden', 'data-testid'],
     });
 
     return () => {
@@ -259,6 +273,9 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   const triggerStepAction = useCallback(
     (stepId: OnboardingStepId) => {
       if (phaseRef.current !== 'active') {
+        return;
+      }
+      if (stepId !== getOnboardingStepByIndex(stepIndexRef.current).id) {
         return;
       }
 
@@ -404,7 +421,8 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   }, [dismissGuide, phase]);
 
   const currentStep = getOnboardingStepByIndex(stepIndex);
-  const suspended = hasOpenWorkspaceOverlay || (phase === 'invite' && domDialogOpen);
+  const suspended =
+    hasOpenWorkspaceOverlay || (phase === 'invite' && (domDialogOpen || pwaBannerOpen));
 
   return {
     phase,

@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type CSSProperties, type ReactEleme
 import { createPortal } from 'react-dom';
 import type { AppTheme } from '../../bridge-client/types';
 import { useI18n } from '../../i18n';
-import { CustomButton, Icon, KeyleafLogo } from '../../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo, trapTabKey } from '../../ui-primitives';
 import { GhostCursorCue } from './GhostCursorCue';
 import './onboardingGuide.css';
 import { OnboardingPracticeStage } from './OnboardingPracticeStage';
@@ -38,13 +38,14 @@ function useReactiveMediaQuery(query: string): boolean {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
       return;
     }
-    let mql: MediaQueryList;
+    let mql: MediaQueryList | null = null;
     try {
       mql = window.matchMedia(query);
+      if (!mql) return;
+      setMatches(mql.matches);
     } catch {
       return;
     }
-    setMatches(mql.matches);
     const handleChange = (event: MediaQueryListEvent) => {
       setMatches(event.matches);
     };
@@ -67,7 +68,10 @@ export function OnboardingSpotlightOverlay({
   const { t } = useI18n();
   const isCoarsePointer = useReactiveMediaQuery('(pointer: coarse)');
   const reducedMotion = useReactiveMediaQuery('(prefers-reduced-motion: reduce)');
+  const portalRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const [liveMessage, setLiveMessage] = useState<string>('');
   const rawMaskId = useId();
   const maskId = `kl-onboarding-mask-${rawMaskId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
@@ -79,6 +83,99 @@ export function OnboardingSpotlightOverlay({
     isCompact,
     cardRef,
   });
+
+  const stepCounterText = t('onboarding.stepCounter', {
+    current: controller.stepIndex + 1,
+    total: controller.totalSteps,
+  });
+  const stepTitle = t(currentStep.titleKey);
+  const stepBody = t(getStepBodyKey(currentStep, isCoarsePointer));
+  const pendingAnnouncement = `${stepCounterText}. ${stepTitle}. ${stepBody}`;
+
+  // Isolate background #root, contain keyboard Tab focus, beat SettingsDialog focus restore,
+  // and restore focus cleanly upon exiting active walkthrough.
+  useEffect(() => {
+    if (!isActive || typeof document === 'undefined') {
+      return;
+    }
+
+    const activeEl = document.activeElement;
+    previousFocusRef.current =
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement
+        ? activeEl
+        : null;
+
+    const appRoot = document.getElementById('root') as (HTMLElement & { inert?: boolean }) | null;
+    const prevInert = appRoot?.inert ?? false;
+    const prevAriaHidden = appRoot?.getAttribute('aria-hidden') ?? null;
+    if (appRoot) {
+      appRoot.inert = true;
+      appRoot.setAttribute('aria-hidden', 'true');
+    }
+
+    let raf1: number | null = null;
+    let raf2: number | null = null;
+    const focusPortal = () => {
+      const card = cardRef.current;
+      if (card && !portalRef.current?.contains(document.activeElement)) {
+        card.focus({ preventScroll: true });
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      raf1 = window.requestAnimationFrame(() => {
+        focusPortal();
+        raf2 = window.requestAnimationFrame(focusPortal);
+      });
+    } else {
+      focusPortal();
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Tab' && portalRef.current) {
+        trapTabKey(event, portalRef.current);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+
+    return () => {
+      if (raf1 !== null) window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+      window.removeEventListener('keydown', handleKeyDown);
+
+      if (appRoot) {
+        appRoot.inert = prevInert;
+        if (prevAriaHidden === null) {
+          appRoot.removeAttribute('aria-hidden');
+        } else {
+          appRoot.setAttribute('aria-hidden', prevAriaHidden);
+        }
+      }
+
+      const restoreTarget = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (
+        restoreTarget &&
+        restoreTarget.isConnected &&
+        !document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')
+      ) {
+        restoreTarget.focus({ preventScroll: true });
+      }
+    };
+  }, [isActive]);
+
+  // Announce Step 1 and subsequent steps as DOM mutations inside an already-mounted live region.
+  useEffect(() => {
+    if (!isActive) {
+      setLiveMessage('');
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setLiveMessage(pendingAnnouncement);
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [isActive, pendingAnnouncement]);
 
   if (typeof document === 'undefined' || !document.body) {
     return null;
@@ -145,14 +242,7 @@ export function OnboardingSpotlightOverlay({
   }
 
   const isLastStep = controller.stepIndex >= controller.totalSteps - 1;
-  const stepCounterText = t('onboarding.stepCounter', {
-    current: controller.stepIndex + 1,
-    total: controller.totalSteps,
-  });
-  const stepTitle = t(currentStep.titleKey);
-  const stepBody = t(getStepBodyKey(currentStep, isCoarsePointer));
   const actionCue = t(isCoarsePointer ? 'onboarding.cueTouch' : 'onboarding.cuePointer');
-  const liveAnnouncement = `${stepCounterText}. ${stepTitle}. ${stepBody}`;
 
   const desktopCardStyle: CSSProperties | undefined = !isCompact
     ? layout
@@ -166,6 +256,7 @@ export function OnboardingSpotlightOverlay({
 
   return createPortal(
     <div
+      ref={portalRef}
       data-testid="onboarding-portal"
       data-theme={theme}
       className="kl-onboarding-portal"
@@ -198,6 +289,14 @@ export function OnboardingSpotlightOverlay({
                 height={layout.cutout.height}
                 rx={layout.cutout.radius}
                 ry={layout.cutout.radius}
+                style={{
+                  x: `${layout.cutout.x}px`,
+                  y: `${layout.cutout.y}px`,
+                  width: `${layout.cutout.width}px`,
+                  height: `${layout.cutout.height}px`,
+                  rx: `${layout.cutout.radius}px`,
+                  ry: `${layout.cutout.radius}px`,
+                }}
                 fill="#000000"
               />
             ) : null}
@@ -230,6 +329,7 @@ export function OnboardingSpotlightOverlay({
 
       <section
         ref={cardRef}
+        tabIndex={-1}
         data-testid="onboarding-coach-card"
         role="region"
         aria-label={t('onboarding.regionAria')}
@@ -342,7 +442,7 @@ export function OnboardingSpotlightOverlay({
         aria-live="polite"
         aria-atomic="true"
       >
-        {liveAnnouncement}
+        {liveMessage}
       </div>
     </div>,
     document.body,

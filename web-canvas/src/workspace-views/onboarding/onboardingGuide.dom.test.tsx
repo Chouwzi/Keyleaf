@@ -684,4 +684,65 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
       replayedCard?.querySelector('[data-testid="onboarding-next-step"]')?.textContent,
     ).toContain('Next');
   });
+
+  it('isolates #root with inert + aria-hidden, contains focus, disables non-active practice targets, and announces live region mutations', () => {
+    vi.useFakeTimers();
+    mockMatchMedia({ coarse: false, reducedMotion: false, wide: true });
+
+    const fakeRoot = document.createElement('div');
+    fakeRoot.id = 'root';
+    const bgButton = document.createElement('button');
+    bgButton.textContent = 'Background Button';
+    fakeRoot.appendChild(bgButton);
+    document.body.appendChild(fakeRoot);
+
+    try {
+      const mounted = mountElement(
+        <OnboardingSpotlightOverlay
+          controller={makeController({
+            phase: 'active',
+            mode: 'first-run',
+            stepIndex: 0,
+            stepId: 'create-course',
+          })}
+          theme="light"
+          isCompact={false}
+        />,
+      );
+
+      expect(fakeRoot.getAttribute('aria-hidden')).toBe('true');
+      expect((fakeRoot as HTMLElement & { inert?: boolean }).inert).toBe(true);
+
+      // Only Step 1 target is focusable; dimmed targets are tabIndex=-1 and pointer-events-none
+      const step1Target = document.body.querySelector<HTMLElement>(
+        '[data-onboarding-target="practice-create-course"]',
+      );
+      const step4Target = document.body.querySelector<HTMLElement>(
+        '[data-onboarding-target="practice-open-settings"]',
+      );
+      expect(step1Target?.getAttribute('tabindex')).toBe('0');
+      expect(step4Target?.getAttribute('tabindex')).toBe('-1');
+      expect(step4Target?.className).toContain('pointer-events-none');
+
+      // Live region updates post-mount so screen readers hear Step 1
+      act(() => {
+        vi.advanceTimersByTime(10);
+      });
+      const liveRegion = document.body.querySelector('[data-testid="onboarding-live-region"]');
+      expect(liveRegion?.textContent).toContain('1 / 4');
+
+      // Exiting active phase restores #root inert and aria-hidden cleanly
+      mounted.rerender(
+        <OnboardingSpotlightOverlay
+          controller={makeController({ phase: 'idle' })}
+          theme="light"
+          isCompact={false}
+        />,
+      );
+      expect(fakeRoot.getAttribute('aria-hidden')).toBeNull();
+      expect((fakeRoot as HTMLElement & { inert?: boolean }).inert).toBe(false);
+    } finally {
+      fakeRoot.remove();
+    }
+  });
 });

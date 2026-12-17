@@ -1276,6 +1276,7 @@ function WorkspaceShellInner() {
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
+      if (document.querySelector('[data-testid="onboarding-portal"]')) return;
       if (!(event.ctrlKey || event.metaKey)) return;
       const key = event.key.toLowerCase();
 

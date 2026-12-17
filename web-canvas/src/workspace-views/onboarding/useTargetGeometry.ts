@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react';
+import { useLayoutEffect, useState, type RefObject } from 'react';
 import type {
   CardPlacement,
   MobileDockPosition,
@@ -71,8 +71,18 @@ function readBorderRadiusPx(element: HTMLElement): number {
   if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') {
     return DEFAULT_TARGET_RADIUS_PX;
   }
-  const raw = Number.parseFloat(window.getComputedStyle(element).borderTopLeftRadius);
-  return Number.isFinite(raw) ? raw : DEFAULT_TARGET_RADIUS_PX;
+  const ownRadius = Number.parseFloat(window.getComputedStyle(element).borderTopLeftRadius);
+  if (Number.isFinite(ownRadius) && ownRadius > 0) {
+    return ownRadius;
+  }
+  const innerVisual = element.firstElementChild;
+  if (innerVisual instanceof HTMLElement) {
+    const childRadius = Number.parseFloat(window.getComputedStyle(innerVisual).borderTopLeftRadius);
+    if (Number.isFinite(childRadius) && childRadius > 0) {
+      return childRadius;
+    }
+  }
+  return Number.isFinite(ownRadius) ? ownRadius : DEFAULT_TARGET_RADIUS_PX;
 }
 
 function readViewportSize(): Readonly<{ width: number; height: number }> {
@@ -120,7 +130,11 @@ function isInternalOverlayNode(node: Node): boolean {
   if (!element) {
     return false;
   }
-  return element.closest('.kl-ghost-cursor, .kl-onboarding-scrim, .kl-onboarding-halo') !== null;
+  return (
+    element.closest(
+      '.kl-ghost-cursor, .kl-onboarding-scrim, .kl-onboarding-halo, .kl-onboarding-card',
+    ) !== null
+  );
 }
 
 export function computeSpotlightLayout(params: ComputeSpotlightLayoutParams): SpotlightLayout {
@@ -276,7 +290,7 @@ export function useTargetGeometry(params: UseTargetGeometryParams): TargetGeomet
   const { targetId, active, isCompact, cardRef } = params;
   const [geometry, setGeometry] = useState<TargetGeometryResult>(EMPTY_GEOMETRY);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active || !targetId || typeof window === 'undefined' || typeof document === 'undefined') {
       setGeometry((prev) => (geometriesEqual(prev, EMPTY_GEOMETRY) ? prev : EMPTY_GEOMETRY));
       return;

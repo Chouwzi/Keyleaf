@@ -138,7 +138,7 @@ export function OnboardingPracticeStage({
             className="text-[13.5px] font-semibold"
             style={{ color: 'var(--text-primary)' }}
           >
-            {t('onboarding.practiceAiQuestion')}
+            {t('onboarding.practiceLectureTitle')}
           </span>
           <span
             className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] font-medium tabular-nums"
@@ -152,10 +152,10 @@ export function OnboardingPracticeStage({
           </span>
         </div>
         <p
-          className="m-0 text-[13.5px] leading-[1.55]"
-          style={{ color: 'var(--text-secondary)' }}
+          className="m-0 text-[13px] leading-[1.55] tabular-nums"
+          style={{ color: 'var(--text-secondary)', fontFamily: 'var(--font-mono)' }}
         >
-          {t('onboarding.practiceAiAnswer')}
+          T(n) = T(n / 2) + O(1)
         </p>
       </article>
     </div>
@@ -226,12 +226,11 @@ export function OnboardingPracticeStage({
       >
         {/* Compact Mobile Glass Header */}
         <header
-          className="flex h-[56px] shrink-0 items-center justify-between gap-2 px-3"
+          className="kl-mobile-glass-header flex shrink-0 items-center justify-between gap-2 px-3 py-2"
           style={{
-            backgroundColor: 'var(--bg-glass)',
+            minHeight: 'calc(60px + env(safe-area-inset-top))',
+            paddingTop: 'max(8px, env(safe-area-inset-top))',
             borderBottom: '1px solid var(--border-hairline)',
-            backdropFilter: 'blur(18px)',
-            WebkitBackdropFilter: 'blur(18px)',
           }}
         >
           <div className="flex min-w-0 items-center gap-2">
@@ -273,6 +272,9 @@ export function OnboardingPracticeStage({
               visualSize="sm"
               data-onboarding-target="practice-open-settings"
               aria-label={t('settings.title')}
+              aria-disabled={activeStepId !== 'open-settings' ? true : undefined}
+              tabIndex={activeStepId === 'open-settings' ? 0 : -1}
+              className={activeStepId === 'open-settings' ? undefined : 'pointer-events-none'}
               onClick={() => onTriggerStepAction('open-settings')}
             >
               <Icon name="settings" size={18} />
@@ -288,6 +290,9 @@ export function OnboardingPracticeStage({
                 variant={activeStepId === 'create-course' ? 'primary' : 'secondary'}
                 visualSize="sm"
                 data-onboarding-target="practice-create-course"
+                aria-disabled={activeStepId !== 'create-course' ? true : undefined}
+                tabIndex={activeStepId === 'create-course' ? 0 : -1}
+                className={activeStepId === 'create-course' ? undefined : 'pointer-events-none'}
                 onClick={() => onTriggerStepAction('create-course')}
               >
                 <Icon name="plus" size={14} />
@@ -344,22 +349,21 @@ export function OnboardingPracticeStage({
 
         {/* Compact Mobile Floating Recorder Bar */}
         <div
-          className="absolute left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5"
+          className="kl-floating-dock kl-glass-surface absolute left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-full px-3 py-1.5"
           style={{
             bottom: 'max(16px, env(safe-area-inset-bottom))',
-            backgroundColor: 'var(--bg-dock)',
-            border: '1px solid var(--glass-border)',
-            boxShadow: 'var(--shadow-float)',
-            backdropFilter: 'blur(20px)',
-            WebkitBackdropFilter: 'blur(20px)',
           }}
         >
           <button
             type="button"
             data-onboarding-target="practice-start-lecture"
             aria-label={t('recorderPill.record')}
+            aria-disabled={activeStepId !== 'start-lecture' ? true : undefined}
+            tabIndex={activeStepId === 'start-lecture' ? 0 : -1}
             onClick={() => onTriggerStepAction('start-lecture')}
-            className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform duration-150 ease-out active:scale-95"
+            className={`inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-full border-0 bg-transparent p-0 transition-transform duration-150 ease-out active:scale-95 ${
+              activeStepId === 'start-lecture' ? '' : 'pointer-events-none'
+            }`}
           >
             <FluidDropletOrb
               size="sm"
@@ -384,6 +388,9 @@ export function OnboardingPracticeStage({
             visualSize="sm"
             pillClassName="rounded-full"
             data-onboarding-target="practice-studio-ai"
+            aria-disabled={activeStepId !== 'studio-ai' ? true : undefined}
+            tabIndex={activeStepId === 'studio-ai' ? 0 : -1}
+            className={activeStepId === 'studio-ai' ? undefined : 'pointer-events-none'}
             onClick={() => onTriggerStepAction('studio-ai')}
           >
             <Icon name="sparkles" size={14} />
@@ -409,7 +416,7 @@ export function OnboardingPracticeStage({
     >
       {/* Desktop Top Studio Strip */}
       <header
-        className="flex h-[56px] shrink-0 items-center justify-between gap-3 px-4"
+        className="flex h-[64px] shrink-0 items-center justify-between gap-3 px-4"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           borderBottom: '1px solid var(--border-hairline)',
@@ -445,6 +452,9 @@ export function OnboardingPracticeStage({
             variant={activeStepId === 'create-course' ? 'primary' : 'secondary'}
             visualSize="sm"
             data-onboarding-target="practice-create-course"
+            aria-disabled={activeStepId !== 'create-course' ? true : undefined}
+            tabIndex={activeStepId === 'create-course' ? 0 : -1}
+            className={activeStepId === 'create-course' ? undefined : 'pointer-events-none'}
             onClick={() => onTriggerStepAction('create-course')}
           >
             <Icon name="plus" size={14} />
@@ -480,6 +490,9 @@ export function OnboardingPracticeStage({
             visualSize="sm"
             data-onboarding-target="practice-open-settings"
             aria-label={t('settings.title')}
+            aria-disabled={activeStepId !== 'open-settings' ? true : undefined}
+            tabIndex={activeStepId === 'open-settings' ? 0 : -1}
+            className={activeStepId === 'open-settings' ? undefined : 'pointer-events-none'}
             onClick={() => onTriggerStepAction('open-settings')}
           >
             <Icon name="settings" size={18} />
@@ -621,8 +634,10 @@ export function OnboardingPracticeStage({
             <CustomButton
               variant="primary"
               visualSize="md"
-              className="w-full"
+              className={`w-full ${activeStepId === 'start-lecture' ? '' : 'pointer-events-none'}`}
               data-onboarding-target="practice-start-lecture"
+              aria-disabled={activeStepId !== 'start-lecture' ? true : undefined}
+              tabIndex={activeStepId === 'start-lecture' ? 0 : -1}
               onClick={() => onTriggerStepAction('start-lecture')}
             >
               <Icon name="mic" size={15} />
@@ -641,9 +656,9 @@ export function OnboardingPracticeStage({
                 border: '1px solid var(--border-hairline)',
               }}
             >
-              <button
-                type="button"
-                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border-0 px-2.5 text-[12.5px] font-medium transition-colors"
+              <span
+                aria-hidden="true"
+                className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg border-0 px-2.5 text-[12.5px] font-medium transition-colors"
                 style={{
                   backgroundColor: !practiceState.mockAiOpened
                     ? 'var(--bg-elevated)'
@@ -656,13 +671,17 @@ export function OnboardingPracticeStage({
               >
                 <Icon name="list" size={14} />
                 {t('desktopStudioRail.outline')}
-              </button>
+              </span>
 
               <button
                 type="button"
                 data-onboarding-target="practice-studio-ai"
+                aria-disabled={activeStepId !== 'studio-ai' ? true : undefined}
+                tabIndex={activeStepId === 'studio-ai' ? 0 : -1}
                 onClick={() => onTriggerStepAction('studio-ai')}
-                className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border-0 px-2.5 text-[12.5px] font-medium transition-colors"
+                className={`inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border-0 px-2.5 text-[12.5px] font-medium transition-colors ${
+                  activeStepId === 'studio-ai' ? '' : 'pointer-events-none'
+                }`}
                 style={{
                   backgroundColor: practiceState.mockAiOpened
                     ? 'var(--bg-elevated)'
