@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { sanitizeImportedAudioFilename } from '../bridge-client/audioImportValidation';
 import {
   MAX_SUMMARY_FILES,
   SUMMARY_FILE_ACCEPT,
@@ -14,6 +15,7 @@ import { sanitizePlainError } from './plainErrors';
 
 interface SelectedFile {
   file: File;
+  displayName: string;
   saved: boolean;
   error: string | null;
 }
@@ -29,8 +31,8 @@ const PROGRESS_LABELS: Record<FileSummaryProgress['stage'], string> = {
   uploading: 'Uploading to Keyleaf',
   preparing: 'Preparing file',
   extracting: 'Extracting audio',
-  summarizing: 'Gemini is summarizing',
-  switchingModel: 'Trying another Gemini model',
+  summarizing: 'Summarizing notes',
+  switchingModel: 'Trying another AI model',
   saving: 'Saving notes',
 };
 
@@ -58,7 +60,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
   const selectFiles = (selected: File[]) => {
     setSelectionError(selected.length > MAX_SUMMARY_FILES ? 'Choose up to 10 files at a time.' : '');
     setFiles(selected.slice(0, MAX_SUMMARY_FILES).map((file) => ({
-      file, saved: false, error: validateSummaryFile(file),
+      file, displayName: sanitizeImportedAudioFilename(file.name), saved: false, error: validateSummaryFile(file),
     })));
   };
 
@@ -104,7 +106,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
       title="Import File & Video"
       description={isCourseImport
         ? 'Create a new lecture for each file in ' + destination.title + '.'
-        : 'Add a Vietnamese summary to ' + destination.title + '.'}
+        : 'Add a structured summary to ' + destination.title + '.'}
       onClose={close}
       footer={
         <>
@@ -141,8 +143,8 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         <p className="m-0 text-sm text-[var(--text-secondary)]">
           Up to 10 files. Word and audio can be up to 200 MB, PDF up to 50 MB, and video up to 2 GB per file.
           {' '}{isCourseImport
-            ? 'Gemini summarizes Word and PDF files. Audio and video are saved as playable audio.'
-            : 'Keyleaf extracts video audio on this computer and sends only the audio to Gemini.'}
+            ? 'Keyleaf summarizes Word and PDF files. Audio and video are saved as playable audio.'
+            : 'Keyleaf extracts video audio on this computer and sends only the audio to Keyleaf AI.'}
         </p>
         {selectionError ? <p role="alert" className="m-0 text-sm text-[var(--danger-text)]">{selectionError}</p> : null}
         {files.length ? (
@@ -154,7 +156,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
               const error = activeProgress ? null : item.error;
               return (
                 <li key={index} className="flex flex-col gap-1 py-2 text-sm">
-                  <span className="break-all font-medium">{item.file.name}</span>
+                  <span className="break-all font-medium">{item.displayName}</span>
                   <span
                     role={error ? 'alert' : undefined}
                     className={error ? 'text-[var(--danger-text)]' : 'text-[var(--text-secondary)]'}
@@ -163,12 +165,27 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
                     {percent !== null ? ' · ' + percent + '%' : null}
                   </span>
                   {stage ? (
-                    <progress
-                      className="h-1.5 w-full accent-[var(--accent)]"
-                      aria-label={stage + ': ' + item.file.name}
-                      max={100}
-                      value={percent ?? undefined}
-                    />
+                    <div
+                      role="progressbar"
+                      aria-label={stage + ': ' + item.displayName}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={percent ?? undefined}
+                      className="h-1.5 w-full overflow-hidden rounded-full"
+                      style={{ backgroundColor: 'var(--bg-subtle)' }}
+                    >
+                      <div
+                        className={percent === null ? 'vn-refine-bar h-full w-full rounded-full' : 'h-full w-full rounded-full'}
+                        style={{
+                          backgroundColor: 'var(--accent)',
+                          transformOrigin: 'left center',
+                          transform:
+                            percent === null
+                              ? undefined
+                              : `scaleX(${Math.max(0, Math.min(100, percent)) / 100})`,
+                        }}
+                      />
+                    </div>
                   ) : null}
                 </li>
               );
@@ -177,7 +194,7 @@ export function FileSummaryDialog(props: FileSummaryDialogProps) {
         ) : null}
         <div role="status" className="text-sm text-[var(--text-secondary)]">
           {progress && activeIndex !== null
-            ? PROGRESS_LABELS[progress.stage] + ': ' + files[activeIndex]?.file.name
+            ? PROGRESS_LABELS[progress.stage] + ': ' + files[activeIndex]?.displayName
             : savedCount > 0 ? savedCount + (isCourseImport ? ' imported.' : ' added to notes.') : ''}
         </div>
       </div>

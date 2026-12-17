@@ -895,4 +895,138 @@ describe('CloudSyncClient (cloud-backbone/worker/ HTTP client)', () => {
       }
     }
   });
+
+  it('invokes globalThis.fetch with globalThis receiver (Chromium Illegal invocation regression)', async () => {
+    const originalFetch = globalThis.fetch;
+    const strictFetch = function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+      }
+      expect(String(input)).toBe('https://api.keyleaf.dev/v1/health');
+      expect(init?.method).toBe('GET');
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({ ok: true, service: 'keyleaf-cloud-backbone', version: '1.0.0' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    };
+
+    globalThis.fetch = strictFetch as typeof fetch;
+    try {
+      const client = new CloudSyncClient({ baseUrl: 'https://api.keyleaf.dev' });
+      const health = await client.checkHealth();
+      expect(health.ok).toBe(true);
+      expect(health.service).toBe('keyleaf-cloud-backbone');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('pushes entity-level ops (course, lecture, preferences), deletes audio, and parses serverModeReason', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, body: typeof init?.body === 'string' ? init.body : undefined });
+
+      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+        const parsed = JSON.parse(String(init?.body)) as { ops: Array<{ clientOpId: string }> };
+        return new Response(
+          JSON.stringify({
+            results: parsed.ops.map((op, i) => ({
+              clientOpId: op.clientOpId,
+              outcome: 'APPLIED',
+              serverSeq: i + 1,
+              revision: null,
+              conflictReason: null,
+              needsRebalance: false,
+            })),
+            shouldRebalanceLectureIds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/v1/audio/lec_del_1') && method === 'DELETE') {
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith('/v1/models') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            catalogVersion: 1,
+            updatedAt: 1000,
+            defaultFastModel: 'gemini-2.5-flash-lite',
+            defaultDeepModel: 'gemini-2.5-flash',
+            serverModeAvailable: false,
+            serverModeReason: 'no_provider_keys',
+            byokAllowed: true,
+            models: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const client = new CloudSyncClient({
+      baseUrl: 'https://api.keyleaf.dev',
+      getAuthToken: () => 'tok_123',
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    const pushRes = await client.pushOps([
+      {
+        clientOpId: 'op_course_1',
+        entityId: 'course_1',
+        opKind: 'upsert_course',
+        actor: 'user',
+        payload: { title: 'Linear Algebra', colorHex: '#2563EB', glossaryHint: 'matrix' },
+      },
+      {
+        clientOpId: 'op_lec_1',
+        lectureId: 'lec_1',
+        entityId: 'lec_1',
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        payload: { courseId: 'course_1', title: 'Eigenvalues', status: 'COMPLETED' },
+      },
+      {
+        clientOpId: 'op_prefs_1',
+        entityId: 'studio_preferences',
+        opKind: 'update_preferences',
+        actor: 'user',
+        payload: { summaryStyle: 'study' },
+      },
+      {
+        clientOpId: 'op_lec_del',
+        lectureId: 'lec_1',
+        entityId: 'lec_1',
+        opKind: 'delete_lecture',
+        actor: 'user',
+        payload: {},
+      },
+      {
+        clientOpId: 'op_course_del',
+        entityId: 'course_1',
+        opKind: 'delete_course',
+        actor: 'user',
+        payload: {},
+      },
+    ]);
+
+    expect(pushRes.results).toHaveLength(5);
+    expect(pushRes.results.every((r) => r.outcome === 'APPLIED')).toBe(true);
+
+    const deleted = await client.deleteAudio('lec_del_1');
+    expect(deleted).toEqual({ deleted: true, lectureId: 'lec_del_1' });
+
+    const catalog = await client.listServerModels();
+    expect(catalog.serverModeAvailable).toBe(false);
+    expect(catalog.serverModeReason).toBe('no_provider_keys');
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/v1/audio/lec_del_1'))).toBe(true);
+  });
 });

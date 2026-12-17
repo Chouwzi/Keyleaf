@@ -65,7 +65,7 @@ it('cancels the active import and leaves the waiting files unsent', async () => 
   choose(dialog, [new File(['pdf'], 'first.pdf'), new File(['pdf'], 'second.pdf')]);
   click(dialog, 'Summarize');
   expect(dialog.textContent).toContain('Waiting');
-  expect(dialog.querySelector('progress')?.getAttribute('aria-label')).toBe('Trying another Gemini model: first.pdf');
+  expect(dialog.querySelector('[role="progressbar"]')?.getAttribute('aria-label')).toBe('Trying another AI model: first.pdf');
   click(dialog, 'Stop');
   expect(importer.mock.calls[0]?.[2].aborted).toBe(true);
   await act(async () => { finish(); });

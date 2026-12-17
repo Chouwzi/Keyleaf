@@ -59,7 +59,34 @@ export type IconName =
   | 'scissors'
   | 'clipboard'
   | 'list-ordered'
-  | 'eraser';
+  | 'eraser'
+  | 'clock'
+  | 'paperclip'
+  | 'lock'
+  | 'panel-right'
+  | 'cloud'
+  | 'cloud-off'
+  | 'refresh-cw'
+  | 'log-out'
+  | 'user'
+  | 'pin'
+  | 'git-branch'
+  | 'layers'
+  | 'check-circle'
+  | 'calendar'
+  | 'flag'
+  | 'file-spreadsheet'
+  | 'help-circle'
+  | 'rotate-cw'
+  | 'mail'
+  | 'link'
+  | 'undo'
+  | 'redo'
+  | 'zoom-in'
+  | 'zoom-out'
+  | 'minus'
+  | 'palette'
+  | 'layout-grid';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -493,6 +520,205 @@ function renderPaths(name: IconName) {
           <path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" />
           <path d="M22 21H7" />
           <path d="m5 11 9 9" />
+        </>
+      );
+    case 'clock':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7v5l3 2" />
+        </>
+      );
+    case 'paperclip':
+      return (
+        <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+      );
+    case 'lock':
+      return (
+        <>
+          <rect x="5" y="11" width="14" height="10" rx="2" />
+          <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+        </>
+      );
+    case 'panel-right':
+      return (
+        <>
+          <rect x="3" y="4" width="18" height="16" rx="2" />
+          <path d="M15 4v16" />
+        </>
+      );
+    case 'cloud':
+      return (
+        <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+      );
+    case 'cloud-off':
+      return (
+        <>
+          <path d="M2 2 22 22" />
+          <path d="M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.3-.19" />
+          <path d="M21.15 16.43A4.5 4.5 0 0 0 17.5 10h-1.79a7 7 0 0 0-8.18-5.94" />
+        </>
+      );
+    case 'refresh-cw':
+      return (
+        <>
+          <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+          <path d="M21 3v5h-5" />
+          <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+          <path d="M8 16H3v5" />
+        </>
+      );
+    case 'log-out':
+      return (
+        <>
+          <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+          <path d="m16 17 5-5-5-5" />
+          <path d="M21 12H9" />
+        </>
+      );
+    case 'git-branch':
+      return (
+        <>
+          <circle cx="6" cy="6" r="2.5" />
+          <circle cx="18" cy="6" r="2.5" />
+          <circle cx="6" cy="18" r="2.5" />
+          <path d="M6 8.5v7" />
+          <path d="M18 8.5a6.5 6.5 0 0 1-6.5 6.5H8.5" />
+        </>
+      );
+    case 'layers':
+      return (
+        <>
+          <polygon points="12 3 3 8 12 13 21 8 12 3" />
+          <path d="m3 13 9 5 9-5" />
+          <path d="m3 18 9 5 9-5" />
+        </>
+      );
+    case 'check-circle':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m8.5 12.2 2.3 2.3 4.7-5" />
+        </>
+      );
+    case 'calendar':
+      return (
+        <>
+          <rect x="3" y="5" width="18" height="16" rx="2" />
+          <path d="M16 3v4" />
+          <path d="M8 3v4" />
+          <path d="M3 10h18" />
+        </>
+      );
+    case 'user':
+      return (
+        <>
+          <circle cx="12" cy="8" r="4" />
+          <path d="M20 21a8 8 0 0 0-16 0" />
+        </>
+      );
+    case 'pin':
+      return (
+        <>
+          <path d="M12 17v5" />
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1Z" />
+        </>
+      );
+    case 'flag':
+      return (
+        <>
+          <path d="M5 4v17" />
+          <path d="M5 5h12l-2 4.5 2 4.5H5" />
+        </>
+      );
+    case 'file-spreadsheet':
+      return (
+        <>
+          <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" />
+          <path d="M14 3v5h5" />
+          <path d="M8 13h8" />
+          <path d="M8 17h8" />
+          <path d="M12 11v8" />
+        </>
+      );
+    case 'help-circle':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M9.5 9.5a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2-2.3 3.2" />
+          <path d="M12 17h.01" />
+        </>
+      );
+    case 'rotate-cw':
+      return (
+        <>
+          <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5" />
+          <path d="M20 4v4.5h-4.5" />
+        </>
+      );
+    case 'mail':
+      return (
+        <>
+          <rect x="3" y="5" width="18" height="14" rx="2" />
+          <path d="m4 7 8 6 8-6" />
+        </>
+      );
+    case 'link':
+      return (
+        <>
+          <path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.5 5.4" />
+          <path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 1 0 7.07 7.07l1.6-1.6" />
+        </>
+      );
+    case 'undo':
+      return (
+        <>
+          <path d="M9 14 4 9l5-5" />
+          <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+        </>
+      );
+    case 'redo':
+      return (
+        <>
+          <path d="m15 14 5-5-5-5" />
+          <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+        </>
+      );
+    case 'zoom-in':
+      return (
+        <>
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+          <path d="M11 8v6" />
+          <path d="M8 11h6" />
+        </>
+      );
+    case 'zoom-out':
+      return (
+        <>
+          <circle cx="11" cy="11" r="7" />
+          <path d="m20 20-3.5-3.5" />
+          <path d="M8 11h6" />
+        </>
+      );
+    case 'minus':
+      return <path d="M5 12h14" />;
+    case 'palette':
+      return (
+        <>
+          <path d="M12 21a9 9 0 1 1 8.48-12 3.2 3.2 0 0 1-3 4.25h-1.8a2 2 0 0 0-1.6 3.2c.5.7.2 1.75-.6 2.1A7.6 7.6 0 0 1 12 21Z" />
+          <circle cx="8.5" cy="10.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="7.5" r="1" fill="currentColor" stroke="none" />
+          <circle cx="16" cy="9.5" r="1" fill="currentColor" stroke="none" />
+        </>
+      );
+    case 'layout-grid':
+      return (
+        <>
+          <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+          <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
+          <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
         </>
       );
   }

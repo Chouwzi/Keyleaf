@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useAdmin } from '../api/AdminContext';
 import { AdminApiError, isAbortError } from '../api/adminApiClient';
 import {
@@ -9,7 +9,12 @@ import {
   type ModelsListResponse,
   type ModelTestResult,
   type ModelTier,
+  type OAuthProvidersMap,
+  type ProviderHealthCheckResult,
+  type ProviderStatusSummary,
 } from '../api/types';
+import { GeminiKeyPoolSection } from '../components/GeminiKeyPoolSection';
+import { ProvidersSetupSection } from '../components/ProvidersSetupSection';
 import {
   Badge,
   CustomAlertDialog,
@@ -97,15 +102,40 @@ function toFormState(model: AdminModelRecord): ModelFormState {
   };
 }
 
+type ModelsTab = 'catalog' | 'keys';
+
+function resolveModelsTab(raw?: string | null): ModelsTab {
+  return raw === 'keys' ? 'keys' : 'catalog';
+}
+
 export interface ModelsPageProps {
+  activeTab?: string | null;
+  onTabChange?: (tab: ModelsTab) => void;
   onDefaultsChanged?: (fastModelId: string) => void;
 }
 
-export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
+export function ModelsPage({ activeTab, onTabChange, onDefaultsChanged }: ModelsPageProps) {
   const { client, refreshNonce } = useAdmin();
   const { pushToast } = useToast();
 
+  const [tab, setTabState] = useState<ModelsTab>(() => resolveModelsTab(activeTab));
+
+  useEffect(() => {
+    if (activeTab !== undefined) {
+      setTabState(resolveModelsTab(activeTab));
+    }
+  }, [activeTab]);
+
+  const setTab = useCallback(
+    (next: ModelsTab) => {
+      setTabState(next);
+      onTabChange?.(next);
+    },
+    [onTabChange],
+  );
+
   const [data, setData] = useState<ModelsListResponse | null>(null);
+  const [allCatalogModels, setAllCatalogModels] = useState<AdminModelRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const debouncedSearch = useDebouncedValue(search, 250);
@@ -113,6 +143,15 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   const [providerFilter, setProviderFilter] = useState('all');
   const [tierFilter, setTierFilter] = useState('all');
   const [togglingModelId, setTogglingModelId] = useState<string | null>(null);
+  const [updatingDefaultSlot, setUpdatingDefaultSlot] = useState<'fast' | 'deep' | null>(null);
+
+  // Unified Keys & Providers state
+  const [providerList, setProviderList] = useState<ProviderStatusSummary[]>([]);
+  const [oauthProviders, setOauthProviders] = useState<OAuthProvidersMap | null>(null);
+  const [oauthUnavailable, setOauthUnavailable] = useState(false);
+  const [geminiPoolCount, setGeminiPoolCount] = useState<number | undefined>(undefined);
+  const [checkingProvider, setCheckingProvider] = useState<string | null>(null);
+  const [providerResults, setProviderResults] = useState<Record<string, ProviderHealthCheckResult>>({});
 
   // Create / Edit modal state
   const [formOpen, setFormOpen] = useState(false);
@@ -154,6 +193,9 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
         );
         if (reqId !== modelsReqIdRef.current || signal?.aborted) return;
         setData(res);
+        if (!debouncedSearch.trim() && statusFilter === 'all' && providerFilter === 'all' && tierFilter === 'all') {
+          setAllCatalogModels(res.items);
+        }
         onDefaultsChanged?.(res.defaultFastModelId);
       } catch (err) {
         if (reqId !== modelsReqIdRef.current || signal?.aborted || isAbortError(err)) return;
@@ -171,11 +213,96 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
     [client, debouncedSearch, onDefaultsChanged, providerFilter, pushToast, statusFilter, tierFilter],
   );
 
+  const loadProvidersInfo = useCallback(
+    async (signal?: AbortSignal) => {
+      const [providersRes, configRes] = await Promise.allSettled([
+        client.getProviders(signal),
+        client.getSystemConfig(),
+      ]);
+      if (signal?.aborted) return;
+      if (providersRes.status === 'fulfilled') {
+        const list =
+          providersRes.value.providers.length > 0
+            ? providersRes.value.providers
+            : configRes.status === 'fulfilled'
+              ? configRes.value.providers
+              : [];
+        setProviderList(list);
+        setOauthProviders(providersRes.value.oauth);
+        setOauthUnavailable(providersRes.value.oauth === null);
+        const gem = list.find((p) => p.id === 'gemini');
+        if (typeof gem?.keyCount === 'number') setGeminiPoolCount(gem.keyCount);
+      } else if (configRes.status === 'fulfilled') {
+        setProviderList(configRes.value.providers);
+        setOauthProviders(null);
+        setOauthUnavailable(true);
+        const gem = configRes.value.providers.find((p) => p.id === 'gemini');
+        if (typeof gem?.keyCount === 'number') setGeminiPoolCount(gem.keyCount);
+      }
+    },
+    [client],
+  );
+
   useEffect(() => {
     const controller = new AbortController();
     void loadModels(controller.signal);
     return () => controller.abort();
   }, [loadModels, refreshNonce]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadProvidersInfo(controller.signal);
+    return () => controller.abort();
+  }, [loadProvidersInfo, refreshNonce]);
+
+  const handleQuickSetDefault = async (modelId: string, slot: 'fast' | 'deep') => {
+    if (!modelId || updatingDefaultSlot) return;
+    if (slot === 'fast' && modelId === data?.defaultFastModelId) return;
+    if (slot === 'deep' && modelId === data?.defaultDeepModelId) return;
+    setUpdatingDefaultSlot(slot);
+    try {
+      const res = await client.setDefaultModel(modelId, slot);
+      onDefaultsChanged?.(res.defaultFastModelId);
+      pushToast({
+        kind: 'success',
+        title: `Default ${slot === 'fast' ? 'Fast' : 'Deep'} model updated`,
+        description: `${modelId} is now active for ${slot === 'fast' ? 'Fast Note' : 'Deep Summary'} mode.`,
+      });
+      await loadModels();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Could not update default model',
+        description: err instanceof Error ? err.message : 'Please try again.',
+      });
+    } finally {
+      setUpdatingDefaultSlot(null);
+    }
+  };
+
+  const handleProviderHealthCheck = async (providerId: 'gemini' | 'openai') => {
+    setCheckingProvider(providerId);
+    try {
+      const result = await client.runProviderHealthCheck(providerId);
+      setProviderResults((prev) => ({ ...prev, [providerId]: result }));
+      pushToast({
+        kind: result.ok ? 'success' : 'warning',
+        title: `${providerId === 'gemini' ? 'Google Gemini' : 'OpenAI'} check ${
+          result.ok ? 'passed' : 'needs attention'
+        }`,
+        description: `${result.summary} (${result.responseMs} ms)`,
+      });
+      await loadProvidersInfo();
+    } catch (err) {
+      pushToast({
+        kind: 'error',
+        title: 'Health check failed',
+        description: err instanceof Error ? err.message : 'Unable to reach provider.',
+      });
+    } finally {
+      setCheckingProvider(null);
+    }
+  };
 
   const openCreate = () => {
     setEditingModel(null);
@@ -376,6 +503,21 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
   };
 
   const items = data?.items ?? [];
+  const enabledDefaultOptions = useMemo(() => {
+    const source = allCatalogModels.length > 0 ? allCatalogModels : items;
+    const enabled = source
+      .filter((m) => m.enabled)
+      .map((m) => ({ value: m.id, label: `${m.displayName} (${m.id})` }));
+    const ensureIncluded = (id?: string) => {
+      if (id && !enabled.some((o) => o.value === id)) {
+        enabled.unshift({ value: id, label: id });
+      }
+    };
+    ensureIncluded(data?.defaultFastModelId);
+    ensureIncluded(data?.defaultDeepModelId);
+    return enabled;
+  }, [allCatalogModels, data?.defaultDeepModelId, data?.defaultFastModelId, items]);
+
   const isEditingDefault = Boolean(
     editingModel &&
       (editingModel.id === data?.defaultFastModelId ||
@@ -386,51 +528,96 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
 
   return (
     <div className="flex flex-col gap-5">
-      {/* Active Defaults Ledger Banner */}
-      <section
-        aria-label="Active default models"
-        className="flex flex-wrap items-center justify-between gap-4 rounded-[10px] p-4"
-        style={{
-          backgroundColor: 'var(--bg-card)',
-          border: '1px solid var(--border-hairline)',
-        }}
-      >
-        <div className="flex flex-wrap items-center gap-6">
-          <div>
-            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-              Default Fast Note Mode
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="font-mono text-[14px] font-semibold tabular-nums">
-                {data?.defaultFastModelId ?? 'gemini-flash-lite-latest'}
-              </span>
-              <Badge tone="accent">Fast Default</Badge>
-            </div>
-          </div>
+      {/* Unified AI & Keys Top Navigation */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SegmentedControl<ModelsTab>
+          ariaLabel="AI and Keys section"
+          size="md"
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'catalog', label: 'AI Models', badge: data?.total ?? items.length },
+            { value: 'keys', label: 'Keys & Providers', badge: geminiPoolCount },
+          ]}
+        />
 
-          <div
-            className="hidden h-9 w-[1px] sm:block"
-            style={{ backgroundColor: 'var(--border-hairline)' }}
+        {tab === 'catalog' ? (
+          <CustomButton variant="primary" visualSize="md" onClick={openCreate}>
+            <Icon name="plus" size={16} />
+            <span>Add Model</span>
+          </CustomButton>
+        ) : null}
+      </div>
+
+      {tab === 'keys' ? (
+        <div className="flex flex-col gap-6">
+          <GeminiKeyPoolSection
+            onPoolCountChange={setGeminiPoolCount}
+            onPoolMutated={() => {
+              void loadProvidersInfo();
+            }}
           />
-
-          <div>
-            <div className="text-[12px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-              Default Deep Summary Mode
-            </div>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="font-mono text-[14px] font-semibold tabular-nums">
-                {data?.defaultDeepModelId ?? 'gemini-flash-lite-latest'}
-              </span>
-              <Badge tone="neutral">Deep Default</Badge>
-            </div>
-          </div>
+          <ProvidersSetupSection
+            providers={providerList}
+            oauth={oauthProviders}
+            oauthUnavailable={oauthUnavailable}
+            checkingProvider={checkingProvider}
+            providerResults={providerResults}
+            onRunHealthCheck={(providerId) => {
+              void handleProviderHealthCheck(providerId);
+            }}
+            showGeminiCard={false}
+          />
         </div>
+      ) : (
+        <>
+          {/* Inline 1-Click Fast & Deep Default Selectors */}
+          <section
+            aria-label="Active default models"
+            className="grid grid-cols-1 gap-4 rounded-[12px] p-4 sm:grid-cols-2"
+            style={{
+              backgroundColor: 'var(--bg-card)',
+              border: '1px solid var(--border-hairline)',
+            }}
+          >
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Default Fast Note Mode
+                </span>
+                <Badge tone="accent">Fast Default</Badge>
+              </div>
+              <CustomSelect
+                id="default-fast-model-select"
+                ariaLabel="Default Fast Note Mode model"
+                disabled={updatingDefaultSlot !== null || enabledDefaultOptions.length === 0}
+                value={data?.defaultFastModelId ?? 'gemini-3.1-flash-lite'}
+                options={enabledDefaultOptions}
+                onChange={(nextId) => {
+                  void handleQuickSetDefault(nextId, 'fast');
+                }}
+              />
+            </div>
 
-        <CustomButton variant="primary" visualSize="md" onClick={openCreate}>
-          <Icon name="plus" size={16} />
-          <span>Add Model</span>
-        </CustomButton>
-      </section>
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                  Default Deep Summary Mode
+                </span>
+                <Badge tone="success">Deep Default</Badge>
+              </div>
+              <CustomSelect
+                id="default-deep-model-select"
+                ariaLabel="Default Deep Summary Mode model"
+                disabled={updatingDefaultSlot !== null || enabledDefaultOptions.length === 0}
+                value={data?.defaultDeepModelId ?? 'gemini-3.1-flash-lite'}
+                options={enabledDefaultOptions}
+                onChange={(nextId) => {
+                  void handleQuickSetDefault(nextId, 'deep');
+                }}
+              />
+            </div>
+          </section>
 
       {/* Filters Toolbar */}
       <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
@@ -842,6 +1029,8 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
           )}
         </div>
       </div>
+        </>
+      )}
 
       {/* Create / Edit Model Dialog */}
       <CustomDialog
@@ -872,7 +1061,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             <CustomInput
               id="model-form-id"
               label="Model Identifier"
-              placeholder="gemini-flash-lite-latest"
+              placeholder="gemini-3.1-flash-lite"
               monospace
               disabled={Boolean(editingModel)}
               value={form.id}
@@ -881,7 +1070,7 @@ export function ModelsPage({ onDefaultsChanged }: ModelsPageProps) {
             <CustomInput
               id="model-form-name"
               label="Display Name"
-              placeholder="Gemini Flash Lite"
+              placeholder="Gemini 3.1 Flash-Lite"
               value={form.displayName}
               onChange={(e) => setForm((f) => ({ ...f, displayName: e.target.value }))}
             />

@@ -146,10 +146,12 @@ function renderHighlightedSnippet(text: string, query: string): ReactNode {
     parts.push(
       <mark
         key={`hl-${partIdx}`}
-        className="rounded-[3px] px-[3px] font-medium"
+        className="rounded-[3px] px-0 py-[0.04em] font-medium"
         style={{
           backgroundColor: 'var(--accent-soft)',
           color: 'var(--accent-text)',
+          WebkitBoxDecorationBreak: 'clone',
+          boxDecorationBreak: 'clone',
         }}
       >
         {text.slice(matchOrigStart, matchOrigEnd)}
@@ -209,6 +211,7 @@ export function GlobalSearchModal({
       }
       queueMicrotask(() => {
         inputRef.current?.focus();
+        inputRef.current?.select();
       });
     }
     wasOpenRef.current = open;
@@ -1141,7 +1144,7 @@ export function GlobalSearchModal({
             </button>
 
             <div
-              className="kl-focus-ring flex h-[40px] min-w-0 flex-1 items-center gap-2 rounded-[12px] pl-3 pr-1"
+              className="kl-focus-ring flex h-[44px] min-w-0 flex-1 items-center gap-2 rounded-[12px] pl-3 pr-1"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
               }}
@@ -1160,7 +1163,7 @@ export function GlobalSearchModal({
                 onChange={(e) => handleQueryInputChange(e.target.value)}
                 placeholder="Search notes, transcripts, courses..."
                 aria-label="Search Keyleaf"
-                className="kl-input-bare -my-0.5 min-h-[44px] min-w-0 flex-1 bg-transparent text-[16px] placeholder:text-[var(--text-muted)]"
+                className="kl-input-bare h-[44px] min-h-[44px] min-w-0 flex-1 bg-transparent py-[11px] text-[16px] leading-[22px] placeholder:text-[var(--text-muted)]"
                 style={{ color: 'var(--text-primary)' }}
               />
               {localQuery.length > 0 ? (

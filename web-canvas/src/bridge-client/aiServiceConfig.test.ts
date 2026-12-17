@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   fetchHostedModelCatalog,
+  getSameOriginCloudCandidate,
   loadStoredServiceMode,
   normalizePersonalModelsUrl,
   probePersonalServerModels,
@@ -1004,5 +1005,58 @@ describe('aiServiceConfig (Hosted vs Personal Service configuration & model prob
     await vi.waitFor(() => expect(byokCompleteSpy).toHaveBeenCalledTimes(1));
 
     hostLink.dispose();
+  });
+
+  it('detects same-origin cloud on HTTPS and local loopback unified /app/ Worker mounts without probing Vite dev root', () => {
+    const mkWin = (url: string, extra: Record<string, unknown> = {}): Window => {
+      const parsed = new URL(url);
+      return {
+        location: {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          origin: parsed.origin,
+          pathname: parsed.pathname,
+        },
+        ...extra,
+      } as unknown as Window;
+    };
+
+    // Always suppressed in Vitest test mode unless explicitly opted in
+    expect(getSameOriginCloudCandidate(mkWin('https://keyleaf.workers.dev/app/'))).toBeNull();
+
+    // Production HTTPS & local wrangler dev unified /app/ mount are detected
+    expect(
+      getSameOriginCloudCandidate(mkWin('https://keyleaf.workers.dev/app/'), {
+        allowInTestMode: true,
+      }),
+    ).toBe('https://keyleaf.workers.dev');
+    expect(
+      getSameOriginCloudCandidate(mkWin('http://127.0.0.1:8787/app/?live=1'), {
+        allowInTestMode: true,
+      }),
+    ).toBe('http://127.0.0.1:8787');
+    expect(
+      getSameOriginCloudCandidate(mkWin('http://localhost:8787/app'), {
+        allowInTestMode: true,
+      }),
+    ).toBe('http://localhost:8787');
+
+    // Vite dev / preview at root, non-loopback HTTP, and native WebViews remain untouched
+    expect(
+      getSameOriginCloudCandidate(mkWin('http://127.0.0.1:5173/'), {
+        allowInTestMode: true,
+      }),
+    ).toBeNull();
+    expect(
+      getSameOriginCloudCandidate(mkWin('http://192.168.1.50:8787/app/'), {
+        allowInTestMode: true,
+      }),
+    ).toBeNull();
+    expect(
+      getSameOriginCloudCandidate(
+        mkWin('https://keyleaf.workers.dev/app/', { __keyleafAndroidBridge: {} }),
+        { allowInTestMode: true },
+      ),
+    ).toBeNull();
   });
 });

@@ -1,4 +1,5 @@
 import {
+  bindDefaultFetch,
   bytesToHex,
   CloudApiError,
   isValidUuid,
@@ -8,7 +9,7 @@ import {
   validateUpstreamUrl,
 } from './types';
 
-export type AllowedJwtAlg = 'ES256' | 'RS256';
+type AllowedJwtAlg = 'ES256' | 'RS256';
 
 const SUPPORTED_ALGS: ReadonlySet<string> = new Set<AllowedJwtAlg>(['ES256', 'RS256']);
 const BASE64URL_REGEX = /^[A-Za-z0-9_-]+$/;
@@ -31,11 +32,13 @@ export interface JwksDocument {
 export type JwksResolverFn = (options?: { forceRefresh?: boolean }) => Promise<JwksDocument>;
 
 export interface JwtVerificationConfig {
-  issuer: string;
+  issuer: string | readonly string[];
   audience: string;
   jwks: JwksDocument | JwksResolverFn;
   allowedAlgorithms?: readonly AllowedJwtAlg[];
   clockSkewSeconds?: number;
+  /** Defaults to true (Supabase/Keyleaf UUID `sub`). Set false for external OIDC (e.g. Google numeric `sub`). */
+  requireUuidSub?: boolean;
 }
 
 export interface VerifiedSupabaseClaims {
@@ -50,7 +53,7 @@ export interface VerifiedSupabaseClaims {
   raw: Record<string, unknown>;
 }
 
-export type AuthFailureReason =
+type AuthFailureReason =
   | 'MALFORMED_TOKEN'
   | 'UNSUPPORTED_ALGORITHM'
   | 'INVALID_HEADER'
@@ -334,8 +337,16 @@ export async function verifySupabaseJwt(
   // Signature is verified — now enforce strict RFC 7519 + Supabase claim invariants.
   const payload = parseJsonObjectSegment(payloadB64);
 
-  const expectedIssuer = normalizeIssuer(config.issuer);
-  if (!expectedIssuer || typeof payload['iss'] !== 'string' || normalizeIssuer(payload['iss']) !== expectedIssuer) {
+  const allowedIssuers = (
+    Array.isArray(config.issuer) ? config.issuer : [config.issuer]
+  )
+    .map((iss) => normalizeIssuer(iss))
+    .filter((iss) => iss.length > 0);
+  if (
+    allowedIssuers.length === 0 ||
+    typeof payload['iss'] !== 'string' ||
+    !allowedIssuers.includes(normalizeIssuer(payload['iss']))
+  ) {
     throw new JwtAuthError('INVALID_ISSUER');
   }
 
@@ -343,10 +354,18 @@ export async function verifySupabaseJwt(
     throw new JwtAuthError('INVALID_AUDIENCE');
   }
 
-  if (!isValidUuid(payload['sub'])) {
-    throw new JwtAuthError('INVALID_SUBJECT');
+  let sub: string;
+  if (config.requireUuidSub === false) {
+    if (typeof payload['sub'] !== 'string' || payload['sub'].trim().length === 0 || payload['sub'].length > 255) {
+      throw new JwtAuthError('INVALID_SUBJECT');
+    }
+    sub = payload['sub'].trim();
+  } else {
+    if (!isValidUuid(payload['sub'])) {
+      throw new JwtAuthError('INVALID_SUBJECT');
+    }
+    sub = payload['sub'].toLowerCase();
   }
-  const sub = payload['sub'].toLowerCase();
 
   const rawSkew = config.clockSkewSeconds ?? 0;
   const clockSkewSeconds = Math.max(0, Math.min(rawSkew, MAX_CLOCK_SKEW_SECONDS));
@@ -395,13 +414,14 @@ export async function verifySupabaseJwt(
   };
 }
 
-export interface JwksFetcherOptions {
+interface JwksFetcherOptions {
   jwksUrl: string;
   allowedHosts: readonly string[];
   cacheTtlMs?: number;
   minRefreshIntervalMs?: number;
   fetchFn?: typeof fetch;
   clock?: () => number;
+  onCacheLookup?: (hit: boolean) => void;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -428,7 +448,7 @@ export function createJwksFetcher(options: JwksFetcherOptions): JwksResolverFn {
   const validatedUrl = validateUpstreamUrl(options.jwksUrl, options.allowedHosts);
   const ttlMs = options.cacheTtlMs ?? 5 * 60 * 1000;
   const minRefreshIntervalMs = options.minRefreshIntervalMs ?? 15_000;
-  const fetchFn = options.fetchFn ?? fetch;
+  const fetchFn = bindDefaultFetch(options.fetchFn);
   const clock = options.clock ?? (() => Date.now());
 
   let cached: { doc: JwksDocument; fetchedAt: number; expiresAt: number } | null = null;
@@ -438,9 +458,11 @@ export function createJwksFetcher(options: JwksFetcherOptions): JwksResolverFn {
     const force = fetchOptions?.forceRefresh === true;
     if (cached && now < cached.expiresAt) {
       if (!force || now - cached.fetchedAt < minRefreshIntervalMs) {
+        options.onCacheLookup?.(true);
         return cached.doc;
       }
     }
+    options.onCacheLookup?.(false);
     const response = await fetchFn(validatedUrl.toString(), {
       method: 'GET',
       redirect: 'error',
@@ -497,7 +519,7 @@ function hexToBytes(hex: string): Uint8Array | null {
   return out;
 }
 
-export function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) {
     return false;
   }

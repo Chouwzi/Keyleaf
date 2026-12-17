@@ -10,10 +10,13 @@ import type {
   AdminMeResponse,
   AdminModelRecord,
   AdminProviderKeyRecord,
+  AdminProvidersResponse,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
   AudioListResponse,
+  CachePurgeResponse,
+  CachePurgeScope,
   CreateModelInput,
   CreateUserInput,
   ErrorSeverity,
@@ -28,10 +31,22 @@ import type {
   OverviewResponse,
   PaginationMeta,
   ProviderHealthCheckResult,
+  RevokeUserSessionsResponse,
   SystemConfigPatch,
   UpdateGeminiKeyPatch,
   UpdateModelInput,
   UpdateUserInput,
+  UsageActionBreakdownRow,
+  UsageModelBreakdownRow,
+  UsageQuotaStatusFilter,
+  UsageRange,
+  UsageSummaryResponse,
+  UsageTimelinePoint,
+  UsageUserCacheFootprint,
+  UsageUserDetailResponse,
+  UsageUserLeaderboardRow,
+  UsageUsersListResponse,
+  UsageUsersSort,
   UserDetailResponse,
   UsersListResponse,
 } from './types';
@@ -74,6 +89,13 @@ export class SampleAdminDataStore implements AdminDataSource {
   private geminiKeyFingerprintById: Map<string, string>;
   private auditLogs: AdminAuditLogRow[];
   private errorLogs: AdminErrorLogRow[];
+  private userCacheFootprints: Map<string, UsageUserCacheFootprint>;
+  private expiredCacheEntries = 19;
+  private expiredCacheBytes = 428_000;
+  private runtimeConfigHits = 4_812;
+  private runtimeConfigMisses = 164;
+  private runtimeJwksHits = 2_940;
+  private runtimeJwksMisses = 28;
 
   constructor() {
     this.models = [
@@ -610,6 +632,8 @@ export class SampleAdminDataStore implements AdminDataSource {
         registrationEnabled: true,
         maintenanceMode: false,
         maintenanceNotice: '',
+        responseCacheEnabled: true,
+        responseCacheTtlSec: 3600,
       },
       providers: [
         {
@@ -831,6 +855,20 @@ export class SampleAdminDataStore implements AdminDataSource {
         summary: 'Standard account attempted to open an administrator route.',
       },
     ];
+
+    this.userCacheFootprints = new Map(
+      this.users.map((u, idx) => {
+        const activeEntries = u.accessMode === 'byok' ? 0 : Math.max(4, 34 - idx * 4);
+        const totalBytes = activeEntries * (19_400 + idx * 1_100);
+        const totalHits = activeEntries * (6 + (idx % 3) * 2);
+        const tokensSaved = totalHits * 2_450;
+        const costSavedUsd = Number((tokensSaved * 0.00000024).toFixed(2));
+        return [
+          u.id,
+          { activeEntries, totalBytes, totalHits, tokensSaved, costSavedUsd },
+        ];
+      }),
+    );
   }
 
   private appendAudit(
@@ -1349,7 +1387,7 @@ export class SampleAdminDataStore implements AdminDataSource {
       displayName: input.displayName?.trim() || email.split('@')[0] || 'New User',
       role: input.role ?? 'user',
       status: 'active',
-      accessMode: 'hosted',
+      accessMode: input.accessMode ?? 'hosted',
       quotas: {
         monthlyRequestLimit:
           input.quotas?.monthlyRequestLimit ?? this.config.defaultUserQuotas.monthlyRequestLimit,
@@ -1392,11 +1430,13 @@ export class SampleAdminDataStore implements AdminDataSource {
       displayName: target.displayName,
       role: target.role,
       status: target.status,
+      accessMode: target.accessMode,
       quotas: { ...target.quotas },
     };
     if (patch.displayName !== undefined) target.displayName = patch.displayName.trim();
     if (patch.role !== undefined) target.role = patch.role;
     if (patch.status !== undefined) target.status = patch.status;
+    if (patch.accessMode !== undefined) target.accessMode = patch.accessMode;
     if (patch.suspendedReason !== undefined) target.suspendedReason = patch.suspendedReason;
     if (patch.quotas) {
       target.quotas = { ...target.quotas, ...patch.quotas };
@@ -1411,6 +1451,7 @@ export class SampleAdminDataStore implements AdminDataSource {
         displayName: target.displayName,
         role: target.role,
         status: target.status,
+        accessMode: target.accessMode,
         quotas: { ...target.quotas },
       },
     );
@@ -1431,7 +1472,10 @@ export class SampleAdminDataStore implements AdminDataSource {
       monthlyTokensUsed: target.usage.monthlyTokensUsed,
     };
     if (scope === 'requests' || scope === 'all') target.usage.monthlyRequestsUsed = 0;
-    if (scope === 'tokens' || scope === 'all') target.usage.monthlyTokensUsed = 0;
+    if (scope === 'tokens' || scope === 'all') {
+      target.usage.monthlyTokensUsed = 0;
+      target.usage.monthlyCachedTokensUsed = 0;
+    }
     const resetAt = Date.now();
     this.appendAudit(
       'user.reset_quota',
@@ -1445,6 +1489,23 @@ export class SampleAdminDataStore implements AdminDataSource {
       },
     );
     return { user: { ...target }, resetAt };
+  }
+
+  async revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse> {
+    const target = this.users.find((u) => u.id === userId);
+    if (!target) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const revokedCount = target.status === 'active' ? 2 : 0;
+    this.appendAudit(
+      'user.revoke_sessions',
+      'user',
+      userId,
+      `Signed out all active sessions for ${target.email} (${revokedCount} revoked).`,
+      null,
+      { revokedCount },
+    );
+    return { revoked: true, userId, revokedCount };
   }
 
   async deleteUser(
@@ -1767,6 +1828,26 @@ export class SampleAdminDataStore implements AdminDataSource {
     return { config: structuredClone(this.config) };
   }
 
+  async getProviders(): Promise<AdminProvidersResponse> {
+    return {
+      providers: this.config.providers.map((p) => ({ ...p })),
+      oauth: {
+        google: {
+          configured: true,
+          envKeys: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+        },
+        facebook: {
+          configured: false,
+          envKeys: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'],
+        },
+        github: {
+          configured: false,
+          envKeys: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+        },
+      },
+    };
+  }
+
   async runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
     const provider = this.config.providers.find((p) => p.id === providerId);
     const responseMs = providerId === 'gemini' ? 274 : 392;
@@ -2047,19 +2128,559 @@ export class SampleAdminDataStore implements AdminDataSource {
   }
 
   async listErrorLogs(filters?: {
+    search?: string;
     code?: string;
     route?: string;
     severity?: ErrorSeverity;
     page?: number;
     pageSize?: number;
   }): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }> {
+    const q = (filters?.search ?? '').trim().toLowerCase();
     const rows = this.errorLogs.filter((row) => {
       if (filters?.code && filters.code !== 'all' && row.errorCode !== filters.code) return false;
       if (filters?.severity && row.severity !== filters.severity) return false;
       if (filters?.route && !row.route.toLowerCase().includes(filters.route.toLowerCase()))
         return false;
+      if (
+        q &&
+        !row.requestId.toLowerCase().includes(q) &&
+        !row.route.toLowerCase().includes(q) &&
+        !row.errorCode.toLowerCase().includes(q) &&
+        !row.summary.toLowerCase().includes(q) &&
+        !(row.modelId ?? '').toLowerCase().includes(q) &&
+        !(row.userId ?? '').toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
     return paginate(rows, filters?.page ?? 1, filters?.pageSize ?? 25);
+  }
+
+  private buildSampleUserLeaderboard(range: UsageRange): UsageUserLeaderboardRow[] {
+    const scale = range === '24h' ? 0.05 : range === '7d' ? 0.28 : range === '30d' ? 1 : 2.6;
+    return this.users.map((u, idx) => {
+      const footprint = this.userCacheFootprints.get(u.id) ?? {
+        activeEntries: 0,
+        totalBytes: 0,
+        totalHits: 0,
+        tokensSaved: 0,
+        costSavedUsd: 0,
+      };
+      const baseTokens = Math.max(12_000, Math.round(u.usage.monthlyTokensUsed * scale));
+      const inputTokens = Math.round(baseTokens * 0.64);
+      const outputTokens = Math.round(baseTokens * 0.28);
+      const thoughtTokens = Math.round(baseTokens * 0.08);
+      const cachedInputTokens = Math.round(inputTokens * (u.accessMode === 'byok' ? 0.08 : 0.42 - (idx % 3) * 0.05));
+      const aiRequests = Math.max(4, Math.round(u.usage.monthlyRequestsUsed * scale));
+      const promptHits = Math.round(aiRequests * 0.28);
+      const serverHits = Math.min(aiRequests - promptHits, Math.round(footprint.totalHits * Math.min(1, scale)));
+      const misses = Math.max(0, aiRequests - promptHits - serverHits);
+      const cacheHitRatePct =
+        aiRequests > 0 ? Number((((promptHits + serverHits) / aiRequests) * 100).toFixed(1)) : 0;
+      const tokensSaved = cachedInputTokens + Math.round(footprint.tokensSaved * Math.min(1, scale));
+      const grossCostUsd = Number(((inputTokens * 0.1 + (outputTokens + thoughtTokens) * 0.4) / 1_000_000).toFixed(2));
+      const costSavedUsd = Number(
+        Math.min(grossCostUsd * 0.65, (cachedInputTokens * 0.075) / 1_000_000 + footprint.costSavedUsd * Math.min(1, scale)).toFixed(2),
+      );
+      const netCostUsd = Number(Math.max(0, grossCostUsd - costSavedUsd).toFixed(2));
+      const monthlyCachedTokensUsed =
+        u.usage.monthlyCachedTokensUsed ?? Math.round(u.usage.monthlyTokensUsed * 0.26);
+      const quotaPct = Math.round(
+        Math.max(
+          u.usage.monthlyRequestsUsed / Math.max(1, u.quotas.monthlyRequestLimit),
+          u.usage.monthlyTokensUsed / Math.max(1, u.quotas.monthlyTokenLimit),
+          u.usage.r2StorageUsedBytes / Math.max(1, u.quotas.r2StorageLimitBytes),
+        ) * 100,
+      );
+      return {
+        userId: u.id,
+        email: u.email,
+        displayName: u.displayName,
+        role: u.role,
+        status: u.status,
+        accessMode: u.accessMode,
+        quotas: { ...u.quotas },
+        monthlyUsage: {
+          requestsUsed: u.usage.monthlyRequestsUsed,
+          tokensUsed: u.usage.monthlyTokensUsed,
+          cachedTokensUsed: monthlyCachedTokensUsed,
+          r2StorageUsedBytes: u.usage.r2StorageUsedBytes,
+          quotaPct,
+        },
+        period: {
+          inputTokens,
+          outputTokens,
+          cachedInputTokens,
+          thoughtTokens,
+          totalTokens: inputTokens + outputTokens + thoughtTokens,
+          tokensSaved,
+          aiRequests,
+          promptHits,
+          serverHits,
+          misses,
+          cacheHitRatePct,
+          grossCostUsd,
+          netCostUsd,
+          costSavedUsd,
+          syncOps: Math.round(aiRequests * 2.8),
+          audioUploadBytes: Math.round(u.usage.r2StorageUsedBytes * Math.min(1, scale * 0.45)),
+          errorCount: idx % 3 === 0 ? 4 : 1,
+          rateLimitedCount: quotaPct >= 80 ? 9 : idx % 2,
+        },
+        cacheFootprint: { ...footprint },
+        lastActiveAt: u.lastActiveAt,
+      };
+    });
+  }
+
+  async getUsageSummary(range: UsageRange): Promise<UsageSummaryResponse> {
+    const days = range === '24h' ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : 90;
+    const scale = range === '24h' ? 0.05 : range === '7d' ? 0.28 : range === '30d' ? 1 : 2.6;
+    const dates = buildDateRange(Math.max(7, days));
+    const timeline: UsageTimelinePoint[] = dates.map((bucket, idx) => {
+      const wave = 1 + Math.sin((idx + 1) * 0.5) * 0.14;
+      const inputTokens = Math.round(620_000 * wave);
+      const outputTokens = Math.round(240_000 * wave);
+      const thoughtTokens = Math.round(68_000 * wave);
+      const cachedInputTokens = Math.round(inputTokens * (0.36 + (idx % 5) * 0.025));
+      const aiRequests = Math.round(2_240 * wave);
+      const promptHits = Math.round(aiRequests * 0.31);
+      const serverHits = Math.round(aiRequests * 0.14);
+      const misses = Math.max(0, aiRequests - promptHits - serverHits);
+      const hitRatePct = Number((((promptHits + serverHits) / Math.max(1, aiRequests)) * 100).toFixed(1));
+      const tokensSaved = cachedInputTokens + serverHits * 1_900;
+      const grossCostUsd = Number((((inputTokens * 0.1) + (outputTokens + thoughtTokens) * 0.4) / 1_000_000).toFixed(2));
+      const costSavedUsd = Number((grossCostUsd * 0.34).toFixed(2));
+      const netCostUsd = Number((grossCostUsd - costSavedUsd).toFixed(2));
+      return {
+        bucket,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens: inputTokens + outputTokens + thoughtTokens,
+        tokensSaved,
+        aiRequests,
+        promptHits,
+        serverHits,
+        misses,
+        hitRatePct,
+        grossCostUsd,
+        netCostUsd,
+        costSavedUsd,
+        syncOps: aiRequests * 3,
+        audioUploadBytes: Math.round(260 * 1024 * 1024 * wave),
+      };
+    });
+
+    const byModel: UsageModelBreakdownRow[] = this.models.map((m, idx) => {
+      const requests = Math.round((m.requests30d ?? 800) * scale);
+      const inputTokens = requests * 1_120;
+      const outputTokens = requests * 420;
+      const thoughtTokens = m.tier === 'deep' ? requests * 260 : requests * 60;
+      const cachedInputTokens = Math.round(inputTokens * (m.provider === 'gemini' ? 0.42 : 0.24));
+      const grossCostUsd = Number(
+        ((inputTokens * m.inputCostPer1mUsd + (outputTokens + thoughtTokens) * m.outputCostPer1mUsd) / 1_000_000).toFixed(2),
+      );
+      const costSavedUsd = Number((grossCostUsd * (m.provider === 'gemini' ? 0.34 : 0.18)).toFixed(2));
+      return {
+        modelId: m.id,
+        displayName: m.displayName,
+        provider: m.provider,
+        requests,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens: inputTokens + outputTokens + thoughtTokens,
+        tokensSaved: cachedInputTokens + Math.round(requests * 280),
+        hitRatePct: Number((m.provider === 'gemini' ? 46.2 - idx * 3.1 : 27.5).toFixed(1)),
+        grossCostUsd,
+        netCostUsd: Number(Math.max(0, grossCostUsd - costSavedUsd).toFixed(2)),
+        costSavedUsd,
+      };
+    });
+
+    const totalReq = byModel.reduce((acc, m) => acc + m.requests, 0);
+    const totalInput = byModel.reduce((acc, m) => acc + m.inputTokens, 0);
+    const totalOutput = byModel.reduce((acc, m) => acc + m.outputTokens, 0);
+    const totalThought = byModel.reduce((acc, m) => acc + m.thoughtTokens, 0);
+    const totalCached = byModel.reduce((acc, m) => acc + m.cachedInputTokens, 0);
+    const totalGross = Number(byModel.reduce((acc, m) => acc + m.grossCostUsd, 0).toFixed(2));
+    const totalSaved = Number(byModel.reduce((acc, m) => acc + m.costSavedUsd, 0).toFixed(2));
+    const totalNet = Number(Math.max(0, totalGross - totalSaved).toFixed(2));
+
+    const actionShares: Array<{
+      action: UsageActionBreakdownRow['action'];
+      share: number;
+      promptRate: number;
+      serverRate: number;
+    }> = [
+      { action: 'chunk_synthesis', share: 0.54, promptRate: 0.38, serverRate: 0 },
+      { action: 'ask', share: 0.22, promptRate: 0.26, serverRate: 0.34 },
+      { action: 'polish', share: 0.15, promptRate: 0.22, serverRate: 0.28 },
+      { action: 'rebuild', share: 0.09, promptRate: 0.18, serverRate: 0.21 },
+    ];
+    const byAction: UsageActionBreakdownRow[] = actionShares.map((item) => {
+      const requests = Math.max(1, Math.round(totalReq * item.share));
+      const inputTokens = Math.round(totalInput * item.share);
+      const outputTokens = Math.round(totalOutput * item.share);
+      const thoughtTokens = Math.round(totalThought * item.share);
+      const cachedInputTokens = Math.round(totalCached * item.share);
+      const promptHits = Math.round(requests * item.promptRate);
+      const serverHits = Math.round(requests * item.serverRate);
+      const grossCostUsd = Number((totalGross * item.share).toFixed(2));
+      const costSavedUsd = Number((totalSaved * item.share).toFixed(2));
+      return {
+        action: item.action,
+        requests,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens: inputTokens + outputTokens + thoughtTokens,
+        tokensSaved: cachedInputTokens + serverHits * 2_100,
+        promptHits,
+        serverHits,
+        hitRatePct: Number((((promptHits + serverHits) / requests) * 100).toFixed(1)),
+        grossCostUsd,
+        netCostUsd: Number(Math.max(0, grossCostUsd - costSavedUsd).toFixed(2)),
+        costSavedUsd,
+      };
+    });
+
+    const allFootprints = Array.from(this.userCacheFootprints.values());
+    const activeEntries = allFootprints.reduce((acc, f) => acc + f.activeEntries, 0);
+    const totalCacheBytes = allFootprints.reduce((acc, f) => acc + f.totalBytes, 0);
+    const totalCacheHits = allFootprints.reduce((acc, f) => acc + f.totalHits, 0);
+    const totalCacheTokensSaved = allFootprints.reduce((acc, f) => acc + f.tokensSaved, 0);
+    const totalCacheCostSaved = Number(
+      allFootprints.reduce((acc, f) => acc + f.costSavedUsd, 0).toFixed(2),
+    );
+
+    const promptHits = byAction.reduce((acc, a) => acc + a.promptHits, 0);
+    const serverHits = byAction.reduce((acc, a) => acc + a.serverHits, 0);
+    const misses = Math.max(0, totalReq - promptHits - serverHits);
+
+    return {
+      range,
+      generatedAt: Date.now(),
+      totals: {
+        inputTokens: totalInput,
+        outputTokens: totalOutput,
+        cachedInputTokens: totalCached,
+        thoughtTokens: totalThought,
+        totalTokens: totalInput + totalOutput + totalThought,
+        tokensSaved: totalCached + totalCacheTokensSaved,
+        aiRequests: totalReq,
+        cacheHits: {
+          promptHits,
+          serverHits,
+          misses,
+          hitRatePct: Number((((promptHits + serverHits) / Math.max(1, totalReq)) * 100).toFixed(1)),
+        },
+        grossCostUsd: totalGross,
+        netCostUsd: totalNet,
+        costSavedUsd: totalSaved,
+        savingsPct: totalGross > 0 ? Number(((totalSaved / totalGross) * 100).toFixed(1)) : 0,
+        syncOps: timeline.reduce((acc, p) => acc + p.syncOps, 0),
+        audioUploadBytes: timeline.reduce((acc, p) => acc + p.audioUploadBytes, 0),
+        r2StorageBytes: this.audioObjects.reduce((acc, a) => acc + a.sizeBytes, 0) + 16 * 1024 ** 3,
+        errorCount: this.errorLogs.length * Math.max(1, Math.round(scale * 4)),
+        rateLimitedCount: Math.max(8, Math.round(92 * scale)),
+        p95ResponseMs: 580,
+      },
+      series: {
+        timeline,
+        byModel,
+        byAction,
+      },
+      cache: {
+        enabled: this.config.features.responseCacheEnabled !== false,
+        ttlSec: this.config.features.responseCacheTtlSec ?? 3600,
+        activeEntries,
+        expiredEntries: this.expiredCacheEntries,
+        totalBytes: totalCacheBytes + this.expiredCacheBytes,
+        totalHits: totalCacheHits,
+        totalCostSavedUsd: totalCacheCostSaved,
+        totalTokensSaved: totalCacheTokensSaved,
+        runtime: {
+          systemConfigCache: {
+            hits: this.runtimeConfigHits,
+            misses: this.runtimeConfigMisses,
+            entries: 1,
+            ttlSec: 10,
+          },
+          jwksCache: {
+            hits: this.runtimeJwksHits,
+            misses: this.runtimeJwksMisses,
+            entries: 2,
+            ttlSec: 300,
+          },
+        },
+      },
+    };
+  }
+
+  async listUsageUsers(filters?: {
+    range?: UsageRange;
+    search?: string;
+    mode?: string;
+    quotaStatus?: UsageQuotaStatusFilter;
+    sort?: UsageUsersSort;
+    order?: 'asc' | 'desc';
+    page?: number;
+    pageSize?: number;
+  }): Promise<UsageUsersListResponse> {
+    const range = filters?.range ?? '30d';
+    const q = (filters?.search ?? '').trim().toLowerCase();
+    const filtered = this.buildSampleUserLeaderboard(range).filter((row) => {
+      if (filters?.mode && filters.mode !== 'all' && row.accessMode !== filters.mode) return false;
+      if (filters?.quotaStatus === 'near_quota' && row.monthlyUsage.quotaPct < 80) return false;
+      if (filters?.quotaStatus === 'over_limit' && row.monthlyUsage.quotaPct < 100) return false;
+      if (
+        q &&
+        !row.email.toLowerCase().includes(q) &&
+        !row.displayName.toLowerCase().includes(q) &&
+        !row.userId.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const sort = filters?.sort ?? 'totalTokens';
+    const dir = filters?.order === 'asc' ? 1 : -1;
+    filtered.sort((a, b) => {
+      switch (sort) {
+        case 'cachedTokens':
+          return (a.period.cachedInputTokens - b.period.cachedInputTokens) * dir;
+        case 'cacheHitRate':
+          return (a.period.cacheHitRatePct - b.period.cacheHitRatePct) * dir;
+        case 'cost':
+          return (a.period.netCostUsd - b.period.netCostUsd) * dir;
+        case 'requests':
+          return (a.period.aiRequests - b.period.aiRequests) * dir;
+        case 'storage':
+          return (a.monthlyUsage.r2StorageUsedBytes - b.monthlyUsage.r2StorageUsedBytes) * dir;
+        case 'quotaPct':
+          return (a.monthlyUsage.quotaPct - b.monthlyUsage.quotaPct) * dir;
+        default:
+          return (a.period.totalTokens - b.period.totalTokens) * dir;
+      }
+    });
+
+    const paged = paginate(filtered, filters?.page ?? 1, filters?.pageSize ?? 25);
+    return {
+      range,
+      items: paged.items,
+      pagination: paged.pagination,
+    };
+  }
+
+  async exportUsageUsersCsv(filters?: {
+    range?: UsageRange;
+    search?: string;
+    mode?: string;
+    quotaStatus?: UsageQuotaStatusFilter;
+    sort?: UsageUsersSort;
+    order?: 'asc' | 'desc';
+  }): Promise<string> {
+    const res = await this.listUsageUsers({ ...filters, page: 1, pageSize: 100 });
+    const escapeCsv = (val: string | number): string => {
+      const str = String(val);
+      const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return /[",\n\r]/.test(neutralized) ? `"${neutralized.replace(/"/g, '""')}"` : neutralized;
+    };
+    const header = [
+      'user_id',
+      'email',
+      'display_name',
+      'access_mode',
+      'ai_units_total',
+      'ai_units_input',
+      'ai_units_output',
+      'ai_units_cached',
+      'ai_units_saved',
+      'cache_hit_rate_pct',
+      'requests',
+      'net_spend_usd',
+      'cost_saved_usd',
+      'storage_bytes',
+      'sync_ops',
+      'quota_pct',
+    ].join(',');
+    const rows = res.items.map((r) =>
+      [
+        r.userId,
+        r.email,
+        r.displayName,
+        r.accessMode,
+        r.period.totalTokens,
+        r.period.inputTokens,
+        r.period.outputTokens,
+        r.period.cachedInputTokens,
+        r.period.tokensSaved,
+        r.period.cacheHitRatePct,
+        r.period.aiRequests,
+        r.period.netCostUsd,
+        r.period.costSavedUsd,
+        r.monthlyUsage.r2StorageUsedBytes,
+        r.period.syncOps,
+        r.monthlyUsage.quotaPct,
+      ]
+        .map(escapeCsv)
+        .join(','),
+    );
+    return [header, ...rows].join('\n');
+  }
+
+  async getUsageUserDetail(userId: string, range: UsageRange): Promise<UsageUserDetailResponse> {
+    const userDetail = await this.getUserDetail(userId);
+    const leaderboard = this.buildSampleUserLeaderboard(range);
+    const row = leaderboard.find((r) => r.userId === userId);
+    if (!row) {
+      throw new AdminApiError(404, 'USER_NOT_FOUND', 'The requested account was not found.');
+    }
+    const days = range === '24h' ? 7 : range === '7d' ? 7 : range === '30d' ? 30 : 90;
+    const dates = buildDateRange(days);
+    const perDayInput = Math.max(1_000, Math.round(row.period.inputTokens / days));
+    const perDayOutput = Math.max(500, Math.round(row.period.outputTokens / days));
+    const perDayCached = Math.max(0, Math.round(row.period.cachedInputTokens / days));
+    const perDayThought = Math.max(0, Math.round(row.period.thoughtTokens / days));
+    const perDayReq = Math.max(1, Math.round(row.period.aiRequests / days));
+    const timeline: UsageTimelinePoint[] = dates.map((bucket, idx) => {
+      const wave = 0.72 + ((idx * 13) % 9) * 0.07;
+      const inputTokens = Math.round(perDayInput * wave);
+      const outputTokens = Math.round(perDayOutput * wave);
+      const cachedInputTokens = Math.round(perDayCached * wave);
+      const thoughtTokens = Math.round(perDayThought * wave);
+      const aiRequests = Math.max(1, Math.round(perDayReq * wave));
+      const promptHits = Math.round(aiRequests * 0.28);
+      const serverHits = Math.round(aiRequests * 0.14);
+      const misses = Math.max(0, aiRequests - promptHits - serverHits);
+      const grossCostUsd = Number(((inputTokens * 0.1 + (outputTokens + thoughtTokens) * 0.4) / 1_000_000).toFixed(3));
+      const costSavedUsd = Number((grossCostUsd * 0.32).toFixed(3));
+      return {
+        bucket,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens: inputTokens + outputTokens + thoughtTokens,
+        tokensSaved: cachedInputTokens + serverHits * 1_600,
+        aiRequests,
+        promptHits,
+        serverHits,
+        misses,
+        hitRatePct: Number((((promptHits + serverHits) / aiRequests) * 100).toFixed(1)),
+        grossCostUsd,
+        netCostUsd: Number(Math.max(0, grossCostUsd - costSavedUsd).toFixed(3)),
+        costSavedUsd,
+        syncOps: aiRequests * 3,
+        audioUploadBytes: Math.round(row.period.audioUploadBytes / days),
+      };
+    });
+
+    const summary = await this.getUsageSummary(range);
+    const scaleFactor =
+      summary.totals.totalTokens > 0 ? row.period.totalTokens / summary.totals.totalTokens : 0.1;
+    const byModel: UsageModelBreakdownRow[] = summary.series.byModel.slice(0, 3).map((m) => ({
+      ...m,
+      requests: Math.max(1, Math.round(m.requests * scaleFactor)),
+      inputTokens: Math.round(m.inputTokens * scaleFactor),
+      outputTokens: Math.round(m.outputTokens * scaleFactor),
+      cachedInputTokens: Math.round(m.cachedInputTokens * scaleFactor),
+      thoughtTokens: Math.round(m.thoughtTokens * scaleFactor),
+      totalTokens: Math.round(m.totalTokens * scaleFactor),
+      tokensSaved: Math.round(m.tokensSaved * scaleFactor),
+      grossCostUsd: Number((m.grossCostUsd * scaleFactor).toFixed(2)),
+      netCostUsd: Number((m.netCostUsd * scaleFactor).toFixed(2)),
+      costSavedUsd: Number((m.costSavedUsd * scaleFactor).toFixed(2)),
+    }));
+    const byAction: UsageActionBreakdownRow[] = summary.series.byAction.map((a) => ({
+      ...a,
+      requests: Math.max(1, Math.round(a.requests * scaleFactor)),
+      inputTokens: Math.round(a.inputTokens * scaleFactor),
+      outputTokens: Math.round(a.outputTokens * scaleFactor),
+      cachedInputTokens: Math.round(a.cachedInputTokens * scaleFactor),
+      thoughtTokens: Math.round(a.thoughtTokens * scaleFactor),
+      totalTokens: Math.round(a.totalTokens * scaleFactor),
+      tokensSaved: Math.round(a.tokensSaved * scaleFactor),
+      promptHits: Math.round(a.promptHits * scaleFactor),
+      serverHits: Math.round(a.serverHits * scaleFactor),
+      grossCostUsd: Number((a.grossCostUsd * scaleFactor).toFixed(2)),
+      netCostUsd: Number((a.netCostUsd * scaleFactor).toFixed(2)),
+      costSavedUsd: Number((a.costSavedUsd * scaleFactor).toFixed(2)),
+    }));
+
+    return {
+      range,
+      user: userDetail.user,
+      period: row.period,
+      timeline,
+      byModel,
+      byAction,
+      cacheFootprint: row.cacheFootprint,
+      recentLectures: userDetail.recentLectures,
+    };
+  }
+
+  async purgeCache(scope: CachePurgeScope, userId?: string): Promise<CachePurgeResponse> {
+    let deletedEntries = 0;
+    let freedBytes = 0;
+    if (scope === 'expired') {
+      deletedEntries = this.expiredCacheEntries;
+      freedBytes = this.expiredCacheBytes;
+      this.expiredCacheEntries = 0;
+      this.expiredCacheBytes = 0;
+    } else if (scope === 'user' && userId) {
+      const existing = this.userCacheFootprints.get(userId);
+      if (existing) {
+        deletedEntries = existing.activeEntries;
+        freedBytes = existing.totalBytes;
+        this.userCacheFootprints.set(userId, {
+          activeEntries: 0,
+          totalBytes: 0,
+          totalHits: 0,
+          tokensSaved: existing.tokensSaved,
+          costSavedUsd: existing.costSavedUsd,
+        });
+      }
+    } else {
+      for (const [uid, entry] of this.userCacheFootprints.entries()) {
+        deletedEntries += entry.activeEntries;
+        freedBytes += entry.totalBytes;
+        this.userCacheFootprints.set(uid, {
+          activeEntries: 0,
+          totalBytes: 0,
+          totalHits: 0,
+          tokensSaved: entry.tokensSaved,
+          costSavedUsd: entry.costSavedUsd,
+        });
+      }
+      deletedEntries += this.expiredCacheEntries;
+      freedBytes += this.expiredCacheBytes;
+      this.expiredCacheEntries = 0;
+      this.expiredCacheBytes = 0;
+    }
+
+    this.appendAudit(
+      'cache.purge',
+      'synthesis_cache',
+      scope === 'user' && userId ? userId : scope,
+      `Purged ${deletedEntries} cached entries (${freedBytes} bytes) for scope ${scope}.`,
+      { deletedEntries, freedBytes },
+      { activeEntries: scope === 'all' ? 0 : undefined },
+    );
+
+    return {
+      purged: true,
+      scope,
+      userId: scope === 'user' ? (userId ?? null) : null,
+      deletedEntries,
+      freedBytes,
+    };
   }
 }

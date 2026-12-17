@@ -113,11 +113,11 @@ function renderInterruptedBanner(params: Readonly<{
   return (
     <div
       role="status"
-      className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+      className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
       style={{
         backgroundColor: 'var(--warning-bg)',
         color: 'var(--warning-text)',
-        borderLeft: '3px solid var(--warning-border)',
+        border: '1px solid var(--warning-surface-border)',
       }}
     >
       <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -221,11 +221,11 @@ export function SetupAndAlertBanners({
           role="status"
           aria-live="polite"
           data-testid="pending-capture-banner"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
           style={{
             backgroundColor: 'var(--warning-bg)',
             color: 'var(--warning-text)',
-            borderLeft: '3px solid var(--warning-border)',
+            border: '1px solid var(--warning-surface-border)',
           }}
         >
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -254,11 +254,11 @@ export function SetupAndAlertBanners({
         <div
           role="alert"
           data-testid="meeting-capture-notice"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
           style={{
             backgroundColor: 'var(--warning-bg)',
             color: 'var(--warning-text)',
-            borderLeft: '3px solid var(--warning-border)',
+            border: '1px solid var(--warning-surface-border)',
           }}
         >
           <div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -286,11 +286,11 @@ export function SetupAndAlertBanners({
       {showSilenced && lectureId !== null ? (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-3 rounded-lg px-4 py-2.5"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] px-4 py-2.5"
           style={{
             backgroundColor: 'var(--warning-bg)',
             color: 'var(--warning-text)',
-            borderLeft: '3px solid var(--warning-border)',
+            border: '1px solid var(--warning-surface-border)',
           }}
         >
           <div className="flex min-w-0 items-center gap-2.5">

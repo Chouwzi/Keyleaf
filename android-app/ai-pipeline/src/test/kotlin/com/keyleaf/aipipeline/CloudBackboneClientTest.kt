@@ -33,6 +33,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CloudBackboneClientTest {
@@ -1004,6 +1005,153 @@ class CloudBackboneClientTest {
             emojiPattern.matcher(message).find(),
             "Canonical UX banned emoji found in user message: '$message'",
         )
+    }
+
+    @Test
+    fun supportsEntitySyncOpKindsWithOptionalLectureIdAndDeleteLectureAudio() = runTest {
+        val seenMethodsAndPaths = CopyOnWriteArrayList<Pair<String, String>>()
+        val deleteStatus = AtomicInteger(200)
+        val srv = startServer { req ->
+            seenMethodsAndPaths.add(req.method to req.path)
+            when {
+                req.method == "POST" && req.path == "/v1/sync/ops" -> jsonResp(
+                    200,
+                    """
+                    {
+                      "results": [
+                        {"clientOpId": "op-course-1", "outcome": "APPLIED", "serverSeq": 10},
+                        {"clientOpId": "op-pref-1", "outcome": "APPLIED", "serverSeq": 11},
+                        {"clientOpId": "op-lec-1", "outcome": "APPLIED", "serverSeq": 12}
+                      ],
+                      "shouldRebalanceLectureIds": []
+                    }
+                    """.trimIndent(),
+                )
+                req.method == "GET" && req.path == "/v1/sync/ops" -> jsonResp(
+                    200,
+                    """
+                    {
+                      "ops": [
+                        {
+                          "serverSeq": 10,
+                          "userId": "11111111-1111-4111-8111-111111111111",
+                          "clientOpId": "op-course-1",
+                          "lectureId": null,
+                          "entityType": "course",
+                          "entityId": "course-1",
+                          "opKind": "upsert_course",
+                          "actor": "user",
+                          "payload": {"title": "Physics 101"}
+                        },
+                        {
+                          "serverSeq": 11,
+                          "userId": "11111111-1111-4111-8111-111111111111",
+                          "clientOpId": "op-pref-1",
+                          "lectureId": null,
+                          "entityType": "studio_preferences",
+                          "entityId": "prefs",
+                          "opKind": "update_preferences",
+                          "actor": "user",
+                          "payload": {"summaryStyle": "study"}
+                        },
+                        {
+                          "serverSeq": 12,
+                          "userId": "11111111-1111-4111-8111-111111111111",
+                          "clientOpId": "op-lec-1",
+                          "lectureId": "lec-1",
+                          "entityType": "lecture",
+                          "entityId": "lec-1",
+                          "opKind": "upsert_lecture",
+                          "actor": "user",
+                          "payload": {"courseId": "course-1", "title": "Kinematics"}
+                        },
+                        {
+                          "serverSeq": 13,
+                          "userId": "11111111-1111-4111-8111-111111111111",
+                          "clientOpId": "op-del-lec",
+                          "lectureId": "lec-1",
+                          "entityType": "lecture",
+                          "entityId": "lec-1",
+                          "opKind": "delete_lecture",
+                          "actor": "user",
+                          "payload": {}
+                        },
+                        {
+                          "serverSeq": 14,
+                          "userId": "11111111-1111-4111-8111-111111111111",
+                          "clientOpId": "op-del-course",
+                          "lectureId": null,
+                          "entityType": "course",
+                          "entityId": "course-1",
+                          "opKind": "delete_course",
+                          "actor": "user",
+                          "payload": {}
+                        }
+                      ],
+                      "latestSeq": 14,
+                      "hasMore": false
+                    }
+                    """.trimIndent(),
+                )
+                req.method == "DELETE" && req.path == "/v1/audio/lec-1" -> {
+                    val code = deleteStatus.get()
+                    if (code == 200) {
+                        jsonResp(200, """{"deleted":true}""")
+                    } else {
+                        jsonResp(404, """{"error":{"code":"AUDIO_NOT_FOUND"}}""")
+                    }
+                }
+                else -> jsonResp(404, """{"error":{"code":"NOT_FOUND"}}""")
+            }
+        }
+
+        val client = createLoopbackClient(srv.port, token = "jwt-sync-parity")
+        val pushRes = client.pushOps(
+            listOf(
+                CloudSyncOpInput(
+                    clientOpId = "op-course-1",
+                    lectureId = null,
+                    entityId = "course-1",
+                    opKind = CloudSyncOpKind.UPSERT_COURSE,
+                    actor = CloudSyncActor.USER,
+                ),
+                CloudSyncOpInput(
+                    clientOpId = "op-pref-1",
+                    lectureId = null,
+                    entityId = "prefs",
+                    opKind = CloudSyncOpKind.UPDATE_PREFERENCES,
+                    actor = CloudSyncActor.USER,
+                ),
+                CloudSyncOpInput(
+                    clientOpId = "op-lec-1",
+                    lectureId = "lec-1",
+                    entityId = "lec-1",
+                    opKind = CloudSyncOpKind.UPSERT_LECTURE,
+                    actor = CloudSyncActor.USER,
+                ),
+            ),
+        )
+        assertEquals(3, pushRes.results.size)
+
+        val pulled = client.pullOps(0L)
+        assertEquals(
+            listOf(
+                CloudSyncOpKind.UPSERT_COURSE,
+                CloudSyncOpKind.UPDATE_PREFERENCES,
+                CloudSyncOpKind.UPSERT_LECTURE,
+                CloudSyncOpKind.DELETE_LECTURE,
+                CloudSyncOpKind.DELETE_COURSE,
+            ),
+            pulled.ops.map { it.opKind },
+        )
+        assertNull(pulled.ops[0].lectureId)
+        assertNull(pulled.ops[1].lectureId)
+        assertEquals("lec-1", pulled.ops[2].lectureId)
+
+        assertTrue(client.deleteLectureAudio("lec-1"))
+        deleteStatus.set(404)
+        assertFalse(client.deleteLectureAudio("lec-1"))
+        assertTrue(("DELETE" to "/v1/audio/lec-1") in seenMethodsAndPaths)
     }
 
     private data class HttpReq(

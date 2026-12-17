@@ -1,8 +1,6 @@
 import {
-  compareKeysAscii,
   isValidKey,
   needsRebalance,
-  rebalanceKeys,
   SERVER_REBALANCE_THRESHOLD,
 } from './fractionalIndex';
 import {
@@ -19,17 +17,16 @@ import {
   type BlockType,
   type CalloutKind,
   type CapturePace,
-  type CourseRecord,
   type FinalReviewDepth,
   type NoteBlockRecord,
   type NoteSummaryStyle,
   type StudioPreferences,
 } from './types';
 
-export type SyncActor = 'user' | 'ai_synthesis' | 'system_rebalance';
-export type ClientSyncActor = 'user' | 'ai_synthesis';
+type SyncActor = 'user' | 'ai_synthesis' | 'system_rebalance';
+type ClientSyncActor = 'user' | 'ai_synthesis';
 
-export type SyncOpKind =
+type SyncOpKind =
   | 'upsert_course'
   | 'delete_course'
   | 'upsert_lecture'
@@ -57,7 +54,7 @@ export type SyncConflictReason =
   | 'INVALID_REPLACEMENT_ID'
   | 'INVALID_PAYLOAD';
 
-export interface ReplacementBlockPayload {
+interface ReplacementBlockPayload {
   id: string;
   sortKey?: string;
   type?: BlockType;
@@ -91,6 +88,9 @@ export interface SyncOpPayload {
   endedAt?: number | null;
   durationMs?: number;
   audioPath?: string;
+  starred?: boolean;
+  privateNoteBlockIds?: string[];
+  publicNoteBlockIds?: string[];
   summaryStyle?: StudioPreferences['summaryStyle'];
   customSummaryPrompt?: string;
   finalReviewDepth?: StudioPreferences['finalReviewDepth'];
@@ -139,6 +139,7 @@ export interface SyncOpResult {
 export interface PullOpsResult {
   ops: SyncOpRecord[];
   latestSeq: number;
+  nextAfterSeq: number;
   hasMore: boolean;
 }
 
@@ -310,7 +311,10 @@ export function resolveOpUpdatedAt(payload: SyncOpPayload, nowMs: number): numbe
     : nowMs;
 }
 
-export function normalizeCourseUpsertPayload(payload: SyncOpPayload): {
+export function normalizeCourseUpsertPayload(
+  payload: SyncOpPayload,
+  existing?: { title: string; colorHex: string; glossaryHint: string },
+): {
   title: string;
   colorHex: string;
   glossaryHint: string;
@@ -318,13 +322,15 @@ export function normalizeCourseUpsertPayload(payload: SyncOpPayload): {
   const title =
     typeof payload.title === 'string' && payload.title.trim().length > 0
       ? payload.title.trim().slice(0, 200)
-      : 'Untitled Course';
+      : (existing?.title ?? 'Untitled Course');
   const colorHex =
     typeof payload.colorHex === 'string' && /^#[0-9A-Fa-f]{6}$/.test(payload.colorHex)
       ? payload.colorHex
-      : '#2563EB';
+      : (existing?.colorHex ?? '#2563EB');
   const glossaryHint =
-    typeof payload.glossaryHint === 'string' ? payload.glossaryHint.slice(0, 4000) : '';
+    typeof payload.glossaryHint === 'string'
+      ? payload.glossaryHint.slice(0, 4000)
+      : (existing?.glossaryHint ?? '');
   return { title, colorHex, glossaryHint };
 }
 
@@ -344,7 +350,7 @@ export function normalizeLectureUpsertPayload(
   const courseId =
     typeof payload.courseId === 'string' && isValidEntityId(payload.courseId)
       ? payload.courseId
-      : 'course-default';
+      : (existing?.courseId ?? 'course-default');
   const title =
     typeof payload.title === 'string' && payload.title.trim().length > 0
       ? payload.title.trim().slice(0, 300)
@@ -359,13 +365,13 @@ export function normalizeLectureUpsertPayload(
       ? Math.floor(payload.startedAt)
       : nowMs);
   const endedAt =
-    typeof payload.endedAt === 'number' &&
-    Number.isFinite(payload.endedAt) &&
-    payload.endedAt >= startedAt
-      ? Math.floor(payload.endedAt)
-      : payload.endedAt === null
-        ? null
-        : (existing?.endedAt ?? null);
+    payload.endedAt === null
+      ? null
+      : typeof payload.endedAt === 'number' && Number.isFinite(payload.endedAt) && payload.endedAt >= 0
+        ? Math.max(startedAt, Math.floor(payload.endedAt))
+        : existing?.endedAt !== undefined && existing.endedAt !== null
+          ? Math.max(startedAt, existing.endedAt)
+          : null;
   const durationMs =
     typeof payload.durationMs === 'number' &&
     Number.isFinite(payload.durationMs) &&
@@ -660,460 +666,6 @@ export function prepareReplaceBlock(
   };
 }
 
-/**
- * In-memory StorageBackend mirroring SQL migrations 0001 + 0002 + 0003 semantics exactly:
- *   - Strict tenant scoping on every lookup and mutation
- *   - Idempotent (userId, clientOpId) deduplication
- *   - Single-source user_locked CAS rejecting AI mutations without modifying rows
- *   - Base-62 FractionalIndex sort_key validation
- *   - Server-only rebalanceLecture bumping rebalanceEpoch and logging RebalanceLectureKeys
- */
-export class InMemorySyncStorageBackend implements SyncStorageBackend {
-  private readonly courses = new Map<string, CourseRecord>();
-  private readonly lectures = new Map<string, LectureRecord>();
-  private readonly blocks = new Map<string, NoteBlockRecord>();
-  private readonly preferences = new Map<string, StudioPreferences>();
-  private readonly ops: SyncOpRecord[] = [];
-  private readonly opByUserAndClientId = new Map<string, SyncOpRecord>();
-  private nextSeq = 1;
-  private readonly clock: () => number;
-
-  constructor(clock: () => number = () => Date.now()) {
-    this.clock = clock;
-  }
-
-  private tenantKey(userId: string, id: string): string {
-    return `${userId}:${id}`;
-  }
-
-  seedCourse(record: {
-    userId: string;
-    id: string;
-    title?: string;
-    colorHex?: string;
-    glossaryHint?: string;
-  }): CourseRecord {
-    const uid = normalizeUuid(record.userId);
-    if (!isValidEntityId(record.id)) {
-      throw new CloudApiError(400, 'INVALID_REQUEST');
-    }
-    const now = this.clock();
-    const course: CourseRecord = {
-      id: record.id,
-      userId: uid,
-      title: record.title ?? 'General Course',
-      colorHex: record.colorHex ?? '#2563EB',
-      glossaryHint: record.glossaryHint ?? '',
-      createdAt: now,
-      updatedAt: now,
-      deletedAt: null,
-    };
-    this.courses.set(this.tenantKey(uid, course.id), course);
-    return { ...course };
-  }
-
-  seedLecture(record: {
-    userId: string;
-    id: string;
-    courseId?: string;
-    title?: string;
-    status?: 'RECORDING' | 'PAUSED' | 'COMPLETED';
-    durationMs?: number;
-    rebalanceEpoch?: number;
-  }): LectureRecord {
-    const uid = normalizeUuid(record.userId);
-    if (!isValidEntityId(record.id)) {
-      throw new CloudApiError(400, 'INVALID_LECTURE_ID');
-    }
-    const courseId = record.courseId ?? 'course-default';
-    const courseKey = this.tenantKey(uid, courseId);
-    const now = this.clock();
-    if (!this.courses.has(courseKey)) {
-      this.courses.set(courseKey, {
-        id: courseId,
-        userId: uid,
-        title: courseId === 'course-default' ? 'General Course' : courseId,
-        colorHex: '#2563EB',
-        glossaryHint: '',
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null,
-      });
-    }
-    const lecture: LectureRecord = {
-      id: record.id,
-      userId: uid,
-      courseId,
-      title: record.title ?? 'Untitled Lecture',
-      status: record.status ?? 'RECORDING',
-      startedAt: now,
-      endedAt: record.status === 'COMPLETED' ? now : null,
-      durationMs: record.durationMs ?? 0,
-      audioPath: '',
-      updatedAt: now,
-      rebalanceEpoch: record.rebalanceEpoch ?? 0,
-      deletedAt: null,
-    };
-    this.lectures.set(this.tenantKey(uid, lecture.id), lecture);
-    return { ...lecture };
-  }
-
-  // Admin / inspection helpers (used by InMemoryAdminStore)
-  listAllCourses(includeDeleted: boolean = false): CourseRecord[] {
-    const out: CourseRecord[] = [];
-    for (const c of this.courses.values()) {
-      if (!includeDeleted && c.deletedAt !== null) continue;
-      out.push({ ...c });
-    }
-    return out;
-  }
-
-  listAllLectures(includeDeleted: boolean = false): LectureRecord[] {
-    const out: LectureRecord[] = [];
-    for (const l of this.lectures.values()) {
-      if (!includeDeleted && l.deletedAt !== null) continue;
-      out.push({ ...l });
-    }
-    return out;
-  }
-
-  listAllBlocks(): NoteBlockRecord[] {
-    return [...this.blocks.values()].map((b) => ({ ...b }));
-  }
-
-  listAllOps(): SyncOpRecord[] {
-    return [...this.ops];
-  }
-
-  deleteCourseHard(userId: string, courseId: string): { deletedLectureIds: string[] } {
-    const uid = normalizeUuid(userId);
-    const key = this.tenantKey(uid, courseId);
-    if (!this.courses.has(key)) {
-      throw new CloudApiError(404, 'NOT_FOUND');
-    }
-    this.courses.delete(key);
-    const deletedLectureIds: string[] = [];
-    for (const [lKey, l] of this.lectures.entries()) {
-      if (l.userId === uid && l.courseId === courseId) {
-        deletedLectureIds.push(l.id);
-        this.lectures.delete(lKey);
-      }
-    }
-    const deletedSet = new Set(deletedLectureIds);
-    for (const [bKey, b] of this.blocks.entries()) {
-      if (b.userId === uid && deletedSet.has(b.lectureId)) {
-        this.blocks.delete(bKey);
-      }
-    }
-    return { deletedLectureIds };
-  }
-
-  deleteLectureHard(userId: string, lectureId: string): boolean {
-    const uid = normalizeUuid(userId);
-    const key = this.tenantKey(uid, lectureId);
-    if (!this.lectures.has(key)) {
-      return false;
-    }
-    this.lectures.delete(key);
-    for (const [bKey, b] of this.blocks.entries()) {
-      if (b.userId === uid && b.lectureId === lectureId) {
-        this.blocks.delete(bKey);
-      }
-    }
-    return true;
-  }
-
-  deleteUserData(userId: string): { deletedLectureIds: string[] } {
-    const uid = normalizeUuid(userId);
-    const deletedLectureIds: string[] = [];
-    for (const [k, c] of this.courses.entries()) {
-      if (c.userId === uid) this.courses.delete(k);
-    }
-    for (const [k, l] of this.lectures.entries()) {
-      if (l.userId === uid) {
-        deletedLectureIds.push(l.id);
-        this.lectures.delete(k);
-      }
-    }
-    for (const [k, b] of this.blocks.entries()) {
-      if (b.userId === uid) this.blocks.delete(k);
-    }
-    this.preferences.delete(uid);
-    return { deletedLectureIds };
-  }
-
-  async getLecture(userId: string, lectureId: string): Promise<LectureRecord | null> {
-    const found = this.lectures.get(this.tenantKey(userId, lectureId));
-    if (!found || found.deletedAt !== null) {
-      return null;
-    }
-    return { ...found };
-  }
-
-  async listBlocks(userId: string, lectureId: string): Promise<NoteBlockRecord[]> {
-    const rows: NoteBlockRecord[] = [];
-    for (const block of this.blocks.values()) {
-      if (block.userId === userId && block.lectureId === lectureId) {
-        rows.push({ ...block });
-      }
-    }
-    rows.sort((a, b) => compareKeysAscii(a.sortKey, b.sortKey) || compareKeysAscii(a.id, b.id));
-    return rows;
-  }
-
-  async applyOp(userId: string, op: SyncOpInput): Promise<SyncOpResult> {
-    if (op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX)) {
-      return makeSyncResult(op.clientOpId, 'INVALID', 'INVALID_PAYLOAD');
-    }
-
-    const opDedupKey = this.tenantKey(userId, op.clientOpId);
-    const duplicate = this.opByUserAndClientId.get(opDedupKey);
-    if (duplicate) {
-      return makeSyncResult(
-        op.clientOpId,
-        'DUPLICATE',
-        null,
-        duplicate.resultingRevision,
-        duplicate.serverSeq,
-      );
-    }
-
-    const nowMs = this.clock();
-
-    // Entity ops: courses, lectures, studio_preferences
-    if (isEntitySyncOpKind(op.opKind)) {
-      if (op.actor !== 'user') {
-        return makeSyncResult(op.clientOpId, 'CONFLICT', 'USER_ACTOR_REQUIRED');
-      }
-      let entityType: SyncOpRecord['entityType'] = 'course';
-      let lectureId = op.lectureId;
-      if (op.opKind === 'upsert_course') {
-        entityType = 'course';
-        const normalized = normalizeCourseUpsertPayload(op.payload);
-        const existing = this.courses.get(this.tenantKey(userId, op.entityId));
-        this.courses.set(this.tenantKey(userId, op.entityId), {
-          id: op.entityId,
-          userId,
-          ...normalized,
-          createdAt: existing?.createdAt ?? nowMs,
-          updatedAt: nowMs,
-          deletedAt: null,
-        });
-      } else if (op.opKind === 'delete_course') {
-        entityType = 'course';
-        const existing = this.courses.get(this.tenantKey(userId, op.entityId));
-        if (existing) {
-          existing.deletedAt = nowMs;
-          existing.updatedAt = nowMs;
-        }
-      } else if (op.opKind === 'upsert_lecture') {
-        entityType = 'lecture';
-        lectureId = op.entityId;
-        const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
-        const normalized = normalizeLectureUpsertPayload(op.payload, nowMs, existing);
-        if (!this.courses.has(this.tenantKey(userId, normalized.courseId))) {
-          this.seedCourse({ userId, id: normalized.courseId });
-        }
-        this.lectures.set(this.tenantKey(userId, op.entityId), {
-          id: op.entityId,
-          userId,
-          ...normalized,
-          rebalanceEpoch: existing?.rebalanceEpoch ?? 0,
-          updatedAt: nowMs,
-          deletedAt: null,
-        });
-      } else if (op.opKind === 'delete_lecture') {
-        entityType = 'lecture';
-        lectureId = op.entityId;
-        const existing = this.lectures.get(this.tenantKey(userId, op.entityId));
-        if (existing) {
-          existing.deletedAt = nowMs;
-          existing.updatedAt = nowMs;
-        }
-      } else {
-        entityType = 'studio_preferences';
-        const prev = this.preferences.get(userId) ?? DEFAULT_STUDIO_PREFERENCES;
-        this.preferences.set(userId, normalizePreferencesPayload(op.payload, prev));
-      }
-
-      const seq = this.nextSeq;
-      this.nextSeq += 1;
-      const opRecord: SyncOpRecord = {
-        serverSeq: seq,
-        userId,
-        clientOpId: op.clientOpId,
-        lectureId,
-        entityType,
-        entityId: op.entityId,
-        opKind: op.opKind,
-        actor: op.actor,
-        baseRevision: null,
-        resultingRevision: null,
-        rebalanceEpoch: null,
-        payload: op.payload,
-        createdAt: nowMs,
-      };
-      this.ops.push(opRecord);
-      this.opByUserAndClientId.set(opDedupKey, opRecord);
-      return makeSyncResult(op.clientOpId, 'APPLIED', null, null, seq);
-    }
-
-    const lecture = this.lectures.get(this.tenantKey(userId, op.lectureId));
-    if (!lecture || lecture.deletedAt !== null) {
-      return makeSyncResult(op.clientOpId, 'NOT_FOUND', 'LECTURE_NOT_FOUND');
-    }
-
-    const fieldError = validateOptionalBlockFields(op.payload);
-    if (fieldError) {
-      return makeSyncResult(op.clientOpId, 'INVALID', fieldError);
-    }
-
-    const updatedAt = resolveOpUpdatedAt(op.payload, nowMs);
-    const blockKey = this.tenantKey(userId, op.entityId);
-    const existing = this.blocks.get(blockKey) ?? null;
-    let nextRevision = 1;
-    let triggerRebalance = false;
-
-    if (op.opKind === 'insert_block') {
-      const prepared = prepareInsertBlock(userId, op, existing, updatedAt);
-      if ('error' in prepared) return prepared.error;
-      this.blocks.set(blockKey, prepared.block);
-      nextRevision = 1;
-      triggerRebalance = prepared.triggerRebalance;
-    } else if (op.opKind === 'replace_block') {
-      const repId =
-        op.payload.replacement && typeof op.payload.replacement.id === 'string'
-          ? op.payload.replacement.id
-          : '';
-      const repExists = repId ? this.blocks.has(this.tenantKey(userId, repId)) : false;
-      const prepared = prepareReplaceBlock(userId, op, existing, repExists, updatedAt);
-      if ('error' in prepared) return prepared.error;
-      nextRevision = prepared.nextRevision;
-      this.blocks.set(blockKey, {
-        ...existing!,
-        status: 'retracted',
-        supersededBy: prepared.replacement.id,
-        revision: nextRevision,
-        updatedAt,
-      });
-      this.blocks.set(this.tenantKey(userId, prepared.replacement.id), prepared.replacement);
-      triggerRebalance = prepared.triggerRebalance;
-    } else {
-      const casErr = validateExistingBlockMutation(op, existing);
-      if (casErr || !existing) return casErr ?? makeSyncResult(op.clientOpId, 'NOT_FOUND', 'BLOCK_NOT_FOUND');
-      if (op.opKind === 'delete_block') {
-        nextRevision = existing.revision + 1;
-        this.blocks.delete(blockKey);
-      } else {
-        const computed = computeUpdatedBlockState(op, existing, updatedAt);
-        if ('error' in computed) return computed.error;
-        nextRevision = computed.nextRevision;
-        this.blocks.set(blockKey, computed.updated);
-        triggerRebalance = computed.triggerRebalance;
-      }
-    }
-
-    const seq = this.nextSeq;
-    this.nextSeq += 1;
-
-    const opRecord: SyncOpRecord = {
-      serverSeq: seq,
-      userId,
-      clientOpId: op.clientOpId,
-      lectureId: op.lectureId,
-      entityType: 'note_block',
-      entityId: op.entityId,
-      opKind: op.opKind,
-      actor: op.actor,
-      baseRevision: op.baseRevision ?? null,
-      resultingRevision: nextRevision,
-      rebalanceEpoch: null,
-      payload: op.payload,
-      createdAt: nowMs,
-    };
-
-    this.ops.push(opRecord);
-    this.opByUserAndClientId.set(opDedupKey, opRecord);
-    return makeSyncResult(op.clientOpId, 'APPLIED', null, nextRevision, seq, triggerRebalance);
-  }
-
-  async pullOps(userId: string, afterSeq: number, limit: number): Promise<PullOpsResult> {
-    const matching = this.ops.filter((op) => op.userId === userId && op.serverSeq > afterSeq);
-    const hasMore = matching.length > limit;
-    const page = matching.slice(0, limit);
-    const latestSeq = page.length > 0 ? page[page.length - 1]!.serverSeq : afterSeq;
-    return {
-      ops: page,
-      latestSeq,
-      hasMore,
-    };
-  }
-
-  async rebalanceLecture(userId: string, lectureId: string): Promise<RebalanceResult> {
-    const lectureKey = this.tenantKey(userId, lectureId);
-    const lecture = this.lectures.get(lectureKey);
-    if (!lecture || lecture.deletedAt !== null) {
-      throw new CloudApiError(404, 'NOT_FOUND');
-    }
-
-    const ordered = await this.listBlocks(userId, lectureId);
-    const freshKeys = rebalanceKeys(ordered.length);
-    const keyMap: Record<string, string> = {};
-    const nowMs = this.clock();
-
-    for (let i = 0; i < ordered.length; i += 1) {
-      const block = ordered[i]!;
-      const nextKey = freshKeys[i]!;
-      keyMap[block.id] = nextKey;
-      const existing = this.blocks.get(this.tenantKey(userId, block.id));
-      if (existing) {
-        this.blocks.set(this.tenantKey(userId, block.id), {
-          ...existing,
-          sortKey: nextKey,
-          updatedAt: nowMs,
-        });
-      }
-    }
-
-    const nextEpoch = lecture.rebalanceEpoch + 1;
-    lecture.rebalanceEpoch = nextEpoch;
-    lecture.updatedAt = nowMs;
-
-    const seq = this.nextSeq;
-    this.nextSeq += 1;
-
-    const clientOpId = `rebalance:${lectureId}:${nextEpoch}`;
-    const opRecord: SyncOpRecord = {
-      serverSeq: seq,
-      userId,
-      clientOpId,
-      lectureId,
-      entityType: 'rebalance',
-      entityId: lectureId,
-      opKind: 'rebalance_lecture_keys',
-      actor: 'system_rebalance',
-      baseRevision: null,
-      resultingRevision: null,
-      rebalanceEpoch: nextEpoch,
-      payload: {
-        rebalanceEpoch: nextEpoch,
-        keyMap,
-      },
-      createdAt: nowMs,
-    };
-    this.ops.push(opRecord);
-    this.opByUserAndClientId.set(this.tenantKey(userId, clientOpId), opRecord);
-
-    return {
-      lectureId,
-      rebalanceEpoch: nextEpoch,
-      serverSeq: seq,
-      updatedCount: ordered.length,
-      keyMap,
-    };
-  }
-}
-
 const VALID_CLIENT_OP_KINDS: ReadonlySet<string> = new Set([
   'upsert_course',
   'delete_course',
@@ -1164,6 +716,10 @@ export class OpLogSyncEngine {
         ? op.lectureId === '' || op.lectureId === undefined || isValidEntityId(op.lectureId)
         : isValidEntityId(op?.lectureId);
 
+      const lectureMatchesEntity =
+        (op?.opKind !== 'upsert_lecture' && op?.opKind !== 'delete_lecture') ||
+        op.lectureId === op.entityId;
+
       if (
         !op ||
         typeof op !== 'object' ||
@@ -1173,6 +729,7 @@ export class OpLogSyncEngine {
         op.clientOpId.startsWith(RESERVED_REBALANCE_OP_PREFIX) ||
         !lectureValid ||
         !isValidEntityId(op.entityId) ||
+        !lectureMatchesEntity ||
         !VALID_CLIENT_OP_KINDS.has(op.opKind) ||
         (op.actor !== 'user' && op.actor !== 'ai_synthesis') ||
         !op.payload ||
@@ -1210,10 +767,10 @@ export class OpLogSyncEngine {
 
   async pullOps(userId: string, afterSeq: number = 0, limit: number = 100): Promise<PullOpsResult> {
     const uid = normalizeUuid(userId);
-    if (!Number.isInteger(afterSeq) || afterSeq < 0) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
-    if (!Number.isInteger(limit) || limit < 1) {
+    if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
     const clampedLimit = Math.min(limit, MAX_PULL_LIMIT);

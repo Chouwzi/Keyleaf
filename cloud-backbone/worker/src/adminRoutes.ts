@@ -1,4 +1,5 @@
 import {
+  escapeCsvCell,
   extractAudioRowState,
   paginateArray,
   type ControlPlaneStore,
@@ -18,6 +19,7 @@ import {
   validatePatchModelInput,
 } from './modelCatalog';
 import { NoteSynthesisModule } from './noteSynthesis';
+import { getAdminOAuthProvidersStatus } from './oauth';
 import type { OpLogSyncEngine } from './opLogSync';
 import { isValidCanonicalAudioKey, listAllR2AudioKeys } from './r2Audio';
 import {
@@ -36,11 +38,16 @@ import {
   type AdminModelRecord,
   type AdminOverviewRange,
   type AdminProviderKeyPoolResponse,
+  type AdminQuotaStatusFilter,
   type AdminSystemConfigResponse,
+  type AdminUsageUsersSort,
+  type AdminUserUsageRow,
   type AuditOutcome,
+  type CachePurgeScope,
   type ErrorSeverity,
   type ProviderStatusSummary,
   type R2BucketLike,
+  type RuntimeCacheStatsSnapshot,
   type SystemConfigRecord,
   type UserQuotas,
   type UserRole,
@@ -55,7 +62,7 @@ export interface AdminActor {
   sourceIp: string;
 }
 
-export interface AdminRouteContext {
+interface AdminRouteContext {
   request: Request;
   rawPath: string;
   url: URL;
@@ -63,10 +70,11 @@ export interface AdminRouteContext {
   actor: AdminActor;
   store: ControlPlaneStore;
   syncEngine: OpLogSyncEngine;
-  synthesisModule: NoteSynthesisModule;
-  geminiKeyPool?: GeminiKeyPool;
+  synthesisModule: NoteSynthesisModule | (() => NoteSynthesisModule);
+  geminiKeyPool?: GeminiKeyPool | (() => GeminiKeyPool);
   bucket?: R2BucketLike;
   readJsonBody: () => Promise<Record<string, unknown>>;
+  getRuntimeCacheStats?: () => RuntimeCacheStatsSnapshot;
   clock: () => number;
 }
 
@@ -79,6 +87,107 @@ const VALID_USER_SORTS: ReadonlySet<NonNullable<ListUsersQuery['sort']>> = new S
   'storage',
   'email',
 ]);
+const VALID_USAGE_USER_SORTS: ReadonlySet<AdminUsageUsersSort> = new Set([
+  'totalTokens',
+  'cachedTokens',
+  'cacheHitRate',
+  'cost',
+  'requests',
+  'storage',
+  'quotaPct',
+]);
+const VALID_QUOTA_STATUS_FILTERS: ReadonlySet<AdminQuotaStatusFilter> = new Set([
+  'all',
+  'near_quota',
+  'over_limit',
+]);
+const DEFAULT_RUNTIME_CACHE_STATS: RuntimeCacheStatsSnapshot = {
+  systemConfigCache: { hits: 0, misses: 0, ttlSec: 10, ttlMs: 10_000 },
+  jwksCache: { hits: 0, misses: 0, entries: 0, ttlSec: 300, ttlMs: 300_000 },
+};
+
+function parseRangeParam(raw: string | null, fallback: AdminOverviewRange = '30d'): AdminOverviewRange {
+  const value = (raw ?? fallback).trim();
+  if (value !== '24h' && value !== '7d' && value !== '30d' && value !== '90d') {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
+  return value;
+}
+
+function formatUsageUsersCsv(rows: readonly AdminUserUsageRow[]): string {
+  const header = [
+    'user_id',
+    'email',
+    'display_name',
+    'role',
+    'status',
+    'access_mode',
+    'period_requests',
+    'input_tokens',
+    'output_tokens',
+    'cached_input_tokens',
+    'thought_tokens',
+    'total_tokens',
+    'tokens_saved',
+    'cache_hit_rate_pct',
+    'gross_cost_usd',
+    'net_cost_usd',
+    'cost_saved_usd',
+    'sync_ops',
+    'audio_upload_bytes',
+    'r2_storage_bytes',
+    'error_count',
+    'rate_limited_count',
+    'monthly_requests_used',
+    'monthly_request_limit',
+    'monthly_tokens_used',
+    'monthly_token_limit',
+    'monthly_cached_tokens_used',
+    'quota_pct',
+    'cache_entries',
+    'cache_bytes',
+  ];
+  const lines = [header.join(',')];
+  for (const r of rows) {
+    lines.push(
+      [
+        r.userId,
+        r.email,
+        r.displayName,
+        r.role,
+        r.status,
+        r.accessMode,
+        r.period.requests,
+        r.period.inputTokens,
+        r.period.outputTokens,
+        r.period.cachedInputTokens,
+        r.period.thoughtTokens,
+        r.period.totalTokens,
+        r.period.tokensSaved,
+        r.period.cacheHitRatePct,
+        r.period.grossCostUsd,
+        r.period.netCostUsd,
+        r.period.costSavedUsd,
+        r.period.syncOps,
+        r.period.audioUploadBytes,
+        r.monthlyUsage.r2StorageUsedBytes,
+        r.period.errorCount,
+        r.period.rateLimitedCount,
+        r.monthlyUsage.monthlyRequestsUsed,
+        r.quotas.monthlyRequestLimit,
+        r.monthlyUsage.monthlyTokensUsed,
+        r.quotas.monthlyTokenLimit,
+        r.monthlyUsage.monthlyCachedTokensUsed,
+        r.monthlyUsage.quotaPct,
+        r.cacheFootprint.activeEntries,
+        r.cacheFootprint.totalBytes,
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    );
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
 const ORPHAN_CLEANUP_GRACE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes grace window against in-flight uploads
 
 function parsePaginationParams(url: URL): { page: number; pageSize: number } {
@@ -118,7 +227,7 @@ function parseOptionalBoolParam(raw: string | null): boolean | undefined {
   throw new CloudApiError(400, 'INVALID_REQUEST');
 }
 
-export function buildProviderStatusSummaries(
+function buildProviderStatusSummaries(
   env: WorkerEnv,
   models: readonly AdminModelRecord[],
   geminiPool?: AdminProviderKeyPoolResponse,
@@ -295,6 +404,7 @@ function validateSystemConfigPatch(raw: Record<string, unknown>): PatchSystemCon
       'byokAllowed',
       'registrationEnabled',
       'maintenanceMode',
+      'responseCacheEnabled',
     ] as const) {
       if (f[boolKey] !== undefined) {
         if (typeof f[boolKey] !== 'boolean') {
@@ -302,6 +412,13 @@ function validateSystemConfigPatch(raw: Record<string, unknown>): PatchSystemCon
         }
         validFeatures[boolKey] = f[boolKey] as boolean;
       }
+    }
+    if (f['responseCacheTtlSec'] !== undefined) {
+      const ttl = f['responseCacheTtlSec'];
+      if (typeof ttl !== 'number' || !Number.isFinite(ttl) || ttl < 60 || ttl > 86_400) {
+        throw new CloudApiError(400, 'CONFIG_INVALID');
+      }
+      validFeatures.responseCacheTtlSec = Math.floor(ttl);
     }
     if (f['maintenanceNotice'] !== undefined) {
       if (typeof f['maintenanceNotice'] !== 'string' || f['maintenanceNotice'].length > 300) {
@@ -345,6 +462,7 @@ function buildAdminConfigResponse(
   return {
     ...cfg,
     providers: buildProviderStatusSummaries(env, models, geminiPool),
+    oauth: getAdminOAuthProvidersStatus(env),
   };
 }
 
@@ -352,8 +470,25 @@ function buildAdminConfigResponse(
  * Handles all `/v1/admin/*` routes after Admin RBAC verification.
  */
 export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Response> {
-  const { request, rawPath, url, env, actor, store, syncEngine, synthesisModule, bucket, clock } = ctx;
-  const keyPool = ctx.geminiKeyPool ?? new GeminiKeyPool({ store, env, clock });
+  const { request, rawPath, url, env, actor, store, syncEngine, bucket, clock } = ctx;
+  let cachedKeyPool: GeminiKeyPool | null = null;
+  let cachedSynthesis: NoteSynthesisModule | null = null;
+  const getKeyPool = (): GeminiKeyPool => {
+    if (!cachedKeyPool) {
+      cachedKeyPool =
+        typeof ctx.geminiKeyPool === 'function'
+          ? ctx.geminiKeyPool()
+          : (ctx.geminiKeyPool ?? new GeminiKeyPool({ store, env, clock }));
+    }
+    return cachedKeyPool;
+  };
+  const getSynthesisModule = (): NoteSynthesisModule => {
+    if (!cachedSynthesis) {
+      cachedSynthesis =
+        typeof ctx.synthesisModule === 'function' ? ctx.synthesisModule() : ctx.synthesisModule;
+    }
+    return cachedSynthesis;
+  };
   const method = request.method;
 
   // -------------------------------------------------------------------------
@@ -385,7 +520,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       store.listModels(),
       store.listAudioObjects(),
       listAllR2AudioKeys(bucket),
-      keyPool.getPoolSnapshot(),
+      getKeyPool().getPoolSnapshot(),
     ]);
     const dbKeySet = new Set(dbAudio.map((a) => a.r2Key));
     let orphanCount = 0;
@@ -399,6 +534,144 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       orphanCount,
     );
     return jsonResponse(overview);
+  }
+
+  // -------------------------------------------------------------------------
+  // 2b. Token Usage, Cache Analytics & Cache Purge (`/v1/admin/usage/*`, `/v1/admin/cache/purge`)
+  // -------------------------------------------------------------------------
+  if (rawPath === '/v1/admin/usage/summary') {
+    if (method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const range = parseRangeParam(url.searchParams.get('range'), '30d');
+    const runtimeStats = ctx.getRuntimeCacheStats
+      ? ctx.getRuntimeCacheStats()
+      : DEFAULT_RUNTIME_CACHE_STATS;
+    const summary = await store.getUsageSummary(range, runtimeStats);
+    return jsonResponse(summary);
+  }
+
+  if (rawPath === '/v1/admin/usage/users') {
+    if (method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const range = parseRangeParam(url.searchParams.get('range'), '30d');
+    const format = (url.searchParams.get('format') ?? 'json').trim().toLowerCase();
+    if (format !== 'json' && format !== 'csv') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const mode = url.searchParams.get('mode')?.trim() || undefined;
+    if (mode && mode !== 'hosted' && mode !== 'byok' && mode !== 'hybrid') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const quotaStatus = (url.searchParams.get('quotaStatus')?.trim() || 'all') as AdminQuotaStatusFilter;
+    if (!VALID_QUOTA_STATUS_FILTERS.has(quotaStatus)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const sort = (url.searchParams.get('sort')?.trim() || 'totalTokens') as AdminUsageUsersSort;
+    if (!VALID_USAGE_USER_SORTS.has(sort)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const order = (url.searchParams.get('order')?.trim() || 'desc') as 'asc' | 'desc';
+    if (order !== 'asc' && order !== 'desc') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const search = url.searchParams.get('search')?.trim() || undefined;
+
+    if (format === 'csv') {
+      const exportBatch = await store.listUsageUsers({
+        range,
+        search,
+        mode: mode as AccessMode | undefined,
+        quotaStatus,
+        sort,
+        order,
+        page: 1,
+        pageSize: 100,
+      });
+      // Gather remaining pages up to 1,000 rows without exceeding pageSize caps.
+      const allExportRows: AdminUserUsageRow[] = [...exportBatch.items];
+      const maxPages = Math.min(exportBatch.pagination.totalPages, 10);
+      for (let p = 2; p <= maxPages; p += 1) {
+        const nextPage = await store.listUsageUsers({
+          range,
+          search,
+          mode: mode as AccessMode | undefined,
+          quotaStatus,
+          sort,
+          order,
+          page: p,
+          pageSize: 100,
+        });
+        allExportRows.push(...nextPage.items);
+      }
+      return new Response(formatUsageUsersCsv(allExportRows), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="keyleaf-usage-users-${range}.csv"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const { page, pageSize } = parsePaginationParams(url);
+    const result = await store.listUsageUsers({
+      range,
+      search,
+      mode: mode as AccessMode | undefined,
+      quotaStatus,
+      sort,
+      order,
+      page,
+      pageSize,
+    });
+    return jsonResponse(result);
+  }
+
+  if (rawPath.startsWith('/v1/admin/usage/users/')) {
+    if (method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const rest = rawPath.slice('/v1/admin/usage/users/'.length);
+    if (rest.includes('/') || !isValidUuid(rest)) {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const range = parseRangeParam(url.searchParams.get('range'), '30d');
+    const detail = await store.getUsageUserDetail(rest.toLowerCase(), range);
+    if (!detail) {
+      throw new CloudApiError(404, 'USER_NOT_FOUND');
+    }
+    return jsonResponse(detail);
+  }
+
+  if (rawPath === '/v1/admin/cache/purge') {
+    if (method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const body = await ctx.readJsonBody();
+    const rawScope = body['scope'];
+    if (rawScope !== 'expired' && rawScope !== 'all' && rawScope !== 'user') {
+      throw new CloudApiError(400, 'INVALID_REQUEST');
+    }
+    const scope: CachePurgeScope = rawScope;
+    let targetUserId: string | undefined;
+    if (scope === 'user') {
+      if (!isValidUuid(body['userId'])) {
+        throw new CloudApiError(400, 'INVALID_REQUEST');
+      }
+      targetUserId = String(body['userId']).toLowerCase();
+      const targetUser = await store.getStoredUserById(targetUserId);
+      if (!targetUser) {
+        throw new CloudApiError(404, 'USER_NOT_FOUND');
+      }
+    }
+    const result = await store.purgeSynthesisCache(scope, clock(), targetUserId);
+    await audit(ctx, {
+      action: 'cache.purge',
+      targetType: 'synthesis_cache',
+      targetId: targetUserId ?? scope,
+      outcome: 'success',
+      summary:
+        scope === 'user'
+          ? `Purged ${result.deletedEntries} cached synthesis entry/entries (${result.freedBytes} bytes) for user ${targetUserId}.`
+          : `Purged ${result.deletedEntries} ${scope} cached synthesis entry/entries (${result.freedBytes} bytes).`,
+      beforeState: { scope, userId: targetUserId ?? null },
+      afterState: { deletedEntries: result.deletedEntries, freedBytes: result.freedBytes },
+    });
+    return jsonResponse(result);
   }
 
   // -------------------------------------------------------------------------
@@ -505,7 +778,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
           throw err;
         }
       }
-      const probe = await synthesisModule.testModel(model.provider, model.id, prompt);
+      const probe = await getSynthesisModule().testModel(model.provider, model.id, prompt);
       const checkedAt = clock();
       await audit(ctx, {
         action: 'model.test',
@@ -523,6 +796,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         providerStatus: probe.providerStatus,
         checkedAt,
         summary: probe.summary,
+        ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
         ...(probe.sampleTokens ? { sampleTokens: probe.sampleTokens } : {}),
       });
     }
@@ -1202,11 +1476,23 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
   }
 
   // -------------------------------------------------------------------------
-  // 5b. Multi-Gemini Provider Key Pool CRUD (`/v1/admin/providers/gemini/*`)
+  // 5b. Providers Overview & Multi-Gemini Key Pool CRUD (`/v1/admin/providers*`)
   // -------------------------------------------------------------------------
+  if (rawPath === '/v1/admin/providers') {
+    if (method !== 'GET') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
+    const [models, geminiPool] = await Promise.all([
+      store.listModels({ includeUsageStats: false }),
+      getKeyPool().getPoolSnapshot(),
+    ]);
+    return jsonResponse({
+      providers: buildProviderStatusSummaries(env, models, geminiPool),
+      oauth: getAdminOAuthProvidersStatus(env),
+    });
+  }
+
   if (rawPath === '/v1/admin/providers/gemini/keys') {
     if (method === 'GET') {
-      const snapshot = await keyPool.getPoolSnapshot();
+      const snapshot = await getKeyPool().getPoolSnapshot();
       return jsonResponse(snapshot);
     }
 
@@ -1229,7 +1515,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         ];
       }
 
-      const result = await keyPool.addKeys(inputs);
+      const result = await getKeyPool().addKeys(inputs);
       await audit(ctx, {
         action: 'provider_key.create',
         targetType: 'provider_key',
@@ -1253,7 +1539,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
   if (rawPath === '/v1/admin/providers/gemini/strategy') {
     if (method !== 'PATCH') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
     const body = await ctx.readJsonBody();
-    const { before, after } = await keyPool.setStrategy(body['strategy']);
+    const { before, after } = await getKeyPool().setStrategy(body['strategy']);
     await audit(ctx, {
       action: 'provider_key.update_strategy',
       targetType: 'provider_key_pool',
@@ -1276,7 +1562,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
 
     if (segments.length === 2 && segments[1] === 'test') {
       if (method !== 'POST') throw new CloudApiError(405, 'METHOD_NOT_ALLOWED');
-      const probe = await keyPool.probeKeyById(keyId);
+      const probe = await getKeyPool().probeKeyById(keyId);
       await audit(ctx, {
         action: 'provider_key.test',
         targetType: 'provider_key',
@@ -1298,13 +1584,14 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
         latencyMs: probe.latencyMs,
         checkedAt: probe.checkedAt,
         summary: probe.summary,
+        ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
       });
     }
 
     if (segments.length === 1) {
       if (method === 'PATCH') {
         const body = await ctx.readJsonBody();
-        const { before, after } = await keyPool.updateKey(keyId, {
+        const { before, after } = await getKeyPool().updateKey(keyId, {
           label: body['label'],
           weight: body['weight'],
           enabled: body['enabled'],
@@ -1335,7 +1622,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       }
 
       if (method === 'DELETE') {
-        const { before } = await keyPool.deleteKey(keyId);
+        const { before } = await getKeyPool().deleteKey(keyId);
         await audit(ctx, {
           action: 'provider_key.delete',
           targetType: 'provider_key',
@@ -1368,7 +1655,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const [cfg, models, geminiPool] = await Promise.all([
         store.getSystemConfig(),
         store.listModels(),
-        keyPool.getPoolSnapshot(),
+        getKeyPool().getPoolSnapshot(),
       ]);
       return jsonResponse(buildAdminConfigResponse(cfg, env, models, geminiPool));
     }
@@ -1380,7 +1667,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       const updated = await store.updateSystemConfig(patch, actor.userId);
       const [models, geminiPool] = await Promise.all([
         store.listModels(),
-        keyPool.getPoolSnapshot(),
+        getKeyPool().getPoolSnapshot(),
       ]);
       await audit(ctx, {
         action: 'system.update_config',
@@ -1420,7 +1707,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
     if (providerId !== 'gemini' && providerId !== 'openai') {
       throw new CloudApiError(404, 'NOT_FOUND');
     }
-    const probe = await synthesisModule.checkProviderHealth(providerId);
+    const probe = await getSynthesisModule().checkProviderHealth(providerId);
     const checkedAt = clock();
     await audit(ctx, {
       action: 'system.provider_health_check',
@@ -1438,6 +1725,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       responseMs: probe.responseMs,
       checkedAt,
       summary: probe.summary,
+      ...(probe.diagnostic ? { diagnostic: probe.diagnostic } : {}),
     });
   }
 
@@ -1475,6 +1763,7 @@ export async function handleAdminRequest(ctx: AdminRouteContext): Promise<Respon
       severity: severity as ErrorSeverity | undefined,
       from: parseOptionalIntParam(url.searchParams.get('from')),
       to: parseOptionalIntParam(url.searchParams.get('to')),
+      search: url.searchParams.get('search')?.trim() || undefined,
       page,
       pageSize,
     });

@@ -505,7 +505,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       })),
     });
 
-    const { el } = mountShell(true);
+    const { el } = mountShell(false);
     const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
 
@@ -613,7 +613,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -1217,7 +1223,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -1579,7 +1591,8 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         patch: { searchQuery: 'b', searchHits: [hit] },
       });
     });
-    expect(container.textContent).toContain('Binary search tree');
+    const searchPortal = document.body.querySelector('[role="region"][aria-label="Search results"]');
+    expect(searchPortal?.textContent).toContain('Binary search tree');
 
     // 2. User types 'b ' then immediately clears to '' inside 180ms debounce
     await act(async () => {
@@ -1710,8 +1723,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       await Promise.resolve();
     });
 
-    // 1. Open drawer and select course WITH lectures -> drawer MUST stay open for lecture picking
-    const showBtn = container.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    // 1. Open drawer (via Studio controls -> All courses & settings) and select course WITH lectures -> drawer MUST stay open
+    const controlsBtn = container.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    await act(async () => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
     await act(async () => {
       showBtn.click();
@@ -2105,7 +2123,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     scrollIntoViewMock.mockClear();
 
-    const hitBtn = Array.from(el.querySelectorAll('aside button')).find((btn) =>
+    const hitBtn = Array.from(
+      document.body.querySelectorAll('[role="region"][aria-label="Search results"] button, aside button'),
+    ).find((btn) =>
       btn.textContent?.includes('Dijkstra'),
     ) as HTMLButtonElement;
     expect(hitBtn).toBeDefined();
@@ -3071,20 +3091,36 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
       const quickMarkSlot = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
       expect(quickMarkSlot).not.toBeNull();
-      const quickMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>('button[aria-label="Add quick mark"]');
-      expect(quickMarkBtn).not.toBeNull();
+      const primaryMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-primary"]',
+      );
+      expect(primaryMarkBtn).not.toBeNull();
 
+      // 1-tap instant zero-classification mark adds a callout block immediately
       const blocksBefore = rt.read().document.blocks.length;
-      act(() => quickMarkBtn!.click());
-      const keyPointBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
-        .find((b) => b.textContent?.includes('Key Point'));
-      expect(keyPointBtn).toBeDefined();
       await act(async () => {
-        keyPointBtn!.click();
+        primaryMarkBtn!.click();
         await Promise.resolve();
         await Promise.resolve();
       });
       expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBefore);
+
+      // Optional chevron opens typed-tag popover
+      const tagMenuBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-tag-menu"]',
+      );
+      expect(tagMenuBtn).not.toBeNull();
+      act(() => tagMenuBtn!.click());
+      const needReviewBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Need Review'));
+      expect(needReviewBtn).toBeDefined();
+      const blocksBeforeTag = rt.read().document.blocks.length;
+      await act(async () => {
+        needReviewBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBeforeTag);
     } finally {
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
     }

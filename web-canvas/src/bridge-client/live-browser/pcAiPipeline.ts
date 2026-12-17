@@ -2,14 +2,25 @@ import {
   DEFAULT_NOTE_PREFERENCES,
   extractVisualTitle,
   parseMarkdownListTree,
+  parseMarkdownTable,
   sanitizeCustomInstruction,
   stripHeadingMarkdown,
   STUDY_RECAP_SECTION_TITLES,
   type CapturePace,
   type FinalReviewDepth,
   type NoteCapturePreferences,
+  type NoteLanguage,
   type NoteSummaryStyle,
 } from '../../shared/noteFormatting';
+import {
+  cleanHeadingTitle,
+  containsStructuralBreakInList,
+  normalizeOpContentToAtomicBlocks,
+  sanitizeTableAppendLines,
+  type NormalizedAtomicBlock,
+} from '../../shared/markdownBlockNormalizer';
+import { getNoteLanguageOption, normalizeNoteLanguage } from '../../shared/noteLanguage';
+import { sanitizeSuggestedQuestions } from '../../shared/askSuggestionsStore';
 import { formatCourseVocabulary } from '../../shared/courseVocabulary';
 import type {
   AppSettings,
@@ -19,6 +30,23 @@ import type {
   CalloutKind,
   NoteBlock,
 } from '../types';
+import {
+  auditDocumentRedundancy,
+  buildDeterministicCleanupPlan,
+  computeSalientGroundingOverlap,
+  evaluateNumberedCoalesce,
+  extractBlockSignature,
+  listItemsMatch,
+  mergeMatchedListItemWithChildren,
+  parseTopLevelListItems,
+  renumberListItems,
+  resolveLiveCandidateDedup,
+  resolveSingletonH1Action,
+  tableRowsMatch,
+  type CleanupAction,
+  type DeterministicCleanupOptions,
+  type LiveCandidateBlock,
+} from './liveDedupEngine';
 import {
   isPcAiError,
   PcAiClient,
@@ -48,6 +76,8 @@ export {
 };
 
 export const ACOUSTIC_OVERLAP_MS = 640;
+export const MAX_LIST_APPEND_TOP_ITEMS = 5;
+export const MAX_LIST_APPEND_SPAN_MS = 60_000;
 
 const MAX_OUTLINE_HEADINGS = 10;
 const MAX_RECENT_BLOCKS = 8;
@@ -56,7 +86,12 @@ const MAX_PRECEDING_STABLE = 2;
 const LIVE_STUB_THRESHOLD = 280;
 const REFINER_STUB_THRESHOLD = 450;
 const CONSOLIDATION_WINDOW_SIZE = 12;
-const MASTER_REVIEW_WINDOW_SIZE = 24;
+const GLOBAL_SINGLE_PASS_MAX_BLOCKS = 120;
+const MAP_REDUCE_WINDOW_SIZE = 45;
+const CHAPTER_WINDOW_MIN_BLOCKS = 22;
+const CHAPTER_WINDOW_TARGET_BLOCKS = 32;
+const CHAPTER_WINDOW_MAX_BLOCKS = 36;
+const MIN_COMPRESSIVE_GROUNDING_OVERLAP = 0.4;
 
 // ---------------------------------------------------------------------------
 // 1. Prompt Recipes (Explicit Preferences — Zero Storage Reads)
@@ -76,37 +111,49 @@ export function resolveMasterReviewModel(
   return { primary: fallback, fallback };
 }
 
-export function buildStyleDirective(prefs?: Partial<NoteCapturePreferences>): string {
+export type StyleDirectivePhase = 'live' | 'consolidation' | 'master';
+
+export function buildStyleDirective(
+  prefs?: Partial<NoteCapturePreferences>,
+  phase: StyleDirectivePhase = 'live',
+): string {
   const style: NoteSummaryStyle = prefs?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(prefs?.customSummaryPrompt) : '';
+  const isGlobal = phase === 'master' || phase === 'consolidation';
   const lines: string[] = [];
 
   switch (style) {
     case 'study':
       lines.push(
-        'STYLE (CORNELL STUDY): h2/h3 sections, definition/exam_tip/warning callouts, step-by-step formulas/code, Q&A -> Verified Answer -> Reasoning.',
+        isGlobal
+          ? 'STYLE (STUDY GUIDE, 22-32%): 1 h1 + 3-5 h2 modules (causal prose, worked examples, exact formulas/Big-O/code, 2-space sub-bullets). Keep EN terms exact with 3-6w gloss on FIRST mention only. Earned GFM tables (>=3 rows, <=2/15m); definition/exam_tip/warning callouts (<=1/h2). End with h2 "Ôn tập nhanh" ("Quick Review" in EN) + 2-3 bare numbered retrieval questions + [MM:SS] (no spoilers).'
+          : 'STYLE (STUDY GUIDE): Mastery & exam depth—preserve exact formulas, inequalities, Big-O, code, examples & traps. Keep EN terms exact (3-6w gloss on first mention only). 2-space sub-bullets, definition/exam_tip/warning callouts (<=1/h2); defer tables to full review.',
       );
       break;
     case 'meeting':
       lines.push(
-        'STYLE (MEETING): h2/h3 agenda headings; prioritize decisions (note/warning callouts), risks, and action items (owner, target, deadline).',
+        'STYLE (MEETING — Outcome-Bucketed, 8-15% of speech): 1 h1 + 1-line context -> outcome sections below with [MM:SS] anchors. Keep EN technical terms bare (no textbook glosses); never invent owners or deadlines; <=2 callouts total (blockers/risks only).',
         MEETING_OUTCOME_SECTIONS,
       );
       break;
     case 'concise':
       lines.push(
-        'STYLE (CONCISE): Distill conclusions, verified facts, key formulas/numbers, and decisions into crisp h2 sections and tight bullets.',
+        isGlobal
+          ? 'STYLE (KEY BRIEF — Top-Down Pyramid, 5-10% of speech: ~180-280w for <=30m, ~300-500w for 60-120m): Drop Zero-Omission—prune anecdotes, filler & micro-derivations! Anatomy: 1 h1 -> 1 top thesis "note" callout (2-3 sentences stating the global conclusion FIRST) -> 3-4 MECE h2 pillars (2-3 crisp bullets each) -> concise recommendations/next steps. 0-1 GFM table max (strictly >=3 rows); <=2 callouts total; keep EN technical terms bare (no textbook glosses).'
+          : 'STYLE (KEY BRIEF): Lean live capture—emit crisp single-line takeaways, numbers, decisions & rules only; skip anecdotes, tangents & micro-derivations. Keep EN technical terms bare (no textbook glosses). No tables live; <=1 callout total.',
       );
       break;
     case 'custom':
       lines.push(
-        'STYLE (CUSTOM): Prioritize the user instruction below while keeping factual accuracy and strict JSON.',
+        'STYLE (CUSTOM): Follow USER INSTRUCTION below faithfully while keeping grounded facts, clean hierarchy, and strict JSON.',
       );
       break;
     case 'auto':
     default:
       lines.push(
-        'STYLE (AUTO): Adapt to lectures (h2/h3, definitions, exam_tip), Q&A (Question -> Verified Answer -> Reasoning), or meetings (decisions, owner/deadline action items).',
+        isGlobal
+          ? 'STYLE (AUTO — Balanced Comprehension, 15-22% of speech): Natural Notion rhythm: 1 h1 + 1-sentence context lead + 3-4 cohesive h2 chapters. Open each h2 with 1-2 concise causal prose sentences before <=5 bullets (2-space nested sub-bullets when helpful). Bold only real domain terms; <=1 GFM table per 10m (strictly >=3 parallel rows); <=1 callout/h2; capture decisions & action items.'
+          : 'STYLE (AUTO): Natural Notion rhythm: 1 h1 + cohesive h2/h3 chapters. Open each h2 with 1-2 concise causal prose sentences before <=5 bullets (2-space indented sub-bullets). Bold only real domain terms; save tables for full review (>=3 parallel items); <=1 callout/h2; capture decisions & action items.',
       );
       break;
   }
@@ -180,6 +227,29 @@ export const STUDY_RECAP_DIRECTIVE = [
   `  5. Keep it tight: max 3 bullets for missed segments, 3 for exam points, 3 questions. Never invent timestamps or facts; if an item has no usable timestamp, still include it without brackets.`,
   `  6. Rebuild: if the note already has an "${STUDY_RECAP_HEADING}" block, emit retract_block for every block in the old recap (its heading and everything under it until the next h2) before inserting the new one, so the note never holds two recaps.`,
 ].join('\n');
+export function buildLanguageDirective(noteLanguage?: NoteLanguage): string {
+  const normalized = normalizeNoteLanguage(noteLanguage);
+  if (normalized === 'auto') {
+    return '';
+  }
+  if (normalized === 'vi') {
+    return 'LANGUAGE (VIETNAMESE): Write headings/explanations in natural Vietnamese with accurate diacritics. Keep specialized technical terms ("machine learning", "code", "debug", "API") in original form — never word-for-word translate or phonetically transliterate them; add a brief Vietnamese gloss in parentheses only when helpful.';
+  }
+  if (normalized === 'en') {
+    return 'LANGUAGE (ENGLISH): Write headings/explanations in clear English. Keep proper nouns, code, formulas, and technical terms verbatim; never phonetically transliterate.';
+  }
+  const opt = getNoteLanguageOption(normalized);
+  return `LANGUAGE (${opt.englishName.toUpperCase()}): Write headings/explanations in natural ${opt.englishName}. Keep specialized technical terms ("machine learning", "code", "debug", "API"), code, and notation in original form — never stiffly translate or phonetically transliterate; add a brief ${opt.englishName} gloss in parentheses only when helpful.`;
+}
+
+function buildMeetingLocalizationNote(prefs?: Partial<NoteCapturePreferences>): string {
+  if (prefs?.summaryStyle !== 'meeting') return '';
+  const lang = normalizeNoteLanguage(prefs.noteLanguage);
+  if (lang === 'auto' || lang === 'vi') return '';
+  const opt = getNoteLanguageOption(lang);
+  return `\nLocalize the three meeting section headings (Decisions / Action Items / Needs Clarification) to ${opt.englishName} while keeping the exact same 3-section plain "h2" structure without "##".`;
+}
+
 export function buildLiveSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
@@ -187,7 +257,10 @@ export function buildLiveSystemPrompt(
   const vocabulary = formatCourseVocabulary(glossaryHint);
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
   const isMeeting = prefs?.summaryStyle === 'meeting';
-  const styleBlock = buildStyleDirective(prefs);
+  const styleBlock = buildStyleDirective(prefs, 'live');
+  const languageDirective = buildLanguageDirective(prefs?.noteLanguage);
+  const languageBlock = languageDirective ? `\n${languageDirective}` : '';
+  const meetingLocalization = buildMeetingLocalizationNote(prefs);
   const discussionBlock = isMeeting ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // Only a meeting note separates settled work from open questions; other
   // styles keep the shared rules unchanged.
@@ -195,64 +268,115 @@ export function buildLiveSystemPrompt(
     ? `\n7. Meeting: ${MEETING_HEDGE_RULE}`
     : '';
 
-  return `Real-time synthesizer for lectures, meetings, Q&A, and discussions. Output strict JSON patches (Vietnamese with diacritics + English technical terms).
-${styleBlock}${discussionBlock}
-TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,python,java,typescript,sql,bash)|math($...$/$$...$$)|divider.
-Inline: **bold**, *italic*, ==highlight== (key terms only), ~~strike~~, <u>underline</u>, \`code\`, $math$, [label](https://url).
+  return `Real-time delta synthesizer. Strict JSON patches.
+TYPES: h1|h2|h3|paragraph|bullet|numbered|callout(definition|warning|exam_tip|note)|code(cpp,py,java,ts,sql,bash)|math($/$$)|table|divider.
+Inline: **b**,*i*,==highlight==,~~s~~,<u>u</u>,\`code\`,$math$,[t](url).
 
 RULES:
-1. Filter: Never invent facts. "no_lecture_content":true,"ops":[] ONLY for silence, noise, MC/host filler, or small talk; false for any concept, derivation, decision, action item, or conversational point.
-2. Structure: Start with h1/h2 if OUTLINE is empty; emit real h2/h3 on topic shifts or BLOCKS_SINCE_HEADING>=5 (never bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"); group numbered steps in one "numbered" block ("1. ...\\n2. ...") or "append_lines".
-3. Fidelity: Keep exact numbers, coordinates, inequalities (<= vs <), formulas, Big-O bounds, exam traps, decisions, action items (owners/deadlines). Fuse Q&A -> Answer -> Reasoning.
-4. Self-Heal RECENT_BLOCKS: Use short IDs (b1,b2...) in "target_id"/"after_id". Fix misheard terms, proper nouns, or cut thoughts via "update_block"; drop duplicates via "retract_block". Never edit locked blocks.
-5. Overlap (640ms): Use LAST_BOUNDARY_TAIL/RECENT_BLOCKS to skip repeats and mid-word cut hallucinations; complete open blocks/open_construct_target_id via "update_block"/"append_lines" without "...".
-6. Bilingual: Keep English terms ("machine learning", "code", "debug", "API") exact — NEVER phonetically transliterate English into Vietnamese.${meetingRule}
+1. Delta & Filter: NEVER invent facts. Ignore silence/clicks/conversational filler & housekeeping (like/subscribe/comment outros, mic/screen checks, breaks) -> "verbatim_heard":"","no_lecture_content":true,"ops":[]. Emit ONLY new facts; skip repeats of RECENT_BLOCKS ("ops":[] only if none).
+2. Structure & Restraint: Keep live notes chronologically calm—use short prose or <=5 bullets (2-space nested sub-bullets), never generic English label prefixes. 1 h1 (if OUTLINE empty); cohesive h2 (no 1-bullet h2) or h3 on shift/BLOCKS_SINCE_HEADING>=5 (no ###/bold pseudo-headings). Group steps in 1 "numbered" block. Avoid <3-row tables.
+3. Fidelity: Exact numbers, inequalities (<= vs <), formulas, Big-O, traps, decisions, action items.
+4. RECENT_BLOCKS & Lists: Use ONLY b1..b8 in target_id/after_id. Never append_lines past 5 top bullets (start new h3/block). Fix via update_block; drop dupes via retract_block. Never edit locked.
+5. Overlap (640ms): LAST_BOUNDARY_TAIL & RECENT_TRANSCRIPTS are ALREADY PROCESSED — never re-note; finish open_construct_target_id via update_block/append_lines (no "...").
+6. Bilingual: Match speech; keep English ("machine learning","code","debug","API") exact — NEVER phonetically transliterate; keep diacritics.${meetingRule}
 
-JSON ONLY:
-{"verbatim_heard":"transcript","no_lecture_content":false,"ops":[{"op":"append_block|insert_after|append_lines|update_block|retract_block","target_id":"b1","after_id":"b1","type":"...","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt","replacement":{"type":"...","content_md":"...","code_lang":"opt"}}]}${hint}`;
+${styleBlock}${meetingLocalization}${languageBlock}${discussionBlock}
+JSON ONLY: {"verbatim_heard":"...","no_lecture_content":true|false,"ops":[{"op":"append_block|update_block|append_lines|insert_after|retract_block","target_id":"b1","after_id":"b1","type":"h1|h2|h3|paragraph|bullet|numbered|callout|code|math|table","content_md":"...","code_lang":"opt","callout_kind":"opt","reason":"opt"}]}${hint}`;
+}
+
+function buildConsolidationScopeAndOrder(style: NoteSummaryStyle): {
+  header: string;
+  scope: string;
+  orderRule: string;
+  hierarchyRule: string;
+} {
+  if (style === 'concise') {
+    return {
+      header: 'Synthesize notes into a sharp top-down Key Brief matching STYLE below.',
+      scope:
+        'SCOPE: Edit ONLY draft_blocks (never section_context, following_read_only, locked, or "<visual preserved ...>"). Never invent facts. Compress aggressively (drop anecdotes/filler/micro-derivations—do NOT keep every minor detail) while keeping thesis, key numbers, decisions, action items & recommendations; drop housekeeping.',
+      orderRule:
+        '2. ORDER & SCOPE: Top-down pyramid—place the global thesis "note" callout BEFORE the first h2, followed by 3-4 MECE h2 pillars and recommendations. Never duplicate section_context or following_read_only.',
+      hierarchyRule:
+        '   - Follow STYLE anatomy strictly: 1 h1, 1 top thesis callout, 3-4 MECE h2 pillars (2-3 tight bullets each; <=2 callouts total; 0-1 GFM pipe table only if >=3 rows saves space). Single-line h1/h2/h3 ONLY; never invent generic English label prefixes; selective bolding only; ==highlight==; ~~strike~~; <u>u</u>.',
+    };
+  }
+  if (style === 'meeting') {
+    return {
+      header: 'Organize live meeting notes into an outcome-bucketed decision & action log.',
+      scope:
+        'SCOPE: Edit ONLY draft_blocks (never section_context, following_read_only, locked, or "<visual preserved ...>"). Never invent facts, owners, or deadlines. Keep 100% of decisions, action items, risks, rejected options, and open clarifications; drop small talk and housekeeping.',
+      orderRule:
+        '2. ORDER & SCOPE: Bucket into the meeting outcome headings (chronological within each bucket). Never duplicate section_context or following_read_only.',
+      hierarchyRule:
+        '   - Enforce 1 h1 + plain h2 outcome sections (no "##"), [MM:SS] anchors, optional GFM pipe table ONLY when weighing >=2 options, <=2 callouts total (blockers/risks). Single-line headings ONLY; never invent generic English label prefixes; ==highlight==; ~~strike~~; <u>u</u>.',
+    };
+  }
+  return {
+    header: 'Consolidate live notes cleanly with idempotency, editorial restraint & active STYLE fidelity.',
+    scope:
+      'SCOPE: Edit ONLY draft_blocks (never section_context, following_read_only, locked, or "<visual preserved ...>"). Never invent facts. Keep substantive facts, numbers, inequalities (<= vs <), formulas, Big-O, code, decisions & action items — drop/retract housekeeping/meta-chatter (YouTube like/subscribe/comment outros, greetings, mic/screen checks, breaks).',
+    orderRule:
+      '2. CHRONOLOGY & SCOPE: Preserve chronological "ts" order — NEVER move later content onto an earlier anchor (except Study trailing review). Never duplicate section_context or following_read_only.',
+    hierarchyRule:
+      '   - Enforce 1 singleton h1; 3-5 cohesive h2 chapters opening with 1-2 causal sentences before <=5 bullets (2-space indented sub-bullets; merge 1-bullet orphan h2). Emit GFM pipe tables ONLY for >=3 parallel items with concise cells (never 1-2 row tables); <=1 callout/h2 (native definition|warning|exam_tip|note, no > [!...]/{exam_tip}); single-line h1/h2/h3 ONLY; group numbered steps; never invent generic English label prefixes; ==highlight==; ~~strike~~; <u>u</u>.',
+  };
 }
 
 export function buildConsolidationSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
+  phase: StyleDirectivePhase = 'consolidation',
 ): string {
+  const style: NoteSummaryStyle = prefs?.summaryStyle ?? 'auto';
   const vocabulary = formatCourseVocabulary(glossaryHint);
   const hint = vocabulary ? `\n${vocabulary}\n` : '';
-  const styleBlock = buildStyleDirective(prefs);
+  const styleBlock = buildStyleDirective(prefs, phase);
+  const languageDirective = buildLanguageDirective(prefs?.noteLanguage);
+  const languageBlock = languageDirective ? `\n${languageDirective}` : '';
+  const meetingLocalization = buildMeetingLocalizationNote(prefs);
   const discussionBlock =
-    prefs?.summaryStyle === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
+    style === 'meeting' ? `\n${MEETING_DISCUSSION_TEMPLATE}\n` : '';
   // The cleanup pass must honour the same three sections as the live pass.
   const meetingRule = meetingRuleFor(prefs)
-    ? `\n7. MEETING: ${MEETING_HEDGE_RULE} Keep the three headings as plain "h2" blocks without "##".`
+    ? `\n6. MEETING: ${MEETING_HEDGE_RULE} Keep the three headings as plain "h2" blocks without "##".`
     : '';
+  const modeCopy = buildConsolidationScopeAndOrder(style);
 
-  return `Consolidate live notes into publication-grade notes with Zero-Omission fidelity and retroactive correction.
-${styleBlock}${discussionBlock}
-SCOPE: Update/extend/retract ONLY draft_blocks; insert_before/insert_after anchors in draft_blocks or adjacent read-only section_context (never update/retract/append_lines section_context or duplicate headings/locked anchors). Never edit "<visual preserved ...>" blocks.
-FIDELITY: Keep 100% of spoken facts, hypotheses, numbers/coordinates, inequalities (<= vs <), formulas, Big-O bounds, code, Q&A conclusions, decisions, action items (owners/deadlines). Never invent facts absent from transcript_window/draft_blocks.
+  return `${modeCopy.header}
+${modeCopy.scope}
 
 RULES:
-1. SELF-HEAL: Cross-check draft_blocks with transcript_window. Fix phonetic guesses, wrong proper nouns, or dangling "..." fragments (e.g. "mê-ca-nô..." -> "Methadone") via "update_block"; retract redundant fragments via "retract_block".
-2. ZERO-OMISSION AUDIT: Cross-check draft_blocks against transcript_window and potentially_missed_facts. Recover every skipped formula, bound, number, decision, or action item via "update_block", "append_lines", "insert_after", or "insert_before".
-3. SYNTHESIZE & STRUCTURE: Build clear h1/h2/h3 hierarchy (insert missing section headings via insert_before/insert_after; never bold-only bullet pseudo-headings). Use 2-space sub-bullets ("  - detail"). Merge adjacent fragmented "numbered" steps into one continuous numbered block and fuse fragmented Q&A/micro-bullets into cohesive blocks/callouts (definition|warning|exam_tip|note); retract merged duplicates and MC/host filler.
-4. VISUALS (GROUNDED ONLY — NEVER FABRICATE DATA):
-   - Inline: ==highlight== or ==[amber|blue|green|rose|purple]text== sparingly on key terms/traps/decisions (never whole paragraphs); ~~strike~~ and <u>underline</u> supported.
-   - GFM Tables: Use GFM pipe tables (| col | + | --- |, type:"paragraph" or "table") for multi-row comparisons, traces, pros/cons, schedules.
-   - SVG ("type":"code","code_lang":"svg"): Only when a concept truly needs a diagram (graph, tree, flowchart, timeline, architecture, state machine). Emit standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', semantic colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
-   - Charts ("type":"code","code_lang":"chart"): Only from spoken numbers. Strict JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}] for scatter).
-5. BILINGUAL: Keep English terms ("machine learning", "code", "API") exact — NEVER phonetically transliterate into Vietnamese; keep native Vietnamese consistent ("vectơ").
-6. Promote cleaned blocks to "target_status":"stable".${meetingRule}
+0. IDEMPOTENCY: If draft_blocks already match STYLE cleanly without redundancy or housekeeping, return {"ops":[]}.
+1. DEDUP & ATOMIC REPLACE: Merge overlapping/paraphrased blocks into ONE via "replace_blocks" (target_ids:[...]) or "update_block"+"retract_block" on EVERY duplicate. NEVER insert a rewrite/table without retracting originals.
+${modeCopy.orderRule}
+3. SELF-HEAL & GROUNDING: Fix phonetic errors or "..." fragments via "update_block"; recover missed substantive facts from transcript_window/potentially_missed_facts ONLY when warranted by STYLE and absent from draft_blocks & section_context.
+4. EDITORIAL HIERARCHY, VISUALS (GROUNDED ONLY) & LANGUAGE:
+${modeCopy.hierarchyRule}
+   - SVG ("type":"code","code_lang":"svg"): Standalone <svg viewBox='0 0 640 340' xmlns='http://www.w3.org/2000/svg'> with single-quoted attrs ('...'), <title>...</title>, transparent bg, font-size='13', colors (#2563eb,#059669,#d97706,#dc2626,#7c3aed,currentColor). FORBIDDEN: <script>, <style>, <foreignObject>, <image>.
+   - Charts ("type":"code","code_lang":"chart"): Spoken numbers only. JSON: {"chartType":"bar|horizontal_bar|line|area|pie|donut|scatter|radar","title":"...","labels":[...],"series":[{"name":"...","values":[...]}]} (or "points":[{"x":0,"y":0}]).
+   - Keep lecture language; keep English terms ("machine learning","code","API") exact — NEVER phonetically transliterate.
+5. Promote cleaned blocks to "target_status":"stable". Opt "suggested_questions":<=2 plain-text follow-ups in lecture language (<=85ch).${meetingRule}
 
-JSON ONLY: {"ops":[{"op":"update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id from draft_blocks>","after_id":"<anchor id>","before_id":"<anchor id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"cleaned markdown","target_status":"stable"}]}${hint}`;
+${styleBlock}${meetingLocalization}${languageBlock}${discussionBlock}
+JSON ONLY: {"ops":[{"op":"replace_blocks|update_block|retract_block|append_lines|insert_after|insert_before","target_id":"<id>","target_ids":["<id>"],"after_id":"<id>","before_id":"<id>","type":"opt","code_lang":"opt","callout_kind":"opt","content_md":"markdown","replacements":[{"type":"opt","callout_kind":"opt","content_md":"markdown"}],"target_status":"stable"}],"suggested_questions":["q1"]}${hint}`;
 }
 
 export function buildMasterReviewSystemPrompt(
   glossaryHint: string,
   prefs?: Partial<NoteCapturePreferences>,
 ): string {
-  return `${buildConsolidationSystemPrompt(glossaryHint, prefs)}
+  const style: NoteSummaryStyle = prefs?.summaryStyle ?? 'auto';
+  const styleFocus =
+    style === 'concise'
+      ? 'Synthesize ONE compact Key Brief (<=15 blocks) via ONE "replace_blocks" op (target_ids: non-h1 draft_blocks, replacements array of typed block objects): lead with 1 native "callout" ("note", NO ">" or "Thesis:" label), then 3-4 MECE h2 pillars + concise bullets.'
+      : style === 'meeting'
+        ? 'Synthesize ONE Meeting Note (<=25 blocks) via ONE "replace_blocks" op (target_ids: non-h1 draft_blocks, replacements array of typed block objects): 1-line context + h2 "Đã chốt", h2 "Việc cần làm", h2 "Cần làm rõ thêm" with [MM:SS] bullets.'
+        : 'Produce ONE cohesive Notion doc honoring STYLE above: 1 singleton h1 (never emit h1 if has_h1=true), 3-5 cohesive h2 chapters with causal prose + 2-space sub-bullets, earned >=3-row GFM tables, <=1 callout/h2, zero housekeeping or dupes.';
+
+  return `${buildConsolidationSystemPrompt(glossaryHint, prefs, 'master')}
 FULL-SESSION MASTER REVIEW DIRECTIVE:
-Recording ended. Use global_session_overview (headings + recurring entities) and transcript_window to harmonize proper nouns, terminology, h1/h2/h3 hierarchy (inserting missing headings via insert_before/insert_after), nested lists, and ==highlight== end-to-end, pruning duplicates, banter, and "..." fragments. Add a grounded summary GFM table, chart ("code_lang":"chart"), or overview SVG ("code_lang":"svg") only if warranted by verified facts; preserve accurate existing visuals.`;
+Recording ended. Use global_session_overview (has_h1 + outline with block counts) & transcript_window. ${styleFocus} Add chart/SVG only if genuinely earned; if clean, return {"ops":[]}.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -280,9 +404,11 @@ export interface ParsedAiOp {
     | 'insert_before'
     | 'append_lines'
     | 'update_block'
-    | 'retract_block';
+    | 'retract_block'
+    | 'replace_blocks';
   tempId?: string;
   targetId?: string;
+  targetIds?: string[];
   afterId?: string;
   beforeId?: string;
   type?: BlockType;
@@ -293,18 +419,25 @@ export interface ParsedAiOp {
   targetStatus?: BlockStatus;
   reason?: string;
   replacement?: ParsedAiReplacement;
+  replacements?: ParsedAiReplacement[];
 }
 
 export interface ParsedAiPatchResponse {
   verbatimHeard: string;
   noLectureContent: boolean;
   ops: ParsedAiOp[];
+  suggestedQuestions?: string[];
 }
 
 export interface SanitizeAiOpsOptions {
   strictAnchors?: boolean;
   useAnchorTimestamps?: boolean;
   coalesceNumbered?: boolean;
+  protectedBlockIds?: ReadonlySet<string>;
+  mutableTargetIds?: ReadonlySet<string>;
+  preserveAtomicUpdates?: boolean;
+  style?: NoteSummaryStyle;
+  demoteDegenerateTables?: boolean;
 }
 
 interface NewBlockPayload {
@@ -506,10 +639,14 @@ function selectRecentBlocks(
   let selected: NoteBlock[];
   if (trailingDrafts.length > 0) {
     const keptDrafts = trailingDrafts.slice(-MAX_TRAILING_DRAFTS);
+    const stableCap =
+      keptDrafts.length <= 2
+        ? Math.min(4, MAX_RECENT_BLOCKS - keptDrafts.length)
+        : MAX_PRECEDING_STABLE;
     const precedingStable: NoteBlock[] = [];
     for (
       let i = firstTrailingDraftIdx - 1;
-      i >= 0 && precedingStable.length < MAX_PRECEDING_STABLE;
+      i >= 0 && precedingStable.length < stableCap;
       i -= 1
     ) {
       const candidate = active[i]!;
@@ -532,13 +669,54 @@ function selectRecentBlocks(
   return selected.slice(-MAX_RECENT_BLOCKS);
 }
 
-function looksLikeGfmTable(md: string): boolean {
-  return md.includes('|') && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/m.test(md);
+const LIVE_TABLE_MAX_CHARS = 850;
+const LIVE_TABLE_VERBATIM_ROWS = 6;
+
+function formatCompactTableCell(cell: string): string {
+  const trimmed = cell.replaceAll(/\s+/g, ' ').trim();
+  return trimmed.length > 75 ? `${trimmed.slice(0, 72).trimEnd()}...` : trimmed;
+}
+
+function renderCompactTableRow(cells: readonly string[]): string {
+  return `| ${cells.map(formatCompactTableCell).join(' | ')} |`;
+}
+
+function formatCompactTable(md: string): string | null {
+  const parsed = parseMarkdownTable(md);
+  if (!parsed) return null;
+  if (md.length <= LIVE_TABLE_MAX_CHARS && parsed.rows.length <= LIVE_TABLE_VERBATIM_ROWS) {
+    return md;
+  }
+  const delimLine = `| ${parsed.headers.map(() => '---').join(' | ')} |`;
+  const lines: string[] = [renderCompactTableRow(parsed.headers), delimLine];
+  if (parsed.rows.length <= 5) {
+    lines.push(...parsed.rows.map(renderCompactTableRow));
+  } else {
+    lines.push(...parsed.rows.slice(0, 2).map(renderCompactTableRow));
+    const omitCells = [`... (${parsed.rows.length - 5} rows)`, ...parsed.headers.slice(1).map(() => '')];
+    lines.push(`| ${omitCells.join(' | ')} |`);
+    lines.push(...parsed.rows.slice(-3).map(renderCompactTableRow));
+  }
+  const compact = lines.join('\n');
+  return compact.length <= LIVE_TABLE_MAX_CHARS
+    ? compact
+    : `${compact.slice(0, LIVE_TABLE_MAX_CHARS - 3).trimEnd()}...`;
 }
 
 function formatCompactBlockContent(block: NoteBlock, isOpenTarget: boolean): string {
   const md = block.contentMd.trim();
-  if (isOpenTarget || md.length <= LIVE_STUB_THRESHOLD) {
+  if (isOpenTarget) {
+    return md;
+  }
+
+  if (block.type === 'paragraph') {
+    const compactTable = formatCompactTable(md);
+    if (compactTable !== null) {
+      return compactTable;
+    }
+  }
+
+  if (md.length <= LIVE_STUB_THRESHOLD) {
     return md;
   }
 
@@ -553,15 +731,10 @@ function formatCompactBlockContent(block: NoteBlock, isOpenTarget: boolean): str
     return `${head} ... <code omitted, ${md.length} chars>`;
   }
 
-  if (block.type === 'paragraph' && looksLikeGfmTable(md)) {
-    const nonEmptyLines = md.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const header = (nonEmptyLines[0] ?? 'table').slice(0, 90);
-    const rowCount = Math.max(0, nonEmptyLines.length - 2);
-    return `<table: ${header} (${rowCount} rows omitted)>`;
-  }
-
   if (md.length > 440) {
-    return `${md.slice(0, 400).trimEnd()}...`;
+    const head = md.slice(0, 170).trimEnd();
+    const tail = md.slice(-230).trimStart();
+    return `${head}\n...\n${tail}`;
   }
   return md;
 }
@@ -572,8 +745,11 @@ export function buildLiveUserContext(
   chunkStartMs: number,
   chunkEndMs: number,
   meetCaptionHints?: readonly string[],
+  protectedBlockIds?: ReadonlySet<string>,
 ): CompactLiveContextResult {
-  const active = blocks.filter((b) => b.status !== 'retracted');
+  const active = blocks.filter(
+    (b) => b.status !== 'retracted' && !protectedBlockIds?.has(b.id),
+  );
   const last = active[active.length - 1];
   const openConstruct = Boolean(last && isOpenConstructBlock(last));
   const openConstructTargetId = openConstruct && last ? last.id : null;
@@ -599,8 +775,15 @@ export function buildLiveUserContext(
       break;
     }
   }
-  const blocksSinceHeading =
-    lastHeadingIdx >= 0 ? active.length - 1 - lastHeadingIdx : active.length;
+  let blocksSinceHeading = 0;
+  for (let i = lastHeadingIdx + 1; i < active.length; i += 1) {
+    const b = active[i]!;
+    if (b.type === 'bullet' || b.type === 'numbered') {
+      blocksSinceHeading += Math.max(1, parseTopLevelListItems(b.contentMd).length);
+    } else {
+      blocksSinceHeading += 1;
+    }
+  }
 
   // 2. Bounded active window with compact b1..b8 aliases
   const recentBlocks = selectRecentBlocks(active, openConstructTargetId);
@@ -608,7 +791,7 @@ export function buildLiveUserContext(
   const blockIdToAlias = new Map<string, string>();
 
   if (recentBlocks.length > 0) {
-    lines.push('RECENT_BLOCKS:');
+    lines.push('RECENT_BLOCKS (ALREADY WRITTEN — DO NOT RESTATE):');
     recentBlocks.forEach((b, idx) => {
       const alias = `b${idx + 1}`;
       aliasToBlockId.set(alias, b.id);
@@ -637,7 +820,7 @@ export function buildLiveUserContext(
       cleanedTranscripts.length >= 2 ? cleanedTranscripts[cleanedTranscripts.length - 2]! : '';
     const latestStitched = (prevRaw ? stitchOverlappingTranscript(prevRaw, lastRaw) : lastRaw) || lastRaw;
 
-    if (!isTranscriptCoveredByRecentBlocks(latestStitched, recentBlocks.slice(-2))) {
+    if (!isTranscriptCoveredByRecentBlocks(latestStitched, recentBlocks.slice(-4))) {
       lines.push('RECENT_TRANSCRIPTS:');
       lines.push(`1. ${latestStitched.slice(0, 220)}`);
     }
@@ -688,29 +871,86 @@ export function buildLiveUserContext(
   };
 }
 
+const LEADING_ALIAS_TOKEN_RE = /^\[?\s*(b\d+)\b/i;
+const SHORT_ALIAS_ONLY_RE = /^b\d+$/i;
+
+function formatMmSs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 export function resolveAliasedOps(
   ops: ParsedAiOp[],
   aliasToBlockId: ReadonlyMap<string, string>,
 ): ParsedAiOp[] {
-  if (ops.length === 0 || aliasToBlockId.size === 0) return ops;
+  if (ops.length === 0) return ops;
+
+  const virtualAliases = new Set<string>();
 
   const resolveId = (rawId: string | undefined): string | undefined => {
     if (!rawId) return rawId;
-    return aliasToBlockId.get(rawId) ?? aliasToBlockId.get(rawId.trim().toLowerCase()) ?? rawId;
+    const direct = aliasToBlockId.get(rawId) ?? aliasToBlockId.get(rawId.trim().toLowerCase());
+    if (direct) return direct;
+    const leadingMatch = LEADING_ALIAS_TOKEN_RE.exec(rawId.trim());
+    if (leadingMatch?.[1]) {
+      const token = leadingMatch[1].toLowerCase();
+      const mapped = aliasToBlockId.get(token);
+      if (mapped) return mapped;
+      if (virtualAliases.has(token)) return token;
+    }
+    return rawId;
   };
 
   return ops.map((op) => {
-    const targetId = resolveId(op.targetId);
+    let tempId = op.tempId;
+    let rawTargetId = op.targetId;
+    const isCreateOp =
+      op.op === 'append_block' || op.op === 'insert_after' || op.op === 'insert_before';
+    if (isCreateOp && !tempId && rawTargetId) {
+      const cleaned = rawTargetId.trim().toLowerCase();
+      if (SHORT_ALIAS_ONLY_RE.test(cleaned) && !aliasToBlockId.has(cleaned)) {
+        tempId = cleaned;
+        virtualAliases.add(cleaned);
+        if (op.op === 'append_block') {
+          rawTargetId = undefined;
+        }
+      }
+    }
+
+    const targetId = resolveId(rawTargetId);
     const afterId = resolveId(op.afterId);
     const beforeId = resolveId(op.beforeId);
-    if (targetId === op.targetId && afterId === op.afterId && beforeId === op.beforeId) return op;
-    return { ...op, targetId, afterId, beforeId };
+    const targetIds = op.targetIds ? op.targetIds.map((id) => resolveId(id) ?? id) : undefined;
+    const sameTargetIds =
+      targetIds === op.targetIds ||
+      (targetIds !== undefined &&
+        op.targetIds !== undefined &&
+        targetIds.every((id, idx) => id === op.targetIds![idx]));
+
+    if (
+      tempId === op.tempId &&
+      targetId === op.targetId &&
+      afterId === op.afterId &&
+      beforeId === op.beforeId &&
+      sameTargetIds
+    ) {
+      return op;
+    }
+    return { ...op, tempId, targetId, afterId, beforeId, ...(targetIds ? { targetIds } : {}) };
   });
 }
 
 export function buildCompactRefinerPayload(params: {
   slice: NoteBlock[];
-  sectionContext: Array<{ id: string; type: string; status: string; content_md: string }>;
+  sectionContext: Array<{
+    id: string;
+    type: string;
+    status: string;
+    content_md: string;
+    position?: 'following_read_only';
+  }>;
   coverage?: {
     transcriptWindow: Array<{ start_ms: number; end_ms: number; verbatim_heard: string }>;
     potentiallyMissedFacts: string[];
@@ -737,6 +977,7 @@ export function buildCompactRefinerPayload(params: {
       id: b.id,
       type: b.type,
       status: b.status,
+      ts: formatMmSs(b.audioStartMs),
       content_md: contentMd,
     };
     if (b.codeLang) entry.code_lang = b.codeLang;
@@ -992,6 +1233,67 @@ export function hasExpectedAiPatchKeys(rawText: string): boolean {
   );
 }
 
+function parseReplacementEntry(obj: Record<string, unknown>): ParsedAiReplacement | null {
+  const repMd = String(obj.content_md ?? obj.md ?? obj.content ?? obj.text ?? '');
+  const repType = normalizeBlockType(obj.type ?? obj.block_type) ?? 'paragraph';
+  if (!repMd && repType !== 'divider') return null;
+  const repLang = obj.code_lang ?? obj.lang;
+  const repTempId =
+    typeof obj.temp_id === 'string' && obj.temp_id.trim().length > 0
+      ? obj.temp_id.trim()
+      : undefined;
+  return {
+    tempId: repTempId,
+    type: repType,
+    contentMd: repMd,
+    codeLang: resolveVisualCodeLang(obj.type ?? obj.block_type, repLang, repMd),
+    calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
+    targetStatus: obj.target_status === 'draft' ? 'draft' : 'stable',
+  };
+}
+
+function parseTargetIdsArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function mapRawAiOpName(rawOpName: string): ParsedAiOp['op'] | null {
+  if (rawOpName === 'append_block' || rawOpName === 'append') return 'append_block';
+  if (rawOpName === 'insert_after' || rawOpName === 'insert') return 'insert_after';
+  if (rawOpName === 'insert_before' || rawOpName === 'prepend') return 'insert_before';
+  if (rawOpName === 'append_lines' || rawOpName === 'append_line') return 'append_lines';
+  if (rawOpName === 'update_block' || rawOpName === 'update') return 'update_block';
+  if (
+    rawOpName === 'replace_blocks' ||
+    rawOpName === 'replace_block_group' ||
+    rawOpName === 'merge_blocks'
+  ) {
+    return 'replace_blocks';
+  }
+  if (
+    rawOpName === 'retract_block' ||
+    rawOpName === 'retract' ||
+    rawOpName === 'delete' ||
+    rawOpName === 'delete_block' ||
+    rawOpName === 'remove' ||
+    rawOpName === 'remove_block' ||
+    rawOpName === 'replace' ||
+    rawOpName === 'replace_block'
+  ) {
+    return 'retract_block';
+  }
+  return null;
+}
+
 export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
   const repaired = repairJsonString(rawText);
   if (!repaired) return { verbatimHeard: '', noLectureContent: false, ops: [] };
@@ -1019,74 +1321,101 @@ export function parseAiPatchJson(rawText: string): ParsedAiPatchResponse {
   for (const item of rawOps) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
-    const rawOpName = String(obj.op ?? obj.action ?? '').trim().toLowerCase();
-    let op: ParsedAiOp['op'] | null = null;
-    if (rawOpName === 'append_block' || rawOpName === 'append') op = 'append_block';
-    else if (rawOpName === 'insert_after' || rawOpName === 'insert') op = 'insert_after';
-    else if (rawOpName === 'insert_before' || rawOpName === 'prepend') op = 'insert_before';
-    else if (rawOpName === 'append_lines' || rawOpName === 'append_line') op = 'append_lines';
-    else if (rawOpName === 'update_block' || rawOpName === 'update') op = 'update_block';
-    else if (rawOpName === 'retract_block' || rawOpName === 'retract' || rawOpName === 'replace') {
-      op = 'retract_block';
-    }
+    const explicitOpName = String(obj.op ?? obj.action ?? '').trim().toLowerCase();
+    const fallbackTypeOpName = explicitOpName ? '' : String(obj.type ?? '').trim().toLowerCase();
+    const rawOpName = explicitOpName || fallbackTypeOpName;
+    const op = mapRawAiOpName(rawOpName);
     if (!op) continue;
+    const rawBlockType = explicitOpName ? (obj.type ?? obj.block_type) : obj.block_type;
 
     const contentMd = String(obj.content_md ?? obj.md ?? obj.content ?? obj.text ?? '');
     const repObj =
       obj.replacement && typeof obj.replacement === 'object'
         ? (obj.replacement as Record<string, unknown>)
         : null;
-    const repMd = repObj
-      ? String(repObj.content_md ?? repObj.md ?? repObj.content ?? repObj.text ?? '')
-      : '';
     const rawLang = obj.code_lang ?? obj.lang;
-    const repLang = repObj ? (repObj.code_lang ?? repObj.lang) : null;
 
-    const targetId =
+    const baseTargetId =
       String(obj.target_id ?? obj.targetBlockId ?? obj.block_id ?? obj.blockId ?? obj.id ?? '').trim() ||
       undefined;
+    const targetId =
+      baseTargetId ??
+      (op === 'append_lines'
+        ? String(obj.after_id ?? obj.afterBlockId ?? '').trim() || undefined
+        : undefined);
     const afterId =
-      String(obj.after_id ?? obj.afterBlockId ?? (op === 'insert_after' ? targetId : '') ?? '').trim() ||
+      String(obj.after_id ?? obj.afterBlockId ?? (op === 'insert_after' ? baseTargetId : '') ?? '').trim() ||
       undefined;
     const beforeId =
-      String(obj.before_id ?? obj.beforeBlockId ?? (op === 'insert_before' ? targetId : '') ?? '').trim() ||
+      String(obj.before_id ?? obj.beforeBlockId ?? (op === 'insert_before' ? baseTargetId : '') ?? '').trim() ||
       undefined;
     const tempId =
       typeof obj.temp_id === 'string' && obj.temp_id.trim().length > 0
         ? obj.temp_id.trim()
         : undefined;
-    const repTempId =
-      repObj && typeof repObj.temp_id === 'string' && repObj.temp_id.trim().length > 0
-        ? repObj.temp_id.trim()
-        : undefined;
+
+    let replacement: ParsedAiReplacement | undefined = repObj
+      ? (parseReplacementEntry(repObj) ?? undefined)
+      : undefined;
+    if (!replacement && (rawOpName === 'replace' || rawOpName === 'replace_block')) {
+      replacement = parseReplacementEntry(obj) ?? undefined;
+    }
+
+    let targetIds: string[] | undefined;
+    let replacements: ParsedAiReplacement[] | undefined;
+    if (op === 'replace_blocks') {
+      targetIds = parseTargetIdsArray(
+        obj.target_ids ?? obj.retract_ids ?? obj.block_ids ?? obj.targets,
+      );
+      if (!targetIds && baseTargetId) {
+        targetIds = [baseTargetId];
+      }
+      const rawBlocks = obj.blocks ?? obj.replacements;
+      if (Array.isArray(rawBlocks)) {
+        const parsedBlocks: ParsedAiReplacement[] = [];
+        for (const entry of rawBlocks) {
+          if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            const parsedEntry = parseReplacementEntry(entry as Record<string, unknown>);
+            if (parsedEntry) parsedBlocks.push(parsedEntry);
+          }
+        }
+        if (parsedBlocks.length > 0) replacements = parsedBlocks;
+      } else if (replacement) {
+        replacements = [replacement];
+      } else {
+        const synthesized = parseReplacementEntry(obj);
+        if (synthesized) replacements = [synthesized];
+      }
+    }
+
     ops.push({
       op,
       tempId,
       targetId,
+      targetIds,
       afterId,
       beforeId,
-      type: normalizeBlockType(obj.type ?? obj.block_type),
+      type: normalizeBlockType(rawBlockType),
       contentMd,
       appendedMd: String(obj.appended_md ?? contentMd),
-      codeLang: resolveVisualCodeLang(obj.type ?? obj.block_type, rawLang, contentMd),
+      codeLang: resolveVisualCodeLang(rawBlockType, rawLang, contentMd),
       calloutKind: normalizeCalloutKind(obj.callout_kind ?? obj.kind),
       targetStatus: obj.target_status === 'stable' ? 'stable' : 'draft',
       reason: typeof obj.reason === 'string' ? obj.reason : undefined,
-      replacement:
-        repObj && repMd
-          ? {
-              tempId: repTempId,
-              type: normalizeBlockType(repObj.type ?? repObj.block_type) ?? 'paragraph',
-              contentMd: repMd,
-              codeLang: resolveVisualCodeLang(repObj.type ?? repObj.block_type, repLang, repMd),
-              calloutKind: normalizeCalloutKind(repObj.callout_kind ?? repObj.kind),
-              targetStatus: repObj.target_status === 'draft' ? 'draft' : 'stable',
-            }
-          : undefined,
+      replacement,
+      replacements,
     });
   }
 
-  return { verbatimHeard, noLectureContent, ops };
+  const suggestedQuestions = sanitizeSuggestedQuestions(
+    root.suggested_questions ?? root.suggestedQuestions,
+  );
+  return {
+    verbatimHeard,
+    noLectureContent,
+    ops,
+    ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
+  };
 }
 
 function extractCriticalParts(text: string) {
@@ -1160,7 +1489,6 @@ function mergeDanglingEllipsisContinuation(oldMd: string, newMd: string): string
   return lines.join('\n');
 }
 
-const LEADING_HEADING_PREFIX_RE = /^#{1,6}(?:\s+|$)/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
 
 function isHeadingBlockType(type: BlockType): type is 'h1' | 'h2' | 'h3' {
@@ -1193,13 +1521,399 @@ function normalizeBlockTypeAndContent(
   if (isHeadingBlockType(type)) {
     return {
       type,
-      contentMd: trimmed.replace(LEADING_HEADING_PREFIX_RE, '').replace(/\r?\n+/g, ' ').trim(),
+      contentMd: cleanHeadingTitle(trimmed.replaceAll(/\r?\n+/g, ' ')),
     };
   }
   return {
     type,
     contentMd: preserveLeadingWhitespace ? rawContentMd : trimmed,
   };
+}
+
+function coalesceAdjacentNumberedOps(ops: ParsedAiOp[]): ParsedAiOp[] {
+  if (ops.length <= 1) return ops;
+  const merged: ParsedAiOp[] = [];
+  for (const op of ops) {
+    const prev = merged[merged.length - 1];
+    const prevTrim = prev?.contentMd?.trim() ?? '';
+    const currTrim = op.contentMd?.trim() ?? '';
+    if (
+      prev &&
+      prev.op === 'append_block' &&
+      op.op === 'append_block' &&
+      prev.type === 'numbered' &&
+      op.type === 'numbered' &&
+      !prev.tempId &&
+      !op.tempId &&
+      (prev.targetStatus ?? 'draft') === (op.targetStatus ?? 'draft') &&
+      prevTrim.length > 0 &&
+      currTrim.length > 0
+    ) {
+      const currLinePreserved = (op.contentMd ?? '').replace(/^\r?\n+/, '').trimEnd();
+      const evaluated = evaluateNumberedCoalesce(prevTrim, currLinePreserved);
+      merged[merged.length - 1] = {
+        ...prev,
+        contentMd: evaluated.mergedMd,
+      };
+    } else {
+      merged.push(op);
+    }
+  }
+  return merged;
+}
+
+function isProtectedOrImmutableBlock(
+  block: NoteBlock | undefined,
+  protectedBlockIds?: ReadonlySet<string>,
+): boolean {
+  if (!block) return true;
+  if (block.status === 'user_locked' || block.status === 'retracted') return true;
+  if (block.type === 'audio_bookmark' || block.type === 'divider') return true;
+  if (protectedBlockIds?.has(block.id)) return true;
+  return false;
+}
+
+function countLeadingIndentSpaces(line: string): number {
+  let count = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (ch === ' ') count += 1;
+    else if (ch === '\t') count += 2;
+    else break;
+  }
+  return count;
+}
+
+function measureMinLineIndent(md: string): number {
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of md.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
+    if (!line.trim()) continue;
+    const indent = countLeadingIndentSpaces(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  return Number.isFinite(minIndent) ? minIndent : 0;
+}
+
+function splitLeadingChildLines(
+  rawLines: string,
+  targetBaseIndent: number,
+): { leadingChildLines: string[]; remainingMd: string } {
+  const allLines = rawLines.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  const leadingChildLines: string[] = [];
+  let idx = 0;
+  while (idx < allLines.length && !allLines[idx]!.trim()) idx += 1;
+  while (idx < allLines.length) {
+    const line = allLines[idx]!;
+    if (!line.trim()) {
+      idx += 1;
+      continue;
+    }
+    if (countLeadingIndentSpaces(line) <= targetBaseIndent) break;
+    leadingChildLines.push(line.trimEnd());
+    idx += 1;
+  }
+  return { leadingChildLines, remainingMd: allLines.slice(idx).join('\n') };
+}
+
+function filterDuplicateChildLines(
+  targetContentMd: string,
+  childLines: readonly string[],
+): string[] {
+  const existingItems = parseTopLevelListItems(targetContentMd);
+  const lastItem = existingItems[existingItems.length - 1] ?? '';
+  const existingSet = new Set(
+    lastItem
+      .split('\n')
+      .map((l) => l.trim().normalize('NFC').toLowerCase())
+      .filter(Boolean),
+  );
+  const outChildren: string[] = [];
+  for (const child of childLines) {
+    const norm = child.trim().normalize('NFC').toLowerCase();
+    if (!norm || existingSet.has(norm)) continue;
+    existingSet.add(norm);
+    outChildren.push(child);
+  }
+  return outChildren;
+}
+
+function dedupIncomingListItems(
+  listType: 'bullet' | 'numbered',
+  existingItems: string[],
+  incomingItems: readonly string[],
+): { uniqueNewItems: string[]; targetUpgraded: boolean } {
+  const uniqueNewItems: string[] = [];
+  let targetUpgraded = false;
+
+  for (const incomingItem of incomingItems) {
+    const existingIdx = existingItems.findIndex((item) => listItemsMatch(item, incomingItem));
+    if (existingIdx >= 0) {
+      const oldSig = extractBlockSignature(listType, existingItems[existingIdx]!);
+      const newSig = extractBlockSignature(listType, incomingItem);
+      if (newSig.richnessScore > oldSig.richnessScore) {
+        existingItems[existingIdx] = mergeMatchedListItemWithChildren(
+          existingItems[existingIdx]!,
+          incomingItem,
+        );
+        targetUpgraded = true;
+      }
+      continue;
+    }
+    const intraIdx = uniqueNewItems.findIndex((item) => listItemsMatch(item, incomingItem));
+    if (intraIdx >= 0) {
+      const oldSig = extractBlockSignature(listType, uniqueNewItems[intraIdx]!);
+      const newSig = extractBlockSignature(listType, incomingItem);
+      if (newSig.richnessScore > oldSig.richnessScore) {
+        uniqueNewItems[intraIdx] = mergeMatchedListItemWithChildren(
+          uniqueNewItems[intraIdx]!,
+          incomingItem,
+        );
+      }
+      continue;
+    }
+    uniqueNewItems.push(incomingItem);
+  }
+  return { uniqueNewItems, targetUpgraded };
+}
+
+function chunkOverflowListItems(
+  listType: 'bullet' | 'numbered',
+  overflowItems: readonly string[],
+  startOrdinal: number,
+): NormalizedAtomicBlock[] {
+  const overflowBlocks: NormalizedAtomicBlock[] = [];
+  let nextOrdinal = startOrdinal;
+  for (let bIdx = 0; bIdx < overflowItems.length; bIdx += MAX_LIST_APPEND_TOP_ITEMS) {
+    const batch = overflowItems.slice(bIdx, bIdx + MAX_LIST_APPEND_TOP_ITEMS);
+    overflowBlocks.push({
+      type: listType,
+      contentMd: renumberListItems(batch, listType, nextOrdinal),
+      codeLang: null,
+      calloutKind: null,
+    });
+    nextOrdinal += batch.length;
+  }
+  return overflowBlocks;
+}
+
+function expandReplacementsWithSingletonH1(
+  replacements: readonly ParsedAiReplacement[],
+  outsideH1Pool: readonly LiveCandidateBlock[],
+  antiSlop?: { style?: NoteSummaryStyle; demoteDegenerateTables?: boolean },
+): Array<{ block: NormalizedAtomicBlock; status: BlockStatus; tempId?: string }> {
+  const expandedAll: Array<{ block: NormalizedAtomicBlock; status: BlockStatus; tempId?: string }> = [];
+  let replacementEmittedH1 = false;
+  for (const rep of replacements) {
+    const parts = normalizeOpContentToAtomicBlocks({
+      type: rep.type,
+      contentMd: rep.contentMd,
+      codeLang: rep.codeLang ?? null,
+      calloutKind: rep.calloutKind ?? null,
+      style: antiSlop?.style,
+      demoteDegenerateTables: antiSlop?.demoteDegenerateTables,
+    });
+    parts.forEach((p, idx) => {
+      let adjusted = p;
+      if (adjusted.type === 'h1') {
+        if (replacementEmittedH1) {
+          adjusted = { ...adjusted, type: 'h2' };
+        } else {
+          const h1Decision = resolveSingletonH1Action(adjusted.contentMd, outsideH1Pool);
+          if (h1Decision.action === 'drop') return;
+          if (h1Decision.action === 'demote_h2') adjusted = { ...adjusted, type: 'h2' };
+          else replacementEmittedH1 = true;
+        }
+      }
+      expandedAll.push({
+        block: adjusted,
+        status: rep.targetStatus ?? 'stable',
+        tempId: idx === 0 ? rep.tempId : undefined,
+      });
+    });
+  }
+  return expandedAll;
+}
+
+function buildCompactOutlineWithBlockCounts(activeBlocks: readonly NoteBlock[]): string[] {
+  const outline: string[] = [];
+  for (let idx = 0; idx < activeBlocks.length && outline.length < 24; idx += 1) {
+    const b = activeBlocks[idx]!;
+    if (b.type !== 'h1' && b.type !== 'h2' && b.type !== 'h3') continue;
+    const title = b.contentMd.replace(/\s+/g, ' ').trim().slice(0, 100);
+    if (b.type === 'h1') {
+      outline.push(`h1: ${title}`);
+      continue;
+    }
+    let bodyCount = 0;
+    for (let j = idx + 1; j < activeBlocks.length; j += 1) {
+      const next = activeBlocks[j]!;
+      if (next.type === 'h1' || next.type === 'h2' || (b.type === 'h3' && next.type === 'h3')) {
+        break;
+      }
+      bodyCount += 1;
+    }
+    outline.push(`${b.type}: ${title} (${bodyCount} ${bodyCount === 1 ? 'blk' : 'blks'})`);
+  }
+  return outline;
+}
+
+interface ListAppendLinesContext {
+  target: NoteBlock;
+  lines: string;
+  targetStatus?: BlockStatus;
+  chunkStartMs: number;
+  chunkEndMs: number;
+  useAnchorTimestamps: boolean;
+  strictAnchors: boolean;
+  out: SanitizedPcOp[];
+  simulatedActive: LiveCandidateBlock[];
+  byId: Map<string, NoteBlock>;
+  emitOverflow: (
+    anchorId: string,
+    blocks: readonly NormalizedAtomicBlock[],
+    startMs: number,
+    endMs: number,
+    status: BlockStatus,
+  ) => void;
+  appendTailBatch: (block: NormalizedAtomicBlock, status: BlockStatus) => void;
+}
+
+function appendLinesToListTarget(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  appendedMd: string,
+): NoteBlock {
+  const nextEndMs = Math.max(currentTarget.audioEndMs, ctx.chunkEndMs);
+  ctx.out.push({
+    kind: 'append_lines',
+    targetBlockId: currentTarget.id,
+    appendedMd,
+    audioEndMs: nextEndMs,
+  });
+  const updatedMd = `${currentTarget.contentMd}\n${appendedMd}`;
+  const simEntry = ctx.simulatedActive.find((b) => b.id === currentTarget.id);
+  if (simEntry) simEntry.contentMd = updatedMd;
+  const nextTarget: NoteBlock = { ...currentTarget, contentMd: updatedMd, audioEndMs: nextEndMs };
+  ctx.byId.set(currentTarget.id, nextTarget);
+  return nextTarget;
+}
+
+function updateUpgradedListTarget(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  listType: 'bullet' | 'numbered',
+  existingItems: readonly string[],
+): NoteBlock {
+  const upgradedMd = renumberListItems(existingItems, listType);
+  ctx.out.push({
+    kind: 'update',
+    targetBlockId: currentTarget.id,
+    type: listType,
+    contentMd: upgradedMd,
+    codeLang: null,
+    calloutKind: null,
+    status: ctx.targetStatus ?? currentTarget.status,
+  });
+  const simEntry = ctx.simulatedActive.find((b) => b.id === currentTarget.id);
+  if (simEntry) simEntry.contentMd = upgradedMd;
+  const nextTarget: NoteBlock = {
+    ...currentTarget,
+    contentMd: upgradedMd,
+    audioEndMs: Math.max(currentTarget.audioEndMs, ctx.chunkEndMs),
+  };
+  ctx.byId.set(currentTarget.id, nextTarget);
+  return nextTarget;
+}
+
+function emitOverflowListBatches(
+  ctx: ListAppendLinesContext,
+  currentTarget: NoteBlock,
+  listType: 'bullet' | 'numbered',
+  overflowItems: readonly string[],
+  startOrdinal: number,
+): void {
+  const overflowBlocks = chunkOverflowListItems(listType, overflowItems, startOrdinal);
+  const isTailBlock =
+    ctx.simulatedActive.length > 0 &&
+    ctx.simulatedActive[ctx.simulatedActive.length - 1]!.id === currentTarget.id;
+  if (isTailBlock && !ctx.strictAnchors) {
+    for (const batchBlock of overflowBlocks) {
+      ctx.appendTailBatch(batchBlock, ctx.targetStatus ?? 'draft');
+    }
+    return;
+  }
+  ctx.emitOverflow(
+    currentTarget.id,
+    overflowBlocks,
+    ctx.useAnchorTimestamps ? currentTarget.audioStartMs : ctx.chunkStartMs,
+    Math.max(currentTarget.audioEndMs, ctx.chunkEndMs),
+    ctx.targetStatus ?? currentTarget.status,
+  );
+}
+
+function applyCappedListAppendLines(ctx: ListAppendLinesContext): void {
+  const listType = ctx.target.type as 'bullet' | 'numbered';
+  if (containsStructuralBreakInList(ctx.lines)) {
+    const expanded = normalizeOpContentToAtomicBlocks({
+      type: listType,
+      contentMd: ctx.lines,
+      codeLang: null,
+      calloutKind: null,
+    });
+    ctx.emitOverflow(
+      ctx.target.id,
+      expanded,
+      ctx.useAnchorTimestamps ? ctx.target.audioStartMs : ctx.chunkStartMs,
+      Math.max(ctx.target.audioEndMs, ctx.chunkEndMs),
+      ctx.targetStatus ?? 'draft',
+    );
+    return;
+  }
+
+  let currentTarget = ctx.target;
+  const { leadingChildLines, remainingMd } = splitLeadingChildLines(
+    ctx.lines,
+    measureMinLineIndent(currentTarget.contentMd),
+  );
+  const uniqueChildren = filterDuplicateChildLines(currentTarget.contentMd, leadingChildLines);
+  if (uniqueChildren.length > 0) {
+    currentTarget = appendLinesToListTarget(ctx, currentTarget, uniqueChildren.join('\n'));
+  }
+
+  if (!remainingMd.trim()) return;
+  const existingItems = parseTopLevelListItems(currentTarget.contentMd);
+  const { uniqueNewItems, targetUpgraded } = dedupIncomingListItems(
+    listType,
+    existingItems,
+    parseTopLevelListItems(remainingMd),
+  );
+  if (targetUpgraded) {
+    currentTarget = updateUpgradedListTarget(ctx, currentTarget, listType, existingItems);
+  }
+
+  const spanExceeded =
+    !ctx.useAnchorTimestamps &&
+    ctx.chunkStartMs > currentTarget.audioStartMs &&
+    ctx.chunkStartMs - currentTarget.audioStartMs > MAX_LIST_APPEND_SPAN_MS;
+  const remainingSlots = spanExceeded
+    ? 0
+    : Math.max(0, MAX_LIST_APPEND_TOP_ITEMS - existingItems.length);
+  const fitInTarget = uniqueNewItems.slice(0, remainingSlots);
+  const overflowItems = uniqueNewItems.slice(remainingSlots);
+
+  if (fitInTarget.length > 0) {
+    const fitMd = renumberListItems(fitInTarget, listType, existingItems.length + 1);
+    currentTarget = appendLinesToListTarget(ctx, currentTarget, fitMd);
+  }
+  if (overflowItems.length > 0) {
+    emitOverflowListBatches(
+      ctx,
+      currentTarget,
+      listType,
+      overflowItems,
+      existingItems.length + fitInTarget.length + 1,
+    );
+  }
 }
 
 export function sanitizeAiOps(
@@ -1213,43 +1927,19 @@ export function sanitizeAiOps(
   const strictAnchors = Boolean(options?.strictAnchors);
   const useAnchorTimestamps = Boolean(options?.useAnchorTimestamps);
   const coalesceNumbered = Boolean(options?.coalesceNumbered);
+  const protectedBlockIds = options?.protectedBlockIds;
+  const mutableTargetIds = options?.mutableTargetIds;
+  const antiSlopStyle = options?.style;
+  const demoteDegenerateTables = Boolean(options?.demoteDegenerateTables);
 
-  let workingOps = ops;
-  if (coalesceNumbered && ops.length > 1) {
-    const merged: ParsedAiOp[] = [];
-    for (const op of ops) {
-      const prev = merged[merged.length - 1];
-      const prevTrim = prev?.contentMd?.trim() ?? '';
-      const currTrim = op.contentMd?.trim() ?? '';
-      if (
-        prev &&
-        prev.op === 'append_block' &&
-        op.op === 'append_block' &&
-        prev.type === 'numbered' &&
-        op.type === 'numbered' &&
-        !prev.tempId &&
-        !op.tempId &&
-        (prev.targetStatus ?? 'draft') === (op.targetStatus ?? 'draft') &&
-        prevTrim.length > 0 &&
-        currTrim.length > 0
-      ) {
-        const currLinePreserved = (op.contentMd ?? '').replace(/^\r?\n+/, '').trimEnd();
-        merged[merged.length - 1] = {
-          ...prev,
-          contentMd: `${prevTrim}\n${currLinePreserved}`,
-        };
-      } else {
-        merged.push(op);
-      }
-    }
-    workingOps = merged;
-  }
+  const workingOps = coalesceNumbered ? coalesceAdjacentNumberedOps(ops) : ops;
 
   const byId = new Map<string, NoteBlock>(existingBlocks.map((b) => [b.id, b]));
   const createdTempIds = new Set<string>();
   const existingIds = new Set<string>(existingBlocks.map((b) => b.id));
   const tempMeta = new Map<string, { audioStartMs: number; audioEndMs: number }>();
   const tempAliasMap = new Map<string, string>();
+
   const claimTempId = (raw: string | undefined): string | undefined => {
     const trimmed = raw?.trim();
     if (!trimmed || existingIds.has(trimmed) || createdTempIds.has(trimmed) || tempAliasMap.has(trimmed)) {
@@ -1257,10 +1947,33 @@ export function sanitizeAiOps(
     }
     return trimmed;
   };
+
   let simSeq = 0;
-  const simulatedActive: Array<{ id: string; type: BlockType; contentMd: string }> = existingBlocks
+  let normSeq = 0;
+  const allocInternalTempId = (): string => {
+    let candidate = `__norm_${++normSeq}`;
+    while (existingIds.has(candidate) || createdTempIds.has(candidate)) {
+      candidate = `__norm_${++normSeq}`;
+    }
+    return candidate;
+  };
+
+  const simulatedActive: LiveCandidateBlock[] = existingBlocks
     .filter((b) => b.status !== 'retracted')
-    .map((b) => ({ id: b.id, type: b.type, contentMd: b.contentMd }));
+    .map((b) => ({
+      id: b.id,
+      type: b.type,
+      contentMd: b.contentMd,
+      codeLang: b.codeLang,
+      calloutKind: b.calloutKind,
+      audioStartMs: b.audioStartMs,
+      audioEndMs: b.audioEndMs,
+      status: b.status,
+    }));
+
+  const out: SanitizedPcOp[] = [];
+  const droppedOutIndices = new Set<number>();
+  const simIdToOutIdx = new Map<string, number>();
 
   const resolveTempAlias = (id: string): string => {
     let cur = id;
@@ -1315,208 +2028,197 @@ export function sanitizeAiOps(
     return null;
   };
 
+  const retractBlockById = (id: string, reason: string | null): void => {
+    const intraIdx = simIdToOutIdx.get(id);
+    if (intraIdx !== undefined) {
+      droppedOutIndices.add(intraIdx);
+      const simIdx = simulatedActive.findIndex((b) => b.id === id);
+      if (simIdx >= 0) simulatedActive.splice(simIdx, 1);
+      return;
+    }
+    const existing = byId.get(id);
+    if (isProtectedOrImmutableBlock(existing, protectedBlockIds)) return;
+    if (strictAnchors && mutableTargetIds && !mutableTargetIds.has(id)) return;
+    out.push({ kind: 'retract', targetBlockId: id, reason });
+    byId.set(id, { ...existing!, status: 'retracted' });
+    const simIdx = simulatedActive.findIndex((b) => b.id === id);
+    if (simIdx >= 0) simulatedActive.splice(simIdx, 1);
+  };
+
+  const updateExistingOrIntra = (
+    targetId: string,
+    nextType: BlockType,
+    nextMd: string,
+    nextCalloutKind: CalloutKind | null | undefined,
+    status: BlockStatus | undefined,
+    retractExtraIds?: readonly string[],
+  ): boolean => {
+    const intraIdx = simIdToOutIdx.get(targetId);
+    if (intraIdx !== undefined && !droppedOutIndices.has(intraIdx)) {
+      const targetOp = out[intraIdx]!;
+      if (
+        targetOp.kind === 'append' ||
+        targetOp.kind === 'insert_after' ||
+        targetOp.kind === 'insert_before'
+      ) {
+        targetOp.type = nextType;
+        targetOp.contentMd = nextMd;
+        if (nextCalloutKind !== undefined) targetOp.calloutKind = nextCalloutKind;
+      } else if (targetOp.kind === 'replace') {
+        targetOp.replacement.type = nextType;
+        targetOp.replacement.contentMd = nextMd;
+        if (nextCalloutKind !== undefined) targetOp.replacement.calloutKind = nextCalloutKind;
+      } else {
+        return false;
+      }
+      const simEntry = simulatedActive.find((b) => b.id === targetId);
+      if (simEntry) {
+        simEntry.type = nextType;
+        simEntry.contentMd = nextMd;
+        if (nextCalloutKind !== undefined) simEntry.calloutKind = nextCalloutKind;
+      }
+      if (retractExtraIds) {
+        for (const extraId of retractExtraIds) retractBlockById(extraId, 'dedup_superseded');
+      }
+      return true;
+    }
+
+    const existing = byId.get(targetId);
+    if (isProtectedOrImmutableBlock(existing, protectedBlockIds)) return false;
+    if (strictAnchors && mutableTargetIds && !mutableTargetIds.has(targetId)) return false;
+
+    out.push({
+      kind: 'update',
+      targetBlockId: targetId,
+      type: nextType,
+      contentMd: nextMd,
+      codeLang: nextType === 'code' ? existing!.codeLang : null,
+      calloutKind: nextCalloutKind !== undefined ? nextCalloutKind : existing!.calloutKind,
+      status: status ?? existing!.status,
+    });
+    const simEntry = simulatedActive.find((b) => b.id === targetId);
+    if (simEntry) {
+      simEntry.type = nextType;
+      simEntry.contentMd = nextMd;
+      if (nextCalloutKind !== undefined) simEntry.calloutKind = nextCalloutKind;
+    }
+    byId.set(targetId, {
+      ...existing!,
+      type: nextType,
+      contentMd: nextMd,
+      calloutKind: nextCalloutKind !== undefined ? nextCalloutKind : existing!.calloutKind,
+      status: status ?? existing!.status,
+    });
+    if (retractExtraIds) {
+      for (const extraId of retractExtraIds) retractBlockById(extraId, 'dedup_superseded');
+    }
+    return true;
+  };
+
+  const enforceSingletonH1 = (
+    part: NormalizedAtomicBlock,
+    excludeIds?: ReadonlySet<string>,
+  ): NormalizedAtomicBlock | null => {
+    if (part.type !== 'h1') return part;
+    const pool = excludeIds
+      ? simulatedActive.filter((b) => !excludeIds.has(b.id))
+      : simulatedActive;
+    const decision = resolveSingletonH1Action(part.contentMd, pool);
+    if (decision.action === 'drop') return null;
+    if (decision.action === 'demote_h2') return { ...part, type: 'h2' };
+    return part;
+  };
+
+  const emitChainedOverflowAfter = (
+    initialAnchorId: string,
+    overflowBlocks: readonly NormalizedAtomicBlock[],
+    audioStartMs: number,
+    audioEndMs: number,
+    status: BlockStatus,
+    dedupOverflow: boolean,
+  ): void => {
+    let prevAnchor = initialAnchorId;
+    for (const rawPart of overflowBlocks) {
+      const part = enforceSingletonH1(rawPart);
+      if (!part) continue;
+      if (dedupOverflow) {
+        const dedup = resolveLiveCandidateDedup(
+          {
+            type: part.type,
+            contentMd: part.contentMd,
+            codeLang: part.codeLang,
+            calloutKind: part.calloutKind,
+            audioStartMs,
+          },
+          simulatedActive,
+          protectedBlockIds,
+        );
+        if (dedup.action === 'drop') continue;
+        if (dedup.action === 'update') {
+          if (
+            updateExistingOrIntra(
+              dedup.targetBlockId,
+              dedup.type,
+              dedup.contentMd,
+              dedup.calloutKind,
+              status,
+              dedup.retractExtraIds,
+            )
+          ) {
+            continue;
+          }
+        }
+      }
+      const nextTempId = allocInternalTempId();
+      const anchorIdx = simulatedActive.findIndex((b) => b.id === prevAnchor);
+      const insertIdx = anchorIdx >= 0 ? anchorIdx + 1 : simulatedActive.length;
+      const outIdx = out.length;
+      out.push({
+        kind: 'insert_after',
+        afterBlockId: prevAnchor,
+        tempId: nextTempId,
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: normalizeCodeLang(part.codeLang),
+        calloutKind: part.calloutKind,
+        audioStartMs,
+        audioEndMs,
+        status,
+      });
+      simIdToOutIdx.set(nextTempId, outIdx);
+      createdTempIds.add(nextTempId);
+      tempMeta.set(nextTempId, { audioStartMs, audioEndMs });
+      simulatedActive.splice(insertIdx, 0, {
+        id: nextTempId,
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: normalizeCodeLang(part.codeLang),
+        calloutKind: part.calloutKind,
+        audioStartMs,
+        audioEndMs,
+        status,
+      });
+      prevAnchor = nextTempId;
+    }
+  };
+
   let pendingOpenId = openConstructTargetId;
-  const activeBlocks = existingBlocks.filter((b) => b.status !== 'retracted');
+  const activeBlocks = existingBlocks.filter(
+    (b) => b.status !== 'retracted' && !protectedBlockIds?.has(b.id),
+  );
   let lastTail = activeBlocks[activeBlocks.length - 1] ?? null;
   let tailCodeId =
     lastTail && lastTail.type === 'code' && lastTail.status !== 'user_locked' ? lastTail.id : null;
-  const out: SanitizedPcOp[] = [];
 
-  for (const op of workingOps) {
-    if (op.op === 'update_block') {
-      const target = op.targetId ? byId.get(op.targetId) : undefined;
-      if (!target || target.status === 'user_locked' || target.status === 'retracted') continue;
-      if (!op.contentMd?.trim()) continue;
-      const effectiveType = op.type ?? target.type;
-      const normalized = normalizeBlockTypeAndContent(effectiveType, op.contentMd, true);
-      if (!normalized.contentMd.trim()) continue;
-      const nextType = normalized.type !== effectiveType ? normalized.type : op.type;
-      out.push({
-        kind: 'update',
-        targetBlockId: target.id,
-        type: nextType,
-        contentMd: normalized.contentMd,
-        codeLang: op.codeLang,
-        calloutKind: op.calloutKind,
-        status: op.targetStatus,
-      });
-      const simEntry = simulatedActive.find((b) => b.id === target.id);
-      if (simEntry) {
-        simEntry.type = normalized.type;
-        simEntry.contentMd = normalized.contentMd;
-      }
-      byId.set(target.id, {
-        ...target,
-        type: normalized.type,
-        contentMd: normalized.contentMd,
-        status: op.targetStatus ?? target.status,
-      });
-      continue;
-    }
-
-    if (op.op === 'append_lines') {
-      const target = op.targetId ? byId.get(op.targetId) : undefined;
-      if (!target || target.status === 'user_locked' || target.status === 'retracted') continue;
-      const lines = op.appendedMd ?? op.contentMd ?? '';
-      if (!lines.trim()) continue;
-      out.push({
-        kind: 'append_lines',
-        targetBlockId: target.id,
-        appendedMd: lines,
-        audioEndMs: Math.max(target.audioEndMs, chunkEndMs),
-      });
-      const simEntry = simulatedActive.find((b) => b.id === target.id);
-      if (simEntry) {
-        simEntry.contentMd = `${simEntry.contentMd}\n${lines}`;
-      }
-      if (pendingOpenId === target.id) pendingOpenId = null;
-      continue;
-    }
-
-    if (op.op === 'retract_block') {
-      const target = op.targetId ? byId.get(op.targetId) : undefined;
-      if (!target || target.status === 'user_locked' || target.status === 'retracted') continue;
-      const normRep = op.replacement
-        ? normalizeBlockTypeAndContent(
-            op.replacement.type,
-            op.replacement.contentMd,
-            op.replacement.type === 'code',
-          )
-        : null;
-      if (
-        op.replacement &&
-        normRep &&
-        shouldDowngradeRetractToUpdate(target.contentMd, normRep.contentMd)
-      ) {
-        out.push({
-          kind: 'update',
-          targetBlockId: target.id,
-          type: normRep.type,
-          contentMd: normRep.contentMd,
-          codeLang: op.replacement.codeLang ?? target.codeLang,
-          calloutKind: op.replacement.calloutKind ?? target.calloutKind,
-          status: op.replacement.targetStatus ?? 'stable',
-        });
-        const repTempId = claimTempId(op.replacement.tempId);
-        if (repTempId) tempAliasMap.set(repTempId, target.id);
-        const simEntry = simulatedActive.find((b) => b.id === target.id);
-        if (simEntry) {
-          simEntry.type = normRep.type;
-          simEntry.contentMd = normRep.contentMd;
-        }
-        byId.set(target.id, {
-          ...target,
-          type: normRep.type,
-          contentMd: normRep.contentMd,
-          status: op.replacement.targetStatus ?? 'stable',
-        });
-      } else if (op.replacement && normRep && (normRep.contentMd.trim() || normRep.type === 'divider')) {
-        const repAudioStart = useAnchorTimestamps ? target.audioStartMs : chunkStartMs;
-        const repAudioEnd = useAnchorTimestamps ? target.audioEndMs : chunkEndMs;
-        const repTempId = claimTempId(op.replacement.tempId);
-        out.push({
-          kind: 'replace',
-          targetBlockId: target.id,
-          reason: op.reason ?? null,
-          replacement: {
-            tempId: repTempId,
-            type: normRep.type,
-            contentMd: normRep.contentMd,
-            codeLang: op.replacement.codeLang ?? null,
-            calloutKind: op.replacement.calloutKind ?? null,
-            audioStartMs: repAudioStart,
-            audioEndMs: repAudioEnd,
-            status: op.replacement.targetStatus ?? 'stable',
-          },
-        });
-        byId.set(target.id, { ...target, status: 'retracted' });
-        const simIdx = simulatedActive.findIndex((b) => b.id === target.id);
-        const simId = repTempId ?? `__sim_${++simSeq}`;
-        if (simIdx >= 0) {
-          simulatedActive[simIdx] = { id: simId, type: normRep.type, contentMd: normRep.contentMd };
-        }
-        if (repTempId) {
-          createdTempIds.add(repTempId);
-          tempMeta.set(repTempId, {
-            audioStartMs: repAudioStart,
-            audioEndMs: repAudioEnd,
-          });
-        }
-      } else {
-        out.push({ kind: 'retract', targetBlockId: target.id, reason: op.reason ?? null });
-        byId.set(target.id, { ...target, status: 'retracted' });
-        const simIdx = simulatedActive.findIndex((b) => b.id === target.id);
-        if (simIdx >= 0) simulatedActive.splice(simIdx, 1);
-      }
-      continue;
-    }
-
-    const rawType = op.type ?? 'paragraph';
-    const normalizedNew = normalizeBlockTypeAndContent(rawType, op.contentMd ?? '');
-    const type = normalizedNew.type;
-    const contentMd = normalizedNew.contentMd;
-    if (!contentMd && type !== 'divider') continue;
-    const normLang = normalizeCodeLang(op.codeLang);
-
-    if (op.op === 'insert_after' || op.op === 'insert_before') {
-      const rawAnchorId =
-        op.op === 'insert_after' ? (op.afterId ?? op.targetId) : (op.beforeId ?? op.targetId);
-      const resolved = resolveAnchor(rawAnchorId);
-      if (resolved) {
-        const anchorIdx = simulatedActive.findIndex((b) => b.id === resolved.anchorId);
-        const insertIdx =
-          anchorIdx >= 0
-            ? op.op === 'insert_after'
-              ? anchorIdx + 1
-              : anchorIdx
-            : simulatedActive.length;
-        const safeTempId = claimTempId(op.tempId);
-        const dup = findDuplicateNeighborHeading(insertIdx, type, contentMd);
-        if (dup) {
-          if (safeTempId) tempAliasMap.set(safeTempId, dup.id);
-          continue;
-        }
-        const audioStartMs = useAnchorTimestamps ? resolved.audioStartMs : chunkStartMs;
-        const audioEndMs = useAnchorTimestamps ? resolved.audioEndMs : chunkEndMs;
-        if (op.op === 'insert_after') {
-          out.push({
-            kind: 'insert_after',
-            afterBlockId: resolved.anchorId,
-            tempId: safeTempId,
-            type,
-            contentMd,
-            codeLang: normLang,
-            calloutKind: op.calloutKind ?? null,
-            audioStartMs,
-            audioEndMs,
-            status: op.targetStatus ?? 'draft',
-          });
-        } else {
-          out.push({
-            kind: 'insert_before',
-            beforeBlockId: resolved.anchorId,
-            tempId: safeTempId,
-            type,
-            contentMd,
-            codeLang: normLang,
-            calloutKind: op.calloutKind ?? null,
-            audioStartMs,
-            audioEndMs,
-            status: op.targetStatus ?? 'draft',
-          });
-        }
-        const simId = safeTempId ?? `__sim_${++simSeq}`;
-        simulatedActive.splice(insertIdx, 0, { id: simId, type, contentMd });
-        if (safeTempId) {
-          createdTempIds.add(safeTempId);
-          tempMeta.set(safeTempId, { audioStartMs, audioEndMs });
-        }
-        continue;
-      }
-      if (strictAnchors) {
-        continue;
-      }
-    }
+  const processLiveAppendPart = (
+    part: NormalizedAtomicBlock,
+    rawTempId: string | undefined,
+    targetStatus: BlockStatus,
+  ): void => {
+    const type = part.type;
+    const contentMd = part.contentMd;
+    const normLang = normalizeCodeLang(part.codeLang);
+    if (!contentMd && type !== 'divider') return;
 
     if (pendingOpenId) {
       const openTarget = byId.get(pendingOpenId);
@@ -1524,8 +2226,7 @@ export function sanitizeAiOps(
         type !== 'code' || !normLang || normLang === normalizeCodeLang(openTarget?.codeLang);
       if (
         openTarget &&
-        openTarget.status !== 'user_locked' &&
-        openTarget.status !== 'retracted' &&
+        !isProtectedOrImmutableBlock(openTarget, protectedBlockIds) &&
         openTarget.type === type &&
         sameLang
       ) {
@@ -1538,7 +2239,7 @@ export function sanitizeAiOps(
         const simEntry = simulatedActive.find((b) => b.id === openTarget.id);
         if (simEntry) simEntry.contentMd = `${simEntry.contentMd}\n${contentMd}`;
         pendingOpenId = null;
-        continue;
+        return;
       }
       pendingOpenId = null;
     }
@@ -1547,6 +2248,7 @@ export function sanitizeAiOps(
       const tailBlock = byId.get(tailCodeId);
       if (
         tailBlock &&
+        !isProtectedOrImmutableBlock(tailBlock, protectedBlockIds) &&
         normalizeCodeLang(tailBlock.codeLang) === normLang &&
         chunkStartMs - tailBlock.audioEndMs < 15_000
       ) {
@@ -1558,13 +2260,13 @@ export function sanitizeAiOps(
         });
         const simEntry = simulatedActive.find((b) => b.id === tailBlock.id);
         if (simEntry) simEntry.contentMd = `${simEntry.contentMd}\n${contentMd}`;
-        continue;
+        return;
       }
     }
 
     if (
       lastTail &&
-      lastTail.status !== 'user_locked' &&
+      !isProtectedOrImmutableBlock(lastTail, protectedBlockIds) &&
       lastTail.type === type &&
       contentMd.length >= 16 &&
       chunkStartMs <= lastTail.audioEndMs + 1500
@@ -1584,21 +2286,23 @@ export function sanitizeAiOps(
           type,
           contentMd: mergedContent,
           codeLang: normLang ?? lastTail.codeLang,
-          calloutKind: op.calloutKind ?? lastTail.calloutKind,
-          status: op.targetStatus ?? lastTail.status,
+          calloutKind: part.calloutKind ?? lastTail.calloutKind,
+          status: targetStatus ?? lastTail.status,
         });
         const simEntry = simulatedActive.find((b) => b.id === lastTail!.id);
         if (simEntry) simEntry.contentMd = mergedContent;
+        byId.set(lastTail.id, { ...lastTail, contentMd: mergedContent });
         lastTail = null;
-        continue;
+        return;
       }
     }
 
     if (
       coalesceNumbered &&
       type === 'numbered' &&
-      !op.tempId &&
+      !rawTempId &&
       lastTail &&
+      !isProtectedOrImmutableBlock(lastTail, protectedBlockIds) &&
       lastTail.type === 'numbered' &&
       lastTail.status === 'draft' &&
       chunkStartMs - lastTail.audioEndMs < 20_000
@@ -1606,7 +2310,30 @@ export function sanitizeAiOps(
       const tailTree = parseMarkdownListTree(lastTail.contentMd, 'numbered');
       const incomingTree = parseMarkdownListTree(contentMd, 'numbered');
       const isExplicitRestart = incomingTree.explicitStart === 1 && tailTree.items.length >= 2;
-      if (!isExplicitRestart) {
+      const evaluated = evaluateNumberedCoalesce(lastTail.contentMd, contentMd);
+      if (evaluated.mode === 'merge') {
+        if (evaluated.mergedMd.trim() !== lastTail.contentMd.trim()) {
+          out.push({
+            kind: 'update',
+            targetBlockId: lastTail.id,
+            type: 'numbered',
+            contentMd: evaluated.mergedMd,
+            codeLang: null,
+            calloutKind: null,
+            status: lastTail.status,
+          });
+          const simEntry = simulatedActive.find((b) => b.id === lastTail!.id);
+          if (simEntry) simEntry.contentMd = evaluated.mergedMd;
+          byId.set(lastTail.id, { ...lastTail, contentMd: evaluated.mergedMd });
+        }
+        lastTail = null;
+        tailCodeId = null;
+        return;
+      }
+      const canCoalesceWithinCap =
+        tailTree.items.length < MAX_LIST_APPEND_TOP_ITEMS &&
+        chunkStartMs - lastTail.audioStartMs <= MAX_LIST_APPEND_SPAN_MS;
+      if (!isExplicitRestart && canCoalesceWithinCap) {
         out.push({
           kind: 'append_lines',
           targetBlockId: lastTail.id,
@@ -1617,39 +2344,672 @@ export function sanitizeAiOps(
         if (simEntry) simEntry.contentMd = `${simEntry.contentMd}\n${contentMd}`;
         lastTail = null;
         tailCodeId = null;
-        continue;
+        return;
       }
     }
 
-    const safeAppendTempId = claimTempId(op.tempId);
-    const dup = findDuplicateNeighborHeading(simulatedActive.length, type, contentMd);
-    if (dup) {
-      if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dup.id);
-      continue;
-    }
-
-    out.push({
-      kind: 'append',
-      tempId: safeAppendTempId,
+    const singletonChecked = enforceSingletonH1({
       type,
       contentMd,
       codeLang: normLang,
-      calloutKind: op.calloutKind ?? null,
+      calloutKind: part.calloutKind,
+    });
+    if (!singletonChecked) {
+      return;
+    }
+    const finalType = singletonChecked.type;
+    const safeAppendTempId = claimTempId(rawTempId);
+    const dup = findDuplicateNeighborHeading(simulatedActive.length, finalType, contentMd);
+    if (dup) {
+      if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dup.id);
+      return;
+    }
+
+    // Layer 3 Deterministic Dedup & Structural Superseder
+    const dedupRes = resolveLiveCandidateDedup(
+      {
+        type: finalType,
+        contentMd,
+        codeLang: normLang,
+        calloutKind: part.calloutKind,
+        audioStartMs: chunkStartMs,
+      },
+      simulatedActive,
+      protectedBlockIds,
+    );
+    if (dedupRes.action === 'drop') {
+      if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dedupRes.matchedBlockId);
+      return;
+    }
+    if (dedupRes.action === 'update') {
+      if (
+        updateExistingOrIntra(
+          dedupRes.targetBlockId,
+          dedupRes.type,
+          dedupRes.contentMd,
+          dedupRes.calloutKind,
+          targetStatus,
+          dedupRes.retractExtraIds,
+        )
+      ) {
+        if (safeAppendTempId) tempAliasMap.set(safeAppendTempId, dedupRes.targetBlockId);
+        lastTail = null;
+        tailCodeId = null;
+        return;
+      }
+    }
+
+    const outIdx = out.length;
+    out.push({
+      kind: 'append',
+      tempId: safeAppendTempId,
+      type: finalType,
+      contentMd,
+      codeLang: normLang,
+      calloutKind: part.calloutKind,
       audioStartMs: chunkStartMs,
       audioEndMs: chunkEndMs,
-      status: op.targetStatus ?? 'draft',
+      status: targetStatus,
     });
     const simId = safeAppendTempId ?? `__sim_${++simSeq}`;
-    simulatedActive.push({ id: simId, type, contentMd });
+    simIdToOutIdx.set(simId, outIdx);
+    simulatedActive.push({
+      id: simId,
+      type: finalType,
+      contentMd,
+      codeLang: normLang,
+      calloutKind: part.calloutKind,
+      audioStartMs: chunkStartMs,
+      audioEndMs: chunkEndMs,
+      status: targetStatus,
+    });
     if (safeAppendTempId) {
       createdTempIds.add(safeAppendTempId);
       tempMeta.set(safeAppendTempId, { audioStartMs: chunkStartMs, audioEndMs: chunkEndMs });
     }
     lastTail = null;
     tailCodeId = null;
+  };
+
+  for (const op of workingOps) {
+    if (op.op === 'update_block') {
+      const resolvedTargetId = op.targetId ? resolveTempAlias(op.targetId) : undefined;
+      const target = resolvedTargetId ? byId.get(resolvedTargetId) : undefined;
+      if (!target) {
+        if (!strictAnchors && op.contentMd?.trim()) {
+          const rescued = normalizeOpContentToAtomicBlocks({
+            type: op.type ?? 'paragraph',
+            contentMd: op.contentMd,
+            codeLang: op.codeLang ?? null,
+            calloutKind: op.calloutKind ?? null,
+            style: antiSlopStyle,
+            demoteDegenerateTables,
+          });
+          for (const part of rescued) {
+            processLiveAppendPart(part, undefined, op.targetStatus ?? 'draft');
+          }
+        }
+        continue;
+      }
+      if (isProtectedOrImmutableBlock(target, protectedBlockIds)) continue;
+      if (!op.contentMd?.trim()) continue;
+      const effectiveType = op.type ?? target.type;
+      if (options?.preserveAtomicUpdates) {
+        const normalized = normalizeBlockTypeAndContent(effectiveType, op.contentMd, true);
+        if (!normalized.contentMd.trim()) continue;
+        const nextType = normalized.type !== effectiveType ? normalized.type : op.type;
+        out.push({
+          kind: 'update',
+          targetBlockId: target.id,
+          type: nextType,
+          contentMd: normalized.contentMd,
+          codeLang: op.codeLang,
+          calloutKind: op.calloutKind,
+          status: op.targetStatus,
+        });
+        const simEntry = simulatedActive.find((b) => b.id === target.id);
+        if (simEntry) {
+          simEntry.type = normalized.type;
+          simEntry.contentMd = normalized.contentMd;
+        }
+        byId.set(target.id, {
+          ...target,
+          type: normalized.type,
+          contentMd: normalized.contentMd,
+          status: op.targetStatus ?? target.status,
+        });
+        continue;
+      }
+      const expanded = normalizeOpContentToAtomicBlocks({
+        type: effectiveType,
+        contentMd: op.contentMd,
+        codeLang: op.codeLang !== undefined ? op.codeLang : target.codeLang,
+        calloutKind: op.calloutKind !== undefined ? op.calloutKind : target.calloutKind,
+        style: antiSlopStyle,
+        demoteDegenerateTables,
+      });
+      if (expanded.length === 0) continue;
+      const first = expanded[0]!;
+      const nextType = first.type !== effectiveType ? first.type : op.type;
+      out.push({
+        kind: 'update',
+        targetBlockId: target.id,
+        type: nextType,
+        contentMd: first.contentMd,
+        codeLang: op.codeLang !== undefined ? normalizeCodeLang(first.codeLang) : first.codeLang,
+        calloutKind: first.calloutKind,
+        status: op.targetStatus,
+      });
+      const simEntry = simulatedActive.find((b) => b.id === target.id);
+      if (simEntry) {
+        simEntry.type = first.type;
+        simEntry.contentMd = first.contentMd;
+        simEntry.calloutKind = first.calloutKind;
+      }
+      byId.set(target.id, {
+        ...target,
+        type: first.type,
+        contentMd: first.contentMd,
+        calloutKind: first.calloutKind,
+        status: op.targetStatus ?? target.status,
+      });
+      if (expanded.length > 1) {
+        emitChainedOverflowAfter(
+          target.id,
+          expanded.slice(1),
+          target.audioStartMs,
+          target.audioEndMs,
+          op.targetStatus ?? target.status,
+          true,
+        );
+      }
+      continue;
+    }
+
+    if (op.op === 'append_lines') {
+      const resolvedTargetId = op.targetId ? resolveTempAlias(op.targetId) : undefined;
+      const target = resolvedTargetId ? byId.get(resolvedTargetId) : undefined;
+      const lines = op.appendedMd ?? op.contentMd ?? '';
+      if (!lines.trim()) continue;
+
+      if (!target) {
+        if (!strictAnchors) {
+          const rescued = normalizeOpContentToAtomicBlocks({
+            type: op.type ?? 'paragraph',
+            contentMd: lines,
+            codeLang: op.codeLang ?? null,
+            calloutKind: op.calloutKind ?? null,
+            style: antiSlopStyle,
+            demoteDegenerateTables,
+          });
+          for (const part of rescued) {
+            processLiveAppendPart(part, undefined, op.targetStatus ?? 'draft');
+          }
+        }
+        continue;
+      }
+      if (isProtectedOrImmutableBlock(target, protectedBlockIds)) continue;
+
+      // Never append lines into a heading; convert to insert_after routed through L0 + L3
+      if (isHeadingBlockType(target.type)) {
+        const expanded = normalizeOpContentToAtomicBlocks({
+          type: 'paragraph',
+          contentMd: lines,
+          codeLang: null,
+          calloutKind: null,
+        });
+        emitChainedOverflowAfter(
+          target.id,
+          expanded,
+          useAnchorTimestamps ? target.audioStartMs : chunkStartMs,
+          Math.max(target.audioEndMs, chunkEndMs),
+          op.targetStatus ?? 'draft',
+          true,
+        );
+        continue;
+      }
+
+      // RC-11 Table append_lines safety: keep tables pure & route non-pipe overflow through L3
+      if (target.type === 'paragraph' && parseMarkdownTable(target.contentMd) !== null) {
+        const { updatedTableMd, overflowBlocks } = sanitizeTableAppendLines(
+          target.contentMd,
+          lines,
+          tableRowsMatch,
+        );
+        if (updatedTableMd !== null && updatedTableMd !== target.contentMd) {
+          out.push({
+            kind: 'update',
+            targetBlockId: target.id,
+            type: 'paragraph',
+            contentMd: updatedTableMd,
+            codeLang: null,
+            calloutKind: null,
+            status: op.targetStatus ?? target.status,
+          });
+          const simEntry = simulatedActive.find((b) => b.id === target.id);
+          if (simEntry) simEntry.contentMd = updatedTableMd;
+          byId.set(target.id, {
+            ...target,
+            contentMd: updatedTableMd,
+            audioEndMs: Math.max(target.audioEndMs, chunkEndMs),
+          });
+        }
+        if (overflowBlocks.length > 0) {
+          emitChainedOverflowAfter(
+            target.id,
+            overflowBlocks,
+            useAnchorTimestamps ? target.audioStartMs : chunkStartMs,
+            Math.max(target.audioEndMs, chunkEndMs),
+            op.targetStatus ?? 'draft',
+            true,
+          );
+        }
+        if (pendingOpenId === target.id) pendingOpenId = null;
+        continue;
+      }
+
+      // Capped, deduped & indent-safe list append_lines (<=5 top items & <=60s span)
+      if (target.type === 'bullet' || target.type === 'numbered') {
+        applyCappedListAppendLines({
+          target,
+          lines,
+          targetStatus: op.targetStatus,
+          chunkStartMs,
+          chunkEndMs,
+          useAnchorTimestamps,
+          strictAnchors,
+          out,
+          simulatedActive,
+          byId,
+          emitOverflow: (anchorId, blocks, startMs, endMs, status) =>
+            emitChainedOverflowAfter(anchorId, blocks, startMs, endMs, status, true),
+          appendTailBatch: (batchBlock, status) => {
+            lastTail = null;
+            processLiveAppendPart(batchBlock, undefined, status);
+          },
+        });
+        if (pendingOpenId === target.id) pendingOpenId = null;
+        continue;
+      }
+
+      out.push({
+        kind: 'append_lines',
+        targetBlockId: target.id,
+        appendedMd: lines,
+        audioEndMs: Math.max(target.audioEndMs, chunkEndMs),
+      });
+      const simEntry = simulatedActive.find((b) => b.id === target.id);
+      if (simEntry) {
+        simEntry.contentMd = `${simEntry.contentMd}\n${lines}`;
+      }
+      byId.set(target.id, {
+        ...target,
+        contentMd: `${target.contentMd}\n${lines}`,
+        audioEndMs: Math.max(target.audioEndMs, chunkEndMs),
+      });
+      if (pendingOpenId === target.id) pendingOpenId = null;
+      continue;
+    }
+
+    if (op.op === 'replace_blocks') {
+      const rawIds = op.targetIds ?? [];
+      if (rawIds.length === 0) continue;
+      const resolvedTargets: NoteBlock[] = [];
+      let allValid = true;
+      for (const id of rawIds) {
+        const t = byId.get(resolveTempAlias(id));
+        if (isProtectedOrImmutableBlock(t, protectedBlockIds)) {
+          allValid = false;
+          break;
+        }
+        resolvedTargets.push(t!);
+      }
+      if (!allValid || resolvedTargets.length === 0) continue;
+
+      const docOrder = new Map<string, number>();
+      existingBlocks.forEach((b, idx) => docOrder.set(b.id, idx));
+      resolvedTargets.sort((a, b) => (docOrder.get(a.id) ?? 0) - (docOrder.get(b.id) ?? 0));
+
+      let minStartMs = resolvedTargets[0]!.audioStartMs;
+      let maxEndMs = resolvedTargets[0]!.audioEndMs;
+      for (const t of resolvedTargets) {
+        if (t.audioStartMs < minStartMs) minStartMs = t.audioStartMs;
+        if (t.audioEndMs > maxEndMs) maxEndMs = t.audioEndMs;
+      }
+
+      const replacedTargetIdSet = new Set(resolvedTargets.map((t) => t.id));
+      const expandedAll = expandReplacementsWithSingletonH1(
+        op.replacements ?? [],
+        simulatedActive.filter((b) => !replacedTargetIdSet.has(b.id)),
+        { style: antiSlopStyle, demoteDegenerateTables },
+      );
+
+      if (expandedAll.length === 0) {
+        for (const t of resolvedTargets) {
+          out.push({ kind: 'retract', targetBlockId: t.id, reason: op.reason ?? null });
+          byId.set(t.id, { ...t, status: 'retracted' });
+          const sIdx = simulatedActive.findIndex((b) => b.id === t.id);
+          if (sIdx >= 0) simulatedActive.splice(sIdx, 1);
+        }
+        continue;
+      }
+
+      const primary = resolvedTargets[0]!;
+      const firstEntry = expandedAll[0]!;
+      const firstTempId =
+        claimTempId(firstEntry.tempId) ??
+        (expandedAll.length > 1 ? allocInternalTempId() : undefined);
+      const outIdx = out.length;
+      out.push({
+        kind: 'replace',
+        targetBlockId: primary.id,
+        reason: op.reason ?? null,
+        replacement: {
+          tempId: firstTempId,
+          type: firstEntry.block.type,
+          contentMd: firstEntry.block.contentMd,
+          codeLang: normalizeCodeLang(firstEntry.block.codeLang),
+          calloutKind: firstEntry.block.calloutKind,
+          audioStartMs: minStartMs,
+          audioEndMs: maxEndMs,
+          status: firstEntry.status,
+        },
+      });
+      byId.set(primary.id, { ...primary, status: 'retracted' });
+      const primarySimIdx = simulatedActive.findIndex((b) => b.id === primary.id);
+      const primarySimId = firstTempId ?? `__sim_${++simSeq}`;
+      simIdToOutIdx.set(primarySimId, outIdx);
+      if (primarySimIdx >= 0) {
+        simulatedActive[primarySimIdx] = {
+          id: primarySimId,
+          type: firstEntry.block.type,
+          contentMd: firstEntry.block.contentMd,
+          codeLang: normalizeCodeLang(firstEntry.block.codeLang),
+          calloutKind: firstEntry.block.calloutKind,
+          audioStartMs: minStartMs,
+          audioEndMs: maxEndMs,
+          status: firstEntry.status,
+        };
+      }
+      if (firstTempId) {
+        createdTempIds.add(firstTempId);
+        tempMeta.set(firstTempId, { audioStartMs: minStartMs, audioEndMs: maxEndMs });
+      }
+
+      for (let i = 1; i < resolvedTargets.length; i += 1) {
+        const extra = resolvedTargets[i]!;
+        out.push({ kind: 'retract', targetBlockId: extra.id, reason: op.reason ?? 'merged' });
+        byId.set(extra.id, { ...extra, status: 'retracted' });
+        const sIdx = simulatedActive.findIndex((b) => b.id === extra.id);
+        if (sIdx >= 0) simulatedActive.splice(sIdx, 1);
+      }
+
+      if (expandedAll.length > 1 && firstTempId) {
+        emitChainedOverflowAfter(
+          firstTempId,
+          expandedAll.slice(1).map((e) => e.block),
+          minStartMs,
+          maxEndMs,
+          firstEntry.status,
+          false,
+        );
+      }
+      continue;
+    }
+
+    if (op.op === 'retract_block') {
+      const resolvedTargetId = op.targetId ? resolveTempAlias(op.targetId) : undefined;
+      const target = resolvedTargetId ? byId.get(resolvedTargetId) : undefined;
+      if (isProtectedOrImmutableBlock(target, protectedBlockIds)) continue;
+      const expandedRep = op.replacement
+        ? normalizeOpContentToAtomicBlocks({
+            type: op.replacement.type,
+            contentMd: op.replacement.contentMd,
+            codeLang: op.replacement.codeLang ?? null,
+            calloutKind: op.replacement.calloutKind ?? null,
+            style: antiSlopStyle,
+            demoteDegenerateTables,
+          })
+        : [];
+      const firstRep = expandedRep[0] ?? null;
+
+      if (
+        op.replacement &&
+        firstRep &&
+        expandedRep.length === 1 &&
+        shouldDowngradeRetractToUpdate(target!.contentMd, firstRep.contentMd)
+      ) {
+        out.push({
+          kind: 'update',
+          targetBlockId: target!.id,
+          type: firstRep.type,
+          contentMd: firstRep.contentMd,
+          codeLang: normalizeCodeLang(firstRep.codeLang) ?? target!.codeLang,
+          calloutKind: firstRep.calloutKind ?? target!.calloutKind,
+          status: op.replacement.targetStatus ?? 'stable',
+        });
+        const repTempId = claimTempId(op.replacement.tempId);
+        if (repTempId) tempAliasMap.set(repTempId, target!.id);
+        const simEntry = simulatedActive.find((b) => b.id === target!.id);
+        if (simEntry) {
+          simEntry.type = firstRep.type;
+          simEntry.contentMd = firstRep.contentMd;
+          simEntry.calloutKind = firstRep.calloutKind ?? target!.calloutKind;
+        }
+        byId.set(target!.id, {
+          ...target!,
+          type: firstRep.type,
+          contentMd: firstRep.contentMd,
+          calloutKind: firstRep.calloutKind ?? target!.calloutKind,
+          status: op.replacement.targetStatus ?? 'stable',
+        });
+      } else if (op.replacement && firstRep && (firstRep.contentMd.trim() || firstRep.type === 'divider')) {
+        const repAudioStart = useAnchorTimestamps ? target!.audioStartMs : chunkStartMs;
+        const repAudioEnd = useAnchorTimestamps ? target!.audioEndMs : chunkEndMs;
+        const repTempId =
+          claimTempId(op.replacement.tempId) ??
+          (expandedRep.length > 1 ? allocInternalTempId() : undefined);
+        const outIdx = out.length;
+        out.push({
+          kind: 'replace',
+          targetBlockId: target!.id,
+          reason: op.reason ?? null,
+          replacement: {
+            tempId: repTempId,
+            type: firstRep.type,
+            contentMd: firstRep.contentMd,
+            codeLang: normalizeCodeLang(firstRep.codeLang),
+            calloutKind: firstRep.calloutKind,
+            audioStartMs: repAudioStart,
+            audioEndMs: repAudioEnd,
+            status: op.replacement.targetStatus ?? 'stable',
+          },
+        });
+        byId.set(target!.id, { ...target!, status: 'retracted' });
+        const simIdx = simulatedActive.findIndex((b) => b.id === target!.id);
+        const simId = repTempId ?? `__sim_${++simSeq}`;
+        simIdToOutIdx.set(simId, outIdx);
+        if (simIdx >= 0) {
+          simulatedActive[simIdx] = {
+            id: simId,
+            type: firstRep.type,
+            contentMd: firstRep.contentMd,
+            codeLang: normalizeCodeLang(firstRep.codeLang),
+            calloutKind: firstRep.calloutKind,
+            audioStartMs: repAudioStart,
+            audioEndMs: repAudioEnd,
+            status: op.replacement.targetStatus ?? 'stable',
+          };
+        }
+        if (repTempId) {
+          createdTempIds.add(repTempId);
+          tempMeta.set(repTempId, {
+            audioStartMs: repAudioStart,
+            audioEndMs: repAudioEnd,
+          });
+        }
+        if (expandedRep.length > 1 && repTempId) {
+          emitChainedOverflowAfter(
+            repTempId,
+            expandedRep.slice(1),
+            repAudioStart,
+            repAudioEnd,
+            op.replacement.targetStatus ?? 'stable',
+            false,
+          );
+        }
+      } else {
+        out.push({ kind: 'retract', targetBlockId: target!.id, reason: op.reason ?? null });
+        byId.set(target!.id, { ...target!, status: 'retracted' });
+        const simIdx = simulatedActive.findIndex((b) => b.id === target!.id);
+        if (simIdx >= 0) simulatedActive.splice(simIdx, 1);
+      }
+      continue;
+    }
+
+    const rawType = op.type ?? 'paragraph';
+    const expandedNew = normalizeOpContentToAtomicBlocks({
+      type: rawType,
+      contentMd: op.contentMd ?? '',
+      codeLang: op.codeLang ?? null,
+      calloutKind: op.calloutKind ?? null,
+      style: antiSlopStyle,
+      demoteDegenerateTables,
+    });
+    if (expandedNew.length === 0) continue;
+
+    if (op.op === 'insert_after' || op.op === 'insert_before') {
+      const rawAnchorId =
+        op.op === 'insert_after' ? (op.afterId ?? op.targetId) : (op.beforeId ?? op.targetId);
+      const resolved = resolveAnchor(rawAnchorId);
+      if (resolved) {
+        const audioStartMs = useAnchorTimestamps ? resolved.audioStartMs : chunkStartMs;
+        const audioEndMs = useAnchorTimestamps ? resolved.audioEndMs : chunkEndMs;
+        const targetStatus = op.targetStatus ?? 'draft';
+        let currentAnchorId = resolved.anchorId;
+
+        for (let idx = 0; idx < expandedNew.length; idx += 1) {
+          const part = enforceSingletonH1(expandedNew[idx]!);
+          if (!part) continue;
+          const partType = part.type;
+          const partMd = part.contentMd;
+          const normLang = normalizeCodeLang(part.codeLang);
+          const requestedTempId = idx === 0 ? op.tempId : undefined;
+          const needsInternalTemp =
+            op.op === 'insert_after' && idx + 1 < expandedNew.length && !claimTempId(requestedTempId);
+          const safeTempId = claimTempId(requestedTempId) ?? (needsInternalTemp ? allocInternalTempId() : undefined);
+
+          const anchorIdx = simulatedActive.findIndex((b) => b.id === currentAnchorId);
+          let insertIdx = simulatedActive.length;
+          if (anchorIdx >= 0) {
+            insertIdx = op.op === 'insert_after' ? anchorIdx + 1 : anchorIdx;
+          }
+
+          const dup = findDuplicateNeighborHeading(insertIdx, partType, partMd);
+          if (dup) {
+            if (safeTempId) tempAliasMap.set(safeTempId, dup.id);
+            if (op.op === 'insert_after') currentAnchorId = dup.id;
+            continue;
+          }
+
+          const dedupRes = resolveLiveCandidateDedup(
+            {
+              type: partType,
+              contentMd: partMd,
+              codeLang: normLang,
+              calloutKind: part.calloutKind,
+              audioStartMs,
+            },
+            simulatedActive,
+            protectedBlockIds,
+          );
+          if (dedupRes.action === 'drop') {
+            if (safeTempId) tempAliasMap.set(safeTempId, dedupRes.matchedBlockId);
+            continue;
+          }
+          if (dedupRes.action === 'update') {
+            if (
+              updateExistingOrIntra(
+                dedupRes.targetBlockId,
+                dedupRes.type,
+                dedupRes.contentMd,
+                dedupRes.calloutKind,
+                targetStatus,
+                dedupRes.retractExtraIds,
+              )
+            ) {
+              if (safeTempId) tempAliasMap.set(safeTempId, dedupRes.targetBlockId);
+              continue;
+            }
+          }
+
+          const outIdx = out.length;
+          if (op.op === 'insert_after') {
+            out.push({
+              kind: 'insert_after',
+              afterBlockId: currentAnchorId,
+              tempId: safeTempId,
+              type: partType,
+              contentMd: partMd,
+              codeLang: normLang,
+              calloutKind: part.calloutKind,
+              audioStartMs,
+              audioEndMs,
+              status: targetStatus,
+            });
+          } else {
+            out.push({
+              kind: 'insert_before',
+              beforeBlockId: currentAnchorId,
+              tempId: safeTempId,
+              type: partType,
+              contentMd: partMd,
+              codeLang: normLang,
+              calloutKind: part.calloutKind,
+              audioStartMs,
+              audioEndMs,
+              status: targetStatus,
+            });
+          }
+          const simId = safeTempId ?? `__sim_${++simSeq}`;
+          simIdToOutIdx.set(simId, outIdx);
+          simulatedActive.splice(insertIdx, 0, {
+            id: simId,
+            type: partType,
+            contentMd: partMd,
+            codeLang: normLang,
+            calloutKind: part.calloutKind,
+            audioStartMs,
+            audioEndMs,
+            status: targetStatus,
+          });
+          if (safeTempId) {
+            createdTempIds.add(safeTempId);
+            tempMeta.set(safeTempId, { audioStartMs, audioEndMs });
+            if (op.op === 'insert_after') {
+              currentAnchorId = safeTempId;
+            }
+          }
+        }
+        continue;
+      }
+      if (strictAnchors) {
+        continue;
+      }
+    }
+
+    for (let idx = 0; idx < expandedNew.length; idx += 1) {
+      processLiveAppendPart(
+        expandedNew[idx]!,
+        idx === 0 ? op.tempId : undefined,
+        op.targetStatus ?? 'draft',
+      );
+    }
   }
 
-  return out;
+  return droppedOutIndices.size > 0
+    ? out.filter((_, idx) => !droppedOutIndices.has(idx))
+    : out;
 }
 
 export function applySanitizedOpsToBlocks(
@@ -1964,6 +3324,12 @@ const CLAUSE_START_COMMON_WORDS = new Set([
   'người', 'phụ', 'trách', 'công', 'chứng', 'suy', 'ra', 'nhớ', 'tránh', 'tiếp', 'chuyển',
   'biến', 'mảng', 'chuỗi', 'đỉnh', 'cạnh', 'nút', 'cây', 'vòng', 'lặp', 'kiện', 'giá', 'trị',
   'quả', 'đầu', 'vào', 'tối', 'đa', 'thiểu', 'ngắn', 'lớn', 'nhỏ',
+  'bố', 'tình', 'vật', 'hàng', 'nhu', 'cầu', 'cung', 'thị', 'kinh', 'tế', 'xã', 'hội',
+  'nguồn', 'lực', 'học', 'sinh', 'viên', 'nhà', 'nước', 'chính', 'phủ', 'doanh', 'nghiệp',
+  'khách', 'tiêu', 'sản', 'xuất', 'phẩm', 'dịch', 'vụ', 'phí', 'lợi', 'ích', 'vấn', 'đề',
+  'bản', 'vai', 'trò', 'nghĩa', 'cụ', 'yếu', 'tố', 'tác', 'động', 'ảnh', 'hưởng',
+  'thay', 'đổi', 'tăng', 'giảm', 'thuế', 'tiền', 'vốn', 'đất', 'lao', 'sách', 'cạnh', 'tranh',
+  'độc', 'quyền', 'thực', 'chuẩn', 'hỗn', 'mệnh', 'lệnh', 'tự', 'do', 'đây', 'đó',
   // English heading/bullet starters
   'algorithm', 'overview', 'introduction', 'definition', 'theorem', 'lemma', 'proof',
   'corollary', 'warning', 'important', 'tip', 'question', 'answer', 'reasoning',
@@ -2022,7 +3388,7 @@ export function extractSalientFacts(transcriptText: string): string[] {
     },
     {
       regex:
-        /\b\d{1,2}:\d{2}\b|\b\d{1,3}(?:[.,]\d{3})+\b|\b\d+(?:[./]\d+)?\s*(?:%|ms|s|h|hz|khz|mb|gb|bit|-bit)\b|\b\d{2,}(?:\.\d+)?\b/gi,
+        /\b\d{1,2}:\d{2}\b|\b\d{1,3}(?:[.,]\d{3})+\b|\b\d+(?:[./]\d+)?\s*(?:%|ms|s|h|hz|khz|mb|gb|bit|-bit)\b|\b\d+\.\d+\b|\b\d{2,}\b/gi,
     },
     {
       regex:
@@ -2086,6 +3452,57 @@ export function findPotentiallyMissedFacts(
   return missed;
 }
 
+const PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS = 1_000;
+
+/**
+ * Fail-closed transcript privacy filter:
+ * - Returns `[]` if ALL non-retracted blocks are protected (or privacy storage failed closed),
+ *   OR if any protected block lacks valid timestamps (`audioStartMs <= 0 && audioEndMs <= 0`),
+ *   OR if a protected block ID cannot be resolved to timed bounds.
+ * - Otherwise excludes every transcript segment that lacks valid timestamps or overlaps any
+ *   protected block's `[audioStartMs - 1000ms, audioEndMs + 1000ms]` window.
+ */
+export function filterPublicTranscriptSegments<T extends { startMs: number; endMs: number }>(
+  segments: readonly T[],
+  blocks: readonly NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
+): T[] {
+  if (segments.length === 0) return [];
+  if (!protectedBlockIds || protectedBlockIds.size === 0) {
+    return [...segments];
+  }
+  const activeBlocks = blocks.filter((b) => b.status !== 'retracted');
+  if (activeBlocks.length > 0 && activeBlocks.every((b) => protectedBlockIds.has(b.id))) {
+    return [];
+  }
+
+  const allById = new Map<string, NoteBlock>();
+  for (const b of blocks) {
+    allById.set(b.id, b);
+  }
+
+  const protectedIntervals: Array<{ startMs: number; endMs: number }> = [];
+  for (const pid of protectedBlockIds) {
+    const block = allById.get(pid);
+    if (!block) return [];
+    const s = Number.isFinite(block.audioStartMs) ? block.audioStartMs : 0;
+    const e = Number.isFinite(block.audioEndMs) ? block.audioEndMs : 0;
+    if (s <= 0 && e <= 0) return [];
+    protectedIntervals.push({
+      startMs: Math.max(0, Math.min(s, e) - PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS),
+      endMs: Math.max(s, e) + PRIVATE_TRANSCRIPT_BOUNDARY_PAD_MS,
+    });
+  }
+
+  if (protectedIntervals.length === 0) return [...segments];
+  return segments.filter((seg) => {
+    const segLo = Math.max(0, Math.min(seg.startMs, seg.endMs));
+    const segHi = Math.max(seg.startMs, seg.endMs);
+    if (segLo <= 0 && segHi <= 0) return false;
+    return !protectedIntervals.some((iv) => segLo <= iv.endMs && segHi >= iv.startMs);
+  });
+}
+
 export class FactCoverageLedger {
   private readonly byLecture = new Map<string, TranscriptLedgerEntry[]>();
   private readonly maxEntriesPerLecture: number;
@@ -2125,12 +3542,35 @@ export class FactCoverageLedger {
     return this.byLecture.get(lectureId) ?? [];
   }
 
+  removeOverlappingSegments(lectureId: string, startMs: number, endMs: number): void {
+    const list = this.byLecture.get(lectureId);
+    if (!list || list.length === 0) return;
+    const lo = Math.max(0, Math.min(startMs, endMs));
+    const hi = Math.max(startMs, endMs);
+    if (lo <= 0 && hi <= 0) return;
+    const kept = list.filter((seg) => seg.endMs < lo || seg.startMs > hi);
+    if (kept.length !== list.length) {
+      this.byLecture.set(lectureId, kept);
+    }
+  }
+
   buildWindowCoverage(
     lectureId: string,
     windowBlocks: readonly NoteBlock[],
     allActiveBlocks?: readonly NoteBlock[],
+    privacyContext?: {
+      allBlocks: readonly NoteBlock[];
+      protectedBlockIds?: ReadonlySet<string>;
+    },
   ): WindowCoveragePayload {
-    const segments = this.byLecture.get(lectureId) ?? [];
+    const rawSegments = this.byLecture.get(lectureId) ?? [];
+    const segments = privacyContext?.protectedBlockIds?.size
+      ? filterPublicTranscriptSegments(
+          rawSegments,
+          privacyContext.allBlocks,
+          privacyContext.protectedBlockIds,
+        )
+      : rawSegments;
     if (segments.length === 0) {
       return { transcriptWindow: [], potentiallyMissedFacts: [] };
     }
@@ -2147,12 +3587,51 @@ export class FactCoverageLedger {
       }
     }
 
-    const matched =
-      timed.length > 0
-        ? segments.filter(
-            (s) => s.endMs >= Math.max(0, minStart - 1500) && s.startMs <= maxEnd + 1500,
-          )
-        : segments;
+    const excludedAfterSlice: NoteBlock[] = [];
+    if (allActiveBlocks && windowBlocks.length > 0) {
+      const lastSliceBlockId = windowBlocks[windowBlocks.length - 1]!.id;
+      const lastSliceIdx = allActiveBlocks.findIndex((b) => b.id === lastSliceBlockId);
+      if (lastSliceIdx >= 0) {
+        for (let i = lastSliceIdx + 1; i < allActiveBlocks.length; i += 1) {
+          const candidate = allActiveBlocks[i]!;
+          if (candidate.status !== 'retracted') {
+            excludedAfterSlice.push(candidate);
+          }
+        }
+      }
+    }
+
+    const isCoveredByExcludedTrailing = (midMs: number): boolean =>
+      excludedAfterSlice.some(
+        (b) => (b.audioStartMs > 0 || b.audioEndMs > 0) && midMs >= b.audioStartMs && midMs <= b.audioEndMs,
+      );
+
+    let matched: TranscriptLedgerEntry[];
+    if (timed.length > 0) {
+      matched = segments.filter((s) => {
+        const mid = (s.startMs + s.endMs) / 2;
+        if (mid < minStart || mid > maxEnd) return false;
+        return !isCoveredByExcludedTrailing(mid);
+      });
+      if (matched.length === 0 && minStart === maxEnd) {
+        let bestSeg: TranscriptLedgerEntry | null = null;
+        let bestScore = -1;
+        for (const s of segments) {
+          const mid = (s.startMs + s.endMs) / 2;
+          if (isCoveredByExcludedTrailing(mid)) continue;
+          if (minStart >= s.startMs && minStart <= s.endMs) {
+            const overlap = Math.min(s.endMs, maxEnd + 1) - Math.max(s.startMs, minStart);
+            if (overlap > bestScore) {
+              bestScore = overlap;
+              bestSeg = s;
+            }
+          }
+        }
+        if (bestSeg) matched = [bestSeg];
+      }
+    } else {
+      matched = segments;
+    }
 
     const transcriptWindow: WindowCoveragePayload['transcriptWindow'] = [];
     let charCount = 0;
@@ -2172,6 +3651,14 @@ export class FactCoverageLedger {
 
     const coveredMap = new Map<string, NoteBlock>();
     for (const b of windowBlocks) coveredMap.set(b.id, b);
+    for (const b of excludedAfterSlice) {
+      if (
+        timed.length === 0 ||
+        (b.audioEndMs >= Math.max(0, minStart - 3000) && b.audioStartMs <= maxEnd + 3000)
+      ) {
+        coveredMap.set(b.id, b);
+      }
+    }
     if (allActiveBlocks && timed.length > 0) {
       for (const b of allActiveBlocks) {
         if (b.status === 'retracted') continue;
@@ -2205,6 +3692,7 @@ export interface LiveChunkSynthesisInput {
   settings: AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
   getCurrentBlocks: () => NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   wavBytes: Uint8Array;
   startMs: number;
   endMs: number;
@@ -2216,6 +3704,7 @@ export interface LiveChunkSynthesisInput {
 export interface LiveChunkSynthesisResult {
   committed: boolean;
   displayTranscript: string | null;
+  rawVerbatim?: string | null;
   ops: SanitizedPcOp[];
 }
 
@@ -2225,7 +3714,9 @@ export interface WindowConsolidationInput {
   settings: AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
   getCurrentBlocks: () => NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onlyDrafts: boolean;
   minCandidates: number;
   excludeTrailingCount?: number;
@@ -2240,7 +3731,9 @@ export interface MasterReviewInput {
   settings: AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
   getCurrentBlocks: () => NoteBlock[];
+  protectedBlockIds?: ReadonlySet<string>;
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onProgress?: (progress: number) => void;
   isCancelled?: () => boolean;
 }
@@ -2252,9 +3745,11 @@ export interface RebuildFromChunksInput {
   settings: AppSettings;
   getSettings?: () => AppSettings;
   preferences?: Partial<NoteCapturePreferences>;
+  protectedBlockIds?: ReadonlySet<string>;
   speechChunks: ReadonlyArray<{ wavBytes: Uint8Array; startMs: number; endMs: number }>;
   getCurrentBlocks: () => NoteBlock[];
   commitOps: (ops: SanitizedPcOp[]) => void;
+  onSuggestedQuestions?: (questions: readonly string[]) => void;
   onPendingChunksChange?: (remaining: number) => void;
   onChunkError?: (err: unknown, failedCount: number, totalCount: number) => void;
   onReviewError?: (err: unknown) => void;
@@ -2355,7 +3850,14 @@ function buildReadOnlySectionContext(
   firstCandidateId: string,
   candidateIds: Set<string>,
   lastCandidateId?: string,
-): Array<{ id: string; type: string; status: string; content_md: string }> {
+  protectedBlockIds?: ReadonlySet<string>,
+): Array<{
+  id: string;
+  type: string;
+  status: string;
+  content_md: string;
+  position?: 'following_read_only';
+}> {
   const firstIdx = allNonRetracted.findIndex((b) => b.id === firstCandidateId);
   const lastIdx = lastCandidateId
     ? allNonRetracted.findIndex((b) => b.id === lastCandidateId)
@@ -2365,7 +3867,7 @@ function buildReadOnlySectionContext(
 
   for (let i = 0; i < allNonRetracted.length; i += 1) {
     const b = allNonRetracted[i]!;
-    if (candidateIds.has(b.id)) continue;
+    if (candidateIds.has(b.id) || protectedBlockIds?.has(b.id)) continue;
     const isPrecedingHeading =
       i < cutoff && (b.type === 'h1' || b.type === 'h2' || b.type === 'h3');
     const isImmediatePrev = cutoff > 0 && i === cutoff - 1;
@@ -2382,12 +3884,37 @@ function buildReadOnlySectionContext(
     }
   }
 
-  return contextBlocks.slice(-8).map((b) => ({
+  const out: Array<{
+    id: string;
+    type: string;
+    status: string;
+    content_md: string;
+    position?: 'following_read_only';
+  }> = contextBlocks.slice(-8).map((b) => ({
     id: b.id,
     type: b.type,
     status: b.status,
     content_md: b.contentMd.slice(0, 280),
   }));
+
+  if (lastIdx >= 0) {
+    let addedFollowing = 0;
+    for (let i = lastIdx + 1; i < allNonRetracted.length && addedFollowing < 2; i += 1) {
+      const b = allNonRetracted[i]!;
+      if (candidateIds.has(b.id) || protectedBlockIds?.has(b.id)) continue;
+      if (out.some((existing) => existing.id === b.id)) continue;
+      out.push({
+        id: b.id,
+        type: b.type,
+        status: b.status,
+        content_md: b.contentMd.slice(0, 280),
+        position: 'following_read_only',
+      });
+      addedFollowing += 1;
+    }
+  }
+
+  return out;
 }
 
 function hasCasInsertPayload(type: BlockType | undefined, contentMd: string | undefined): boolean {
@@ -2407,8 +3934,10 @@ function isCasAnchorValid(
   retractedIds: ReadonlySet<string>,
   anchorRevisions: ReadonlyMap<string, number>,
   liveById: ReadonlyMap<string, NoteBlock>,
+  protectedBlockIds?: ReadonlySet<string>,
 ): boolean {
   if (retractedIds.has(anchorId)) return false;
+  if (protectedBlockIds?.has(anchorId)) return false;
   if (createdTempIds.has(anchorId)) return true;
   const expRev = anchorRevisions.get(anchorId);
   const live = expRev === undefined ? undefined : liveById.get(anchorId);
@@ -2420,12 +3949,19 @@ function isCasMutableTargetValid(
   retractedIds: ReadonlySet<string>,
   mutableRevisions: ReadonlyMap<string, number>,
   liveById: ReadonlyMap<string, NoteBlock>,
+  protectedBlockIds?: ReadonlySet<string>,
 ): boolean {
   if (retractedIds.has(targetId)) return false;
+  if (protectedBlockIds?.has(targetId)) return false;
   const expRev = mutableRevisions.get(targetId);
   const live = expRev === undefined ? undefined : liveById.get(targetId);
   return Boolean(
-    live && live.status !== 'user_locked' && live.status !== 'retracted' && live.revision === expRev,
+    live &&
+      live.status !== 'user_locked' &&
+      live.status !== 'retracted' &&
+      live.type !== 'audio_bookmark' &&
+      live.type !== 'divider' &&
+      live.revision === expRev,
   );
 }
 
@@ -2434,6 +3970,7 @@ export function filterCasSafeOps(
   mutableRevisions: ReadonlyMap<string, number>,
   anchorRevisions: ReadonlyMap<string, number>,
   currentBlocks: NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
 ): ParsedAiOp[] {
   const createdTempIds = new Set<string>();
   const retractedIds = new Set<string>();
@@ -2452,6 +3989,7 @@ export function filterCasSafeOps(
     return trimmed;
   };
   const safe: ParsedAiOp[] = [];
+  let failedRetractCount = 0;
 
   for (const op of ops) {
     if (op.op === 'append_block') continue;
@@ -2461,7 +3999,14 @@ export function filterCasSafeOps(
         op.op === 'insert_after' ? (op.afterId ?? op.targetId) : (op.beforeId ?? op.targetId);
       if (
         !anchorId ||
-        !isCasAnchorValid(anchorId, createdTempIds, retractedIds, anchorRevisions, liveById) ||
+        !isCasAnchorValid(
+          anchorId,
+          createdTempIds,
+          retractedIds,
+          anchorRevisions,
+          liveById,
+          protectedBlockIds,
+        ) ||
         !hasCasInsertPayload(op.type, op.contentMd)
       ) {
         continue;
@@ -2471,7 +4016,41 @@ export function filterCasSafeOps(
       continue;
     }
 
-    if (!op.targetId || !isCasMutableTargetValid(op.targetId, retractedIds, mutableRevisions, liveById)) {
+    if (op.op === 'replace_blocks') {
+      const targetIds = Array.from(new Set(op.targetIds ?? []));
+      if (
+        targetIds.length === 0 ||
+        !targetIds.every((id) =>
+          isCasMutableTargetValid(id, retractedIds, mutableRevisions, liveById, protectedBlockIds),
+        )
+      ) {
+        failedRetractCount += 1;
+        continue;
+      }
+      const validReplacements = (op.replacements ?? [])
+        .filter((rep) => hasCasInsertPayload(rep.type, rep.contentMd))
+        .map((rep) => {
+          const safeRepTempId = registerTempId(rep.tempId);
+          return safeRepTempId === rep.tempId ? rep : { ...rep, tempId: safeRepTempId };
+        });
+      for (const id of targetIds) retractedIds.add(id);
+      safe.push({ ...op, targetIds, replacements: validReplacements });
+      continue;
+    }
+
+    if (
+      !op.targetId ||
+      !isCasMutableTargetValid(
+        op.targetId,
+        retractedIds,
+        mutableRevisions,
+        liveById,
+        protectedBlockIds,
+      )
+    ) {
+      if (op.op === 'retract_block' && op.targetId && mutableRevisions.has(op.targetId)) {
+        failedRetractCount += 1;
+      }
       continue;
     }
     if (op.op !== 'retract_block') {
@@ -2479,6 +4058,7 @@ export function filterCasSafeOps(
       continue;
     }
     if (op.replacement && hasCasInsertPayload(op.replacement.type, op.replacement.contentMd)) {
+      retractedIds.add(op.targetId);
       const safeRepTempId = registerTempId(op.replacement.tempId);
       safe.push(
         safeRepTempId === op.replacement.tempId
@@ -2491,7 +4071,303 @@ export function filterCasSafeOps(
     safe.push(op.replacement ? { ...op, replacement: undefined } : op);
   }
 
+  if (failedRetractCount > 0) {
+    return safe.filter((op) => {
+      if (op.op !== 'insert_after' && op.op !== 'insert_before') return true;
+      return isHeadingBlockType(op.type ?? 'paragraph');
+    });
+  }
+
   return safe;
+}
+
+export function cleanupActionsToSanitizedOps(actions: readonly CleanupAction[]): SanitizedPcOp[] {
+  const ops: SanitizedPcOp[] = [];
+  for (const act of actions) {
+    if (act.kind === 'retract') {
+      ops.push({ kind: 'retract', targetBlockId: act.targetBlockId, reason: act.reason });
+    } else if (act.kind === 'update') {
+      ops.push({
+        kind: 'update',
+        targetBlockId: act.targetBlockId,
+        type: act.type,
+        contentMd: act.contentMd,
+        codeLang: act.codeLang,
+        calloutKind: act.calloutKind,
+      });
+    } else if (act.kind === 'insert_after') {
+      ops.push({
+        kind: 'insert_after',
+        afterBlockId: act.afterBlockId,
+        tempId: act.tempId,
+        type: act.type,
+        contentMd: act.contentMd,
+        codeLang: act.codeLang,
+        calloutKind: act.calloutKind,
+        audioStartMs: act.audioStartMs,
+        audioEndMs: act.audioEndMs,
+        status: 'stable',
+      });
+    }
+  }
+  return ops;
+}
+
+export function runDeterministicCleanupOps(
+  blocks: readonly NoteBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
+  scopeBlockIds?: ReadonlySet<string>,
+  options?: DeterministicCleanupOptions,
+): SanitizedPcOp[] {
+  const plan = buildDeterministicCleanupPlan(blocks, protectedBlockIds, scopeBlockIds, options);
+  return cleanupActionsToSanitizedOps(plan);
+}
+
+export interface MonotonicGateOptions {
+  style?: NoteSummaryStyle;
+  sourceCorpus?: string;
+  beforeBlocks?: readonly NoteBlock[];
+  candidateBlocks?: readonly NoteBlock[];
+  minGroundingOverlap?: number;
+}
+
+function countActiveContentBlocks(blocks: readonly NoteBlock[]): number {
+  let count = 0;
+  for (const b of blocks) {
+    if (
+      b.status !== 'retracted' &&
+      b.type !== 'h1' &&
+      b.type !== 'h2' &&
+      b.type !== 'h3' &&
+      b.type !== 'divider' &&
+      b.type !== 'audio_bookmark' &&
+      b.contentMd.trim().length > 0
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function passesGroundedCompressiveCheck(options?: MonotonicGateOptions): boolean {
+  if (!options?.candidateBlocks) return true;
+  const beforeContentCount = options.beforeBlocks
+    ? countActiveContentBlocks(options.beforeBlocks)
+    : 0;
+  const afterContentCount = countActiveContentBlocks(options.candidateBlocks);
+  const minRequiredBlocks = beforeContentCount >= 3 ? 2 : Math.min(1, beforeContentCount);
+  if (afterContentCount < minRequiredBlocks) {
+    return false;
+  }
+  const sourceCorpus =
+    options.sourceCorpus && options.sourceCorpus.trim().length > 0
+      ? options.sourceCorpus
+      : (options.beforeBlocks ?? [])
+          .filter((b) => b.status !== 'retracted')
+          .map((b) => b.contentMd)
+          .join('\n');
+  if (!sourceCorpus.trim()) return true;
+  const minOverlap = options.minGroundingOverlap ?? MIN_COMPRESSIVE_GROUNDING_OVERLAP;
+  const overlap = computeSalientGroundingOverlap(sourceCorpus, options.candidateBlocks);
+  return overlap >= minOverlap;
+}
+
+type MonotonicAuditInput = Pick<
+  ReturnType<typeof auditDocumentRedundancy>,
+  'duplicatePairCount' | 'rawMarkdownDefectCount' | 'chronologyInversions' | 'criticalFactCount'
+> &
+  Partial<
+    Pick<
+      ReturnType<typeof auditDocumentRedundancy>,
+      'metaLeakageCount' | 'meetingHedgeViolations'
+    >
+  >;
+
+export function passesMonotonicGate(
+  before: MonotonicAuditInput,
+  after: MonotonicAuditInput,
+  options?: MonotonicGateOptions,
+): boolean {
+  if (after.duplicatePairCount > before.duplicatePairCount) return false;
+  if (after.rawMarkdownDefectCount > before.rawMarkdownDefectCount) return false;
+  if ((after.metaLeakageCount ?? 0) > (before.metaLeakageCount ?? 0)) return false;
+
+  const style: NoteSummaryStyle = options?.style ?? 'auto';
+  if (style === 'concise') {
+    // Compressive top-down BLUF drops Zero-Omission & chronology lock,
+    // while enforcing non-empty output + >=40% salient-token grounding overlap.
+    return passesGroundedCompressiveCheck(options);
+  }
+  if (style === 'meeting') {
+    if ((after.meetingHedgeViolations ?? 0) > (before.meetingHedgeViolations ?? 0)) return false;
+    if (after.chronologyInversions > before.chronologyInversions + 2) return false;
+    return passesGroundedCompressiveCheck(options);
+  }
+  if (style === 'custom') {
+    return passesGroundedCompressiveCheck(options);
+  }
+  // 'auto' and 'study' preserve substantive facts and chronology (with Study trailing recap exempt in audit)
+  if (after.chronologyInversions > before.chronologyInversions) return false;
+  if (after.criticalFactCount + 1 < before.criticalFactCount) return false;
+  return true;
+}
+
+/**
+ * Splits mutable blocks into outline-aware chapter-aligned windows (~30-35 blocks)
+ * so high-retention `auto`/`study` synthesis never exceeds Flash-Lite's output budget.
+ */
+export function buildChapterAlignedSlices(
+  candidates: readonly NoteBlock[],
+  minBlocks = CHAPTER_WINDOW_MIN_BLOCKS,
+  targetBlocks = CHAPTER_WINDOW_TARGET_BLOCKS,
+  maxBlocks = CHAPTER_WINDOW_MAX_BLOCKS,
+): NoteBlock[][] {
+  if (candidates.length === 0) return [];
+  if (candidates.length <= maxBlocks) return [candidates.slice()];
+  const slices: NoteBlock[][] = [];
+  let start = 0;
+  while (start < candidates.length) {
+    const remaining = candidates.length - start;
+    if (remaining <= maxBlocks) {
+      slices.push(candidates.slice(start));
+      break;
+    }
+    const minEnd = Math.min(candidates.length, start + minBlocks);
+    const maxEnd = Math.min(candidates.length, start + maxBlocks);
+    const idealEnd = Math.min(candidates.length, start + targetBlocks);
+
+    let chosenEnd = -1;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let idx = minEnd; idx <= maxEnd; idx += 1) {
+      const candidate = candidates[idx];
+      if (candidate && (candidate.type === 'h2' || candidate.type === 'h1')) {
+        const dist = Math.abs(idx - idealEnd);
+        if (dist < bestDist) {
+          bestDist = dist;
+          chosenEnd = idx;
+        }
+      }
+    }
+    if (chosenEnd < 0) {
+      chosenEnd = alignChunkEndIndex(candidates, start, targetBlocks);
+    }
+    if (chosenEnd <= start) {
+      chosenEnd = Math.min(candidates.length, start + targetBlocks);
+    }
+    slices.push(candidates.slice(start, chosenEnd));
+    start = chosenEnd;
+  }
+  return slices;
+}
+
+function hasStudyQuickReviewHeading(blocks: readonly NoteBlock[]): boolean {
+  for (const b of blocks) {
+    if (b.status === 'retracted' || b.type !== 'h2') continue;
+    const norm = b.contentMd
+      .normalize('NFD')
+      .replaceAll(/[\u0300-\u036f]/g, '')
+      .replaceAll('đ', 'd')
+      .replaceAll('Đ', 'd')
+      .toLowerCase()
+      .replace(/^\d+\.\s*/, '')
+      .trim();
+    if (
+      norm.startsWith('on tap nhanh') ||
+      norm.startsWith('quick review') ||
+      norm.startsWith('tu kiem tra') ||
+      norm.startsWith('self-check') ||
+      norm.startsWith('self check')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectPreferVietnameseForReview(
+  blocks: readonly NoteBlock[],
+  noteLanguage?: NoteLanguage,
+): boolean {
+  const normalized = normalizeNoteLanguage(noteLanguage);
+  if (normalized === 'vi') return true;
+  if (normalized !== 'auto') return false;
+  const sample = blocks
+    .filter((b) => b.status !== 'retracted')
+    .slice(0, 12)
+    .map((b) => b.contentMd)
+    .join(' ');
+  return /[ăâđêôơưĂÂĐÊÔƠƯáàảãạéèẻẽẹíìỉĩịóòỏõọúùủũụýỳỷỹỵ]/.test(sample);
+}
+
+function buildStudyQuickReviewSystemPrompt(preferVietnamese: boolean): string {
+  const heading = preferVietnamese ? 'Ôn tập nhanh' : 'Quick Review';
+  const langRule = preferVietnamese
+    ? 'Write the questions in natural Vietnamese, preserving exact English technical terms.'
+    : 'Write the questions in clear English, preserving exact formulas and technical terms.';
+  return [
+    'Append a tiny trailing active-recall review section to finished Study Guide notes.',
+    `Emit ONLY two ops anchored after the provided anchor_id:`,
+    `1. {"op":"insert_after","after_id":"<anchor_id>","temp_id":"qr_h2","type":"h2","content_md":"${heading}","target_status":"stable"}`,
+    `2. {"op":"insert_after","after_id":"qr_h2","type":"numbered","content_md":"1. ... [MM:SS]\\n2. ... [MM:SS]\\n3. ... [MM:SS]","target_status":"stable"}`,
+    'Rules: Write 2-3 bare elaborative-interrogation questions (why/how/compare/apply) grounded strictly in the provided notes, each ending with the relevant [MM:SS] timestamp when known. Standard clean Markdown ONLY — NO answers, NO spoiler syntax, NO generic English label prefixes.',
+    langRule,
+    'JSON ONLY: {"ops":[...]}',
+  ].join('\n');
+}
+
+function reconcileAliasMapWithLineage(
+  aliasToBlockId: ReadonlyMap<string, string>,
+  currentBlocks: readonly NoteBlock[],
+): Map<string, string> {
+  if (aliasToBlockId.size === 0) return new Map();
+  const byId = new Map<string, NoteBlock>(currentBlocks.map((b) => [b.id, b]));
+  const reconciled = new Map<string, string>();
+  for (const [alias, rawId] of aliasToBlockId) {
+    let curId = rawId;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const block = byId.get(curId);
+      if (!block || block.status !== 'retracted' || !block.supersededBy) break;
+      curId = block.supersededBy;
+    }
+    reconciled.set(alias, curId);
+  }
+  return reconciled;
+}
+
+function isMutableConsolidationCandidate(
+  b: NoteBlock,
+  protectedBlockIds?: ReadonlySet<string>,
+): boolean {
+  return (
+    b.status !== 'retracted' &&
+    b.status !== 'user_locked' &&
+    b.type !== 'audio_bookmark' &&
+    b.type !== 'divider' &&
+    !protectedBlockIds?.has(b.id)
+  );
+}
+
+function alignChunkEndIndex(candidates: readonly NoteBlock[], start: number, baseSize: number): number {
+  const nominalEnd = Math.min(candidates.length, start + baseSize);
+  if (nominalEnd >= candidates.length || nominalEnd <= start) return nominalEnd;
+  const boundaryTs = candidates[nominalEnd - 1]!.audioStartMs;
+  if (boundaryTs <= 0 || candidates[nominalEnd]!.audioStartMs !== boundaryTs) {
+    return nominalEnd;
+  }
+  // Prefer extending up to +3 blocks to keep a chunk intact; else back off up to -3 blocks.
+  for (let delta = 1; delta <= 3 && nominalEnd + delta <= candidates.length; delta += 1) {
+    const nextIdx = nominalEnd + delta;
+    if (nextIdx >= candidates.length || candidates[nextIdx]!.audioStartMs !== boundaryTs) {
+      return nextIdx;
+    }
+  }
+  for (let delta = 1; delta <= 3 && nominalEnd - delta > start; delta += 1) {
+    const prevIdx = nominalEnd - delta;
+    if (candidates[prevIdx - 1]!.audioStartMs !== boundaryTs) {
+      return prevIdx;
+    }
+  }
+  return nominalEnd;
 }
 
 const MAX_MEETING_CAPTION_HINTS = 8;
@@ -2504,7 +4380,7 @@ interface MeetingCaptionHintEntry {
 export class LiveNoteSynthesisEngine {
   private readonly aiClient: PcAiClientLike;
   private readonly coverageLedger: FactCoverageLedger;
-  private readonly recentTranscripts = new Map<string, string[]>();
+  private readonly recentTranscripts = new Map<string, TranscriptLedgerEntry[]>();
   private readonly lastChunkFinalTranscript = new Map<string, string>();
   private readonly meetingCaptionHints = new Map<string, MeetingCaptionHintEntry[]>();
 
@@ -2513,8 +4389,74 @@ export class LiveNoteSynthesisEngine {
     this.coverageLedger = options.coverageLedger ?? new FactCoverageLedger();
   }
 
-  getRecentTranscripts(lectureId: string): readonly string[] {
+  getRecentTranscripts(
+    lectureId: string,
+    privacyFilter?: { blocks: readonly NoteBlock[]; protectedBlockIds?: ReadonlySet<string> },
+  ): readonly string[] {
+    const entries = this.recentTranscripts.get(lectureId) ?? [];
+    const visible = privacyFilter?.protectedBlockIds?.size
+      ? filterPublicTranscriptSegments(entries, privacyFilter.blocks, privacyFilter.protectedBlockIds)
+      : entries;
+    return visible.map((e) => e.verbatimHeard);
+  }
+
+  getRecentTranscriptSegments(lectureId: string): readonly TranscriptLedgerEntry[] {
     return this.recentTranscripts.get(lectureId) ?? [];
+  }
+
+  getTranscriptSegments(
+    lectureId: string,
+  ): ReadonlyArray<{ startMs: number; endMs: number; verbatimHeard: string }> {
+    return this.coverageLedger.getSegments(lectureId).map((s) => ({
+      startMs: s.startMs,
+      endMs: s.endMs,
+      verbatimHeard: s.verbatimHeard,
+    }));
+  }
+
+  hydrateTranscriptSegments(
+    lectureId: string,
+    segments: ReadonlyArray<{ startMs: number; endMs: number; verbatimHeard: string }>,
+    options: { replace?: boolean } = {},
+  ): void {
+    if (!options.replace) {
+      if (segments.length === 0) return;
+      const existing = this.coverageLedger.getSegments(lectureId);
+      if (existing.length >= segments.length) return;
+    }
+    this.coverageLedger.clearLecture(lectureId);
+    const recent: TranscriptLedgerEntry[] = [];
+    for (const seg of segments) {
+      this.coverageLedger.recordSegment(lectureId, {
+        startMs: seg.startMs,
+        endMs: seg.endMs,
+        verbatimHeard: seg.verbatimHeard,
+      });
+      if (isMeaningfulTranscript(seg.verbatimHeard)) {
+        recent.push({
+          startMs: Math.max(0, seg.startMs),
+          endMs: Math.max(Math.max(0, seg.startMs), seg.endMs),
+          verbatimHeard: seg.verbatimHeard.trim(),
+        });
+      }
+    }
+    if (options.replace || (recent.length > 0 && (this.recentTranscripts.get(lectureId)?.length ?? 0) === 0)) {
+      this.recentTranscripts.set(lectureId, recent.slice(-6));
+    }
+  }
+
+  removeTranscriptRange(lectureId: string, startMs: number, endMs: number): void {
+    const lo = Math.max(0, Math.min(startMs, endMs));
+    const hi = Math.max(startMs, endMs);
+    if (lo <= 0 && hi <= 0) return;
+    this.coverageLedger.removeOverlappingSegments(lectureId, lo, hi);
+    const recent = this.recentTranscripts.get(lectureId);
+    if (recent && recent.length > 0) {
+      this.recentTranscripts.set(
+        lectureId,
+        recent.filter((seg) => seg.endMs < lo || seg.startMs > hi),
+      );
+    }
   }
 
   addMeetingCaptionHint(
@@ -2563,15 +4505,22 @@ export class LiveNoteSynthesisEngine {
       ...DEFAULT_NOTE_PREFERENCES,
       ...input.preferences,
     };
-    const transcripts = this.recentTranscripts.get(input.lectureId) ?? [];
+    const currentLiveBlocks = input.getCurrentBlocks();
+    const rawRecent = this.recentTranscripts.get(input.lectureId) ?? [];
+    const publicRecent = filterPublicTranscriptSegments(
+      rawRecent,
+      currentLiveBlocks,
+      input.protectedBlockIds,
+    ).map((entry) => entry.verbatimHeard);
     const captionHints = this.getMeetingCaptionHints(input.lectureId);
     const systemPrompt = buildLiveSystemPrompt(input.glossaryHint, prefs);
     const ctx = buildLiveUserContext(
-      input.getCurrentBlocks(),
-      transcripts,
+      currentLiveBlocks,
+      publicRecent,
       input.startMs,
       input.endMs,
       captionHints,
+      input.protectedBlockIds,
     );
 
     const raw = await this.aiClient.completeAudioChunk(
@@ -2605,6 +4554,7 @@ export class LiveNoteSynthesisEngine {
 
     const parsed = parseAiPatchJson(raw.rawContent);
     let displayTranscript: string | null = null;
+    let rawVerbatim: string | null = null;
 
     if (isMeaningfulTranscript(parsed.verbatimHeard)) {
       const heard = parsed.verbatimHeard.trim();
@@ -2613,7 +4563,17 @@ export class LiveNoteSynthesisEngine {
         (prevFinal ? stitchOverlappingTranscript(prevFinal, heard) : heard) || heard;
       this.lastChunkFinalTranscript.set(input.lectureId, heard);
       if (!parsed.noLectureContent && isMeaningfulTranscript(displayHeard)) {
-        this.recentTranscripts.set(input.lectureId, [...transcripts, displayHeard].slice(-6));
+        this.recentTranscripts.set(
+          input.lectureId,
+          [
+            ...rawRecent,
+            {
+              startMs: Math.max(0, input.startMs),
+              endMs: Math.max(Math.max(0, input.startMs), input.endMs),
+              verbatimHeard: displayHeard,
+            },
+          ].slice(-6),
+        );
       }
       if (!parsed.noLectureContent) {
         this.coverageLedger.recordSegment(input.lectureId, {
@@ -2621,40 +4581,51 @@ export class LiveNoteSynthesisEngine {
           endMs: input.endMs,
           verbatimHeard: heard,
         });
+        rawVerbatim = heard;
       }
       displayTranscript = displayHeard;
     }
 
     let ops: SanitizedPcOp[] = [];
+    const freshBlocks = input.getCurrentBlocks();
     if (!parsed.noLectureContent && parsed.ops.length > 0) {
-      const resolvedOps = resolveAliasedOps(parsed.ops, ctx.aliasToBlockId);
+      const reconciledAliasMap = reconcileAliasMapWithLineage(ctx.aliasToBlockId, freshBlocks);
+      const resolvedOps = resolveAliasedOps(parsed.ops, reconciledAliasMap);
       ops = sanitizeAiOps(
         resolvedOps,
-        input.getCurrentBlocks(),
+        freshBlocks,
         ctx.openConstructTargetId,
         input.startMs,
         input.endMs,
-        { strictAnchors: false, useAnchorTimestamps: false, coalesceNumbered: true },
+        {
+          strictAnchors: false,
+          useAnchorTimestamps: false,
+          coalesceNumbered: true,
+          protectedBlockIds: input.protectedBlockIds,
+          style: prefs.summaryStyle,
+          demoteDegenerateTables: true,
+        },
       );
     } else if (!parsed.noLectureContent && input.allowEmptyOpsRescue !== false) {
       const cleanedSpeech = parsed.verbatimHeard.replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').trim();
       if (cleanedSpeech.split(/[\s.,;:!?"'…—–-]+/).filter((w) => w.length > 0).length >= 5) {
-        ops = [
+        ops = sanitizeAiOps(
+          [{ op: 'append_block', type: 'paragraph', contentMd: cleanedSpeech, targetStatus: 'draft' }],
+          freshBlocks,
+          null,
+          input.startMs,
+          input.endMs,
           {
-            kind: 'append',
-            type: 'paragraph',
-            contentMd: cleanedSpeech,
-            codeLang: null,
-            calloutKind: null,
-            audioStartMs: input.startMs,
-            audioEndMs: input.endMs,
-            status: 'draft',
+            strictAnchors: false,
+            useAnchorTimestamps: false,
+            coalesceNumbered: false,
+            protectedBlockIds: input.protectedBlockIds,
           },
-        ];
+        );
       }
     }
 
-    return { committed: true, displayTranscript, ops };
+    return { committed: true, displayTranscript, rawVerbatim, ops };
   }
 
   async consolidateWindow(input: WindowConsolidationInput): Promise<number> {
@@ -2665,11 +4636,29 @@ export class LiveNoteSynthesisEngine {
     const isCancelled = input.isCancelled ?? (() => false);
     const allMutable = input
       .getCurrentBlocks()
-      .filter((b) => b.status !== 'retracted' && b.status !== 'user_locked');
-    const pool =
-      input.excludeTrailingCount && input.excludeTrailingCount > 0
-        ? allMutable.slice(0, Math.max(0, allMutable.length - input.excludeTrailingCount))
-        : allMutable;
+      .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
+
+    let pool = allMutable;
+    if (input.excludeTrailingCount && input.excludeTrailingCount > 0) {
+      const baseCutoff = Math.max(0, allMutable.length - input.excludeTrailingCount);
+      let alignedCutoff = baseCutoff;
+      while (
+        alignedCutoff > 0 &&
+        alignedCutoff < allMutable.length &&
+        allMutable[alignedCutoff - 1]!.audioStartMs > 0 &&
+        allMutable[alignedCutoff - 1]!.audioStartMs === allMutable[alignedCutoff]!.audioStartMs
+      ) {
+        alignedCutoff -= 1;
+      }
+      const alignedPool = allMutable.slice(0, alignedCutoff);
+      const alignedCandidateCount = input.onlyDrafts
+        ? alignedPool.filter((b) => b.status === 'draft').length
+        : alignedPool.length;
+      pool =
+        alignedCandidateCount >= input.minCandidates
+          ? alignedPool
+          : allMutable.slice(0, baseCutoff);
+    }
 
     const candidates = input.onlyDrafts ? pool.filter((b) => b.status === 'draft') : pool;
     if (candidates.length < input.minCandidates) return 0;
@@ -2678,16 +4667,15 @@ export class LiveNoteSynthesisEngine {
     const systemPrompt = buildConsolidationSystemPrompt(input.glossaryHint, prefs);
 
     let appliedWindows = 0;
-    for (
-      let start = 0;
-      start < candidates.length && !isCancelled();
-      start += CONSOLIDATION_WINDOW_SIZE
-    ) {
-      const draftSlice = candidates.slice(start, start + CONSOLIDATION_WINDOW_SIZE);
+    let start = 0;
+    while (start < candidates.length && !isCancelled()) {
+      const end = alignChunkEndIndex(candidates, start, CONSOLIDATION_WINDOW_SIZE);
+      const draftSlice = candidates.slice(start, end);
+      start = end;
       if (draftSlice.length === 0) break;
       const liveMutable = input
         .getCurrentBlocks()
-        .filter((b) => b.status !== 'retracted' && b.status !== 'user_locked');
+        .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
       const firstIdx =
         lookbackCount > 0 ? liveMutable.findIndex((b) => b.id === draftSlice[0]!.id) : -1;
       const lookbackStable =
@@ -2702,8 +4690,11 @@ export class LiveNoteSynthesisEngine {
           slice: [...lookbackStable, ...draftSlice],
           settings: input.settings,
           systemPrompt,
+          style: prefs.summaryStyle,
           getCurrentBlocks: input.getCurrentBlocks,
+          protectedBlockIds: input.protectedBlockIds,
           commitOps: input.commitOps,
+          onSuggestedQuestions: input.onSuggestedQuestions,
         })
       ) {
         appliedWindows += 1;
@@ -2712,63 +4703,385 @@ export class LiveNoteSynthesisEngine {
     return appliedWindows;
   }
 
+  private runBoundedDeterministicCleanup(
+    lectureId: string,
+    getCurrentBlocks: () => NoteBlock[],
+    commitOps: (ops: SanitizedPcOp[]) => void,
+    protectedBlockIds?: ReadonlySet<string>,
+    maxPasses = 2,
+    style: NoteSummaryStyle = 'auto',
+    enforceAntiSlop = true,
+  ): boolean {
+    let cleanedAny = false;
+    const cleanupOpts: DeterministicCleanupOptions = { style, enforceAntiSlop };
+    for (let pass = 0; pass < maxPasses; pass += 1) {
+      const current = getCurrentBlocks();
+      const cleanupOps = runDeterministicCleanupOps(current, protectedBlockIds, undefined, cleanupOpts);
+      if (cleanupOps.length === 0) break;
+      const sim = applySanitizedOpsToBlocks(lectureId, current, 1, cleanupOps);
+      const beforeAudit = auditDocumentRedundancy(current, protectedBlockIds, { style });
+      const afterAudit = auditDocumentRedundancy(sim.blocks, protectedBlockIds, { style });
+      if (
+        !passesMonotonicGate(beforeAudit, afterAudit, {
+          style,
+          beforeBlocks: current,
+          candidateBlocks: sim.blocks,
+        })
+      ) {
+        break;
+      }
+      commitOps(cleanupOps);
+      cleanedAny = true;
+    }
+    return cleanedAny;
+  }
+
+  private buildGlobalOverview(
+    lectureTitle: string,
+    activeBlocks: readonly NoteBlock[],
+    salientSessionEntities: readonly string[],
+    style: NoteSummaryStyle,
+    synthesisMode: 'global_single_pass' | 'chapter_window' | 'map_reduce',
+  ): Record<string, unknown> {
+    const hasH1 = activeBlocks.some((b) => b.type === 'h1');
+    const currentHeadings = activeBlocks
+      .filter((b) => b.type === 'h1' || b.type === 'h2' || b.type === 'h3')
+      .map((b) => b.contentMd.slice(0, 140))
+      .slice(0, 20);
+    const outline = buildCompactOutlineWithBlockCounts(activeBlocks);
+    let maxEndMs = 0;
+    for (const b of activeBlocks) {
+      if (b.audioEndMs > maxEndMs) maxEndMs = b.audioEndMs;
+      else if (b.audioStartMs > maxEndMs) maxEndMs = b.audioStartMs;
+    }
+    const durationMin = maxEndMs > 0 ? Math.max(1, Math.round(maxEndMs / 60_000)) : null;
+    return {
+      lecture_title: lectureTitle,
+      has_h1: hasH1,
+      headings: currentHeadings,
+      outline,
+      salient_session_entities: salientSessionEntities,
+      summary_style: style,
+      synthesis_mode: synthesisMode,
+      ...(durationMin !== null ? { session_duration_min: durationMin } : {}),
+    };
+  }
+
+  private async appendStudyQuickReviewSection(params: {
+    lectureId: string;
+    lectureTitle: string;
+    settings: AppSettings;
+    noteLanguage?: NoteLanguage;
+    getCurrentBlocks: () => NoteBlock[];
+    protectedBlockIds?: ReadonlySet<string>;
+    commitOps: (ops: SanitizedPcOp[]) => void;
+    modelOverride?: { primary: string; fallback: string };
+    isCancelled: () => boolean;
+  }): Promise<boolean> {
+    if (params.isCancelled()) return false;
+    const active = params
+      .getCurrentBlocks()
+      .filter((b) => b.status !== 'retracted' && !params.protectedBlockIds?.has(b.id));
+    if (active.length < 3 || hasStudyQuickReviewHeading(active)) return false;
+
+    const anchor = active[active.length - 1]!;
+    const preferVietnamese = detectPreferVietnameseForReview(active, params.noteLanguage);
+    const systemPrompt = buildStudyQuickReviewSystemPrompt(preferVietnamese);
+    const compactNotes = active
+      .slice(-36)
+      .map((b) => {
+        const tsSec = Math.floor(Math.max(0, b.audioStartMs) / 1000);
+        const mm = String(Math.floor(tsSec / 60)).padStart(2, '0');
+        const ss = String(tsSec % 60).padStart(2, '0');
+        return `[${mm}:${ss}] (${b.type}) ${b.contentMd.slice(0, 240)}`;
+      })
+      .join('\n');
+
+    const payloadJson = JSON.stringify({
+      lecture_title: params.lectureTitle,
+      anchor_id: anchor.id,
+      notes: compactNotes,
+    });
+
+    try {
+      const raw = await this.aiClient.consolidateDrafts(
+        params.settings,
+        systemPrompt,
+        payloadJson,
+        params.modelOverride,
+      );
+      if (params.isCancelled() || !raw?.rawContent) return false;
+      const parsed = parseAiPatchJson(raw.rawContent);
+      if (parsed.ops.length === 0) return false;
+
+      const currentBlocks = params.getCurrentBlocks();
+      const liveAnchor = currentBlocks.find((b) => b.id === anchor.id && b.status !== 'retracted');
+      if (!liveAnchor) return false;
+
+      const anchorRevisions = new Map<string, number>([[liveAnchor.id, liveAnchor.revision]]);
+      const safeRaw = filterCasSafeOps(
+        parsed.ops.filter((op) => op.op === 'insert_after'),
+        new Map(),
+        anchorRevisions,
+        currentBlocks,
+        params.protectedBlockIds,
+      );
+      if (safeRaw.length === 0) return false;
+
+      const sanitized = sanitizeAiOps(
+        safeRaw,
+        currentBlocks,
+        null,
+        liveAnchor.audioStartMs,
+        liveAnchor.audioEndMs,
+        {
+          strictAnchors: true,
+          useAnchorTimestamps: true,
+          coalesceNumbered: false,
+          protectedBlockIds: params.protectedBlockIds,
+          style: 'study',
+          demoteDegenerateTables: true,
+        },
+      );
+      if (sanitized.length === 0) return false;
+      params.commitOps(sanitized);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async runMasterReview(input: MasterReviewInput): Promise<number> {
     const prefs: NoteCapturePreferences = {
       ...DEFAULT_NOTE_PREFERENCES,
       ...input.preferences,
     };
+    const style: NoteSummaryStyle = prefs.summaryStyle;
     const isCancelled = input.isCancelled ?? (() => false);
-    const allNonRetracted = input.getCurrentBlocks().filter((b) => b.status !== 'retracted');
-    const allMutable = allNonRetracted.filter((b) => b.status !== 'user_locked');
-    if (allMutable.length === 0) return 0;
+    const allMutableInitial = input
+      .getCurrentBlocks()
+      .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
+    if (allMutableInitial.length === 0) return 0;
 
-    const transcriptCorpus = this.coverageLedger
-      .getSegments(input.lectureId)
-      .map((s) => s.verbatimHeard)
-      .join(' ');
-    const salientSessionEntities = extractSalientFacts(
-      `${transcriptCorpus}\n${allNonRetracted.map((b) => b.contentMd).join('\n')}`,
-    ).slice(0, 32);
-
-    const totalWindows = Math.max(1, Math.ceil(allMutable.length / MASTER_REVIEW_WINDOW_SIZE));
-    const modelOverride = resolveMasterReviewModel(input.settings, prefs.finalReviewDepth);
-    const systemPrompt = buildMasterReviewSystemPrompt(input.glossaryHint, prefs);
     let appliedWindows = 0;
 
-    for (let w = 0; w < totalWindows && !isCancelled(); w += 1) {
-      input.onProgress?.(Math.min(92, 15 + Math.round((w / totalWindows) * 75)));
-      const slice = allMutable.slice(
-        w * MASTER_REVIEW_WINDOW_SIZE,
-        (w + 1) * MASTER_REVIEW_WINDOW_SIZE,
-      );
-      const currentHeadings = input
+    // Layer 4 pre-review deterministic self-cleaning pass (idempotent; guarantees Pass #1 fixes legacy defects)
+    if (
+      !isCancelled() &&
+      this.runBoundedDeterministicCleanup(
+        input.lectureId,
+        input.getCurrentBlocks,
+        input.commitOps,
+        input.protectedBlockIds,
+        2,
+        style,
+        true,
+      )
+    ) {
+      appliedWindows += 1;
+    }
+
+    const allNonRetracted = input
+      .getCurrentBlocks()
+      .filter((b) => b.status !== 'retracted' && !input.protectedBlockIds?.has(b.id));
+    const allMutable = allNonRetracted.filter((b) =>
+      isMutableConsolidationCandidate(b, input.protectedBlockIds),
+    );
+    if (allMutable.length === 0 || isCancelled()) {
+      input.onProgress?.(100);
+      return appliedWindows;
+    }
+
+    const latestBlocksForPrivacy = input.getCurrentBlocks();
+    const publicSegments = filterPublicTranscriptSegments(
+      this.coverageLedger.getSegments(input.lectureId),
+      latestBlocksForPrivacy,
+      input.protectedBlockIds,
+    );
+    const transcriptCorpus = publicSegments
+      .map((s) => s.verbatimHeard)
+      .join(' ');
+    const fullSourceCorpus = `${transcriptCorpus}\n${allNonRetracted.map((b) => b.contentMd).join('\n')}`;
+    const salientSessionEntities = extractSalientFacts(fullSourceCorpus).slice(0, 32);
+
+    const modelOverride = resolveMasterReviewModel(input.settings, prefs.finalReviewDepth);
+    const systemPrompt = buildMasterReviewSystemPrompt(input.glossaryHint, prefs);
+
+    // Output-cardinality-safe Stage 3 split:
+    // - Bounded-output styles (concise <=15 blocks, meeting <=25 blocks): single-pass global synthesis
+    //   up to 120 source blocks (Map -> Global Reduce above 120 blocks).
+    // - High-retention styles (auto, study, custom): outline-aware chapter-aligned windows (~30-35 blocks)
+    //   so Flash-Lite's 8,192 maxOutputTokens never truncates mid-JSON.
+    const isBoundedGlobalStyle = style === 'concise' || style === 'meeting';
+
+    if (isBoundedGlobalStyle && allMutable.length <= GLOBAL_SINGLE_PASS_MAX_BLOCKS) {
+      input.onProgress?.(35);
+      const activeForOverview = input
         .getCurrentBlocks()
-        .filter(
-          (b) =>
-            b.status !== 'retracted' && (b.type === 'h1' || b.type === 'h2' || b.type === 'h3'),
-        )
-        .map((b) => b.contentMd.slice(0, 140))
-        .slice(0, 20);
-      const globalOverview = {
-        lecture_title: input.lectureTitle,
-        headings: currentHeadings,
-        salient_session_entities: salientSessionEntities,
-      };
+        .filter((b) => b.status !== 'retracted' && !input.protectedBlockIds?.has(b.id));
+      const globalOverview = this.buildGlobalOverview(
+        input.lectureTitle,
+        activeForOverview,
+        salientSessionEntities,
+        style,
+        'global_single_pass',
+      );
       if (
         await this.consolidateSlice({
           lectureId: input.lectureId,
-          slice,
+          slice: allMutable,
           settings: input.settings,
           systemPrompt,
+          style,
+          sourceCorpus: fullSourceCorpus,
           getCurrentBlocks: input.getCurrentBlocks,
+          protectedBlockIds: input.protectedBlockIds,
           commitOps: input.commitOps,
+          onSuggestedQuestions: input.onSuggestedQuestions,
           extraPayload: { global_session_overview: globalOverview },
           modelOverride,
         })
       ) {
         appliedWindows += 1;
       }
+    } else if (isBoundedGlobalStyle) {
+      // >120 blocks: Map clean windows (45 blocks), then run one Global Reduce pass
+      const mapSlices = buildChapterAlignedSlices(
+        allMutable,
+        35,
+        MAP_REDUCE_WINDOW_SIZE,
+        52,
+      );
+      const mapPrompt = buildConsolidationSystemPrompt(input.glossaryHint, {
+        ...prefs,
+        summaryStyle: 'auto',
+      });
+      for (let w = 0; w < mapSlices.length && !isCancelled(); w += 1) {
+        input.onProgress?.(Math.min(72, 15 + Math.round((w / mapSlices.length) * 55)));
+        if (
+          await this.consolidateSlice({
+            lectureId: input.lectureId,
+            slice: mapSlices[w]!,
+            settings: input.settings,
+            systemPrompt: mapPrompt,
+            style: 'auto',
+            getCurrentBlocks: input.getCurrentBlocks,
+            protectedBlockIds: input.protectedBlockIds,
+            commitOps: input.commitOps,
+            modelOverride,
+          })
+        ) {
+          appliedWindows += 1;
+        }
+      }
+      if (!isCancelled()) {
+        input.onProgress?.(82);
+        const reducedMutable = input
+          .getCurrentBlocks()
+          .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
+        const activeForOverview = input
+          .getCurrentBlocks()
+          .filter((b) => b.status !== 'retracted' && !input.protectedBlockIds?.has(b.id));
+        const globalOverview = this.buildGlobalOverview(
+          input.lectureTitle,
+          activeForOverview,
+          salientSessionEntities,
+          style,
+          'map_reduce',
+        );
+        if (
+          reducedMutable.length > 0 &&
+          (await this.consolidateSlice({
+            lectureId: input.lectureId,
+            slice: reducedMutable.slice(0, GLOBAL_SINGLE_PASS_MAX_BLOCKS),
+            settings: input.settings,
+            systemPrompt,
+            style,
+            sourceCorpus: fullSourceCorpus,
+            getCurrentBlocks: input.getCurrentBlocks,
+            protectedBlockIds: input.protectedBlockIds,
+            commitOps: input.commitOps,
+            onSuggestedQuestions: input.onSuggestedQuestions,
+            extraPayload: { global_session_overview: globalOverview },
+            modelOverride,
+          }))
+        ) {
+          appliedWindows += 1;
+        }
+      }
+    } else {
+      const slices = buildChapterAlignedSlices(allMutable);
+      const totalWindows = Math.max(1, slices.length);
+      for (let w = 0; w < slices.length && !isCancelled(); w += 1) {
+        input.onProgress?.(Math.min(88, 15 + Math.round((w / totalWindows) * 70)));
+        const slice = slices[w]!;
+        const activeForOverview = input
+          .getCurrentBlocks()
+          .filter((b) => b.status !== 'retracted' && !input.protectedBlockIds?.has(b.id));
+        const globalOverview = this.buildGlobalOverview(
+          input.lectureTitle,
+          activeForOverview,
+          salientSessionEntities,
+          style,
+          'chapter_window',
+        );
+        if (
+          await this.consolidateSlice({
+            lectureId: input.lectureId,
+            slice,
+            settings: input.settings,
+            systemPrompt,
+            style,
+            sourceCorpus: fullSourceCorpus,
+            getCurrentBlocks: input.getCurrentBlocks,
+            protectedBlockIds: input.protectedBlockIds,
+            commitOps: input.commitOps,
+            onSuggestedQuestions: input.onSuggestedQuestions,
+            extraPayload: { global_session_overview: globalOverview },
+            modelOverride,
+          })
+        ) {
+          appliedWindows += 1;
+        }
+      }
+
+      // Tiny dedicated 1-call trailing recall pass for Study Guide if not already emitted
+      if (style === 'study' && !isCancelled()) {
+        input.onProgress?.(93);
+        if (
+          await this.appendStudyQuickReviewSection({
+            lectureId: input.lectureId,
+            lectureTitle: input.lectureTitle,
+            settings: input.settings,
+            noteLanguage: prefs.noteLanguage,
+            getCurrentBlocks: input.getCurrentBlocks,
+            protectedBlockIds: input.protectedBlockIds,
+            commitOps: input.commitOps,
+            modelOverride,
+            isCancelled,
+          })
+        ) {
+          appliedWindows += 1;
+        }
+      }
     }
+
+    // Final deterministic convergence check after LLM windows
+    if (
+      !isCancelled() &&
+      this.runBoundedDeterministicCleanup(
+        input.lectureId,
+        input.getCurrentBlocks,
+        input.commitOps,
+        input.protectedBlockIds,
+        2,
+        style,
+        true,
+      )
+    ) {
+      appliedWindows += 1;
+    }
+
     input.onProgress?.(100);
     return appliedWindows;
   }
@@ -2822,6 +5135,7 @@ export class LiveNoteSynthesisEngine {
               settings: attemptSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
+              protectedBlockIds: input.protectedBlockIds,
               wavBytes: chunk.wavBytes,
               startMs: chunk.startMs,
               endMs: chunk.endMs,
@@ -2941,7 +5255,9 @@ export class LiveNoteSynthesisEngine {
               settings: latestSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
+              protectedBlockIds: input.protectedBlockIds,
               commitOps: input.commitOps,
+              onSuggestedQuestions: input.onSuggestedQuestions,
               isCancelled,
             });
           } else {
@@ -2951,7 +5267,9 @@ export class LiveNoteSynthesisEngine {
               settings: latestSettings,
               preferences: prefs,
               getCurrentBlocks: input.getCurrentBlocks,
+              protectedBlockIds: input.protectedBlockIds,
               commitOps: input.commitOps,
+              onSuggestedQuestions: input.onSuggestedQuestions,
               onlyDrafts: true,
               minCandidates: 2,
               isCancelled,
@@ -2980,16 +5298,24 @@ export class LiveNoteSynthesisEngine {
     slice: NoteBlock[];
     settings: AppSettings;
     systemPrompt: string;
+    style?: NoteSummaryStyle;
+    sourceCorpus?: string;
     getCurrentBlocks: () => NoteBlock[];
+    protectedBlockIds?: ReadonlySet<string>;
     commitOps: (ops: SanitizedPcOp[]) => void;
+    onSuggestedQuestions?: (questions: readonly string[]) => void;
     extraPayload?: Record<string, unknown>;
     modelOverride?: { primary: string; fallback: string };
   }): Promise<boolean> {
     if (params.slice.length === 0) return false;
+    const style: NoteSummaryStyle = params.style ?? 'auto';
+    const cleanupOpts: DeterministicCleanupOptions = { style, enforceAntiSlop: true };
     const mutableRevisions = new Map<string, number>(params.slice.map((b) => [b.id, b.revision]));
     const anchorRevisions = new Map<string, number>(params.slice.map((b) => [b.id, b.revision]));
     const candidateIds = new Set<string>(params.slice.map((b) => b.id));
-    const latestActive = params.getCurrentBlocks().filter((b) => b.status !== 'retracted');
+    const latestActive = params
+      .getCurrentBlocks()
+      .filter((b) => b.status !== 'retracted' && !params.protectedBlockIds?.has(b.id));
     const firstSliceIdx = latestActive.findIndex((b) => b.id === params.slice[0]!.id);
     const lastSliceIdx = latestActive.findIndex(
       (b) => b.id === params.slice[params.slice.length - 1]!.id,
@@ -3011,11 +5337,17 @@ export class LiveNoteSynthesisEngine {
       params.slice[0]!.id,
       candidateIds,
       params.slice[params.slice.length - 1]!.id,
+      params.protectedBlockIds,
     );
+    const allBlocksForPrivacy = params.getCurrentBlocks();
     const coverage = this.coverageLedger.buildWindowCoverage(
       params.lectureId,
       params.slice,
       latestActive,
+      {
+        allBlocks: allBlocksForPrivacy,
+        protectedBlockIds: params.protectedBlockIds,
+      },
     );
 
     const { payloadJson, stubbedIds } = buildCompactRefinerPayload({
@@ -3034,6 +5366,9 @@ export class LiveNoteSynthesisEngine {
       params.modelOverride,
     );
     const parsed = parseAiPatchJson(raw.rawContent);
+    if (parsed.suggestedQuestions && parsed.suggestedQuestions.length > 0) {
+      params.onSuggestedQuestions?.(parsed.suggestedQuestions);
+    }
     if (parsed.ops.length === 0) return false;
 
     const currentBlocks = params.getCurrentBlocks();
@@ -3042,19 +5377,115 @@ export class LiveNoteSynthesisEngine {
       mutableRevisions,
       anchorRevisions,
       currentBlocks,
+      params.protectedBlockIds,
     );
     if (safeRawOps.length === 0) return false;
 
+    const mutableTargetIds = new Set(mutableRevisions.keys());
     const sanitized = sanitizeAiOps(
       safeRawOps,
       currentBlocks,
       null,
       params.slice[0]!.audioStartMs,
       params.slice[params.slice.length - 1]!.audioEndMs,
-      { strictAnchors: true, useAnchorTimestamps: true, coalesceNumbered: false },
+      {
+        strictAnchors: true,
+        useAnchorTimestamps: true,
+        coalesceNumbered: false,
+        protectedBlockIds: params.protectedBlockIds,
+        mutableTargetIds,
+        style,
+        demoteDegenerateTables: true,
+      },
     );
     if (sanitized.length === 0) return false;
+
+    // Layer 4 Style-Aware Monotonic Cleanup Gate (simulate before committing!)
+    const beforeAudit = auditDocumentRedundancy(currentBlocks, params.protectedBlockIds, { style });
+    const preIds = new Set(currentBlocks.map((b) => b.id));
+    const simAfterLlm = applySanitizedOpsToBlocks(params.lectureId, currentBlocks, 1, sanitized);
+    const simTouchedScope = new Set<string>(mutableTargetIds);
+    for (const b of simAfterLlm.blocks) {
+      if (!preIds.has(b.id)) simTouchedScope.add(b.id);
+    }
+    const simCleanupOps = runDeterministicCleanupOps(
+      simAfterLlm.blocks,
+      params.protectedBlockIds,
+      simTouchedScope,
+      cleanupOpts,
+    );
+    const finalSimBlocks =
+      simCleanupOps.length > 0
+        ? applySanitizedOpsToBlocks(params.lectureId, simAfterLlm.blocks, 2, simCleanupOps).blocks
+        : simAfterLlm.blocks;
+    const afterAudit = auditDocumentRedundancy(finalSimBlocks, params.protectedBlockIds, { style });
+
+    const effectiveSourceCorpus =
+      params.sourceCorpus ??
+      `${coverage.transcriptWindow.map((t) => t.verbatim_heard).join(' ')}\n${currentBlocks
+        .filter((b) => b.status !== 'retracted')
+        .map((b) => b.contentMd)
+        .join('\n')}`;
+
+    let monotonicPass = passesMonotonicGate(beforeAudit, afterAudit, {
+      style,
+      sourceCorpus: effectiveSourceCorpus,
+      beforeBlocks: currentBlocks,
+      candidateBlocks: finalSimBlocks,
+    });
+    if (
+      !monotonicPass &&
+      (style === 'auto' || style === 'study') &&
+      afterAudit.duplicatePairCount <= beforeAudit.duplicatePairCount &&
+      afterAudit.rawMarkdownDefectCount <= beforeAudit.rawMarkdownDefectCount &&
+      afterAudit.chronologyInversions <= beforeAudit.chronologyInversions &&
+      beforeAudit.criticalFactCount - afterAudit.criticalFactCount <= 2
+    ) {
+      // Allow pure retract_block ops (without replacement) that only remove bare integer labels
+      // (zero math/code loss and zero facts dropped by update/replace).
+      const pureRetractIds = new Set(
+        sanitized.filter((op) => op.kind === 'retract').map((op) => op.targetBlockId),
+      );
+      if (pureRetractIds.size > 0) {
+        const currentWithoutPureRetracts = currentBlocks.filter((b) => !pureRetractIds.has(b.id));
+        const pureRetractedHadFormula = currentBlocks.some((b) => {
+          if (!pureRetractIds.has(b.id)) return false;
+          const sig = extractBlockSignature(b.type, b.contentMd, b.calloutKind);
+          return sig.criticalFacts.math.size > 0 || sig.criticalFacts.code.size > 0;
+        });
+        if (!pureRetractedHadFormula) {
+          const baselineExcludingRetracts = auditDocumentRedundancy(
+            currentWithoutPureRetracts,
+            params.protectedBlockIds,
+            { style },
+          );
+          monotonicPass = afterAudit.criticalFactCount >= baselineExcludingRetracts.criticalFactCount;
+        }
+      }
+    }
+
+    if (!monotonicPass) {
+      return false;
+    }
+
     params.commitOps(sanitized);
+
+    if (simCleanupOps.length > 0) {
+      const committedBlocks = params.getCurrentBlocks();
+      const realTouchedScope = new Set<string>(mutableTargetIds);
+      for (const b of committedBlocks) {
+        if (!preIds.has(b.id)) realTouchedScope.add(b.id);
+      }
+      const realCleanupOps = runDeterministicCleanupOps(
+        committedBlocks,
+        params.protectedBlockIds,
+        realTouchedScope,
+        cleanupOpts,
+      );
+      if (realCleanupOps.length > 0) {
+        params.commitOps(realCleanupOps);
+      }
+    }
     return true;
   }
 }

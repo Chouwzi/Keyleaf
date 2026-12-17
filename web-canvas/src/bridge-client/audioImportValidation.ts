@@ -71,7 +71,11 @@ export function validateImportedAudioFile(
   const genericMime = !baseMime || baseMime === 'application/octet-stream';
   const videoExtension = format?.type === 'video' &&
     (genericMime || baseMime.startsWith('video/') || baseMime.startsWith('audio/')) ? extension : null;
+  const audioContainerMime = format?.type === 'audio' &&
+    ((extension === 'ogg' && baseMime === 'video/ogg') ||
+      (extension === 'm4a' && baseMime === 'video/mp4'));
   const isAudio = AUDIO_MIME_RE.test(baseMime) ||
+    audioContainerMime ||
     ((genericMime || baseMime === 'application/ogg') &&
       (format?.type === 'audio' || ALLOWED_AUDIO_EXTENSIONS.has(extension)));
   if (!videoExtension && !isAudio) {

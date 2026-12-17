@@ -49,7 +49,7 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
           className="kl-focus-ring flex min-h-[44px] w-full items-center rounded-[9px] transition-colors duration-150"
           style={{
             backgroundColor: 'var(--bg-canvas)',
-            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-hairline)'}`,
+            border: `1px solid ${error ? 'var(--danger-text)' : 'var(--border-control)'}`,
           }}
         >
           <input
@@ -59,8 +59,8 @@ export const CustomInput = forwardRef<HTMLInputElement, CustomInputProps>(
             aria-invalid={error ? 'true' : undefined}
             aria-describedby={describedBy}
             className={cn(
-              'kl-input-bare min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[14px] outline-none placeholder:text-[var(--text-muted)]',
-              monospace && 'font-mono text-[13px]',
+              'kl-input-bare min-h-[44px] w-full flex-1 bg-transparent px-3 py-2 text-[16px] min-[960px]:text-[14px] outline-none placeholder:text-[var(--text-muted)]',
+              monospace && 'font-mono text-[16px] min-[960px]:text-[13px]',
               className,
             )}
             style={{ color: 'var(--text-primary)' }}

@@ -1,10 +1,14 @@
 import { VIDEO_AUDIO_DURATION_HEADER, VIDEO_AUDIO_IMPORT_PATH } from '../../shared/fileSummary';
+import { isLoopbackHost } from '../pwa/cloudSyncClient';
 
 export async function importVideoAudio(
   file: File,
   extension: string,
   signal: AbortSignal,
 ): Promise<{ audio: Blob; durationMs: number }> {
+  if (typeof window === 'undefined' || !isLoopbackHost(window.location.hostname)) {
+    throw new Error('Open the local Keyleaf web app to import this video.');
+  }
   const response = await fetch(VIDEO_AUDIO_IMPORT_PATH, {
     method: 'POST',
     headers: {

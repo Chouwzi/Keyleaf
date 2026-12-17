@@ -2,16 +2,28 @@ import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
 import { isPlainObject, type BlockDelta, type NoteBlock } from '../bridge-client/types';
-import { CustomButton, Icon } from '../ui-primitives';
+import { useI18n } from '../i18n';
+import { computeOutageFoldMap, type AudioRecoveryView } from '../shared/audioRecoveryTypes';
+import { setPrivateNote } from '../shared/notePrivacy';
+import { CustomButton, Icon, useToast } from '../ui-primitives';
 import { EditFormattingBar } from './EditFormattingBar';
 import { EditorContextMenu } from './EditorContextMenu';
 import { EditorEditableContext } from './extensions/useEditorEditable';
+import { EditorPlaybackContext } from './extensions/useEditorPlayback';
+import {
+  EditorRecoveryContext,
+  type EditorRecoveryContextValue,
+} from './extensions/AudioBookmarkNode';
 import { EditorThemeContext } from './extensions/useEditorTheme';
+import { PrivateBlockIds } from './privateBlockIds';
 import { DiffEngine, type RetractRequest } from './motion/diffEngine';
-import { ScrollAnchorController } from './scroll/scrollAnchor';
+import {
+  ScrollAnchorController,
+  type ViewportAnchorSnapshot,
+} from './scroll/scrollAnchor';
 import {
   deleteBlockFromEditor,
   extractBlockContentMd,
@@ -29,7 +41,8 @@ import {
 } from './sync/deferredAnchorResolver';
 import { useBlockEditSync } from './sync/useBlockEditSync';
 import { buildLivingEditorExtensions } from './createLivingEditor';
-import type { LivingEditorProps } from './types';
+import { formatTimestampMs, type LivingEditorProps } from './types';
+import { useMobileTimestampPeek } from './useMobileTimestampPeek';
 import {
   measureSlashMenuNaturalHeight,
   placeSlashMenu,
@@ -311,25 +324,55 @@ export function LivingEditor({
   showJumpToLive,
   theme,
   activePlaybackMs,
+  isPlayingAudio = false,
   highlightedBlockId,
   restoreAnchorBlockId = null,
   headerSlot,
   bottomOverlayRef,
+  onEditorReady,
+  hideInlineToolbar = false,
+  showTimestamps = true,
+  enableMobileTimestampPeek = false,
   onFinishEditing,
   onAnchorRestored,
   onSeekAudio,
+  onTogglePlayPause,
   onEditBlock,
   onCreateBlock,
   onLockBlock,
   onSaveAnchor,
   onPatchConsumed,
   onVisualBlocksChange,
+  audioRecoveryByBlockId,
+  onRetryAudioClip,
+  onRetryLectureAudioClips,
+  onDismissAudioClip,
+  onOpenSettings,
+  onAboveViewportRecovery,
 }: LivingEditorProps) {
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const { t } = useI18n();
+  const { pushToast } = useToast();
+  const privateBlockIds = useContext(PrivateBlockIds);
   const proseHostRef = useRef<HTMLDivElement | null>(null);
+  const peekTrackRef = useRef<HTMLDivElement | null>(null);
   const diffEngineRef = useRef<DiffEngine | null>(null);
   const scrollAnchorRef = useRef<ScrollAnchorController | null>(null);
+  const [selectedReadBlock, setSelectedReadBlock] = useState<{
+    blockId: string;
+    audioStartMs: number;
+    topPx: number;
+    kind: string;
+  } | null>(null);
+  const [activePlaybackIdsKey, setActivePlaybackIdsKey] = useState('');
+  const activePlaybackIdsKeyRef = useRef('');
+  const [activatedBookmarkId, setActivatedBookmarkId] = useState<string | null>(null);
+  const activatedBookmarkIdRef = useRef<string | null>(null);
+  const isPlayingAudioRef = useRef(isPlayingAudio);
+  isPlayingAudioRef.current = isPlayingAudio;
+  const onTogglePlayPauseRef = useRef(onTogglePlayPause);
+  onTogglePlayPauseRef.current = onTogglePlayPause;
 
   const [isPinned, setIsPinned] = useState(true);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
@@ -379,6 +422,108 @@ export function LivingEditor({
 
   const onAnchorRestoredRef = useRef(onAnchorRestored);
   onAnchorRestoredRef.current = onAnchorRestored;
+
+  const onAboveViewportRecoveryRef = useRef(onAboveViewportRecovery);
+  onAboveViewportRecoveryRef.current = onAboveViewportRecovery;
+
+  const [expandedOutageGroups, setExpandedOutageGroups] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+
+  useEffect(() => {
+    setExpandedOutageGroups(new Set());
+  }, [lectureId]);
+
+  const emptyRecoveryMap = useMemo<Readonly<Record<string, AudioRecoveryView>>>(() => ({}), []);
+  const effectiveRecoveryByBlockId = audioRecoveryByBlockId ?? emptyRecoveryMap;
+  const outageFoldMap = useMemo(
+    () => computeOutageFoldMap(blocks, effectiveRecoveryByBlockId, mode === 'edit'),
+    [blocks, effectiveRecoveryByBlockId, mode],
+  );
+  const outageFoldMapRef = useRef(outageFoldMap);
+  outageFoldMapRef.current = outageFoldMap;
+
+  // Track fold-state transitions (e.g., automatic 3 -> 2 unfold when a clip resolves,
+  // or user clicking Details/Collapse) so unpinned readers stay pixel-locked across
+  // React portal height changes above the viewport.
+  const foldTransitionSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const [id, entry] of outageFoldMap.entries()) {
+      parts.push(
+        entry.role === 'lead'
+          ? `L:${id}:${entry.group.count}:${expandedOutageGroups.has(entry.group.groupId) ? '1' : '0'}`
+          : `F:${id}:${entry.groupId}:${expandedOutageGroups.has(entry.groupId) ? '1' : '0'}`,
+      );
+    }
+    return `${lectureId ?? ''}::${parts.join('|')}`;
+  }, [lectureId, outageFoldMap, expandedOutageGroups]);
+  const prevFoldSignatureRef = useRef<string>('');
+  const prevFoldBlockIdsRef = useRef<string[]>([]);
+  const foldAnchorSnapshotRef = useRef<ViewportAnchorSnapshot | null>(null);
+  const currentFoldBlockIds = useMemo(() => Array.from(outageFoldMap.keys()), [outageFoldMap]);
+
+  if (
+    prevFoldSignatureRef.current !== '' &&
+    prevFoldSignatureRef.current !== foldTransitionSignature &&
+    !foldAnchorSnapshotRef.current &&
+    scrollAnchorRef.current &&
+    !scrollAnchorRef.current.isPinned()
+  ) {
+    const excludeIds = new Set<string>([...prevFoldBlockIdsRef.current, ...currentFoldBlockIds]);
+    foldAnchorSnapshotRef.current = scrollAnchorRef.current.captureViewportAnchor(excludeIds);
+  }
+
+  useLayoutEffect(() => {
+    const snapshot = foldAnchorSnapshotRef.current;
+    foldAnchorSnapshotRef.current = null;
+    prevFoldSignatureRef.current = foldTransitionSignature;
+    prevFoldBlockIdsRef.current = currentFoldBlockIds;
+    if (!snapshot || !scrollAnchorRef.current || scrollAnchorRef.current.isPinned()) return;
+    scrollAnchorRef.current.restoreViewportAnchor(snapshot);
+    scrollAnchorRef.current.schedulePostPortalAnchorRestore(snapshot);
+  }, [foldTransitionSignature, currentFoldBlockIds]);
+
+  const handleToggleOutageGroupExpanded = useCallback((groupId: string) => {
+    setExpandedOutageGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  }, []);
+
+  const recoveryContextValue = useMemo<EditorRecoveryContextValue>(
+    () => ({
+      recoveryByBlockId: effectiveRecoveryByBlockId,
+      foldMap: outageFoldMap,
+      expandedGroupIds: expandedOutageGroups,
+      onToggleGroupExpanded: handleToggleOutageGroupExpanded,
+      onRetryClip:
+        lectureId && onRetryAudioClip
+          ? (blockId) => onRetryAudioClip(lectureId, blockId)
+          : undefined,
+      onRetryLectureClips:
+        lectureId && onRetryLectureAudioClips
+          ? () => onRetryLectureAudioClips(lectureId)
+          : undefined,
+      onDismissClip:
+        lectureId && onDismissAudioClip
+          ? (blockId) => onDismissAudioClip(lectureId, blockId)
+          : undefined,
+      onOpenSettings,
+    }),
+    [
+      effectiveRecoveryByBlockId,
+      outageFoldMap,
+      expandedOutageGroups,
+      handleToggleOutageGroupExpanded,
+      lectureId,
+      onRetryAudioClip,
+      onRetryLectureAudioClips,
+      onDismissAudioClip,
+      onOpenSettings,
+    ],
+  );
 
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -538,6 +683,28 @@ export function LivingEditor({
           onSeekRef.current(lectureIdRef.current, ms);
         }
       },
+      onToggleBookmarkPlayback: (blockId, audioStartMs, isClipPlaying) => {
+        const activeLecture = lectureIdRef.current;
+        if (!activeLecture) return;
+        if (isClipPlaying && onTogglePlayPauseRef.current) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        const activeIds = activePlaybackIdsKeyRef.current
+          ? activePlaybackIdsKeyRef.current.split(',')
+          : [];
+        if (
+          !isPlayingAudioRef.current &&
+          onTogglePlayPauseRef.current &&
+          (activeIds.includes(blockId) || activatedBookmarkIdRef.current === blockId)
+        ) {
+          onTogglePlayPauseRef.current(activeLecture);
+          return;
+        }
+        activatedBookmarkIdRef.current = blockId;
+        setActivatedBookmarkId(blockId);
+        onSeekRef.current(activeLecture, audioStartMs);
+      },
       getTheme: () => themeRef.current,
       onEditBlock: (input) => {
         editSync.handleNodeViewEdit(editorRef.current, input);
@@ -635,7 +802,19 @@ export function LivingEditor({
     pendingHydrateSyncRef.current = false;
     resetLivePipelineState();
     blocksSignatureRef.current = computeBlocksSignature(lectureIdRef.current, blocksRef.current);
-    targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+    const preserveUnpinnedSameLecture =
+      hydratedLectureRef.current === lectureIdRef.current &&
+      Boolean(scrollAnchorRef.current && !scrollAnchorRef.current.isPinned());
+    if (preserveUnpinnedSameLecture && scrollAnchorRef.current) {
+      const hydrateSnap = scrollAnchorRef.current.captureViewportAnchor();
+      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      if (hydrateSnap) {
+        scrollAnchorRef.current.restoreViewportAnchor(hydrateSnap);
+        scrollAnchorRef.current.schedulePostPortalAnchorRestore(hydrateSnap);
+      }
+    } else {
+      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+    }
     syncVisualBlocks(targetEditor);
     const hasHighlightTarget = Boolean(
       highlightedBlockIdRef.current && merged.some((block) => block.id === highlightedBlockIdRef.current),
@@ -649,6 +828,112 @@ export function LivingEditor({
 
   // Flush any deferred IME composition edit once view.composing ends (or on blur)
   useEffect(() => (editor ? editSync.attachEditor(editor) : undefined), [editor, editSync]);
+
+  useEffect(() => {
+    onEditorReady?.(editor ?? null);
+    return () => {
+      onEditorReady?.(null);
+    };
+  }, [editor, onEditorReady]);
+
+  const lastPeekEndedAtRef = useMobileTimestampPeek({
+    proseRef: proseHostRef,
+    peekTrackRef,
+    enabled: enableMobileTimestampPeek && mode !== 'edit' && !showTimestamps,
+  });
+
+  useEffect(() => {
+    if (mode === 'edit') {
+      setSelectedReadBlock(null);
+    }
+  }, [mode, lectureId]);
+
+  useEffect(() => {
+    const track = peekTrackRef.current;
+    if (!track) return;
+    const prevSelected = track.querySelectorAll<HTMLElement>('[data-read-selected="true"]');
+    for (const el of prevSelected) {
+      if (!selectedReadBlock || el.getAttribute('data-block-id') !== selectedReadBlock.blockId) {
+        el.removeAttribute('data-read-selected');
+      }
+    }
+    if (selectedReadBlock) {
+      const target = Array.from(track.querySelectorAll<HTMLElement>('[data-block-id]')).find(
+        (el) => el.getAttribute('data-block-id') === selectedReadBlock.blockId,
+      );
+      if (target) {
+        target.setAttribute('data-read-selected', 'true');
+      }
+    }
+  }, [selectedReadBlock, blocks]);
+
+  useEffect(() => {
+    if (!selectedReadBlock) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (!target) return;
+      if (target.closest('[data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]')) return;
+      if (!peekTrackRef.current?.contains(target)) {
+        setSelectedReadBlock(null);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSelectedReadBlock(null);
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [selectedReadBlock]);
+
+  useEffect(() => {
+    const trackEl = peekTrackRef.current;
+    if (!trackEl || mode === 'edit' || !lectureId) return;
+
+    const handleReadModeBlockClick = (event: MouseEvent) => {
+      if (Date.now() - lastPeekEndedAtRef.current < 260) return;
+      const domSel = typeof window !== 'undefined' ? window.getSelection() : null;
+      if (domSel && !domSel.isCollapsed && domSel.toString().trim().length > 0) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      if (
+        target.closest(
+          'a, button, input, textarea, [role="button"], [role="checkbox"], [data-testid="block-inline-action-pill"], [data-testid="block-inline-replay-pill"]',
+        )
+      ) {
+        return;
+      }
+      const blockEl = target.closest<HTMLElement>('.vn-block[data-block-id][data-audio-start-ms]');
+      if (!blockEl) {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const blockKind = blockEl.getAttribute('data-block-kind') ?? 'paragraph';
+      const blockId = blockEl.getAttribute('data-block-id');
+      const rawStart = Number(blockEl.getAttribute('data-audio-start-ms'));
+      if (!blockId || !Number.isFinite(rawStart) || rawStart < 0) {
+        setSelectedReadBlock(null);
+        return;
+      }
+      const trackRect = trackEl.getBoundingClientRect();
+      const blockRect = blockEl.getBoundingClientRect();
+      const topPx = Math.max(-24, blockRect.top - trackRect.top - 28);
+      setSelectedReadBlock((prev) =>
+        prev?.blockId === blockId
+          ? null
+          : { blockId, audioStartMs: Math.round(rawStart), topPx, kind: blockKind },
+      );
+    };
+
+    trackEl.addEventListener('click', handleReadModeBlockClick);
+    return () => {
+      trackEl.removeEventListener('click', handleReadModeBlockClick);
+    };
+  }, [lastPeekEndedAtRef, lectureId, mode]);
 
   useEffect(() => {
     slashSelectionRef.current = null;
@@ -1145,6 +1430,39 @@ export function LivingEditor({
       allowStaleComposition,
     );
 
+    // For off-screen above-viewport audio recovery while unpinned, skip invisible retract/insert
+    // animation timers and splice the entire recovery batch synchronously inside ONE
+    // ViewportAnchor lock so lower reading blocks never shift.
+    const offscreenRecoveryIds = new Set<string>();
+    const offscreenReplaceLeadIds = new Set<string>();
+    let batchHasOffscreenRecovery = false;
+    const batchScrollAnchor = scrollAnchorRef.current;
+    if (batchScrollAnchor && !batchScrollAnchor.isPinned()) {
+      for (const m of mutations) {
+        if (m.type === 'replace' && m.reason === 'audio_recovery') {
+          const foldEntry = outageFoldMapRef.current.get(m.retractedBlockId);
+          const fallbackLeadId = foldEntry?.role === 'follower' ? foldEntry.groupId : undefined;
+          if (batchScrollAnchor.isBlockAboveViewport(m.retractedBlockId, fallbackLeadId)) {
+            batchHasOffscreenRecovery = true;
+            offscreenReplaceLeadIds.add(m.retractedBlockId);
+            offscreenRecoveryIds.add(m.retractedBlockId);
+            offscreenRecoveryIds.add(m.replacement.id);
+          }
+        } else if (
+          m.type === 'insert' &&
+          batchHasOffscreenRecovery &&
+          m.afterBlockId &&
+          offscreenRecoveryIds.has(m.afterBlockId)
+        ) {
+          offscreenRecoveryIds.add(m.block.id);
+        }
+      }
+    }
+    const batchAnchorSnapshot =
+      batchHasOffscreenRecovery && batchScrollAnchor
+        ? batchScrollAnchor.captureViewportAnchor(offscreenRecoveryIds)
+        : null;
+
     for (const delta of mutations) {
       if (
         activeComposingBlockId !== null &&
@@ -1167,7 +1485,13 @@ export function LivingEditor({
             Boolean(firstSortKey) &&
             Boolean(delta.block.sortKey) &&
             delta.block.sortKey < firstSortKey;
-          if (engine) {
+          if (offscreenRecoveryIds.has(delta.block.id)) {
+            const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, shouldPrepend);
+            insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
+              prependIfNull: resolved.prependIfNull,
+            });
+            scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
+          } else if (engine) {
             const deferredEntry: DeferredInsertEntry = {
               block: delta.block,
               blockId: delta.block.id,
@@ -1185,16 +1509,32 @@ export function LivingEditor({
                 targetEntry.afterBlockId,
                 targetEntry.prependIfNull,
               );
-              insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
-                prependIfNull: resolved.prependIfNull,
-              });
+              const insertExcludes = new Set<string>([targetEntry.block.id]);
+              const insertFn = () => {
+                insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
+                  prependIfNull: resolved.prependIfNull,
+                });
+              };
+              if (scrollAnchorRef.current) {
+                scrollAnchorRef.current.runPreservingViewportAnchor(insertFn, insertExcludes);
+              } else {
+                insertFn();
+              }
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
             const resolved = resolveEffectiveAfterTarget(delta.afterBlockId, shouldPrepend);
-            insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
-              prependIfNull: resolved.prependIfNull,
-            });
+            const insertExcludes = new Set<string>([delta.block.id]);
+            const insertFn = () => {
+              insertBlockIntoEditor(targetEditor, delta.block, resolved.afterBlockId, {
+                prependIfNull: resolved.prependIfNull,
+              });
+            };
+            if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(insertFn, insertExcludes);
+            } else {
+              insertFn();
+            }
             scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
           }
           break;
@@ -1225,7 +1565,15 @@ export function LivingEditor({
             }
             pendingIns.block = delta.block;
           } else if (!replacedDeferredRef.current.has(delta.block.id)) {
-            updateBlockInEditor(targetEditor, delta.block);
+            const updateExcludes = new Set<string>([delta.block.id]);
+            if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(
+                () => updateBlockInEditor(targetEditor, delta.block),
+                updateExcludes,
+              );
+            } else {
+              updateBlockInEditor(targetEditor, delta.block);
+            }
             scrollAnchorRef.current?.refreshObservedBlocks();
           }
           break;
@@ -1286,7 +1634,15 @@ export function LivingEditor({
               blockId: delta.blockId,
               onCommitDelete: () => {
                 if (!targetEditor.isDestroyed) {
-                  deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+                  const retractExcludes = new Set<string>([delta.blockId]);
+                  if (scrollAnchorRef.current) {
+                    scrollAnchorRef.current.runPreservingViewportAnchor(
+                      () => deleteBlockFromEditor(targetEditor, delta.blockId, { force: true }),
+                      retractExcludes,
+                    );
+                  } else {
+                    deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+                  }
                   scrollAnchorRef.current?.refreshObservedBlocks();
                 }
                 editSync.unmarkRetracting(delta.blockId);
@@ -1342,7 +1698,16 @@ export function LivingEditor({
             targetEditor.state.doc,
             delta.retractedBlockId,
           );
-          if (engine && existing) {
+          const isOffscreenAudioRecovery = offscreenReplaceLeadIds.has(delta.retractedBlockId);
+          if (isOffscreenAudioRecovery) {
+            onAboveViewportRecoveryRef.current?.({
+              lectureId: targetLectureId,
+              blockId: delta.replacement.id,
+              startMs: delta.replacement.audioStartMs,
+              endMs: delta.replacement.audioEndMs,
+            });
+          }
+          if (engine && existing && !isOffscreenAudioRecovery) {
             editSync.markRetracting(delta.retractedBlockId);
             pendingReplacementsRef.current.set(delta.replacement.id, {
               block: delta.replacement,
@@ -1362,7 +1727,15 @@ export function LivingEditor({
               const { found, prevBlockId } = currentPreceding.found
                 ? currentPreceding
                 : initialPreceding;
-              deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              const replaceExcludes = new Set<string>([delta.retractedBlockId, delta.replacement.id]);
+              if (scrollAnchorRef.current) {
+                scrollAnchorRef.current.runPreservingViewportAnchor(
+                  () => deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true }),
+                  replaceExcludes,
+                );
+              } else {
+                deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              }
               editSync.unmarkRetracting(delta.retractedBlockId);
 
               const activeRepId = retractedSlotRef.current.get(delta.retractedBlockId);
@@ -1389,9 +1762,17 @@ export function LivingEditor({
                     targetEntry.afterBlockId,
                     targetEntry.prependIfNull,
                   );
-                  insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
-                    prependIfNull: resolved.prependIfNull,
-                  });
+                  const repInsertExcludes = new Set<string>([targetEntry.block.id]);
+                  const doRepInsert = () => {
+                    insertBlockIntoEditor(targetEditor, targetEntry.block, resolved.afterBlockId, {
+                      prependIfNull: resolved.prependIfNull,
+                    });
+                  };
+                  if (scrollAnchorRef.current) {
+                    scrollAnchorRef.current.runPreservingViewportAnchor(doRepInsert, repInsertExcludes);
+                  } else {
+                    doRepInsert();
+                  }
                   syncVisualBlocks(targetEditor);
                   scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
                 });
@@ -1406,11 +1787,21 @@ export function LivingEditor({
               scrollAnchorRef.current?.notifyContentMutated(modeRef.current === 'live');
             });
           } else {
-            deleteBlockFromEditor(targetEditor, delta.retractedBlockId);
-            editSync.unmarkRetracting(delta.retractedBlockId);
-            insertBlockIntoEditor(targetEditor, delta.replacement, initialPreceding.prevBlockId, {
-              prependIfNull: initialPreceding.found && initialPreceding.prevBlockId === null,
-            });
+            const replaceExcludes = new Set<string>([delta.retractedBlockId, delta.replacement.id]);
+            const doSyncReplace = () => {
+              deleteBlockFromEditor(targetEditor, delta.retractedBlockId, { force: true });
+              editSync.unmarkRetracting(delta.retractedBlockId);
+              insertBlockIntoEditor(targetEditor, delta.replacement, initialPreceding.prevBlockId, {
+                prependIfNull: initialPreceding.found && initialPreceding.prevBlockId === null,
+              });
+            };
+            if (batchAnchorSnapshot) {
+              doSyncReplace();
+            } else if (scrollAnchorRef.current) {
+              scrollAnchorRef.current.runPreservingViewportAnchor(doSyncReplace, replaceExcludes);
+            } else {
+              doSyncReplace();
+            }
           }
           break;
         }
@@ -1418,6 +1809,10 @@ export function LivingEditor({
     }
     flushRetractBatch();
     syncVisualBlocks(targetEditor);
+    if (batchAnchorSnapshot && batchScrollAnchor && !batchScrollAnchor.isPinned()) {
+      batchScrollAnchor.restoreViewportAnchor(batchAnchorSnapshot);
+      batchScrollAnchor.schedulePostPortalAnchorRestore(batchAnchorSnapshot);
+    }
   };
   applyMutationsRef.current = applyPatchMutations;
 
@@ -1475,12 +1870,18 @@ export function LivingEditor({
   const playbackMsRef = useRef<number | null>(activePlaybackMs);
   playbackMsRef.current = activePlaybackMs;
 
+  useEffect(() => {
+    activatedBookmarkIdRef.current = null;
+    setActivatedBookmarkId(null);
+  }, [lectureId]);
+
   const syncDomHighlights = (playbackMs: number | null) => {
     const host = proseHostRef.current;
     if (!host) return;
     const currentBlocks = blocksRef.current;
     const targetHighlight = highlightedBlockIdRef.current;
     const blockEls = host.querySelectorAll<HTMLElement>('[data-block-id]');
+    const matchedIds: string[] = [];
     for (const el of blockEls) {
       const id = el.getAttribute('data-block-id');
       const block = currentBlocks.find((b) => b.id === id);
@@ -1491,6 +1892,7 @@ export function LivingEditor({
         playbackMs <= Math.max(block.audioEndMs, block.audioStartMs + 500);
       if (isPlaybackMatch) {
         el.setAttribute('data-active-playback', 'true');
+        if (id) matchedIds.push(id);
       } else {
         el.removeAttribute('data-active-playback');
       }
@@ -1500,6 +1902,23 @@ export function LivingEditor({
       } else {
         el.removeAttribute('data-search-highlight');
       }
+    }
+    const nextKey = matchedIds.join(',');
+    if (nextKey !== activePlaybackIdsKeyRef.current) {
+      activePlaybackIdsKeyRef.current = nextKey;
+      setActivePlaybackIdsKey(nextKey);
+      if (
+        matchedIds.length > 0 &&
+        activatedBookmarkIdRef.current &&
+        !matchedIds.includes(activatedBookmarkIdRef.current)
+      ) {
+        activatedBookmarkIdRef.current = null;
+        setActivatedBookmarkId(null);
+      }
+    }
+    if (playbackMs === null && activatedBookmarkIdRef.current !== null) {
+      activatedBookmarkIdRef.current = null;
+      setActivatedBookmarkId(null);
     }
   };
 
@@ -1567,6 +1986,15 @@ export function LivingEditor({
       }
     };
   }, [editor, lectureId, hydrateGeneration, blocks, highlightedBlockId]);
+
+  const playbackContextValue = useMemo(
+    () => ({
+      isPlaying: isPlayingAudio,
+      activeBlockIds: new Set(activePlaybackIdsKey ? activePlaybackIdsKey.split(',') : []),
+      activatedBookmarkId,
+    }),
+    [activatedBookmarkId, activePlaybackIdsKey, isPlayingAudio],
+  );
 
   const canShowJumpToLive = showJumpToLive ?? mode === 'live';
 
@@ -1691,18 +2119,112 @@ export function LivingEditor({
           >{label}</button>)}
         </div>
       ) : null}
-      {mode === 'edit' ? (
+      {mode === 'edit' && !hideInlineToolbar ? (
         <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
       ) : null}
       <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">
-        <div ref={proseHostRef} className="vn-editor-prose">
+        <div
+          ref={proseHostRef}
+          className="vn-editor-prose"
+          data-timestamps={showTimestamps ? 'visible' : 'peek'}
+          data-ts-peeking="idle"
+        >
           {headerSlot}
-          <EditorEditableContext.Provider value={mode === 'edit'}>
-            <EditorThemeContext.Provider value={theme}>
-              <EditorContent editor={editor} />
-            </EditorThemeContext.Provider>
-          </EditorEditableContext.Provider>
+          <div ref={peekTrackRef} className="vn-ts-peek-track relative">
+            <EditorEditableContext.Provider value={mode === 'edit'}>
+              <EditorThemeContext.Provider value={theme}>
+                <EditorPlaybackContext.Provider value={playbackContextValue}>
+                  <EditorRecoveryContext.Provider value={recoveryContextValue}>
+                    <EditorContent editor={editor} />
+                  </EditorRecoveryContext.Provider>
+                </EditorPlaybackContext.Provider>
+              </EditorThemeContext.Provider>
+            </EditorEditableContext.Provider>
+            {mode !== 'edit' && selectedReadBlock ? (() => {
+              const isSelectedPrivate = privateBlockIds.has(selectedReadBlock.blockId);
+              const showReplayAction = selectedReadBlock.kind !== 'audio-bookmark';
+              return (
+                <div
+                  role="toolbar"
+                  aria-label={t('notePrivacy.blockActions')}
+                  data-testid="block-inline-action-pill"
+                  className="absolute right-1.5 z-20 inline-flex items-center"
+                  style={{ top: `${selectedReadBlock.topPx}px` }}
+                >
+                  <div
+                    data-testid="block-inline-action-pill-shell"
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-elevated)] p-1 shadow-[var(--shadow-popover)]"
+                  >
+                    {showReplayAction ? (
+                      <>
+                        <button
+                          type="button"
+                          data-testid="block-inline-replay-pill"
+                          aria-label={`Play audio from ${formatTimestampMs(selectedReadBlock.audioStartMs)}`}
+                          className="group inline-flex h-[44px] min-h-[44px] min-w-[44px] -my-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (lectureId) {
+                              onSeekAudio(lectureId, selectedReadBlock.audioStartMs);
+                            }
+                          }}
+                        >
+                          <span
+                            data-testid="block-inline-replay-visual"
+                            className="inline-flex h-[28px] items-center gap-1.5 rounded-full px-2.5 font-mono text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                            style={{ color: 'var(--accent-text)' }}
+                          >
+                            <Icon name="play" size={11} />
+                            <span>{formatTimestampMs(selectedReadBlock.audioStartMs)}</span>
+                          </span>
+                        </button>
+                        <span
+                          aria-hidden="true"
+                          className="h-3.5 w-px shrink-0 bg-[var(--border-hairline)]"
+                        />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      data-testid="block-inline-privacy-toggle"
+                      aria-pressed={isSelectedPrivate}
+                      aria-label={
+                        isSelectedPrivate ? t('notePrivacy.makePublic') : t('notePrivacy.makePrivate')
+                      }
+                      className="group inline-flex size-[44px] min-h-[44px] min-w-[44px] -m-2 shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (!lectureId) return;
+                        void setPrivateNote(
+                          lectureId,
+                          selectedReadBlock.blockId,
+                          !isSelectedPrivate,
+                        ).catch(() => {
+                          pushToast({ kind: 'error', title: t('notePrivacy.saveError') });
+                        });
+                      }}
+                    >
+                      <span
+                        data-testid="block-inline-privacy-visual"
+                        className="inline-flex size-[28px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                        style={
+                          isSelectedPrivate
+                            ? {
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-text)',
+                              }
+                            : { color: 'var(--text-secondary)' }
+                        }
+                      >
+                        <Icon name="lock" size={13} />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+              );
+            })() : null}
+          </div>
         </div>
       </div>
 

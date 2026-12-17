@@ -1,6 +1,19 @@
 export type AdminRange = '7d' | '30d' | '90d';
+export type UsageRange = '24h' | '7d' | '30d' | '90d';
 
-export type AdminRoutePath = '/' | '/models' | '/users' | '/content' | '/system';
+export type AdminRoutePath = '/' | '/usage' | '/models' | '/users' | '/content' | '/system';
+
+export type UsageActionKind = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+export type CachePurgeScope = 'expired' | 'all' | 'user';
+export type UsageQuotaStatusFilter = 'all' | 'near_quota' | 'over_limit';
+export type UsageUsersSort =
+  | 'totalTokens'
+  | 'cachedTokens'
+  | 'cacheHitRate'
+  | 'cost'
+  | 'requests'
+  | 'storage'
+  | 'quotaPct';
 
 export type ModelProvider = 'gemini' | 'openai_transcriptions' | 'openai_chat_input_audio';
 export type ModelTier = 'fast' | 'balanced' | 'deep';
@@ -225,6 +238,7 @@ export interface UserQuotas {
 export interface UserUsageStats {
   monthlyRequestsUsed: number;
   monthlyTokensUsed: number;
+  monthlyCachedTokensUsed?: number;
   r2StorageUsedBytes: number;
   courseCount: number;
   lectureCount: number;
@@ -275,6 +289,7 @@ export interface CreateUserInput {
   displayName?: string;
   password?: string;
   role?: UserRole;
+  accessMode?: UserAccessMode;
   quotas?: Partial<UserQuotas>;
 }
 
@@ -282,8 +297,15 @@ export interface UpdateUserInput {
   displayName?: string;
   role?: UserRole;
   status?: UserStatus;
+  accessMode?: UserAccessMode;
   suspendedReason?: string | null;
   quotas?: Partial<UserQuotas>;
+}
+
+export interface RevokeUserSessionsResponse {
+  revoked: true;
+  userId: string;
+  revokedCount: number;
 }
 
 export interface AdminCourseRow {
@@ -362,6 +384,20 @@ export interface ProviderStatusSummary {
   keyCount?: number;
   healthyKeyCount?: number;
   strategy?: KeyPoolStrategy;
+}
+
+export type OAuthProviderKey = 'google' | 'facebook' | 'github';
+
+export interface OAuthProviderStatus {
+  configured: boolean;
+  envKeys: string[];
+}
+
+export type OAuthProvidersMap = Record<OAuthProviderKey, OAuthProviderStatus>;
+
+export interface AdminProvidersResponse {
+  providers: ProviderStatusSummary[];
+  oauth: OAuthProvidersMap | null;
 }
 
 export interface AdminProviderKeyRecord {
@@ -454,6 +490,8 @@ export interface SystemFeaturesConfig {
   registrationEnabled: boolean;
   maintenanceMode: boolean;
   maintenanceNotice: string;
+  responseCacheEnabled?: boolean;
+  responseCacheTtlSec?: number;
 }
 
 export interface AdminSystemConfig {
@@ -515,4 +553,188 @@ export interface AdminErrorLogRow {
   userId: string | null;
   latencyMs: number;
   summary: string;
+}
+
+export interface UsageCacheRuntimeCounter {
+  hits: number;
+  misses: number;
+  entries?: number;
+  ttlSec?: number;
+}
+
+export interface UsageTimelinePoint {
+  bucket: string;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  aiRequests: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  hitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+  syncOps: number;
+  audioUploadBytes: number;
+}
+
+export interface UsageModelBreakdownRow {
+  modelId: string;
+  displayName: string;
+  provider: ModelProvider;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  hitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface UsageActionBreakdownRow {
+  action: UsageActionKind;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  promptHits: number;
+  serverHits: number;
+  hitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+}
+
+export interface UsageSummaryResponse {
+  range: UsageRange;
+  generatedAt: number | string;
+  totals: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    thoughtTokens: number;
+    totalTokens: number;
+    tokensSaved: number;
+    aiRequests: number;
+    cacheHits: {
+      promptHits: number;
+      serverHits: number;
+      misses: number;
+      hitRatePct: number;
+    };
+    grossCostUsd: number;
+    netCostUsd: number;
+    costSavedUsd: number;
+    savingsPct: number;
+    syncOps: number;
+    audioUploadBytes: number;
+    r2StorageBytes: number;
+    errorCount: number;
+    rateLimitedCount: number;
+    p95ResponseMs: number;
+  };
+  series: {
+    timeline: UsageTimelinePoint[];
+    byModel: UsageModelBreakdownRow[];
+    byAction: UsageActionBreakdownRow[];
+  };
+  cache: {
+    enabled: boolean;
+    ttlSec: number;
+    activeEntries: number;
+    expiredEntries: number;
+    totalBytes: number;
+    totalHits: number;
+    totalCostSavedUsd: number;
+    totalTokensSaved: number;
+    runtime: {
+      systemConfigCache: UsageCacheRuntimeCounter;
+      jwksCache: UsageCacheRuntimeCounter;
+    };
+  };
+}
+
+export interface UsageUserCacheFootprint {
+  activeEntries: number;
+  totalBytes: number;
+  totalHits: number;
+  tokensSaved: number;
+  costSavedUsd: number;
+}
+
+export interface UsageUserPeriodStats {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+  tokensSaved: number;
+  aiRequests: number;
+  promptHits: number;
+  serverHits: number;
+  misses: number;
+  cacheHitRatePct: number;
+  grossCostUsd: number;
+  netCostUsd: number;
+  costSavedUsd: number;
+  syncOps: number;
+  audioUploadBytes: number;
+  errorCount: number;
+  rateLimitedCount: number;
+}
+
+export interface UsageUserLeaderboardRow {
+  userId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  status: UserStatus;
+  accessMode: UserAccessMode;
+  quotas: UserQuotas;
+  monthlyUsage: {
+    requestsUsed: number;
+    tokensUsed: number;
+    cachedTokensUsed: number;
+    r2StorageUsedBytes: number;
+    quotaPct: number;
+  };
+  period: UsageUserPeriodStats;
+  cacheFootprint: UsageUserCacheFootprint;
+  lastActiveAt: number | string | null;
+}
+
+export interface UsageUsersListResponse {
+  range: UsageRange;
+  items: UsageUserLeaderboardRow[];
+  pagination: PaginationMeta;
+}
+
+export interface UsageUserDetailResponse {
+  range: UsageRange;
+  user: AdminUserRecord;
+  period: UsageUserPeriodStats;
+  timeline: UsageTimelinePoint[];
+  byModel: UsageModelBreakdownRow[];
+  byAction: UsageActionBreakdownRow[];
+  cacheFootprint: UsageUserCacheFootprint;
+  recentLectures: UserDetailResponse['recentLectures'];
+}
+
+export interface CachePurgeResponse {
+  purged: true;
+  scope: CachePurgeScope;
+  userId: string | null;
+  deletedEntries: number;
+  freedBytes: number;
 }

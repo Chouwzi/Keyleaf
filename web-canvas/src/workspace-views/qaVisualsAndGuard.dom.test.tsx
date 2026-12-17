@@ -15,6 +15,7 @@ import {
 import type { QaTurn } from '../bridge-client/transport';
 import type { NoteBlock } from '../bridge-client/types';
 import { privateNoteKey, setPrivateNote } from '../shared/notePrivacy';
+import { clearAskSuggestions, setAskSuggestions } from '../shared/askSuggestionsStore';
 import { LectureAssistantPanel } from './LectureAssistantPanel';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -301,25 +302,37 @@ describe('pcTutorChat — rich answer segment & inline parsing', () => {
   });
 });
 
-describe('LectureAssistantPanel — rich visuals, tables, inline formatting & starter button', () => {
-  it('renders the Create visual summary starter button and submits its prompt on click', async () => {
+describe('LectureAssistantPanel — rich visuals, tables, inline formatting & dynamic suggestions', () => {
+  it('shows zero hardcoded starters when empty and submits up to 2 dynamic Deep Summary suggestions on click', async () => {
+    clearAskSuggestions('lec_vis');
     const onAskQuestion = vi.fn().mockResolvedValue([]);
     const el = mountPanel({ turns: [], onAskQuestion });
 
-    const starterBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Create visual summary',
+    expect(el.textContent).not.toContain('Create visual summary');
+    expect(el.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(0);
+
+    act(() => {
+      setAskSuggestions('lec_vis', [
+        'Compare BFS and Dijkstra complexity',
+        'Trace the relaxation loop step by step',
+        'Third extra suggestion must be capped',
+      ]);
+    });
+
+    const suggestionBtns = Array.from(
+      el.querySelectorAll<HTMLButtonElement>('[data-testid="ask-dynamic-suggestion"]'),
     );
-    expect(starterBtn).toBeDefined();
+    expect(suggestionBtns).toHaveLength(2);
+    expect(suggestionBtns[0]?.textContent?.trim()).toBe('Compare BFS and Dijkstra complexity');
 
     await act(async () => {
-      starterBtn!.click();
+      suggestionBtns[0]!.click();
     });
 
     expect(onAskQuestion).toHaveBeenCalledTimes(1);
     expect(onAskQuestion.mock.calls[0]?.[0]).toBe('lec_vis');
-    // Without an I18nProvider the panel falls back to English, so the starter
-    // prompt comes from `starter.visualPrompt` (en) — matching the English label above.
-    expect(onAskQuestion.mock.calls[0]?.[1]).toMatch(/comparison table|SVG diagram/i);
+    expect(onAskQuestion.mock.calls[0]?.[1]).toBe('Compare BFS and Dijkstra complexity');
+    clearAskSuggestions('lec_vis');
   });
 
   it('renders highlights, italic, strike, underline, tables with math, sanitized scoped SVGs, chart SVGs, and safe malformed fallback', async () => {

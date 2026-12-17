@@ -1,5 +1,6 @@
 import type { Editor } from '@tiptap/core';
 import { useEffect, useReducer, useRef, useState, type MouseEvent } from 'react';
+import { useI18n } from '../i18n';
 import { ColorPicker, CustomButton, Icon, Popover, Tooltip } from '../ui-primitives';
 import {
   canIndentListSelection,
@@ -24,6 +25,12 @@ import { ToolbarExtras } from './ToolbarExtras';
 export interface EditFormattingBarProps {
   editor: Editor | null;
   onFinishEditing?: () => void;
+  orientation?: 'inline' | 'vertical' | 'floating';
+  popoverPlacement?: 'bottom' | 'top' | 'left' | 'right';
+  popoverOffsetPx?: number;
+  onPopoverOpenChange?: (open: boolean) => void;
+  finishEditingLabel?: string;
+  finishEditingTestId?: string;
 }
 
 export function countListItemAncestors(editor: Editor): number {
@@ -40,13 +47,24 @@ const HIGHLIGHT_LABELS: Record<PresetHighlightColor, string> = {
 
 const DEFAULT_CUSTOM_HIGHLIGHT_HEX = '#5823CD';
 
-export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBarProps) {
+export function EditFormattingBar({
+  editor,
+  onFinishEditing,
+  orientation = 'inline',
+  popoverPlacement,
+  popoverOffsetPx,
+  onPopoverOpenChange,
+  finishEditingLabel,
+  finishEditingTestId,
+}: EditFormattingBarProps) {
+  const { t } = useI18n();
   const [, forceRefresh] = useReducer((count: number) => count + 1, 0);
   const [selectedColor, setSelectedColor] = useState<HighlightColor>('amber');
   const [customHex, setCustomHex] = useState<string>(DEFAULT_CUSTOM_HIGHLIGHT_HEX);
   const [brushMode, setBrushMode] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [customPickerOpen, setCustomPickerOpen] = useState(false);
+  const [extrasPopoverOpen, setExtrasPopoverOpen] = useState(false);
   const colorTriggerRef = useRef<HTMLButtonElement | null>(null);
   const customTriggerRef = useRef<HTMLButtonElement | null>(null);
   const swatchesPanelRef = useRef<HTMLDivElement | null>(null);
@@ -76,6 +94,16 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
       setCustomPickerOpen(false);
     }
   }, [pickerOpen]);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(pickerOpen || customPickerOpen || extrasPopoverOpen);
+  }, [customPickerOpen, extrasPopoverOpen, onPopoverOpenChange, pickerOpen]);
+
+  useEffect(() => {
+    return () => {
+      onPopoverOpenChange?.(false);
+    };
+  }, [onPopoverOpenChange]);
 
   const brushCssBg = resolveHighlightCssColors(selectedColor).bg;
 
@@ -232,16 +260,37 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
     }
   };
 
+  const resolvedPopoverPlacement =
+    popoverPlacement ??
+    (orientation === 'vertical' ? 'left' : orientation === 'floating' ? 'top' : 'bottom');
+  const resolvedTooltipPlacement: 'top' | 'bottom' | 'left' | 'right' =
+    orientation === 'vertical' ? 'left' : orientation === 'floating' ? 'top' : 'bottom';
+  const showPrimaryPopoverArrow =
+    resolvedPopoverPlacement === 'bottom' || resolvedPopoverPlacement === 'top';
+  const isVertical = orientation === 'vertical';
+  const isFloating = orientation === 'floating';
+  const toolbarClassName = isVertical
+    ? 'vn-edit-toolbar vn-edit-toolbar--vertical select-none'
+    : isFloating
+      ? 'vn-edit-toolbar vn-edit-toolbar--floating select-none'
+      : 'vn-edit-toolbar select-none';
+  const groupClassName = isVertical
+    ? 'vn-edit-toolbar-group kl-edit-rail-scroll'
+    : isFloating
+      ? 'vn-edit-toolbar-group kl-scroll-fade-x'
+      : 'vn-edit-toolbar-group';
+
   return (
     <div
       role="toolbar"
       aria-label="Text formatting"
-      className="vn-edit-toolbar select-none"
+      data-orientation={orientation}
+      className={toolbarClassName}
       style={{ caretColor: 'transparent' }}
     >
       <div className="vn-edit-toolbar-shell">
-        <div className="vn-edit-toolbar-group">
-        <Tooltip content="Heading 2" placement="bottom">
+        <div className={groupClassName}>
+        <Tooltip content="Heading 2" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Heading 2"
@@ -274,7 +323,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Heading 3" placement="bottom">
+        <Tooltip content="Heading 3" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Heading 3"
@@ -308,7 +357,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Bullet list" placement="bottom">
+        <Tooltip content="Bullet list" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Bullet list"
@@ -326,7 +375,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Numbered list" placement="bottom">
+        <Tooltip content="Numbered list" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Numbered list"
@@ -363,7 +412,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
 
         <span className="vn-edit-toolbar-sep" aria-hidden="true" />
 
-        <Tooltip content="Bold" placement="bottom">
+        <Tooltip content="Bold" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Bold"
@@ -380,7 +429,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Italic" placement="bottom">
+        <Tooltip content="Italic" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Italic"
@@ -397,7 +446,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Underline" placement="bottom">
+        <Tooltip content="Underline" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Underline"
@@ -414,7 +463,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Strikethrough" placement="bottom">
+        <Tooltip content="Strikethrough" placement={resolvedTooltipPlacement}>
           <CustomButton
             variant="icon"
             aria-label="Strikethrough"
@@ -435,7 +484,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
 
         <Tooltip
           content={brushMode ? 'Highlighting (drag text, Esc to stop)' : 'Highlight'}
-          placement="bottom"
+          placement={resolvedTooltipPlacement}
         >
           <CustomButton
             variant="icon"
@@ -483,7 +532,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Highlight color" placement="bottom" disabled={pickerOpen}>
+        <Tooltip content="Highlight color" placement={resolvedTooltipPlacement} disabled={pickerOpen}>
           <CustomButton
             ref={colorTriggerRef}
             variant="icon"
@@ -499,7 +548,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
 
         <span className="vn-edit-toolbar-sep" aria-hidden="true" />
 
-        <Tooltip content="Decrease indent" placement="bottom" disabled={!canOutdent}>
+        <Tooltip content="Decrease indent" placement={resolvedTooltipPlacement} disabled={!canOutdent}>
           <CustomButton
             variant="icon"
             aria-label="Decrease indent"
@@ -531,7 +580,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <Tooltip content="Increase indent" placement="bottom" disabled={!canIndent}>
+        <Tooltip content="Increase indent" placement={resolvedTooltipPlacement} disabled={!canIndent}>
           <CustomButton
             variant="icon"
             aria-label="Increase indent"
@@ -563,36 +612,96 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
           </CustomButton>
         </Tooltip>
 
-        <ToolbarExtras editor={editor} />
+        <ToolbarExtras
+          editor={editor}
+          popoverPlacement={resolvedPopoverPlacement}
+          popoverOffsetPx={popoverOffsetPx}
+          tooltipPlacement={resolvedTooltipPlacement}
+          onPopoverOpenChange={setExtrasPopoverOpen}
+        />
         </div>
         {onFinishEditing ? (
-          <div className="vn-edit-toolbar-done">
-            <span
-              aria-hidden="true"
-              className="mx-1 h-5 w-px shrink-0"
-              style={{ backgroundColor: 'var(--border-hairline)' }}
-            />
-            <button
-              type="button"
-              data-testid="edit-notes-toggle"
-              aria-label="Done editing"
-              aria-pressed="true"
-              onMouseDown={preventFocusLoss}
-              onClick={onFinishEditing}
-              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent px-0.5"
-            >
+          isVertical ? (
+            <div className="vn-edit-toolbar-done">
+              <span className="vn-edit-toolbar-sep" aria-hidden="true" />
+              <Tooltip content={finishEditingLabel ?? t('toolbar.finishEditing')} placement="left">
+                <button
+                  type="button"
+                  data-testid={finishEditingTestId ?? 'desktop-edit-done'}
+                  aria-label={finishEditingLabel ?? t('toolbar.finishEditing')}
+                  onMouseDown={preventFocusLoss}
+                  onClick={onFinishEditing}
+                  className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+                >
+                  <span
+                    className="inline-flex size-9 items-center justify-center rounded-full transition-colors duration-150 hover:opacity-90"
+                    style={{
+                      backgroundColor: 'var(--accent)',
+                      color: 'var(--on-accent)',
+                    }}
+                  >
+                    <Icon name="check" size={16} />
+                  </span>
+                </button>
+              </Tooltip>
+            </div>
+          ) : isFloating ? (
+            <div className="vn-edit-toolbar-done">
               <span
-                className="inline-flex h-[32px] items-center gap-1.5 rounded-[8px] px-3 text-[12.5px] font-semibold transition-colors duration-150 hover:opacity-90"
-                style={{
-                  backgroundColor: 'var(--accent)',
-                  color: 'var(--on-accent)',
-                }}
+                aria-hidden="true"
+                className="mx-1 h-5 w-px shrink-0"
+                style={{ backgroundColor: 'var(--border-hairline)' }}
+              />
+              <button
+                type="button"
+                data-testid={finishEditingTestId ?? 'edit-notes-toggle'}
+                aria-label={finishEditingLabel ?? 'Done editing'}
+                aria-pressed="true"
+                onMouseDown={preventFocusLoss}
+                onClick={onFinishEditing}
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent px-0.5"
               >
-                <Icon name="check" size={13} />
-                <span>Done</span>
-              </span>
-            </button>
-          </div>
+                <span
+                  className="inline-flex h-[40px] items-center gap-1.5 rounded-full px-3.5 text-[13px] font-semibold transition-colors duration-150 hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: 'var(--on-accent)',
+                  }}
+                >
+                  <Icon name="check" size={14} />
+                  <span>{t('toolbar.done')}</span>
+                </span>
+              </button>
+            </div>
+          ) : (
+            <div className="vn-edit-toolbar-done">
+              <span
+                aria-hidden="true"
+                className="mx-1 h-5 w-px shrink-0"
+                style={{ backgroundColor: 'var(--border-hairline)' }}
+              />
+              <button
+                type="button"
+                data-testid={finishEditingTestId ?? 'edit-notes-toggle'}
+                aria-label={finishEditingLabel ?? 'Done editing'}
+                aria-pressed="true"
+                onMouseDown={preventFocusLoss}
+                onClick={onFinishEditing}
+                className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center bg-transparent px-0.5"
+              >
+                <span
+                  className="inline-flex h-[32px] items-center gap-1.5 rounded-[8px] px-3 text-[12.5px] font-semibold transition-colors duration-150 hover:opacity-90"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: 'var(--on-accent)',
+                  }}
+                >
+                  <Icon name="check" size={13} />
+                  <span>{t('toolbar.done')}</span>
+                </span>
+              </button>
+            </div>
+          )
         ) : null}
       </div>
 
@@ -605,7 +714,9 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
         anchorRef={colorTriggerRef}
         ariaLabel="Highlight colors"
         align="center"
-        showArrow
+        placement={resolvedPopoverPlacement}
+        offsetPx={popoverOffsetPx}
+        showArrow={showPrimaryPopoverArrow}
         className="w-auto"
       >
         <div
@@ -709,7 +820,7 @@ export function EditFormattingBar({ editor, onFinishEditing }: EditFormattingBar
         arrowAnchorRef={customTriggerRef}
         ariaLabel="Color Picker"
         align="center"
-        placement="bottom"
+        placement={resolvedPopoverPlacement === 'top' ? 'top' : 'bottom'}
         showArrow
         floating
         className="w-auto p-3.5"

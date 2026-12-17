@@ -2,32 +2,39 @@ import type { ControlPlaneStore, UpdateProviderKeyStatsInput } from './adminStor
 import { sha256HexString } from './auth';
 import {
   base64ToBytes,
+  bindDefaultFetch,
+  buildGeminiGenerateContentUrl,
   bytesToBase64,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  GEMINI_AI_STUDIO_HOST,
+  getGeminiSurfaceHost,
   isUniqueConstraintError,
   isValidKeyPoolStrategy,
+  isValidModelId,
   readStreamBytesLimited,
+  resolveGeminiCandidateSurfaces,
   validateUpstreamUrl,
   type AdminProviderKeyPoolResponse,
   type AdminProviderKeyPoolSummary,
   type AdminProviderKeyRecord,
+  type GeminiApiSurface,
   type KeyPoolStrategy,
   type ProviderKeyStatus,
   type StoredProviderKeyRecord,
   type WorkerEnv,
 } from './types';
 
-export const MAX_BULK_IMPORT_KEYS = 50;
+const MAX_BULK_IMPORT_KEYS = 50;
 export const MAX_TOTAL_POOL_KEYS = 200;
-export const MIN_KEY_ENCRYPTION_SECRET_LENGTH = 16;
-export const HALF_OPEN_PROBE_MIN_INTERVAL_MS = 5_000;
-export const KEY_PROBE_TIMEOUT_MS = 10_000;
-export const RPM_WINDOW_MS = 60_000;
-export const EWMA_ALPHA = 0.3;
-export const MIN_RETRY_AFTER_SECONDS = 15;
-export const MAX_RETRY_AFTER_SECONDS = 3600;
-export const MAX_ROTATION_ATTEMPTS = 3;
+const MIN_KEY_ENCRYPTION_SECRET_LENGTH = 16;
+const HALF_OPEN_PROBE_MIN_INTERVAL_MS = 5_000;
+const KEY_PROBE_TIMEOUT_MS = 10_000;
+const RPM_WINDOW_MS = 60_000;
+const EWMA_ALPHA = 0.3;
+const MIN_RETRY_AFTER_SECONDS = 15;
+const MAX_RETRY_AFTER_SECONDS = 3600;
+const MAX_ROTATION_ATTEMPTS = 3;
 
 const AES_GCM_VERSION = 'v1';
 const AES_GCM_IV_BYTES = 12;
@@ -35,13 +42,14 @@ const MAX_GEMINI_ERROR_BODY_BYTES = 8_192;
 const HKDF_SALT = new TextEncoder().encode('keyleaf:provider-key-vault:salt:v1');
 const HKDF_INFO = new TextEncoder().encode('keyleaf:provider-key-vault:aes-256-gcm:v1');
 const AES_GCM_AAD = new TextEncoder().encode('provider:gemini:v1');
-const GEMINI_PROBE_URL = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1';
-const GEMINI_PINNED_HOST = 'generativelanguage.googleapis.com';
+const GEMINI_PROBE_URL = `https://${GEMINI_AI_STUDIO_HOST}/v1beta/models?pageSize=1`;
+const DEFAULT_VERTEX_PROBE_MODEL = 'gemini-3.1-flash-lite';
 
 const BACKOFF_429_SECONDS = [60, 120, 300] as const;
 
 const SECRET_LABEL_PATTERNS: readonly RegExp[] = [
   /AIza[0-9A-Za-z\-_]{10,}/,
+  /AQ\.[0-9A-Za-z\-_.]{16,}/,
   /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b/i,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
@@ -52,6 +60,7 @@ const SECRET_LABEL_PATTERNS: readonly RegExp[] = [
 const GEMINI_API_KEY_INVALID_REASONS: ReadonlySet<string> = new Set([
   'API_KEY_INVALID',
   'API_KEY_EXPIRED',
+  'ACCESS_TOKEN_TYPE_UNSUPPORTED',
 ]);
 
 const GEMINI_API_KEY_BLOCKED_REASONS: ReadonlySet<string> = new Set([
@@ -183,7 +192,7 @@ export function maskProviderKey(rawKey: string): string {
   return '****';
 }
 
-export function validateGeminiApiKeyInput(rawKey: unknown): string {
+function validateGeminiApiKeyInput(rawKey: unknown): string {
   if (typeof rawKey !== 'string') {
     throw new CloudApiError(400, 'KEY_INVALID');
   }
@@ -199,7 +208,7 @@ export function validateGeminiApiKeyInput(rawKey: unknown): string {
   return trimmed;
 }
 
-export function validateKeyWeight(weight: unknown, fallback: number = 1): number {
+function validateKeyWeight(weight: unknown, fallback: number = 1): number {
   if (weight === undefined) {
     return fallback;
   }
@@ -252,11 +261,19 @@ async function readBoundedErrorSnippet(res: Response, maxBytes: number): Promise
   return new TextDecoder('utf-8', { fatal: false }).decode(combined);
 }
 
-function classifyGemini400Text(snippet: string): number {
-  if (!snippet.trim()) {
-    return 400;
-  }
+interface ParsedGeminiRpcError {
+  grpcStatus?: string;
+  reasons: string[];
+  message?: string;
+}
 
+const SAFE_RPC_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function parseGeminiRpcError(snippet: string): ParsedGeminiRpcError {
+  const out: ParsedGeminiRpcError = { reasons: [] };
+  if (!snippet.trim()) {
+    return out;
+  }
   try {
     const parsed = JSON.parse(snippet) as {
       error?: {
@@ -267,32 +284,49 @@ function classifyGemini400Text(snippet: string): number {
     };
     const err = parsed?.error;
     if (err && typeof err === 'object') {
+      if (typeof err.status === 'string') {
+        const st = err.status.trim().toUpperCase();
+        if (st) out.grpcStatus = st;
+      }
       if (Array.isArray(err.details)) {
         for (const detail of err.details) {
-          const reason = typeof detail?.reason === 'string' ? detail.reason.trim().toUpperCase() : '';
-          if (GEMINI_API_KEY_INVALID_REASONS.has(reason)) {
-            return 401;
-          }
-          if (
-            GEMINI_API_KEY_BLOCKED_REASONS.has(reason) ||
-            /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(reason)
-          ) {
-            return 403;
+          if (typeof detail?.reason === 'string') {
+            const reason = detail.reason.trim().toUpperCase();
+            if (reason) out.reasons.push(reason);
           }
         }
       }
-      if (typeof err.status === 'string') {
-        const grpcStatus = err.status.trim().toUpperCase();
-        if (grpcStatus === 'UNAUTHENTICATED') return 401;
-        if (grpcStatus === 'PERMISSION_DENIED') return 403;
-      }
       if (typeof err.message === 'string') {
-        if (GEMINI_KEY_BLOCKED_400_RE.test(err.message)) return 403;
-        if (GEMINI_KEY_INVALID_400_RE.test(err.message)) return 401;
+        out.message = err.message;
       }
     }
   } catch {
-    // Non-JSON or truncated 400 error body; fall through to bounded pattern check.
+    // Non-JSON or truncated error body; callers fall through to bounded pattern checks.
+  }
+  return out;
+}
+
+function classifyGemini400Text(snippet: string, parsed: ParsedGeminiRpcError): number {
+  if (!snippet.trim()) {
+    return 400;
+  }
+
+  for (const reason of parsed.reasons) {
+    if (GEMINI_API_KEY_INVALID_REASONS.has(reason)) {
+      return 401;
+    }
+    if (
+      GEMINI_API_KEY_BLOCKED_REASONS.has(reason) ||
+      /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(reason)
+    ) {
+      return 403;
+    }
+  }
+  if (parsed.grpcStatus === 'UNAUTHENTICATED') return 401;
+  if (parsed.grpcStatus === 'PERMISSION_DENIED') return 403;
+  if (parsed.message) {
+    if (GEMINI_KEY_BLOCKED_400_RE.test(parsed.message)) return 403;
+    if (GEMINI_KEY_INVALID_400_RE.test(parsed.message)) return 401;
   }
 
   if (GEMINI_KEY_BLOCKED_400_RE.test(snippet)) {
@@ -304,23 +338,117 @@ function classifyGemini400Text(snippet: string): number {
   return 400;
 }
 
+export interface GeminiErrorDiagnostic {
+  surface?: GeminiApiSurface;
+  httpStatus?: number;
+  grpcStatus?: string;
+  errorReason?: string;
+  hint?: string;
+}
+
+function extractSafeGeminiDiagnostic(
+  httpStatus: number,
+  snippet: string,
+  parsed: ParsedGeminiRpcError,
+  surface?: GeminiApiSurface,
+): GeminiErrorDiagnostic {
+  const diag: GeminiErrorDiagnostic = { httpStatus };
+  if (surface) {
+    diag.surface = surface;
+  }
+  if (parsed.grpcStatus && SAFE_RPC_CODE_RE.test(parsed.grpcStatus)) {
+    diag.grpcStatus = parsed.grpcStatus;
+  }
+  for (const reason of parsed.reasons) {
+    if (SAFE_RPC_CODE_RE.test(reason)) {
+      diag.errorReason = reason;
+      break;
+    }
+  }
+  const messageText = parsed.message ?? snippet;
+
+  if (/user location is not supported/i.test(messageText)) {
+    diag.hint = 'location_unsupported';
+  } else if (
+    diag.errorReason === 'SERVICE_DISABLED' ||
+    /has not been used in project|is disabled|service_disabled|enable it by visiting/i.test(messageText)
+  ) {
+    diag.hint = 'service_disabled';
+  } else if (/billing|prepay|free tier is not available|quota_limit/i.test(messageText)) {
+    diag.hint = 'billing_or_quota_precondition';
+  } else if (
+    (diag.errorReason && (GEMINI_API_KEY_BLOCKED_REASONS.has(diag.errorReason) || /^API_KEY_[A-Z0-9_]*BLOCKED$/.test(diag.errorReason))) ||
+    GEMINI_KEY_BLOCKED_400_RE.test(messageText)
+  ) {
+    diag.hint = 'key_blocked';
+  } else if (
+    diag.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED' ||
+    /api keys are not supported|access_token_type_unsupported|oauth|authentication credential/i.test(messageText)
+  ) {
+    diag.hint = 'auth_type_unsupported';
+  } else if (
+    (diag.errorReason && GEMINI_API_KEY_INVALID_REASONS.has(diag.errorReason)) ||
+    GEMINI_KEY_INVALID_400_RE.test(messageText)
+  ) {
+    diag.hint = 'key_invalid';
+  } else if (/vertex|express mode/i.test(messageText)) {
+    diag.hint = 'surface_mismatch';
+  } else if (
+    httpStatus === 404 ||
+    /is not found|not supported for generatecontent/i.test(messageText)
+  ) {
+    diag.hint = 'model_not_found';
+  } else if (/unknown name|cannot find field|invalid value at|invalid json/i.test(messageText)) {
+    diag.hint = 'invalid_request_field';
+  }
+
+  return diag;
+}
+
+/**
+ * Shared predicate deciding whether a rejected `AQ.` key request should be retried once on
+ * the alternate Google API surface (Google AI Studio <-> Vertex AI Express Mode).
+ */
+export function shouldRetryGeminiAlternateSurface(
+  status: number,
+  diagnostic?: GeminiErrorDiagnostic,
+): boolean {
+  return (
+    status === 401 ||
+    status === 403 ||
+    (status === 400 &&
+      (diagnostic?.hint === 'auth_type_unsupported' ||
+        diagnostic?.hint === 'surface_mismatch' ||
+        diagnostic?.errorReason === 'ACCESS_TOKEN_TYPE_UNSUPPORTED'))
+  );
+}
+
 /**
  * Classifies an unsuccessful Google Gemini HTTP response using a bounded 8 KiB body read on
- * HTTP 400 so Google's `API_KEY_INVALID` / `API_KEY_EXPIRED` / `API_KEY_*_BLOCKED` responses
- * map cleanly to `401` / `403` for quarantine and key-pool failover without leaking raw bodies.
+ * HTTP 400/401/403/404 so Google's `API_KEY_INVALID` / `API_KEY_EXPIRED` / `API_KEY_*_BLOCKED`
+ * responses map cleanly to `401` / `403` for quarantine and key-pool failover, while extracting
+ * only strictly whitelisted non-secret RPC status/reason enums for Admin diagnostics.
  */
 export async function classifyGeminiHttpError(
   res: Response,
-): Promise<{ status: number; retryAfterHeader: string | null }> {
+  surface?: GeminiApiSurface,
+): Promise<{
+  status: number;
+  retryAfterHeader: string | null;
+  diagnostic?: GeminiErrorDiagnostic;
+}> {
   const retryAfterHeader = res.headers.get('retry-after');
-  if (res.status !== 400) {
+  if (res.status !== 400 && res.status !== 401 && res.status !== 403 && res.status !== 404) {
     await res.body?.cancel().catch(() => undefined);
     return { status: res.status, retryAfterHeader };
   }
   const snippet = await readBoundedErrorSnippet(res, MAX_GEMINI_ERROR_BODY_BYTES);
+  const parsed = parseGeminiRpcError(snippet);
+  const diagnostic = extractSafeGeminiDiagnostic(res.status, snippet, parsed, surface);
   return {
-    status: classifyGemini400Text(snippet),
+    status: res.status === 400 ? classifyGemini400Text(snippet, parsed) : res.status,
     retryAfterHeader,
+    diagnostic,
   };
 }
 
@@ -401,7 +529,7 @@ export function parseRetryAfterSeconds(
   return null;
 }
 
-export function computeRateLimitCooldownMs(
+function computeRateLimitCooldownMs(
   consecutiveErrors: number,
   retryAfterHeader: string | null | undefined,
   nowMs: number,
@@ -414,7 +542,7 @@ export function computeRateLimitCooldownMs(
   return BACKOFF_429_SECONDS[idx]! * 1000;
 }
 
-export function computeTransientCooldownMs(consecutiveErrors: number): number {
+function computeTransientCooldownMs(consecutiveErrors: number): number {
   const exp = Math.min(Math.max(0, consecutiveErrors - 1), 3);
   return 15_000 * 2 ** exp;
 }
@@ -472,6 +600,7 @@ interface RuntimeKeyMetrics {
 export class GeminiKeyPoolRuntime {
   readonly states = new Map<string, RuntimeKeyMetrics>();
   readonly swrrWeights = new Map<string, number>();
+  readonly preferredSurfaces = new Map<string, GeminiApiSurface>();
   rrCursor = 0;
   private cachedAesSecret: string | null = null;
   private cachedAesKeyPromise: Promise<CryptoKey> | null = null;
@@ -538,6 +667,7 @@ export class GeminiKeyPoolRuntime {
   clearKey(keyId: string): void {
     this.states.delete(keyId);
     this.swrrWeights.delete(keyId);
+    this.preferredSurfaces.delete(keyId);
   }
 
   async getVaultKey(masterSecret: string): Promise<CryptoKey> {
@@ -564,22 +694,23 @@ export interface AddProviderKeyInput {
   enabled?: unknown;
 }
 
-export interface PatchProviderKeyRequest {
+interface PatchProviderKeyRequest {
   label?: unknown;
   weight?: unknown;
   enabled?: unknown;
   resetHealth?: unknown;
 }
 
-export interface RotationAttemptOutcome<T> {
+interface RotationAttemptOutcome<T> {
   ok: boolean;
   /** Upstream HTTP status code, or null on network/transport error. */
   status: number | null;
   retryAfterHeader?: string | null;
+  diagnostic?: GeminiErrorDiagnostic;
   value?: T;
 }
 
-export type ExecuteWithRotationOutcome<T> =
+type ExecuteWithRotationOutcome<T> =
   | {
       ok: true;
       value: T;
@@ -593,12 +724,13 @@ export type ExecuteWithRotationOutcome<T> =
       unconfigured: boolean;
       exhausted: boolean;
       lastStatus: number | null;
+      lastDiagnostic?: GeminiErrorDiagnostic;
       retryAfterSeconds?: number;
       attempts: number;
       latencyMs: number;
     };
 
-export interface KeyProbeResult {
+interface KeyProbeResult {
   keyId: string;
   maskedHint: string;
   ok: boolean;
@@ -606,6 +738,7 @@ export interface KeyProbeResult {
   latencyMs: number;
   checkedAt: number;
   summary: string;
+  diagnostic?: GeminiErrorDiagnostic;
 }
 
 interface InternalPoolEntry {
@@ -615,10 +748,11 @@ interface InternalPoolEntry {
   envRawKey: string | null;
 }
 
-export interface GeminiKeyPoolConfig {
+interface GeminiKeyPoolConfig {
   store?: ControlPlaneStore;
   env?: Partial<WorkerEnv>;
   runtime?: GeminiKeyPoolRuntime;
+  strategyOverride?: KeyPoolStrategy;
   clock?: () => number;
   fetchFn?: typeof fetch;
   allowedUpstreamHosts?: readonly string[];
@@ -638,6 +772,7 @@ export class GeminiKeyPool {
   private readonly store?: ControlPlaneStore;
   private readonly env?: Partial<WorkerEnv>;
   private readonly runtime: GeminiKeyPoolRuntime;
+  private readonly strategyOverride?: KeyPoolStrategy;
   private readonly clock: () => number;
   private readonly fetchFn: typeof fetch;
   private readonly allowedHosts: readonly string[];
@@ -647,8 +782,9 @@ export class GeminiKeyPool {
     this.store = config.store;
     this.env = config.env;
     this.runtime = config.runtime ?? new GeminiKeyPoolRuntime();
+    this.strategyOverride = config.strategyOverride;
     this.clock = config.clock ?? (() => Date.now());
-    this.fetchFn = config.fetchFn ?? fetch;
+    this.fetchFn = bindDefaultFetch(config.fetchFn);
     this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
     this.scheduleBackground =
       config.scheduleBackground ??
@@ -658,6 +794,9 @@ export class GeminiKeyPool {
   }
 
   private async resolveStrategy(): Promise<KeyPoolStrategy> {
+    if (this.strategyOverride && isValidKeyPoolStrategy(this.strategyOverride)) {
+      return this.strategyOverride;
+    }
     if (this.store) {
       const cfg = await this.store.getSystemConfig();
       if (isValidKeyPoolStrategy(cfg.keyPoolStrategy)) {
@@ -1369,7 +1508,15 @@ export class GeminiKeyPool {
    * exponential cooldown, quarantine on 401/403, and failover up to `min(3, eligibleCount)` attempts.
    */
   async executeWithRotation<T>(
-    executor: (apiKey: string, meta: { keyId: string; maskedHint: string }) => Promise<RotationAttemptOutcome<T>>,
+    executor: (
+      apiKey: string,
+      meta: {
+        keyId: string;
+        maskedHint: string;
+        preferredSurface?: GeminiApiSurface;
+        setPreferredSurface: (surface: GeminiApiSurface) => void;
+      },
+    ) => Promise<RotationAttemptOutcome<T>>,
     options: { throwOnFailure?: boolean } = {},
   ): Promise<ExecuteWithRotationOutcome<T>> {
     const throwOnFailure = options.throwOnFailure ?? true;
@@ -1467,6 +1614,7 @@ export class GeminiKeyPool {
     const attemptedIds = new Set<string>();
     let attempts = 0;
     let lastStatus: number | null = null;
+    let lastDiagnostic: GeminiErrorDiagnostic | undefined;
     let allRateLimited = true;
     let minCooldownUntil: number | null = null;
 
@@ -1496,6 +1644,10 @@ export class GeminiKeyPool {
         outcome = await executor(rawKey, {
           keyId: candidate.record.id,
           maskedHint: candidate.record.maskedHint,
+          preferredSurface: this.runtime.preferredSurfaces.get(candidate.record.id),
+          setPreferredSurface: (surface) => {
+            this.runtime.preferredSurfaces.set(candidate.record.id, surface);
+          },
         });
       } catch (err) {
         if (err instanceof CloudApiError) {
@@ -1522,6 +1674,9 @@ export class GeminiKeyPool {
       }
 
       lastStatus = outcome.status;
+      if (outcome.diagnostic) {
+        lastDiagnostic = outcome.diagnostic;
+      }
       if (outcome.status !== 429) {
         allRateLimited = false;
       }
@@ -1562,10 +1717,34 @@ export class GeminiKeyPool {
       unconfigured: false,
       exhausted: attempts > 0 && allRateLimited,
       lastStatus,
+      ...(lastDiagnostic ? { lastDiagnostic } : {}),
       retryAfterSeconds,
       attempts,
       latencyMs: Math.max(0, finishedAt - startedAt),
     };
+  }
+
+  async resolveVertexProbeModel(): Promise<string> {
+    if (this.store) {
+      try {
+        const models = await this.store.listModels({ includeUsageStats: false });
+        const geminiModels = models.filter((m) => m.provider === 'gemini' && m.enabled);
+        const preferred =
+          geminiModels.find((m) => m.isDefaultFast) ??
+          geminiModels.find((m) => m.isDefaultDeep) ??
+          geminiModels[0];
+        if (preferred && isValidModelId(preferred.id)) {
+          return preferred.id;
+        }
+      } catch {
+        // Fall through to env/default probe model if catalog lookup fails.
+      }
+    }
+    const envModel = this.env?.DEFAULT_FAST_MODEL?.trim() || this.env?.DEFAULT_GEMINI_MODEL?.trim() || '';
+    if (envModel && isValidModelId(envModel)) {
+      return envModel;
+    }
+    return DEFAULT_VERTEX_PROBE_MODEL;
   }
 
   /**
@@ -1586,11 +1765,23 @@ export class GeminiKeyPool {
     }
 
     const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
-    const hosts = [GEMINI_PINNED_HOST].filter((h) => configuredSet.has(h));
-    const validatedUrl = validateUpstreamUrl(GEMINI_PROBE_URL, hosts);
+    const candidateSurfaces = resolveGeminiCandidateSurfaces(
+      rawKey,
+      this.allowedHosts,
+      this.runtime.preferredSurfaces.get(target.record.id),
+    );
+    if (candidateSurfaces.length === 0) {
+      throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+    }
+
+    let probeModel: string | null = null;
+    if (candidateSurfaces.includes('vertex_express')) {
+      probeModel = await this.resolveVertexProbeModel();
+    }
 
     let statusCode: number | null = null;
     let retryAfterHeader: string | null = null;
+    let lastDiagnostic: GeminiErrorDiagnostic | undefined;
     let ok = false;
 
     const controller = new AbortController();
@@ -1599,25 +1790,67 @@ export class GeminiKeyPool {
     }, KEY_PROBE_TIMEOUT_MS);
 
     try {
-      const res = await this.fetchFn(validatedUrl.toString(), {
-        method: 'GET',
-        redirect: 'error',
-        signal: controller.signal,
-        headers: {
-          'x-goog-api-key': rawKey,
-        },
-      });
-      ok = res.ok;
-      if (res.ok) {
-        statusCode = res.status;
-        retryAfterHeader = res.headers.get('retry-after');
-        await res.body?.cancel().catch(() => undefined);
-      } else {
-        const classified = await classifyGeminiHttpError(res);
+      for (let i = 0; i < candidateSurfaces.length; i += 1) {
+        const surface = candidateSurfaces[i]!;
+        const surfaceHost = getGeminiSurfaceHost(surface);
+        const validatedUrl = validateUpstreamUrl(
+          surface === 'vertex_express'
+            ? buildGeminiGenerateContentUrl(probeModel!, 'vertex_express', false)
+            : GEMINI_PROBE_URL,
+          [surfaceHost].filter((h) => configuredSet.has(h)),
+        );
+
+        const requestInit: RequestInit =
+          surface === 'vertex_express'
+            ? {
+                method: 'POST',
+                redirect: 'error',
+                signal: controller.signal,
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': rawKey,
+                },
+                body: JSON.stringify({
+                  contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+                  generationConfig: { maxOutputTokens: 16 },
+                }),
+              }
+            : {
+                method: 'GET',
+                redirect: 'error',
+                signal: controller.signal,
+                headers: {
+                  'x-goog-api-key': rawKey,
+                },
+              };
+
+        const res = await this.fetchFn(validatedUrl.toString(), requestInit);
+        if (res.ok) {
+          ok = true;
+          statusCode = res.status;
+          retryAfterHeader = res.headers.get('retry-after');
+          this.runtime.preferredSurfaces.set(target.record.id, surface);
+          await res.body?.cancel().catch(() => undefined);
+          break;
+        }
+        const classified = await classifyGeminiHttpError(res, surface);
         statusCode = classified.status;
         retryAfterHeader = classified.retryAfterHeader;
+        lastDiagnostic = classified.diagnostic;
+        ok = false;
+
+        if (
+          shouldRetryGeminiAlternateSurface(statusCode, lastDiagnostic) &&
+          i + 1 < candidateSurfaces.length
+        ) {
+          continue;
+        }
+        break;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof CloudApiError) {
+        throw err;
+      }
       statusCode = null;
       ok = false;
     } finally {
@@ -1670,6 +1903,7 @@ export class GeminiKeyPool {
       latencyMs,
       checkedAt,
       summary,
+      ...(lastDiagnostic ? { diagnostic: lastDiagnostic } : {}),
     };
   }
 }

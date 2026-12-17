@@ -796,6 +796,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
     // Flow F Search (Vietnamese unaccented query)
     const width = page.viewportSize()?.width ?? 1244;
     if (width < 960) {
+      await page.getByRole('button', { name: 'Studio controls' }).click();
       await page.getByRole('button', { name: 'Show sidebar' }).click();
     }
     await page.getByPlaceholder('Search notes...').fill('duong di');

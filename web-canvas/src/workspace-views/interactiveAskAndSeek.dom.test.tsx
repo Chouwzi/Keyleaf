@@ -250,8 +250,7 @@ describe('Step 2: Audio Seek / Jump & Scrubber Snap-Back Fixes', () => {
     expect(onSeek).toHaveBeenCalledWith('lec_review', 40_000);
 
     renderBar(true, 2, [5_000, 10_000, 40_000], 0, true);
-    expect(container!.querySelector('[data-layout="mobile-two-row"]')?.classList.contains('flex-col')).toBe(true);
-    expect(container!.querySelectorAll('[data-audio-player-row]').length).toBe(2);
+    expect(container!.querySelector('[data-layout="mobile-pill"]')).not.toBeNull();
     expect(container!.querySelector('[aria-label="Stop marked review clips"] svg')).toBeTruthy();
     act(() => {
       (container!.querySelector('[aria-label="Stop marked review clips"]') as HTMLButtonElement).click();
@@ -806,13 +805,21 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       askTab.click();
     });
 
-    const translateBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Translate to Vietnamese'),
+    // Zero hardcoded starter chips; submit a Vietnamese translation request directly
+    expect(rail.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(0);
+    const askInput = rail.querySelector<HTMLInputElement>(
+      'input[placeholder="Ask a question about this session..."]',
     );
-    expect(translateBtn).toBeDefined();
-
+    expect(askInput).not.toBeNull();
+    const sendBtn = rail.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(askInput!, 'Translate all notes to Vietnamese');
+      askInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
-      translateBtn!.click();
+      sendBtn!.click();
     });
 
     // Notes changed directly on runtime & Undo button is visible inside Ask panel
@@ -1002,19 +1009,37 @@ describe('Step 3: Interactive Ask Co-Editor (Direct Note Editing + 1-Click Undo)
       editToggleBtn.click();
     });
 
-    const rail = container.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
-    const askTab = rail.querySelector(
-      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
-    ) as HTMLButtonElement;
-    expect(askTab).not.toBeNull();
+    // Entering Edit mode keeps the right StudioRail open (#136) and hides the duplicate RecorderPill (#135).
+    // Collapse StudioRail to verify the 1-tap Ask AI popover on the edge RecorderPill while editing.
+    const railToggleBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="top-studio-rail-toggle"]',
+    );
+    expect(railToggleBtn).not.toBeNull();
     act(() => {
-      askTab.click();
+      railToggleBtn!.click();
     });
-    const translateBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      b.textContent?.includes('Translate to Vietnamese'),
-    )!;
+    const askPillBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="recorder-pill-ask-ai"]',
+    );
+    expect(askPillBtn).not.toBeNull();
+    act(() => {
+      askPillBtn!.click();
+    });
+    const askPopover = document.body.querySelector<HTMLElement>('[data-testid="desktop-ask-popover"]');
+    expect(askPopover).not.toBeNull();
+    const askInput = askPopover!.querySelector<HTMLInputElement>(
+      'input[placeholder="Ask a question about this session..."]',
+    );
+    expect(askInput).not.toBeNull();
+    const sendBtn = askPopover!.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(askInput!, 'Translate all notes to Vietnamese');
+      askInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
-      translateBtn.click();
+      sendBtn!.click();
     });
 
     const prose = container.querySelector('.ProseMirror') as HTMLElement;

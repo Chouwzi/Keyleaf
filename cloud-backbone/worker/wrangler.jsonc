@@ -3,7 +3,13 @@
   "name": "keyleaf-cloud-backbone",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["fetch_redirect_error"],
   "workers_dev": false,
+  // Pin Worker execution to US West so outbound Google AI Studio calls never egress
+  // through geo-restricted edge PoPs (prevents HTTP 400 FAILED_PRECONDITION location blocks).
+  "placement": {
+    "region": "gcp:us-west1"
+  },
   // Workers Paid plan required per ADR-003 for 30s CPU headroom during NoteSynthesisModule runs.
   "limits": {
     "cpu_ms": 30000
@@ -37,12 +43,12 @@
     "SUPABASE_AUDIENCE": "authenticated",
     "SUPABASE_JWKS_URL": "https://project-ref.supabase.co/auth/v1/.well-known/jwks.json",
     "ALLOWED_ORIGINS": "https://app.keyleaf.dev,http://127.0.0.1:5173",
-    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,api.openai.com",
+    "ALLOWED_UPSTREAM_HOSTS": "generativelanguage.googleapis.com,aiplatform.googleapis.com,api.openai.com",
     "MAX_AUDIO_UPLOAD_BYTES": "52428800",
     "MAX_JSON_BODY_BYTES": "1048576",
     "MAX_SYNTHESIS_BODY_BYTES": "8388608",
-    "DEFAULT_FAST_MODEL": "gemini-flash-lite-latest",
-    "DEFAULT_DEEP_MODEL": "gemini-flash-lite-latest",
+    "DEFAULT_FAST_MODEL": "gemini-3.1-flash-lite",
+    "DEFAULT_DEEP_MODEL": "gemini-3.1-flash-lite",
     "AVAILABLE_MODELS_JSON": ""
   }
 }

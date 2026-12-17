@@ -39,6 +39,7 @@ export function TaskOverview({
   onCancelAllNotes,
   onToggle,
   onToggleRemote,
+  onOpenActionHub,
 }: {
   blocks: readonly NoteBlock[];
   allNoteSearch: AllNoteTaskSearch;
@@ -49,6 +50,7 @@ export function TaskOverview({
   onCancelAllNotes: () => void;
   onToggle: (block: NoteBlock, lineIndex: number) => void;
   onToggleRemote: (hit: SearchHit, lineIndex: number) => Promise<void> | void;
+  onOpenActionHub?: () => void;
 }) {
   const { t } = useI18n();
   const [showCompleted, setShowCompleted] = useState(false);
@@ -216,6 +218,23 @@ export function TaskOverview({
         <div className="kl-scroll-subtle flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain">
           {taskBody}
         </div>
+        {onOpenActionHub ? (
+          <div
+            className="shrink-0 border-t pt-2"
+            style={{ borderColor: 'var(--border-subtle)' }}
+          >
+            <button
+              type="button"
+              data-testid="rail-open-action-hub"
+              onClick={onOpenActionHub}
+              className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 rounded-[10px] border-0 bg-transparent px-2 text-left text-[12.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+              style={{ color: 'var(--accent-text)' }}
+            >
+              <span>{t('studio.openActionHub')}</span>
+              <Icon name="arrow-right" size={14} className="shrink-0" />
+            </button>
+          </div>
+        ) : null}
       </div>
     );
   }

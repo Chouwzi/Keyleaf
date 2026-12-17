@@ -269,13 +269,20 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     await flush();
     expect(document.body.textContent).toContain('Key health reset');
 
-    // Bulk add 2 keys and confirm secrets are masked & never leaked
+    // Open Add Keys modal — verify Single Key is default, then switch to Bulk Paste for 2 keys
     const addKeysBtn = findButton(el, /Add Keys/i);
     await act(async () => {
       addKeysBtn.click();
     });
     await flush();
     expect(document.body.textContent).toContain('Add Gemini Keys');
+    expect(document.body.querySelector<HTMLInputElement>('#gemini-single-key')).toBeTruthy();
+
+    // Switch to Bulk Paste tab and confirm secrets are masked & never leaked
+    await act(async () => {
+      findButton(document.body, /^Bulk Paste$/i).click();
+    });
+    await flush();
 
     const bulkArea = document.body.querySelector<HTMLTextAreaElement>('#gemini-bulk-keys')!;
     const taDescriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
@@ -299,8 +306,92 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
     expect(el.textContent).not.toContain('AIzaSyTestSecretOne9988');
   });
 
+  it('deep-links from Overview Readiness Strip into unified Keys & Providers with OAuth readiness and supports inline model defaults', async () => {
+    const el = await mountPortal('preview', '/');
+    expect(el.textContent).toContain('AI Keys');
+    expect(el.textContent).toContain('Sign-In Providers');
+    expect(el.textContent).toContain('Email + Google');
+    expect(el.textContent).toContain('Service Mode');
+
+    // Click AI Keys readiness tile -> opens /models directly on Keys & Providers tab
+    await act(async () => {
+      findButton(el, /AI Keys/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Primary Studio Key');
+    expect(el.textContent).toContain('Social Sign-In Providers');
+    expect(el.textContent).toContain('GOOGLE_CLIENT_ID');
+    expect(el.textContent).toContain('FACEBOOK_APP_ID');
+    expect(el.textContent).toContain('GITHUB_CLIENT_ID');
+
+    // Switch to AI Models tab and verify inline Fast & Deep default model selectors
+    await act(async () => {
+      findButton(el, /AI Models/i).click();
+    });
+    await flush();
+    const fastSelect = el.querySelector<HTMLButtonElement>('#default-fast-model-select');
+    const deepSelect = el.querySelector<HTMLButtonElement>('#default-deep-model-select');
+    expect(fastSelect).toBeTruthy();
+    expect(deepSelect).toBeTruthy();
+  });
+
+  it('supports editing user accessMode, revoking all sessions, and inspecting/searching Error Feed', async () => {
+    const store = new SampleAdminDataStore();
+    const el = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/users',
+      dataSourceOverride: store,
+    });
+
+    // Open inspector for first user -> Edit Account is primary CTA, Revoke All Sessions opens confirmation
+    await act(async () => {
+      findButton(el, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Edit Account');
+    expect(document.body.textContent).toContain('Revoke All Sessions');
+
+    await act(async () => {
+      findButton(document.body, /Revoke All Sessions/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Sign out all active sessions?');
+    const alertDialog = document.body.querySelector('[role="alertdialog"]')!;
+    await act(async () => {
+      findButton(alertDialog, /Revoke All Sessions/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Active sessions revoked');
+
+    // Open Edit Account modal -> accessMode combobox is present
+    await act(async () => {
+      findButton(document.body, /^Edit Account$/i).click();
+    });
+    await flush();
+    expect(document.body.querySelector('#edit-user-access-mode')).toBeTruthy();
+    unmountTestPortal();
+
+    // Deep-link directly to System Error Feed tab, search by requestId, and open Error Event Inspector
+    const sysEl = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/system',
+      initialTab: 'errors',
+      dataSourceOverride: store,
+    });
+    const errSearch = sysEl.querySelector<HTMLInputElement>('#errors-search');
+    expect(errSearch).toBeTruthy();
+    await act(async () => {
+      findButton(sysEl, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Error Event Inspector');
+    expect(document.body.textContent).toContain('Copy Request ID');
+  });
+
   it('HIGH-01: parses comma-separated multi-keys safely, blocks reversed key/label or secret labels, and flags >50 pasted keys', () => {
     expect(looksLikeSecretKey('AIzaSyRealKey1234567890')).toBe(true);
+    expect(looksLikeSecretKey('AQ.Ab8RN6VertexExpressKey1234')).toBe(true);
+    expect(looksLikeSecretKey('key_AQ.Ab8RN6VertexExpressKey1234')).toBe(true);
     expect(looksLikeSecretKey('Primary Studio Key')).toBe(false);
 
     // Comma-separated list of keys splits into separate unlabeled entries (never stores first key as label!)
@@ -390,5 +481,86 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
 
     const snap = await store.listGeminiKeys();
     expect(snap.summary.active).toBe(snap.summary.healthy + snap.summary.cooldown);
+  });
+
+  it('renders Usage & Cache dashboard Summary, By User leaderboard + inspector, and Server Cache policy & purge flows', async () => {
+    const store = new SampleAdminDataStore();
+    const el = await mountTestPortal({
+      initialMode: 'preview',
+      initialRoute: '/usage',
+      dataSourceOverride: store,
+    });
+
+    // Summary tab KPI ledger & charts
+    expect(el.textContent).toContain('Total AI Units');
+    expect(el.textContent).toContain('Cache Hit Rate');
+    expect(el.textContent).toContain('Est. Net Spend');
+    expect(el.textContent).toContain('Cache Footprint & Load');
+    expect(el.textContent).toContain('AI Units & Cache Over Time');
+    expect(el.textContent).toContain('Usage by Action');
+    expect(el.textContent).toContain('Live Synthesis');
+    expect(el.textContent).toContain('Ask Notes');
+
+    // Switch to By User tab -> inspect user -> verify drawer & Purge User Cache confirmation
+    await act(async () => {
+      findButton(el, /By User/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Export CSV');
+    expect(el.textContent).toContain('minh.nguyen@hcmut.edu.vn');
+
+    await act(async () => {
+      findButton(el, /^Inspect$/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Activity Timeline');
+    expect(document.body.textContent).toContain('Monthly Quota Utilization');
+    expect(document.body.textContent).toContain('Purge User Cache');
+
+    const closeBtn = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close inspector"]',
+    );
+    await act(async () => {
+      closeBtn?.click();
+    });
+    await flush();
+
+    // Switch to Server Cache tab -> validate TTL bounds, save valid TTL, purge all cache
+    await act(async () => {
+      findButton(el, /Server Cache/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('Server Response Cache Policy');
+    expect(el.textContent).toContain('System Settings Cache');
+    expect(el.textContent).toContain('Signing Key Cache');
+
+    const ttlInput = el.querySelector<HTMLInputElement>('#cache-ttl-sec')!;
+    await setFieldValue(ttlInput, '30');
+    await act(async () => {
+      findButton(el, /Save Cache Settings/i).click();
+    });
+    await flush();
+    expect(el.textContent).toContain('between 60 and 86,400 seconds');
+
+    await setFieldValue(ttlInput, '1800');
+    await act(async () => {
+      findButton(el, /Save Cache Settings/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Cache settings saved');
+
+    // Confirm Purge All Cache
+    await act(async () => {
+      findButton(el, /Purge All Cache/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Purge entire server response cache?');
+    const alertDialog = document.body.querySelector('[role="alertdialog"]')!;
+    await act(async () => {
+      findButton(alertDialog, /Purge All Cache/i).click();
+    });
+    await flush();
+    expect(document.body.textContent).toContain('Server cache purged');
+    expect(el.textContent).toContain('0 entries');
   });
 });

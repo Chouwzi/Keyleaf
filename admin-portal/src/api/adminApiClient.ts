@@ -11,11 +11,14 @@ import type {
   AdminMeResponse,
   AdminModelRecord,
   AdminProviderKeyRecord,
+  AdminProvidersResponse,
   AdminRange,
   AdminSystemConfig,
   AdminUserRecord,
   AudioListResponse,
   AudioObjectState,
+  CachePurgeResponse,
+  CachePurgeScope,
   CreateModelInput,
   CreateUserInput,
   ErrorSeverity,
@@ -27,6 +30,8 @@ import type {
   ModelProvider,
   ModelsListResponse,
   ModelTestResult,
+  OAuthProviderKey,
+  OAuthProvidersMap,
   OrphanCleanupResponse,
   OverviewResponse,
   PaginationMeta,
@@ -34,10 +39,25 @@ import type {
   ProviderKeySource,
   ProviderKeyStatus,
   ProviderStatusSummary,
+  RevokeUserSessionsResponse,
   SystemConfigPatch,
   UpdateGeminiKeyPatch,
   UpdateModelInput,
   UpdateUserInput,
+  UsageActionBreakdownRow,
+  UsageActionKind,
+  UsageCacheRuntimeCounter,
+  UsageModelBreakdownRow,
+  UsageQuotaStatusFilter,
+  UsageRange,
+  UsageSummaryResponse,
+  UsageTimelinePoint,
+  UsageUserCacheFootprint,
+  UsageUserDetailResponse,
+  UsageUserLeaderboardRow,
+  UsageUserPeriodStats,
+  UsageUsersListResponse,
+  UsageUsersSort,
   UserDetailResponse,
   UsersListResponse,
 } from './types';
@@ -154,6 +174,50 @@ function normalizeProviderSummary(raw: Record<string, unknown>): ProviderStatusS
     keyCount: typeof raw.keyCount === 'number' ? raw.keyCount : undefined,
     healthyKeyCount: typeof raw.healthyKeyCount === 'number' ? raw.healthyKeyCount : undefined,
     strategy: typeof raw.strategy === 'string' ? normalizeKeyPoolStrategy(raw.strategy) : undefined,
+  };
+}
+
+const DEFAULT_OAUTH_ENV_KEYS: Record<OAuthProviderKey, string[]> = {
+  google: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+  facebook: ['FACEBOOK_APP_ID', 'FACEBOOK_APP_SECRET'],
+  github: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+};
+
+export function normalizeOAuthProviders(raw: unknown): OAuthProvidersMap | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const map = raw as Record<string, unknown>;
+  const hasAny = 'google' in map || 'facebook' in map || 'github' in map;
+  if (!hasAny) return null;
+
+  const parseEntry = (key: OAuthProviderKey) => {
+    const entry = map[key];
+    if (!entry || typeof entry !== 'object') {
+      return { configured: false, envKeys: [...DEFAULT_OAUTH_ENV_KEYS[key]] };
+    }
+    const obj = entry as Record<string, unknown>;
+    const envKeys = Array.isArray(obj.envKeys)
+      ? obj.envKeys.map((item) => String(item).trim()).filter(Boolean)
+      : [...DEFAULT_OAUTH_ENV_KEYS[key]];
+    return {
+      configured: Boolean(obj.configured),
+      envKeys: envKeys.length > 0 ? envKeys : [...DEFAULT_OAUTH_ENV_KEYS[key]],
+    };
+  };
+
+  return {
+    google: parseEntry('google'),
+    facebook: parseEntry('facebook'),
+    github: parseEntry('github'),
+  };
+}
+
+export function normalizeAdminProvidersResponse(raw: Record<string, unknown>): AdminProvidersResponse {
+  const rawProviders = Array.isArray(raw.providers)
+    ? (raw.providers as Record<string, unknown>[])
+    : [];
+  return {
+    providers: rawProviders.map(normalizeProviderSummary),
+    oauth: normalizeOAuthProviders(raw.oauth),
   };
 }
 
@@ -367,8 +431,8 @@ export function normalizeOverviewResponse(
       rateLimitedCount: toNumber(rawKpis.rateLimitedCount),
     },
     activeDefaults: {
-      fastModelId: String(rawDefaults.fastModelId ?? 'gemini-flash-lite-latest'),
-      deepModelId: String(rawDefaults.deepModelId ?? 'gemini-flash-lite-latest'),
+      fastModelId: String(rawDefaults.fastModelId ?? 'gemini-3.1-flash-lite'),
+      deepModelId: String(rawDefaults.deepModelId ?? 'gemini-3.1-flash-lite'),
       enabledModelCount: toNumber(rawDefaults.enabledModelCount, usageByModel.length),
       providerStatus: Array.isArray(rawDefaults.providerStatus)
         ? rawDefaults.providerStatus.map((p) =>
@@ -453,6 +517,9 @@ export function normalizeAdminUser(raw: Record<string, unknown>): AdminUserRecor
     usage: {
       monthlyRequestsUsed: toNumber(rawUsage.monthlyRequestsUsed),
       monthlyTokensUsed: toNumber(rawUsage.monthlyTokensUsed),
+      monthlyCachedTokensUsed: toNumber(
+        rawUsage.monthlyCachedTokensUsed ?? rawUsage.monthly_cached_tokens_used,
+      ),
       r2StorageUsedBytes: toNumber(rawUsage.r2StorageUsedBytes ?? rawUsage.r2StorageBytesUsed),
       courseCount: toNumber(rawUsage.courseCount ?? rawUsage.coursesCount),
       lectureCount: toNumber(rawUsage.lectureCount ?? rawUsage.lecturesCount),
@@ -590,6 +657,9 @@ export function normalizeSystemConfig(raw: Record<string, unknown>): AdminSystem
       registrationEnabled: Boolean(feat.registrationEnabled ?? true),
       maintenanceMode: Boolean(feat.maintenanceMode ?? false),
       maintenanceNotice: String(feat.maintenanceNotice ?? ''),
+      responseCacheEnabled:
+        feat.responseCacheEnabled === undefined ? true : Boolean(feat.responseCacheEnabled),
+      responseCacheTtlSec: toNumber(feat.responseCacheTtlSec, 3600),
     },
     providers: Array.isArray(raw.providers)
       ? raw.providers.map((p) => normalizeProviderSummary(p as Record<string, unknown>))
@@ -646,6 +716,354 @@ export function normalizeErrorLogRow(raw: Record<string, unknown>): AdminErrorLo
   };
 }
 
+function normalizeUsageAction(raw: unknown): UsageActionKind {
+  if (raw === 'ask' || raw === 'polish' || raw === 'rebuild' || raw === 'chunk_synthesis') {
+    return raw;
+  }
+  return 'chunk_synthesis';
+}
+
+function normalizeUsageRuntimeCounter(raw: unknown): UsageCacheRuntimeCounter {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    hits: toNumber(obj.hits),
+    misses: toNumber(obj.misses),
+    entries: typeof obj.entries === 'number' ? obj.entries : undefined,
+    ttlSec: typeof obj.ttlSec === 'number' ? obj.ttlSec : undefined,
+  };
+}
+
+function normalizeUsageTimelinePoint(raw: Record<string, unknown>): UsageTimelinePoint {
+  const inputTokens = toNumber(raw.inputTokens);
+  const outputTokens = toNumber(raw.outputTokens);
+  const cachedInputTokens = toNumber(raw.cachedInputTokens ?? raw.cachedTokens);
+  const thoughtTokens = toNumber(raw.thoughtTokens);
+  const totalTokens = toNumber(raw.totalTokens, inputTokens + outputTokens + thoughtTokens);
+  const promptHits = toNumber(raw.promptHits);
+  const serverHits = toNumber(raw.serverHits);
+  const misses = toNumber(raw.misses);
+  const aiRequests = toNumber(raw.aiRequests ?? raw.requests, promptHits + serverHits + misses);
+  const hitRatePct = toNumber(
+    raw.hitRatePct ?? raw.cacheHitRatePct,
+    aiRequests > 0 ? Number((((promptHits + serverHits) / aiRequests) * 100).toFixed(1)) : 0,
+  );
+  const grossCostUsd = toNumber(raw.grossCostUsd);
+  const netCostUsd = toNumber(raw.netCostUsd ?? raw.costUsd ?? raw.estimatedCostUsd);
+  const costSavedUsd = toNumber(raw.costSavedUsd, Math.max(0, grossCostUsd - netCostUsd));
+  return {
+    bucket: String(raw.bucket ?? raw.date ?? ''),
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    thoughtTokens,
+    totalTokens,
+    tokensSaved: toNumber(raw.tokensSaved, cachedInputTokens),
+    aiRequests,
+    promptHits,
+    serverHits,
+    misses,
+    hitRatePct,
+    grossCostUsd,
+    netCostUsd,
+    costSavedUsd,
+    syncOps: toNumber(raw.syncOps),
+    audioUploadBytes: toNumber(raw.audioUploadBytes),
+  };
+}
+
+function normalizeUsageModelRow(raw: Record<string, unknown>): UsageModelBreakdownRow {
+  const inputTokens = toNumber(raw.inputTokens);
+  const outputTokens = toNumber(raw.outputTokens);
+  const cachedInputTokens = toNumber(raw.cachedInputTokens ?? raw.cachedTokens);
+  const thoughtTokens = toNumber(raw.thoughtTokens);
+  const totalTokens = toNumber(raw.totalTokens, inputTokens + outputTokens + thoughtTokens);
+  const grossCostUsd = toNumber(raw.grossCostUsd);
+  const netCostUsd = toNumber(raw.netCostUsd ?? raw.estimatedCostUsd);
+  return {
+    modelId: String(raw.modelId ?? raw.id ?? ''),
+    displayName: String(raw.displayName ?? raw.modelId ?? ''),
+    provider: normalizeProvider(raw.provider),
+    requests: toNumber(raw.requests),
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    thoughtTokens,
+    totalTokens,
+    tokensSaved: toNumber(raw.tokensSaved, cachedInputTokens),
+    hitRatePct: toNumber(raw.hitRatePct ?? raw.cacheHitRatePct),
+    grossCostUsd,
+    netCostUsd,
+    costSavedUsd: toNumber(raw.costSavedUsd, Math.max(0, grossCostUsd - netCostUsd)),
+  };
+}
+
+function normalizeUsageActionRow(raw: Record<string, unknown>): UsageActionBreakdownRow {
+  const inputTokens = toNumber(raw.inputTokens);
+  const outputTokens = toNumber(raw.outputTokens);
+  const cachedInputTokens = toNumber(raw.cachedInputTokens ?? raw.cachedTokens);
+  const thoughtTokens = toNumber(raw.thoughtTokens);
+  const totalTokens = toNumber(raw.totalTokens, inputTokens + outputTokens + thoughtTokens);
+  const promptHits = toNumber(raw.promptHits);
+  const serverHits = toNumber(raw.serverHits);
+  const requests = toNumber(raw.requests);
+  const grossCostUsd = toNumber(raw.grossCostUsd);
+  const netCostUsd = toNumber(raw.netCostUsd ?? raw.estimatedCostUsd);
+  return {
+    action: normalizeUsageAction(raw.action),
+    requests,
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    thoughtTokens,
+    totalTokens,
+    tokensSaved: toNumber(raw.tokensSaved, cachedInputTokens),
+    promptHits,
+    serverHits,
+    hitRatePct: toNumber(
+      raw.hitRatePct ?? raw.cacheHitRatePct,
+      requests > 0 ? Number((((promptHits + serverHits) / requests) * 100).toFixed(1)) : 0,
+    ),
+    grossCostUsd,
+    netCostUsd,
+    costSavedUsd: toNumber(raw.costSavedUsd, Math.max(0, grossCostUsd - netCostUsd)),
+  };
+}
+
+function normalizeUsageCacheFootprint(raw: unknown): UsageUserCacheFootprint {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  return {
+    activeEntries: toNumber(obj.activeEntries ?? obj.entries),
+    totalBytes: toNumber(obj.totalBytes ?? obj.sizeBytes),
+    totalHits: toNumber(obj.totalHits ?? obj.hits),
+    tokensSaved: toNumber(obj.tokensSaved),
+    costSavedUsd: toNumber(obj.costSavedUsd),
+  };
+}
+
+function normalizeUsagePeriodStats(raw: unknown): UsageUserPeriodStats {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const inputTokens = toNumber(obj.inputTokens);
+  const outputTokens = toNumber(obj.outputTokens);
+  const cachedInputTokens = toNumber(obj.cachedInputTokens ?? obj.cachedTokens);
+  const thoughtTokens = toNumber(obj.thoughtTokens);
+  const totalTokens = toNumber(obj.totalTokens, inputTokens + outputTokens + thoughtTokens);
+  const promptHits = toNumber(obj.promptHits);
+  const serverHits = toNumber(obj.serverHits);
+  const misses = toNumber(obj.misses);
+  const aiRequests = toNumber(obj.aiRequests ?? obj.requests, promptHits + serverHits + misses);
+  const grossCostUsd = toNumber(obj.grossCostUsd);
+  const netCostUsd = toNumber(obj.netCostUsd ?? obj.estimatedCostUsd ?? obj.costUsd);
+  return {
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    thoughtTokens,
+    totalTokens,
+    tokensSaved: toNumber(obj.tokensSaved, cachedInputTokens),
+    aiRequests,
+    promptHits,
+    serverHits,
+    misses,
+    cacheHitRatePct: toNumber(
+      obj.cacheHitRatePct ?? obj.hitRatePct,
+      aiRequests > 0 ? Number((((promptHits + serverHits) / aiRequests) * 100).toFixed(1)) : 0,
+    ),
+    grossCostUsd,
+    netCostUsd,
+    costSavedUsd: toNumber(obj.costSavedUsd, Math.max(0, grossCostUsd - netCostUsd)),
+    syncOps: toNumber(obj.syncOps),
+    audioUploadBytes: toNumber(obj.audioUploadBytes),
+    errorCount: toNumber(obj.errorCount),
+    rateLimitedCount: toNumber(obj.rateLimitedCount),
+  };
+}
+
+export function normalizeUsageSummaryResponse(
+  raw: Record<string, unknown>,
+  range: UsageRange,
+): UsageSummaryResponse {
+  const rawTotals = (raw.totals ?? raw.kpis ?? {}) as Record<string, unknown>;
+  const rawCacheHits = (rawTotals.cacheHits ?? {}) as Record<string, unknown>;
+  const rawSeries = (raw.series ?? {}) as Record<string, unknown>;
+  const rawCache = (raw.cache ?? {}) as Record<string, unknown>;
+  const rawRuntime = (rawCache.runtime ?? {}) as Record<string, unknown>;
+
+  const inputTokens = toNumber(rawTotals.inputTokens);
+  const outputTokens = toNumber(rawTotals.outputTokens);
+  const cachedInputTokens = toNumber(rawTotals.cachedInputTokens ?? rawTotals.cachedTokens);
+  const thoughtTokens = toNumber(rawTotals.thoughtTokens);
+  const totalTokens = toNumber(rawTotals.totalTokens, inputTokens + outputTokens + thoughtTokens);
+  const promptHits = toNumber(rawCacheHits.promptHits ?? rawTotals.promptHits);
+  const serverHits = toNumber(rawCacheHits.serverHits ?? rawTotals.serverHits);
+  const misses = toNumber(rawCacheHits.misses ?? rawTotals.misses);
+  const aiRequests = toNumber(rawTotals.aiRequests ?? rawTotals.requests, promptHits + serverHits + misses);
+  const hitRatePct = toNumber(
+    rawCacheHits.hitRatePct ?? rawTotals.cacheHitRatePct,
+    aiRequests > 0 ? Number((((promptHits + serverHits) / aiRequests) * 100).toFixed(1)) : 0,
+  );
+  const grossCostUsd = toNumber(rawTotals.grossCostUsd);
+  const netCostUsd = toNumber(rawTotals.netCostUsd ?? rawTotals.estimatedAiCostUsd);
+  const costSavedUsd = toNumber(rawTotals.costSavedUsd, Math.max(0, grossCostUsd - netCostUsd));
+  const savingsPct = toNumber(
+    rawTotals.savingsPct,
+    grossCostUsd > 0 ? Number(((costSavedUsd / grossCostUsd) * 100).toFixed(1)) : 0,
+  );
+
+  return {
+    range: (raw.range as UsageRange) ?? range,
+    generatedAt: toTimestamp(raw.generatedAt),
+    totals: {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      thoughtTokens,
+      totalTokens,
+      tokensSaved: toNumber(rawTotals.tokensSaved, cachedInputTokens),
+      aiRequests,
+      cacheHits: {
+        promptHits,
+        serverHits,
+        misses,
+        hitRatePct,
+      },
+      grossCostUsd,
+      netCostUsd,
+      costSavedUsd,
+      savingsPct,
+      syncOps: toNumber(rawTotals.syncOps),
+      audioUploadBytes: toNumber(rawTotals.audioUploadBytes),
+      r2StorageBytes: toNumber(rawTotals.r2StorageBytes),
+      errorCount: toNumber(rawTotals.errorCount),
+      rateLimitedCount: toNumber(rawTotals.rateLimitedCount),
+      p95ResponseMs: toNumber(rawTotals.p95ResponseMs),
+    },
+    series: {
+      timeline: Array.isArray(rawSeries.timeline)
+        ? (rawSeries.timeline as Record<string, unknown>[]).map(normalizeUsageTimelinePoint)
+        : [],
+      byModel: Array.isArray(rawSeries.byModel)
+        ? (rawSeries.byModel as Record<string, unknown>[]).map(normalizeUsageModelRow)
+        : [],
+      byAction: Array.isArray(rawSeries.byAction)
+        ? (rawSeries.byAction as Record<string, unknown>[]).map(normalizeUsageActionRow)
+        : [],
+    },
+    cache: {
+      enabled: rawCache.enabled === undefined ? true : Boolean(rawCache.enabled),
+      ttlSec: toNumber(rawCache.ttlSec, 3600),
+      activeEntries: toNumber(rawCache.activeEntries),
+      expiredEntries: toNumber(rawCache.expiredEntries),
+      totalBytes: toNumber(rawCache.totalBytes),
+      totalHits: toNumber(rawCache.totalHits),
+      totalCostSavedUsd: toNumber(rawCache.totalCostSavedUsd),
+      totalTokensSaved: toNumber(rawCache.totalTokensSaved),
+      runtime: {
+        systemConfigCache: normalizeUsageRuntimeCounter(rawRuntime.systemConfigCache),
+        jwksCache: normalizeUsageRuntimeCounter(rawRuntime.jwksCache),
+      },
+    },
+  };
+}
+
+export function normalizeUsageUserRow(raw: Record<string, unknown>): UsageUserLeaderboardRow {
+  const rawQuotas = (raw.quotas ?? {}) as Record<string, unknown>;
+  const rawMonthly = (raw.monthlyUsage ?? raw.usage ?? {}) as Record<string, unknown>;
+  const rawPeriod = (raw.period ?? raw) as Record<string, unknown>;
+  const monthlyRequestLimit = toNumber(rawQuotas.monthlyRequestLimit, 2000);
+  const monthlyTokenLimit = toNumber(rawQuotas.monthlyTokenLimit, 5_000_000);
+  const r2StorageLimitBytes = toNumber(rawQuotas.r2StorageLimitBytes, 1_073_741_824);
+  const requestsUsed = toNumber(rawMonthly.requestsUsed ?? rawMonthly.monthlyRequestsUsed);
+  const tokensUsed = toNumber(rawMonthly.tokensUsed ?? rawMonthly.monthlyTokensUsed);
+  const cachedTokensUsed = toNumber(rawMonthly.cachedTokensUsed ?? rawMonthly.monthlyCachedTokensUsed);
+  const r2StorageUsedBytes = toNumber(rawMonthly.r2StorageUsedBytes);
+  const computedQuotaPct = Math.round(
+    Math.max(
+      requestsUsed / Math.max(1, monthlyRequestLimit),
+      tokensUsed / Math.max(1, monthlyTokenLimit),
+      r2StorageUsedBytes / Math.max(1, r2StorageLimitBytes),
+    ) * 100,
+  );
+  return {
+    userId: String(raw.userId ?? raw.id ?? ''),
+    email: String(raw.email ?? ''),
+    displayName: String(raw.displayName ?? raw.email ?? ''),
+    role: raw.role === 'admin' ? 'admin' : 'user',
+    status: raw.status === 'suspended' ? 'suspended' : 'active',
+    accessMode:
+      raw.accessMode === 'byok' || raw.accessMode === 'hybrid' ? raw.accessMode : 'hosted',
+    quotas: {
+      monthlyRequestLimit,
+      monthlyTokenLimit,
+      r2StorageLimitBytes,
+    },
+    monthlyUsage: {
+      requestsUsed,
+      tokensUsed,
+      cachedTokensUsed,
+      r2StorageUsedBytes,
+      quotaPct: toNumber(rawMonthly.quotaPct ?? raw.quotaPct, computedQuotaPct),
+    },
+    period: normalizeUsagePeriodStats(rawPeriod),
+    cacheFootprint: normalizeUsageCacheFootprint(raw.cacheFootprint),
+    lastActiveAt:
+      raw.lastActiveAt === null || raw.lastActiveAt === undefined
+        ? null
+        : toTimestamp(raw.lastActiveAt),
+  };
+}
+
+export function normalizeUsageUserDetailResponse(
+  raw: Record<string, unknown>,
+  range: UsageRange,
+): UsageUserDetailResponse {
+  const rawLectures = Array.isArray(raw.recentLectures)
+    ? (raw.recentLectures as Record<string, unknown>[])
+    : [];
+  return {
+    range: (raw.range as UsageRange) ?? range,
+    user: normalizeAdminUser((raw.user ?? {}) as Record<string, unknown>),
+    period: normalizeUsagePeriodStats(raw.period ?? raw.totals),
+    timeline: Array.isArray(raw.timeline)
+      ? (raw.timeline as Record<string, unknown>[]).map(normalizeUsageTimelinePoint)
+      : [],
+    byModel: Array.isArray(raw.byModel)
+      ? (raw.byModel as Record<string, unknown>[]).map(normalizeUsageModelRow)
+      : [],
+    byAction: Array.isArray(raw.byAction)
+      ? (raw.byAction as Record<string, unknown>[]).map(normalizeUsageActionRow)
+      : [],
+    cacheFootprint: normalizeUsageCacheFootprint(raw.cacheFootprint),
+    recentLectures: rawLectures.map((row) => {
+      const normalized = normalizeAdminLecture(row);
+      return {
+        id: normalized.id,
+        courseTitle: normalized.courseTitle,
+        title: normalized.title,
+        status: normalized.status,
+        durationMs: normalized.durationMs,
+        updatedAt: normalized.updatedAt,
+      };
+    }),
+  };
+}
+
+export function normalizeCachePurgeResponse(
+  raw: Record<string, unknown>,
+  fallbackScope: CachePurgeScope,
+): CachePurgeResponse {
+  const scope: CachePurgeScope =
+    raw.scope === 'all' || raw.scope === 'user' || raw.scope === 'expired'
+      ? raw.scope
+      : fallbackScope;
+  return {
+    purged: true,
+    scope,
+    userId: typeof raw.userId === 'string' ? raw.userId : null,
+    deletedEntries: toNumber(raw.deletedEntries),
+    freedBytes: toNumber(raw.freedBytes),
+  };
+}
+
 export interface AdminDataSource {
   login(email: string, password: string): Promise<LoginResponse>;
   getMe(): Promise<AdminMeResponse>;
@@ -690,6 +1108,7 @@ export interface AdminDataSource {
     scope: 'requests' | 'tokens' | 'all',
     reason?: string,
   ): Promise<{ user: AdminUserRecord; resetAt: number | string }>;
+  revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse>;
   deleteUser(
     userId: string,
     purgeAudio: boolean,
@@ -759,6 +1178,7 @@ export interface AdminDataSource {
 
   getSystemConfig(): Promise<AdminSystemConfig>;
   updateSystemConfig(patch: SystemConfigPatch): Promise<{ config: AdminSystemConfig }>;
+  getProviders(signal?: AbortSignal): Promise<AdminProvidersResponse>;
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult>;
 
   listGeminiKeys(signal?: AbortSignal): Promise<GeminiKeyPoolResponse>;
@@ -782,6 +1202,7 @@ export interface AdminDataSource {
   ): Promise<{ items: AdminAuditLogRow[]; pagination: PaginationMeta }>;
   listErrorLogs(
     filters?: {
+      search?: string;
       code?: string;
       route?: string;
       severity?: ErrorSeverity;
@@ -790,6 +1211,35 @@ export interface AdminDataSource {
     },
     signal?: AbortSignal,
   ): Promise<{ items: AdminErrorLogRow[]; pagination: PaginationMeta }>;
+
+  getUsageSummary(range: UsageRange, signal?: AbortSignal): Promise<UsageSummaryResponse>;
+  listUsageUsers(
+    filters?: {
+      range?: UsageRange;
+      search?: string;
+      mode?: string;
+      quotaStatus?: UsageQuotaStatusFilter;
+      sort?: UsageUsersSort;
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsageUsersListResponse>;
+  exportUsageUsersCsv(filters?: {
+    range?: UsageRange;
+    search?: string;
+    mode?: string;
+    quotaStatus?: UsageQuotaStatusFilter;
+    sort?: UsageUsersSort;
+    order?: 'asc' | 'desc';
+  }): Promise<string>;
+  getUsageUserDetail(
+    userId: string,
+    range: UsageRange,
+    signal?: AbortSignal,
+  ): Promise<UsageUserDetailResponse>;
+  purgeCache(scope: CachePurgeScope, userId?: string): Promise<CachePurgeResponse>;
 }
 
 export class AdminApiClient implements AdminDataSource {
@@ -1110,6 +1560,19 @@ export class AdminApiClient implements AdminDataSource {
     };
   }
 
+  async revokeUserSessions(userId: string): Promise<RevokeUserSessionsResponse> {
+    const raw = await this.request<{ revoked?: boolean; userId?: string; revokedCount?: number }>(
+      'POST',
+      `/v1/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+      {},
+    );
+    return {
+      revoked: true,
+      userId: String(raw.userId ?? userId),
+      revokedCount: toNumber(raw.revokedCount),
+    };
+  }
+
   deleteUser(
     userId: string,
     purgeAudio: boolean,
@@ -1254,6 +1717,17 @@ export class AdminApiClient implements AdminDataSource {
     return { config: normalizeSystemConfig(payload) };
   }
 
+  async getProviders(signal?: AbortSignal): Promise<AdminProvidersResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      '/v1/admin/providers',
+      undefined,
+      true,
+      signal,
+    );
+    return normalizeAdminProvidersResponse(raw);
+  }
+
   runProviderHealthCheck(providerId: 'gemini' | 'openai'): Promise<ProviderHealthCheckResult> {
     return this.request<ProviderHealthCheckResult>(
       'POST',
@@ -1343,6 +1817,7 @@ export class AdminApiClient implements AdminDataSource {
 
   async listErrorLogs(
     filters?: {
+      search?: string;
       code?: string;
       route?: string;
       severity?: ErrorSeverity;
@@ -1359,5 +1834,119 @@ export class AdminApiClient implements AdminDataSource {
       items: (raw.items ?? []).map(normalizeErrorLogRow),
       pagination: raw.pagination,
     };
+  }
+
+  async getUsageSummary(range: UsageRange, signal?: AbortSignal): Promise<UsageSummaryResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      `/v1/admin/usage/summary${buildQuery({ range })}`,
+      undefined,
+      true,
+      signal,
+    );
+    return normalizeUsageSummaryResponse(raw, range);
+  }
+
+  async listUsageUsers(
+    filters?: {
+      range?: UsageRange;
+      search?: string;
+      mode?: string;
+      quotaStatus?: UsageQuotaStatusFilter;
+      sort?: UsageUsersSort;
+      order?: 'asc' | 'desc';
+      page?: number;
+      pageSize?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<UsageUsersListResponse> {
+    const range = filters?.range ?? '30d';
+    const raw = await this.request<{
+      range?: UsageRange;
+      items?: Record<string, unknown>[];
+      pagination?: PaginationMeta;
+    }>(
+      'GET',
+      `/v1/admin/usage/users${buildQuery({
+        range,
+        search: filters?.search,
+        mode: filters?.mode,
+        quotaStatus: filters?.quotaStatus === 'all' ? undefined : filters?.quotaStatus,
+        sort: filters?.sort,
+        order: filters?.order,
+        page: filters?.page,
+        pageSize: filters?.pageSize,
+      })}`,
+      undefined,
+      true,
+      signal,
+    );
+    const items = Array.isArray(raw.items) ? raw.items.map(normalizeUsageUserRow) : [];
+    return {
+      range: raw.range ?? range,
+      items,
+      pagination: raw.pagination ?? { page: 1, pageSize: 25, total: items.length, totalPages: 1 },
+    };
+  }
+
+  async exportUsageUsersCsv(
+    filters?: {
+      range?: UsageRange;
+      search?: string;
+      mode?: string;
+      quotaStatus?: UsageQuotaStatusFilter;
+      sort?: UsageUsersSort;
+      order?: 'asc' | 'desc';
+    },
+    allowRefreshRetry = true,
+  ): Promise<string> {
+    const path = `/v1/admin/usage/users${buildQuery({
+      range: filters?.range ?? '30d',
+      search: filters?.search,
+      mode: filters?.mode,
+      quotaStatus: filters?.quotaStatus === 'all' ? undefined : filters?.quotaStatus,
+      sort: filters?.sort,
+      order: filters?.order,
+      format: 'csv',
+    })}`;
+    const headers: Record<string, string> = { Accept: 'text/csv' };
+    const credential = this.getAuthCredential();
+    if (credential) headers.Authorization = `Bearer ${credential}`;
+    const response = await this.fetchImpl(`${this.baseUrl}${path}`, { method: 'GET', headers });
+    if (response.status === 401 && allowRefreshRetry) {
+      const refreshed = await this.tryRefreshOnce();
+      if (refreshed) return this.exportUsageUsersCsv(filters, false);
+    }
+    if (!response.ok) {
+      throw new AdminApiError(
+        response.status,
+        `HTTP_${response.status}`,
+        'Could not export usage CSV from the server.',
+      );
+    }
+    return response.text();
+  }
+
+  async getUsageUserDetail(
+    userId: string,
+    range: UsageRange,
+    signal?: AbortSignal,
+  ): Promise<UsageUserDetailResponse> {
+    const raw = await this.request<Record<string, unknown>>(
+      'GET',
+      `/v1/admin/usage/users/${encodeURIComponent(userId)}${buildQuery({ range })}`,
+      undefined,
+      true,
+      signal,
+    );
+    return normalizeUsageUserDetailResponse(raw, range);
+  }
+
+  async purgeCache(scope: CachePurgeScope, userId?: string): Promise<CachePurgeResponse> {
+    const raw = await this.request<Record<string, unknown>>('POST', '/v1/admin/cache/purge', {
+      scope,
+      ...(userId ? { userId } : {}),
+    });
+    return normalizeCachePurgeResponse(raw, scope);
   }
 }

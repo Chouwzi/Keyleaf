@@ -64,10 +64,12 @@ export function OverlayShell({
         tabIndex={-1}
         aria-label={backdropLabel}
         onClick={onDismiss}
-        className="fixed inset-0 cursor-default border-0 p-0"
+        className={cn(
+          'fixed inset-0 cursor-default border-0 p-0',
+          blurBackdrop && 'kl-backdrop-blur',
+        )}
         style={{
           backgroundColor: 'var(--scrim)',
-          backdropFilter: blurBackdrop ? 'blur(3px)' : undefined,
         }}
       />
       <div

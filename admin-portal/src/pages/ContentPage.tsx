@@ -34,6 +34,16 @@ import { useDebouncedValue } from '../utils/hooks';
 
 type ContentTab = 'courses' | 'lectures' | 'audio';
 
+function resolveContentTab(raw?: string | null): ContentTab {
+  if (raw === 'courses' || raw === 'audio' || raw === 'lectures') return raw;
+  return 'lectures';
+}
+
+export interface ContentPageProps {
+  activeTab?: string | null;
+  onTabChange?: (tab: ContentTab) => void;
+}
+
 const COURSE_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'course', label: 'Course' },
   { key: 'owner', label: 'Owner' },
@@ -80,11 +90,25 @@ const AUDIO_COLUMNS: readonly AdminTableColumn[] = [
   { key: 'actions', label: 'Actions', className: 'text-right' },
 ];
 
-export function ContentPage() {
+export function ContentPage({ activeTab, onTabChange }: ContentPageProps) {
   const { client, refreshNonce } = useAdmin();
   const { pushToast } = useToast();
 
-  const [tab, setTab] = useState<ContentTab>('lectures');
+  const [tab, setTabState] = useState<ContentTab>(() => resolveContentTab(activeTab));
+
+  useEffect(() => {
+    if (activeTab !== undefined) {
+      setTabState(resolveContentTab(activeTab));
+    }
+  }, [activeTab]);
+
+  const setTab = useCallback(
+    (next: ContentTab) => {
+      setTabState(next);
+      onTabChange?.(next);
+    },
+    [onTabChange],
+  );
 
   // Courses state
   const [courses, setCourses] = useState<AdminCourseRow[]>([]);
@@ -643,7 +667,7 @@ export function ContentPage() {
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   <CustomButton
-                    variant={lec.needsRebalance ? 'primary' : 'outline'}
+                    variant="outline"
                     visualSize="xs"
                     loading={rebalancingId === lec.id}
                     onClick={() => {
@@ -756,7 +780,7 @@ export function ContentPage() {
                 <td className="px-4 py-3.5 align-top">
                   <div className="flex flex-nowrap items-center justify-end gap-1">
                     <CustomButton
-                      variant={lec.needsRebalance ? 'primary' : 'outline'}
+                      variant="outline"
                       visualSize="xs"
                       loading={rebalancingId === lec.id}
                       onClick={() => {

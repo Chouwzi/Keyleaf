@@ -43,6 +43,12 @@ export function trapTabKey(event: KeyboardEvent, container: HTMLElement): void {
   }
 }
 
+let restoringFocusDepth = 0;
+
+export function isProgrammaticFocusRestoreActive(): boolean {
+  return restoringFocusDepth > 0;
+}
+
 export function useFocusRestore(isOpen: boolean): void {
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const restoreRafRef = useRef<number | null>(null);
@@ -82,7 +88,12 @@ export function useFocusRestore(isOpen: boolean): void {
               return;
             }
           }
-          target.focus();
+          restoringFocusDepth += 1;
+          try {
+            target.focus();
+          } finally {
+            restoringFocusDepth = Math.max(0, restoringFocusDepth - 1);
+          }
         });
       };
     }

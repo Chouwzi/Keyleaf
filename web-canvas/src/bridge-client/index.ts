@@ -1,4 +1,36 @@
 export * from './types';
+export type {
+  AiChatBridge,
+  AiChatCreateThreadInput,
+  AiChatGroundedSource,
+  AiChatNoteBlockDraft,
+  AiChatScope,
+  AiChatSendMessageOptions,
+  AiChatSendMessageResult,
+  AiChatStreamState,
+  AiChatThinkingPreset,
+  AiChatThread,
+  AiChatTurn,
+  AiChatUpdateThreadPatch,
+} from './aiChatTypes';
+export {
+  LIBRARY_QA_SCOPE_ID,
+  type CourseQaBridge,
+  type CourseQaCitation,
+  type CourseQaResult,
+  type CourseQaStreamState,
+  type CourseQaTurn,
+} from './courseQaTypes';
+export type {
+  MindmapBranchAction,
+  StudioActionExtractOptions,
+  StudioActionExtractResult,
+  StudioArtifactsBridge,
+  StudioMindmapBranchResult,
+  StudioMindmapGenerateOptions,
+  StudioMindmapGenerateResult,
+  StudioScopeNoteEntry,
+} from './studioArtifactBridge';
 export {
   HOST_ERROR_CODES,
   HOST_LINK_DOMAINS,
@@ -52,6 +84,7 @@ export {
   type PlaybackStatePatchFrame,
   type PlaybackTelemetryPayload,
   type RunAssistantPayload,
+  type SecretPersistenceBridge,
   type StatePatch,
   type StudioPreferencesPatch,
   type TelemetryFrame,
@@ -85,6 +118,7 @@ export {
   createDefaultHostLink,
   createDefaultHostRuntime,
   createHostRuntime,
+  useAudioRecovery,
   useCaptionTelemetry,
   useCaptureFacet,
   useCaptureTelemetry,
@@ -95,6 +129,7 @@ export {
   usePlaybackFacet,
   usePlaybackTelemetry,
   useVaultFacet,
+  type AudioRecoveryFacet,
   type CaptureFacet,
   type DefaultHostRuntimeOptions,
   type DocumentFacet,
@@ -265,6 +300,7 @@ export {
   CloudSyncClient,
   CloudSyncError,
   DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES,
+  bindDefaultFetch,
   isBlockedMetadataHost,
   isLoopbackHost,
   isValidOggSBlob,
@@ -316,14 +352,49 @@ export {
   type HostedSynthesisBridgeOptions,
 } from './pwa/hostedSynthesisBridge';
 export {
+  CLOUD_AUTH_USER_MESSAGES,
+  CLOUD_SESSION_STORAGE_KEY,
+  CloudAuthClient,
+  CloudAuthError,
+  CloudSessionManager,
+  DEFAULT_AUTH_PROVIDERS_FALLBACK,
+  OAUTH_PROVIDER_IDS,
+  extractAndScrubOAuthCallback,
+  isValidOAuthProvider,
+  mapOAuthErrorToUserMessage,
+  type CloudAuthClientOptions,
+  type CloudAuthErrorCode,
+  type CloudAuthMeResponse,
+  type CloudAuthProviderInfo,
+  type CloudAuthProvidersResponse,
+  type CloudAuthSessionResponse,
+  type CloudAuthStateSnapshot,
+  type CloudAuthUser,
+  type CloudSessionManagerOptions,
+  type OAuthCallbackExtraction,
+  type OAuthProviderId,
+} from './pwa/cloudAuthClient';
+export {
+  CloudSyncCoordinator,
+  type CloudSyncCoordinatorOptions,
+  type CloudSyncStatus,
+  type CloudSyncStatusSnapshot,
+  type CloudSyncStoreBridge,
+} from './pwa/cloudSyncCoordinator';
+export {
+  CLOUD_BASE_URL_STORAGE_KEY,
   SERVICE_MODE_STORAGE_KEY,
   fetchHostedModelCatalog,
   getCloudAuthTokenProvider,
+  getSameOriginCloudCandidate,
+  loadStoredCloudBaseUrl,
   loadStoredServiceMode,
   normalizePersonalModelsUrl,
   probePersonalServerModels,
+  probeSameOriginCloudBaseUrl,
   resolveEffectiveServiceMode,
   resolveHostedCloudBaseUrl,
+  saveStoredCloudBaseUrl,
   saveStoredServiceMode,
   setCloudAuthTokenProvider,
   type AiServiceMode,
@@ -357,4 +428,7 @@ export type {
   RefinementStatus,
 } from './transport';
 
+export {
+  parseAiAnswerToNoteBlocks,
+} from './live-browser/pcAiChatEngine';
 export { subscribeToMeetingWorkspace, type MeetingWorkspaceMessage } from './meetWorkspace';

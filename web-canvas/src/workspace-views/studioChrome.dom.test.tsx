@@ -272,9 +272,15 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Does NOT flood top bar with 20 horizontal tabs
     expect(el.querySelectorAll('[data-course-tab="true"]')).toHaveLength(0);
 
-    // Course breadcrumb switcher opens searchable popover with explicit Course details action
+    // Split Course breadcrumb: clicking course name navigates directly to Course Detail; chevron opens 20-course switcher
+    const courseCrumb = el.querySelector('[data-testid="nav-crumb-course"]') as HTMLButtonElement;
+    expect(courseCrumb).not.toBeNull();
+    expect(courseCrumb.textContent).toContain('Data Structures & Algorithms');
+    act(() => courseCrumb.click());
+    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+
     const courseSwitcher = el.querySelector('[data-testid="top-course-switcher"]') as HTMLButtonElement;
-    expect(courseSwitcher.textContent).toContain('Data Structures & Algorithms');
+    expect(courseSwitcher).not.toBeNull();
     act(() => courseSwitcher.click());
 
     const courseDetailBtn = document.body.querySelector(
@@ -282,7 +288,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     ) as HTMLButtonElement;
     expect(courseDetailBtn).not.toBeNull();
     act(() => courseDetailBtn.click());
-    expect(onOpenCourseDetail).toHaveBeenCalledWith('c_dsa');
+    expect(onOpenCourseDetail).toHaveBeenCalledTimes(2);
 
     // Re-open Course switcher -> filter 20 courses -> select Operating Systems
     act(() => courseSwitcher.click());
@@ -666,7 +672,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     // Zero native range or select controls
     expect(el.querySelectorAll('input[type="range"], select')).toHaveLength(0);
     expect(el.querySelector('[role="region"][aria-label="Audio player"]')?.getAttribute('data-layout')).toBe(
-      'mobile-two-row',
+      'mobile-pill',
     );
     expect(el.querySelector('[role="slider"][aria-label="Audio position"]')).not.toBeNull();
 
@@ -724,16 +730,22 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(quickMarkControls?.classList.contains('ml-auto')).toBe(true);
     expect(quickMarkControls?.classList.contains('border')).toBe(false);
     expect(quickMarkControls?.classList.contains('rounded-full')).toBe(false);
-    const quickMarkTrigger = quickMarkControls?.querySelector(
-      '[aria-label="Add quick mark"]',
+    const quickMarkBar = quickMarkControls?.querySelector('[data-testid="quick-mark-bar"]');
+    expect(quickMarkBar?.className).toContain('kl-glass-surface');
+    const primaryBtn = quickMarkControls?.querySelector(
+      '[data-testid="quick-mark-primary"]',
     ) as HTMLButtonElement | null;
-    expect(quickMarkTrigger).not.toBeNull();
-    expect(quickMarkTrigger?.querySelector('svg')).not.toBeNull();
-    expect(quickMarkTrigger?.className).toContain('bg-[var(--bg-dock)]');
-    expect(quickMarkTrigger?.className).toContain('backdrop-blur-lg');
-    expect(quickMarkTrigger?.style.boxShadow).toBe('var(--shadow-float)');
-    expect(el.querySelectorAll('.kl-floating-dock [aria-label="Add quick mark"]')).toHaveLength(0);
-    act(() => (el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement).click());
+    expect(primaryBtn).not.toBeNull();
+    expect(primaryBtn?.querySelector('svg')).not.toBeNull();
+    act(() => primaryBtn!.click());
+    expect(onQuickMark).toHaveBeenCalledWith('key-point');
+
+    const tagMenuTrigger = quickMarkControls?.querySelector(
+      '[data-testid="quick-mark-tag-menu"]',
+    ) as HTMLButtonElement | null;
+    expect(tagMenuTrigger).not.toBeNull();
+    expect(el.querySelectorAll('.kl-floating-dock [data-testid="quick-mark-primary"]')).toHaveLength(0);
+    act(() => tagMenuTrigger!.click());
     const keyPointButton = Array.from(document.body.querySelectorAll('button'))
       .find((button) => button.textContent?.includes('Key Point')) as HTMLButtonElement;
     expect(document.body.textContent).toContain('Alt+1');
@@ -741,7 +753,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
     expect(keyPointButton.getAttribute('aria-keyshortcuts')).toBe('Alt+1');
     act(() => keyPointButton.click());
     expect(onQuickMark).toHaveBeenCalledWith('key-point');
-    expect(document.activeElement).toBe(quickMarkTrigger);
+    expect(document.activeElement).toBe(tagMenuTrigger);
 
     expect(quickMarkForShortcut(new KeyboardEvent('keydown', { altKey: true, key: '!', code: 'Digit1' })))
       .toBe('key-point');
@@ -797,7 +809,7 @@ describe('Stitch Studio Chrome, Empty State, and Responsive Controls', () => {
       />,
     );
 
-    const trigger = el.querySelector('[aria-label="Add quick mark"]') as HTMLButtonElement;
+    const trigger = el.querySelector('[data-testid="quick-mark-tag-menu"]') as HTMLButtonElement;
     expect(trigger).not.toBeNull();
     expect(trigger.className).toContain('bg-transparent');
     expect(trigger.className).not.toContain('bg-[var(--bg-dock)]');

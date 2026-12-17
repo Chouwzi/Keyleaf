@@ -13,8 +13,9 @@
  *   - Blink / WebKit (Chrome, Edge, Safari, WebView2, WKWebView, Android WebView):
  *     uses ::-webkit-scrollbar with transparent inset border (zero arrows, zero
  *     layout shift on hover expansion, symmetric integer pixel sizing).
- *   - Gecko (Firefox): gated behind @supports not selector(::-webkit-scrollbar) so
- *     Chromium 121+ never falls back away from the custom ::-webkit-scrollbar pill.
+ *   - Gecko (Firefox): gated behind @supports (-moz-appearance: none) so
+ *     Chromium 121+ never falls back away from custom ::-webkit-scrollbar pills
+ *     to native Windows thin scrollbars with arrows.
  */
 
 :root,
@@ -85,8 +86,8 @@
   background-color: var(--kl-scrollbar-thumb-active);
 }
 
-/* Firefox fallback (isolated so Chromium 121+ keeps custom ::-webkit-scrollbar) */
-@supports not selector(::-webkit-scrollbar) {
+/* Firefox fallback (isolated to Gecko so Chromium 121+ keeps custom ::-webkit-scrollbar without OS arrows) */
+@supports (-moz-appearance: none) {
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--kl-scrollbar-thumb-rest) var(--kl-scrollbar-track);

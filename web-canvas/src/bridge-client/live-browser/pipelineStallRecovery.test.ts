@@ -1544,6 +1544,51 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
     link.dispose();
   });
 
+  it('rebuilds multiple audio and video imports from Home in order without a conflict', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Imported', colorHex: '#2563EB', glossaryHint: '' });
+    let releaseFirst!: () => void;
+    const firstCanFinish = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const completeAudioChunk = vi.fn(async () => {
+      await firstCanFinish;
+      return makeDraftResponse('Audio summary', ['Recognized speech from the saved file.']);
+    });
+    const link = new BrowserLiveHostLink({
+      store,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts: vi.fn(async () => ({ rawContent: '{"ops":[]}', latencyMs: 10 })),
+      },
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((frame) => frames.push(frame));
+    link.start();
+    const signal = new AbortController().signal;
+    try {
+      await link.importCourseFile(course.id, new File(['audio'], 'first.wav', { type: 'audio/wav' }), signal);
+      await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
+      await link.importCourseFile(course.id, new File(['video'], 'second.mp4', { type: 'video/mp4' }), signal);
+      const lectures = store.getLectures().filter((lecture) => lecture.courseId === course.id);
+      audioBlobIdsToClean.push(...lectures.map((lecture) => lecture.id));
+      expect(lectures).toHaveLength(2);
+      expect(completeAudioChunk).toHaveBeenCalledTimes(1);
+      releaseFirst();
+      await vi.waitFor(() => {
+        for (const lecture of lectures) {
+          expect(store.getBlocks(lecture.id).some((block) => block.contentMd.includes('Recognized speech'))).toBe(true);
+        }
+      }, { timeout: 10_000 });
+      expect(frames.some((frame) =>
+        frame.frame === 'intent_res' && !frame.ok && frame.error.code === 'CONFLICT')).toBe(false);
+    } finally {
+      releaseFirst();
+      link.dispose();
+    }
+  });
+
   it('BrowserLiveHostLink & BrowserLiveAdapter: mid-rebuild fatal abort after chunk 1 succeeds surfaces error without wiping chunk 1 rebuilt notes', async () => {
     stubAudioContextForDecode(makeThreeChunkSpeechPcm());
 

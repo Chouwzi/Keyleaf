@@ -15,7 +15,7 @@ import {
 } from '../bridge-client';
 import { formatTimestampMs, type EditorMode } from '../living-editor';
 import { useI18n } from '../i18n';
-import { CustomButton, Icon, KeyleafLogo, Tooltip } from '../ui-primitives';
+import { CustomButton, Icon, KeyleafLogo, SegmentedControl, Tooltip } from '../ui-primitives';
 import { formatLectureShortMeta } from './TopCourseStrip';
 import { QuickMarkBar, type QuickMarkKind } from './QuickMarkBar';
 
@@ -48,6 +48,18 @@ export type LectureHeaderProps = Readonly<{
   isStarred?: boolean;
   showSheetTitle?: boolean;
   hideEditDoneAction?: boolean;
+  hideQuickMarkBar?: boolean;
+  hasToolsBadge?: boolean;
+  privateCount?: number;
+  canPlayAudio?: boolean;
+  isPlayingAudio?: boolean;
+  isFindOpen?: boolean;
+  studioMode?: 'notes' | 'studio';
+  showStudioSwitch?: boolean;
+  onChangeStudioMode?: (mode: 'notes' | 'studio') => void;
+  onOpenFindInNote?: () => void;
+  onOpenPrivacyTool?: () => void;
+  onPlaySessionAudio?: (lectureId: string) => void;
   onOpenSidebar: () => void;
   onOpenStudioControls?: () => void;
   /** Mobile only: opens the full studio rail (recorder, outline, Ask AI) as a sheet. */
@@ -115,20 +127,21 @@ function resolveMobileStaticSubtitle(params: Readonly<{
   isInterruptedPaused: boolean;
   isAwaitingCaptureStart: boolean;
   pendingCaptureSourceKind: CaptureSourceKind | null;
+  t: ReturnType<typeof useI18n>['t'];
 }>): string {
   if (params.isAwaitingCaptureStart) {
     return params.pendingCaptureSourceKind === 'meeting'
-      ? 'Choose screen to start...'
-      : 'Waiting for microphone...';
+      ? params.t('lectureHeader.chooseScreen')
+      : params.t('lectureHeader.waitingMicrophone');
   }
   if (params.syncLabel !== null) return params.syncLabel;
   if (params.activeLecture !== null) {
-    if (params.isEditing) return 'Editing notes';
-    if (params.isInterruptedPaused) return 'Paused · Ready to continue';
-    return 'Saved · Ready';
+    if (params.isEditing) return params.t('lectureHeader.editingNotes');
+    if (params.isInterruptedPaused) return params.t('lectureHeader.pausedReady');
+    return params.t('lectureHeader.savedReady');
   }
-  if (params.activeCourse !== null) return 'Empty · Ready';
-  return 'Ready';
+  if (params.activeCourse !== null) return params.t('lectureHeader.emptyReady');
+  return params.t('lectureHeader.ready');
 }
 
 function resolveMobileDotColor(params: Readonly<{
@@ -157,6 +170,7 @@ function renderDesktopStatusPill(
   isRecording: boolean,
   isSilenced: boolean,
   isInterruptedPaused: boolean,
+  t: ReturnType<typeof useI18n>['t'],
 ): ReactNode {
   if (syncLabel !== null) {
     return (
@@ -194,7 +208,7 @@ function renderDesktopStatusPill(
           className="kl-status-dot"
           style={{ backgroundColor: 'var(--warning-border)' }}
         />
-        <span>Paused</span>
+        <span>{t('lectureHeader.paused')}</span>
       </span>
     );
   }
@@ -206,7 +220,7 @@ function renderDesktopStatusPill(
         className="kl-status-dot"
         style={{ backgroundColor: 'var(--success)' }}
       />
-      <span>Saved</span>
+      <span>{t('lectureHeader.saved')}</span>
     </span>
   );
 }
@@ -255,8 +269,10 @@ function CompactCaptureSubtitle({
   syncLabel: string | null;
   fallbackElapsedMs?: number;
 }>) {
+  const { t } = useI18n();
   const { elapsedMs } = useHeaderCaptureTelemetry(fallbackElapsedMs, -60);
-  const label = syncLabel !== null && syncLabel !== 'Connected' ? syncLabel : 'Recording';
+  const label =
+    syncLabel !== null && syncLabel !== 'Connected' ? syncLabel : t('lectureHeader.recording');
   return <span className="truncate">{`${label} · ${formatTimestampMs(elapsedMs)}`}</span>;
 }
 
@@ -269,6 +285,7 @@ type DesktopHeaderLeftParams = Readonly<{
   isSilenced: boolean;
   isInterruptedPaused: boolean;
   isStarred: boolean;
+  t: ReturnType<typeof useI18n>['t'];
   onOpenCourseDetail?: (courseId: string) => void;
   onToggleStarred?: (lectureId: string) => void;
 }>;
@@ -285,8 +302,12 @@ function renderDesktopCourseCrumb(
         className="size-[7px] shrink-0 rounded-full"
         style={{ backgroundColor: activeCourse.colorHex }}
       />
-      <Tooltip content={activeCourse.title} placement="bottom" wrapperClassName="min-w-0">
-        <span className="max-w-[260px] truncate">{activeCourse.title}</span>
+      <Tooltip
+        content={activeCourse.title}
+        placement="bottom"
+        wrapperClassName="min-w-[56px] overflow-hidden"
+      >
+        <span className="block max-w-[240px] truncate">{activeCourse.title}</span>
       </Tooltip>
       {shortMeta ? <span className="shrink-0 whitespace-nowrap tabular-nums">· {shortMeta}</span> : null}
     </>
@@ -298,7 +319,7 @@ function renderDesktopCourseCrumb(
         type="button"
         data-testid="lecture-course-crumb"
         onClick={() => onOpenCourseDetail(activeCourse.id)}
-        className="inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 rounded-lg bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
+        className="inline-flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 overflow-hidden rounded-lg bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 hover:text-[var(--text-primary)]"
         style={{ color: 'var(--text-secondary)' }}
       >
         {crumbContent}
@@ -308,7 +329,7 @@ function renderDesktopCourseCrumb(
 
   return (
     <span
-      className="inline-flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium"
+      className="inline-flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden text-[12.5px] font-medium"
       style={{ color: 'var(--text-secondary)' }}
     >
       {crumbContent}
@@ -325,6 +346,7 @@ function renderDesktopHeaderLeft({
   isSilenced,
   isInterruptedPaused,
   isStarred,
+  t,
   onOpenCourseDetail,
   onToggleStarred,
 }: DesktopHeaderLeftParams): ReactNode {
@@ -335,7 +357,7 @@ function renderDesktopHeaderLeft({
       <>
         {renderDesktopCourseCrumb(activeCourse, shortMeta, onOpenCourseDetail)}
 
-        {renderDesktopStatusPill(syncLabel, isRecording, isSilenced, isInterruptedPaused)}
+        {renderDesktopStatusPill(syncLabel, isRecording, isSilenced, isInterruptedPaused, t)}
 
         {onToggleStarred ? (
           <CustomButton
@@ -372,7 +394,7 @@ function renderDesktopHeaderLeft({
             className="kl-status-dot"
             style={{ backgroundColor: 'var(--border-strong)' }}
           />
-          <span>Empty</span>
+          <span>{t('lectureHeader.empty')}</span>
         </span>
       </>
     );
@@ -464,6 +486,18 @@ export function LectureHeader({
   isStarred = false,
   showSheetTitle = false,
   hideEditDoneAction = false,
+  hideQuickMarkBar = false,
+  hasToolsBadge = false,
+  privateCount = 0,
+  canPlayAudio = false,
+  isPlayingAudio = false,
+  isFindOpen = false,
+  studioMode = 'notes',
+  showStudioSwitch = false,
+  onChangeStudioMode,
+  onOpenFindInNote,
+  onOpenPrivacyTool,
+  onPlaySessionAudio,
   onOpenSidebar,
   onOpenStudioControls,
   onOpenStudioRail,
@@ -483,6 +517,7 @@ export function LectureHeader({
   }, [exportResult, onClearExportResult]);
 
   const isCapturing = audioStatus.captureState !== 'IDLE';
+  const isStudioMode = studioMode === 'studio' && !isCapturing;
   const isRecording = audioStatus.captureState === 'RECORDING';
   const isAwaitingCaptureStart = !isCapturing && pendingCaptureSourceKind !== null;
   const isEditing = editorMode === 'edit';
@@ -506,6 +541,7 @@ export function LectureHeader({
       isInterruptedPaused,
       isAwaitingCaptureStart,
       pendingCaptureSourceKind,
+      t,
     });
     const dotColor = resolveMobileDotColor({
       isRecording,
@@ -518,12 +554,33 @@ export function LectureHeader({
     return (
       <header
         data-studio-header="mobile"
-        className="kl-mobile-glass-header relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
-        style={{ zIndex: 'var(--z-chrome)' }}
+        className="kl-mobile-glass-header kl-glass-surface relative flex h-[52px] min-h-[52px] shrink-0 items-center justify-between gap-2 px-2.5"
+        style={{
+          zIndex: 'var(--z-chrome)',
+          borderTop: 0,
+          borderLeft: 0,
+          borderRight: 0,
+          borderRadius: 0,
+          boxShadow: 'none',
+        }}
       >
-        <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
-          <Icon name="menu" size={20} />
-        </CustomButton>
+        {activeCourse !== null && onOpenCourseDetail ? (
+          <button
+            type="button"
+            data-testid="mobile-back-to-course"
+            aria-label={t('nav.backToCourse', { course: activeCourse.title })}
+            onClick={() => onOpenCourseDetail(activeCourse.id)}
+            className="inline-flex min-h-[44px] min-w-[44px] max-w-[136px] shrink-0 cursor-pointer items-center gap-0.5 rounded-lg border-0 bg-transparent px-1 text-[14px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+            style={{ color: 'var(--accent-text)' }}
+          >
+            <Icon name="chevron-left" size={18} className="shrink-0" />
+            <span className="truncate">{activeCourse.title}</span>
+          </button>
+        ) : (
+          <CustomButton variant="icon" aria-label="Show sidebar" onClick={onOpenSidebar}>
+            <Icon name="menu" size={20} />
+          </CustomButton>
+        )}
 
         <div className="flex min-w-0 flex-1 flex-col items-center justify-center text-center">
           <Tooltip content={mobileTitle} placement="bottom" wrapperClassName="min-w-0 max-w-full">
@@ -566,9 +623,17 @@ export function LectureHeader({
               variant="icon"
               data-testid="mobile-open-studio-rail"
               aria-label="Outline and Ask AI"
+              className="relative"
               onClick={onOpenStudioRail}
             >
-              <Icon name="list" size={19} />
+              <Icon name="panel-right" size={19} />
+              {hasToolsBadge ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute right-2 top-2 size-1.5 rounded-full"
+                  style={{ backgroundColor: 'var(--accent)' }}
+                />
+              ) : null}
             </CustomButton>
           ) : null}
           {onOpenStudioControls ? (
@@ -599,30 +664,141 @@ export function LectureHeader({
   }
 
   const shortMeta = activeLecture !== null ? formatLectureShortMeta(activeLecture) : null;
+  const hasStudioSwitch = Boolean(showStudioSwitch && !isCapturing && onChangeStudioMode);
 
   return (
     <>
-      <header data-studio-header="desktop" className="kl-doc-meta-bar mb-3.5 pb-3">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+      <header
+        data-studio-header="desktop"
+        className={
+          hasStudioSwitch
+            ? 'kl-doc-meta-bar mb-3.5 flex-wrap gap-y-1.5 pb-3'
+            : 'kl-doc-meta-bar mb-3.5 pb-3'
+        }
+      >
+        <div
+          data-testid="lecture-header-meta-left"
+          className={
+            hasStudioSwitch
+              ? 'flex min-w-[min(210px,100%)] max-w-full flex-1 items-center gap-2 overflow-hidden'
+              : 'flex min-w-0 flex-1 items-center gap-2'
+          }
+        >
           {renderDesktopHeaderLeft({
             activeCourse,
             activeLecture,
-            shortMeta,
+            shortMeta: isCapturing ? null : shortMeta,
             syncLabel,
             isRecording,
             isSilenced: audioStatus.isSilenced,
             isInterruptedPaused,
             isStarred,
+            t,
             onOpenCourseDetail,
             onToggleStarred,
           })}
         </div>
 
-        <div className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+        <div
+          data-testid="lecture-header-meta-right"
+          className={
+            hasStudioSwitch
+              ? 'ml-auto flex max-w-full flex-wrap items-center justify-end gap-2 whitespace-nowrap'
+              : 'flex shrink-0 items-center gap-2 whitespace-nowrap'
+          }
+        >
+          {hasStudioSwitch && onChangeStudioMode ? (
+            <SegmentedControl<'notes' | 'studio'>
+              ariaLabel={t('studio.modeAria')}
+              size="sm"
+              value={isStudioMode ? 'studio' : 'notes'}
+              onChange={onChangeStudioMode}
+              options={[
+                {
+                  value: 'notes',
+                  label: t('studio.modeNotes'),
+                  testId: 'lecture-mode-notes',
+                },
+                {
+                  value: 'studio',
+                  label: t('studio.modeStudio'),
+                  testId: 'lecture-mode-studio',
+                },
+              ]}
+            />
+          ) : null}
+          {activeLecture !== null && canPlayAudio && !isPlayingAudio && onPlaySessionAudio ? (
+            <button
+              type="button"
+              data-testid="session-play-pill"
+              aria-label={t('playback.playSession')}
+              onClick={() => onPlaySessionAudio(activeLecture.id)}
+              className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent py-1.5"
+            >
+              <span
+                className="inline-flex h-[30px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:opacity-90"
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
+                }}
+              >
+                <Icon name="play" size={11} />
+                <span>
+                  {activeLecture.durationMs >= 60_000
+                    ? `${Math.max(1, Math.round(activeLecture.durationMs / 60_000))}m`
+                    : activeLecture.durationMs > 0
+                      ? formatTimestampMs(activeLecture.durationMs)
+                      : t('playback.playSession')}
+                </span>
+              </span>
+            </button>
+          ) : null}
+          {privateCount > 0 && onOpenPrivacyTool ? (
+            <button
+              type="button"
+              aria-label={`${t('notePrivacy.title')} (${privateCount})`}
+              onClick={onOpenPrivacyTool}
+              className="inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent py-1.5"
+            >
+              <span
+                className="inline-flex h-[28px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium tabular-nums transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+                style={{
+                  backgroundColor: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <Icon name="lock" size={12} />
+                <span>{privateCount}</span>
+              </span>
+            </button>
+          ) : null}
+          {!isStudioMode && !isCapturing && activeLecture !== null && onOpenFindInNote ? (
+            <Tooltip content={t('sessionFind.triggerTooltip')} placement="bottom">
+              <button
+                type="button"
+                data-testid="lecture-find-trigger"
+                aria-label={t('sessionFind.label')}
+                aria-pressed={isFindOpen}
+                onClick={onOpenFindInNote}
+                className="kl-hit-target-btn group -mx-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 focus-visible:outline-none"
+              >
+                <span
+                  className="inline-flex size-[30px] items-center justify-center rounded-full transition-colors duration-150 hover:bg-[var(--bg-hover)] group-focus-visible:outline-2 group-focus-visible:outline-offset-1 group-focus-visible:outline-[var(--accent-text)]"
+                  style={
+                    isFindOpen
+                      ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)' }
+                      : { color: 'var(--text-secondary)' }
+                  }
+                >
+                  <Icon name="search" size={14} />
+                </span>
+              </button>
+            </Tooltip>
+          ) : null}
           {renderDesktopHeaderRight({
             isCapturing,
             isEditing,
-            canEditNotes: Boolean(activeLecture && showEditNotes),
+            canEditNotes: Boolean(!isStudioMode && activeLecture && showEditNotes),
             hideEditDoneAction,
             activeCourse,
             activeLecture,
@@ -631,7 +807,9 @@ export function LectureHeader({
             doneEditingLabel: t('lectureHeader.doneEditing'),
             onChangeEditorMode,
           })}
-          {(audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') && onQuickMark ? (
+          {!hideQuickMarkBar &&
+          (audioStatus.captureState === 'RECORDING' || audioStatus.captureState === 'PAUSED') &&
+          onQuickMark ? (
             <QuickMarkBar
               onMark={onQuickMark}
               placement="bottom"

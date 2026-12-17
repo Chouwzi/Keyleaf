@@ -1,6 +1,7 @@
 import type { AppSettings, TestConnectionResultPayload } from '../types';
 import { isBlockedMetadataHost, isLoopbackHost } from '../pwa/cloudSyncClient';
 import { extractStreamingVerbatimHeard } from './pcAiPipeline';
+import { hasAudibleSpeechInWav } from './pcAudioDsp';
 import { cleanTutorAnswer, type TutorChatMessage } from './pcTutorChat';
 import { resolveThinkingEffort, withThinkingEffort } from './pcThinkingOptions';
 
@@ -218,6 +219,27 @@ function isGoogleOpenAiUrl(targetUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function isGemini3FlashLiteModel(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  return /^gemini-3(?:\.\d+)?-flash-lite\b/.test(normalized);
+}
+
+function defaultAutoReasoningPayload(model: string, withReasoning: boolean): Record<string, unknown> {
+  if (!withReasoning) return {};
+  if (isGemini3FlashLiteModel(model)) {
+    return {
+      extra_body: {
+        google: {
+          thinking_config: {
+            thinking_level: 'minimal',
+          },
+        },
+      },
+    };
+  }
+  return { reasoning_effort: 'low' };
 }
 
 function reasoningCacheKey(targetUrl: string, model: string, effort = 'auto-low'): string {
@@ -1028,6 +1050,7 @@ interface StreamingRequestOptions {
   model: string;
   useResponseFormat?: boolean;
   timeouts: { headerMs: number; idleMs: number; totalMs: number };
+  externalSignal?: AbortSignal;
   onPartialVerbatim?: (text: string) => void;
   onReasoningChunk?: (text: string, totalThinkingChars: number) => void;
   onContentChunk?: (piece: string, accumulated: string) => void;
@@ -1154,7 +1177,13 @@ export interface PcAiClientLike {
     settings: AppSettings,
     messages: readonly TutorChatMessage[],
     onStreamEvent?: (ev: AskStreamEvent) => void,
-  ): Promise<{ answerMd: string; latencyMs: number }>;
+    signal?: AbortSignal,
+  ): Promise<{ answerMd: string; latencyMs: number; aborted?: boolean }>;
+  completeStructuredJson?(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+    options?: Readonly<{ temperature?: number }>,
+  ): Promise<{ rawContent: string; latencyMs: number }>;
 }
 
 export class PcAiClient implements PcAiClientLike {
@@ -1445,11 +1474,32 @@ export class PcAiClient implements PcAiClientLike {
       withReasoning: boolean,
     ) => Record<string, unknown>,
     options: StreamingRequestOptions,
-  ): Promise<{ rawContent: string; latencyMs: number }> {
+  ): Promise<{ rawContent: string; latencyMs: number; aborted?: boolean }> {
+    const externalSignal = options.externalSignal;
+    if (externalSignal?.aborted) {
+      return { rawContent: '', latencyMs: 1, aborted: true };
+    }
+
     const budget = createRequestBudget(options.timeouts.totalMs);
     const { t0, deadlineAt, controller } = budget;
 
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
     const useResponseFormat = options.useResponseFormat ?? true;
+    const state: SseStreamState = {
+      accumulated: '',
+      lastVerbatim: '',
+      verbatimClosed: false,
+      thinkingChars: 0,
+      sawDone: false,
+      finishReason: null,
+      onPartialVerbatim: options.onPartialVerbatim,
+      onReasoningChunk: options.onReasoningChunk,
+      onContentChunk: options.onContentChunk,
+    };
 
     try {
       let withFormat = useResponseFormat;
@@ -1468,11 +1518,35 @@ export class PcAiClient implements PcAiClientLike {
         suppressThinking,
       );
 
+      if (externalSignal?.aborted) {
+        cancelResponseBody(res);
+        return {
+          rawContent: state.accumulated,
+          latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+          aborted: true,
+        };
+      }
+
       let lastErrText: string | null = null;
       let strippedAnyCapability = false;
 
       for (let attempt = 0; attempt < 3 && res.status === 400; attempt += 1) {
+        if (externalSignal?.aborted) {
+          cancelResponseBody(res);
+          return {
+            rawContent: state.accumulated,
+            latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+            aborted: true,
+          };
+        }
         lastErrText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
+        if (externalSignal?.aborted) {
+          return {
+            rawContent: state.accumulated,
+            latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+            aborted: true,
+          };
+        }
         const rejectFormat = withFormat && /response_format/i.test(lastErrText);
         const rejectStream = withStream && STREAM_REJECT_RE.test(lastErrText);
         const rejectReasoning = !suppressThinking &&
@@ -1510,6 +1584,15 @@ export class PcAiClient implements PcAiClientLike {
         lastErrText = null;
       }
 
+      if (externalSignal?.aborted) {
+        cancelResponseBody(res);
+        return {
+          rawContent: state.accumulated,
+          latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+          aborted: true,
+        };
+      }
+
       if (res.status < 200 || res.status >= 300) {
         const errText =
           lastErrText ?? (await this.readBodyTextWithTimeout(res, controller, deadlineAt));
@@ -1517,17 +1600,6 @@ export class PcAiClient implements PcAiClientLike {
       }
 
       const contentType = res.headers?.get?.('content-type') ?? '';
-      const state: SseStreamState = {
-        accumulated: '',
-        lastVerbatim: '',
-        verbatimClosed: false,
-        thinkingChars: 0,
-        sawDone: false,
-        finishReason: null,
-        onPartialVerbatim: options.onPartialVerbatim,
-        onReasoningChunk: options.onReasoningChunk,
-        onContentChunk: options.onContentChunk,
-      };
 
       if (
         /text\/event-stream/i.test(contentType) &&
@@ -1540,17 +1612,61 @@ export class PcAiClient implements PcAiClientLike {
         let scanFrom = 0;
         let totalBytes = 0;
         let streamDone = false;
+        let callerAborted = false;
         let lastActivityAt = Date.now();
         try {
           while (true) {
+            if (externalSignal?.aborted) {
+              callerAborted = true;
+              break;
+            }
             const now = Date.now();
             const waitMs = Math.min(lastActivityAt + options.timeouts.idleMs - now, deadlineAt - now);
-            let readResult: ReadableStreamReadResult<Uint8Array>;
+            let readResult: ReadableStreamReadResult<Uint8Array> | null = null;
+            let onStreamAbort: (() => void) | null = null;
             try {
-              readResult = await raceWithTimer(reader.read(), waitMs, () => {
+              const readRace = raceWithTimer(reader.read(), waitMs, () => {
                 controller.abort(createTimeoutError());
               });
+              if (externalSignal) {
+                readResult = await new Promise<ReadableStreamReadResult<Uint8Array> | null>(
+                  (resolve, reject) => {
+                    let settled = false;
+                    onStreamAbort = () => {
+                      if (settled) return;
+                      settled = true;
+                      void reader.cancel().catch(() => {});
+                      resolve(null);
+                    };
+                    if (externalSignal.aborted) {
+                      onStreamAbort();
+                      return;
+                    }
+                    externalSignal.addEventListener('abort', onStreamAbort, { once: true });
+                    readRace.then(
+                      (val) => {
+                        if (settled) return;
+                        settled = true;
+                        if (onStreamAbort) externalSignal.removeEventListener('abort', onStreamAbort);
+                        resolve(val);
+                      },
+                      (err) => {
+                        if (settled) return;
+                        settled = true;
+                        if (onStreamAbort) externalSignal.removeEventListener('abort', onStreamAbort);
+                        reject(err);
+                      },
+                    );
+                  },
+                );
+              } else {
+                readResult = await readRace;
+              }
             } catch (err) {
+              if (externalSignal?.aborted) {
+                callerAborted = true;
+                break;
+              }
               if (isPcAiError(err)) throw err;
               if (controller.signal.aborted || isAbortLikeError(err)) {
                 throw createTimeoutError(err);
@@ -1559,6 +1675,14 @@ export class PcAiClient implements PcAiClientLike {
                 retryable: true,
                 cause: err,
               });
+            } finally {
+              if (externalSignal && onStreamAbort) {
+                externalSignal.removeEventListener('abort', onStreamAbort);
+              }
+            }
+            if (readResult === null || externalSignal?.aborted) {
+              callerAborted = true;
+              break;
             }
             const { value, done } = readResult;
             if (done) {
@@ -1635,12 +1759,18 @@ export class PcAiClient implements PcAiClientLike {
           }
         }
         const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+        if (callerAborted || externalSignal?.aborted) {
+          return { rawContent: state.accumulated, latencyMs, aborted: true };
+        }
         assertCompleteSseContent(state, useResponseFormat);
         return { rawContent: state.accumulated, latencyMs };
       }
 
       const rawText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+      if (externalSignal?.aborted) {
+        return { rawContent: state.accumulated, latencyMs, aborted: true };
+      }
       if (/text\/event-stream/i.test(contentType) || SSE_FALLBACK_SNIFF_RE.test(rawText)) {
         let lineStart = 0;
         while (lineStart <= rawText.length) {
@@ -1663,7 +1793,17 @@ export class PcAiClient implements PcAiClientLike {
         if (v.text.trim().length > 0) options.onPartialVerbatim(v.text);
       }
       return { rawContent, latencyMs };
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        return {
+          rawContent: state.accumulated,
+          latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+          aborted: true,
+        };
+      }
+      throw err;
     } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       budget.clear();
     }
   }
@@ -1688,7 +1828,7 @@ export class PcAiClient implements PcAiClientLike {
         model,
         (_withFormat, withReasoning) => ({
           model,
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(model, withReasoning),
           messages: [{ role: 'user', content: 'Reply with only the word OK' }],
         }),
         { useResponseFormat: false, timeouts: this.timeouts.health },
@@ -1727,6 +1867,12 @@ export class PcAiClient implements PcAiClientLike {
     if (isEmptyOrHeaderOnlyWav(wavBytes)) {
       throw new Error('Recorded audio clip was empty.');
     }
+    if (!hasAudibleSpeechInWav(wavBytes)) {
+      return {
+        rawContent: '{"verbatim_heard":"","no_lecture_content":true,"ops":[]}',
+        latencyMs: 0,
+      };
+    }
     const b64 = uint8ToBase64(wavBytes);
 
     return this.executeStreamingWithFallback(
@@ -1734,10 +1880,10 @@ export class PcAiClient implements PcAiClientLike {
       settings,
       (withFormat, withStream, withReasoning) => ({
         model,
-        temperature: 0.2,
+        temperature: 0.1,
         ...(withStream ? { stream: true } : {}),
         ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-        ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+        ...defaultAutoReasoningPayload(model, withReasoning),
         messages: [
           { role: 'system', content: systemPrompt },
           {
@@ -1788,10 +1934,10 @@ export class PcAiClient implements PcAiClientLike {
         settings,
         (withFormat, withStream, withReasoning) => ({
           model: chosenModel,
-          temperature: 0.2,
+          temperature: 0.1,
           ...(withStream ? { stream: true } : {}),
           ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(chosenModel, withReasoning),
           messages: [
             { role: 'system', content: systemPrompt },
             { role: 'user', content: draftsJson },
@@ -1842,7 +1988,8 @@ export class PcAiClient implements PcAiClientLike {
     settings: AppSettings,
     messages: readonly TutorChatMessage[],
     onStreamEvent?: (ev: AskStreamEvent) => void,
-  ): Promise<{ answerMd: string; latencyMs: number }> {
+    signal?: AbortSignal,
+  ): Promise<{ answerMd: string; latencyMs: number; aborted?: boolean }> {
     const url = normalizeCompletionsUrl(settings.baseUrl);
     if (!url) {
       throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
@@ -1850,6 +1997,9 @@ export class PcAiClient implements PcAiClientLike {
     const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
     if (!model) {
       throw new PcAiError('config', 'Enter a fast note mode name.', { retryable: false });
+    }
+    if (signal?.aborted) {
+      return { answerMd: '', latencyMs: 1, aborted: true };
     }
 
     let emittedContent = false;
@@ -1862,13 +2012,14 @@ export class PcAiClient implements PcAiClientLike {
           model,
           temperature: 0.25,
           ...(withStream ? { stream: true } : {}),
-          ...(withReasoning ? { reasoning_effort: 'low' } : {}),
+          ...defaultAutoReasoningPayload(model, withReasoning),
           messages: messages.map((m) => ({ role: m.role, content: m.content })),
         }),
         {
           model,
           useResponseFormat: false,
           timeouts: this.timeouts.ask,
+          externalSignal: signal,
           onReasoningChunk: onStreamEvent
             ? () => {
                 if (!emittedContent) {
@@ -1896,6 +2047,9 @@ export class PcAiClient implements PcAiClientLike {
         },
       );
       const answerMd = cleanTutorAnswer(result.rawContent);
+      if (result.aborted || signal?.aborted) {
+        return { answerMd, latencyMs: result.latencyMs, aborted: true };
+      }
       if (!answerMd) {
         throw new PcAiError('empty_response', 'Server returned an unexpected response.', {
           retryable: true,
@@ -1903,11 +2057,51 @@ export class PcAiClient implements PcAiClientLike {
       }
       return { answerMd, latencyMs: result.latencyMs };
     } catch (err) {
+      if (signal?.aborted) {
+        return { answerMd: '', latencyMs: 1, aborted: true };
+      }
       if (isPcAiError(err)) throw err;
       if (isAbortLikeError(err)) {
         throw createTimeoutError(err);
       }
       throw new PcAiError('network', CANONICAL_NETWORK_ERROR, { retryable: true, cause: err });
     }
+  }
+
+  async completeStructuredJson(
+    settings: AppSettings,
+    messages: readonly TutorChatMessage[],
+    options?: Readonly<{ temperature?: number }>,
+  ): Promise<{ rawContent: string; latencyMs: number }> {
+    const url = normalizeCompletionsUrl(settings.baseUrl);
+    if (!url) {
+      throw new PcAiError('config', 'Enter a valid server address.', { retryable: false });
+    }
+    const model = settings.consolidatorModel.trim() || settings.liveModel.trim();
+    if (!model) {
+      throw new PcAiError('config', 'Enter a deep summary mode name.', { retryable: false });
+    }
+    const temperature =
+      typeof options?.temperature === 'number' && Number.isFinite(options.temperature)
+        ? Math.max(0, Math.min(1, options.temperature))
+        : 0.2;
+
+    return this.executeStreamingWithFallback(
+      url,
+      settings,
+      (withFormat, withStream, withReasoning) => ({
+        model,
+        temperature,
+        ...(withStream ? { stream: true } : {}),
+        ...(withFormat ? { response_format: { type: 'json_object' } } : {}),
+        ...defaultAutoReasoningPayload(model, withReasoning),
+        messages: messages.map((m) => ({ role: m.role, content: m.content })),
+      }),
+      {
+        model,
+        useResponseFormat: true,
+        timeouts: this.timeouts.consolidate,
+      },
+    );
   }
 }

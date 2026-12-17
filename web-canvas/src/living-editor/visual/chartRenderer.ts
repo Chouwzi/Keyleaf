@@ -965,7 +965,7 @@ export function renderChartSpecToSvg(
   const titleTag = title ? `<title>${escapeXml(title)}</title>` : '';
   const ariaAttr = title ? ` aria-label="${escapeXml(title)}"` : ` aria-label="${spec.chartType} chart"`;
   const svgHtml =
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" width="100%" height="auto" preserveAspectRatio="xMidYMid meet" role="img"${ariaAttr} font-family="var(--font-sans, system-ui, sans-serif)">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${SVG_WIDTH} ${SVG_HEIGHT}" width="100%" preserveAspectRatio="xMidYMid meet" role="img"${ariaAttr} font-family="var(--font-sans, system-ui, sans-serif)">` +
     titleTag +
     body +
     '</svg>';

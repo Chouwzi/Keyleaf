@@ -19,22 +19,16 @@ import {
   CustomButton,
   CustomInput,
   CustomSelect,
+  CustomSwitch,
   Icon,
   SegmentedControl,
   type SelectOption,
 } from '../ui-primitives';
+import { useI18n } from '../i18n';
 import { sanitizePlainError } from './plainErrors';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 
 const CUSTOM_MODE_SENTINEL = '__custom_mode__';
-
-const THINKING_EFFORT_OPTIONS: SelectOption[] = [
-  { value: 'model-default', label: 'Automatic' },
-  { value: 'low', label: 'Fast (Low)' },
-  { value: 'medium', label: 'Balanced (Medium)' },
-  { value: 'high', label: 'Deep (High)' },
-  { value: 'custom', label: 'Custom' },
-];
 
 const DEFAULT_CAPABILITIES: HostCapabilities = {
   cloudSync: false,
@@ -63,6 +57,7 @@ export type NoteServerSettingsSectionProps = Readonly<{
   onTestConnection: () => void;
   onOpenAccount?: () => void;
   cloudBaseUrl?: string | null;
+  onChangeCloudBaseUrl?: (nextUrl: string | null) => void;
   hasCloudAuth?: boolean;
   serviceMode?: AiServiceMode;
   onChangeServiceMode?: (mode: AiServiceMode) => void;
@@ -75,6 +70,9 @@ export type NoteServerSettingsSectionProps = Readonly<{
     signal?: AbortSignal,
   ) => Promise<ProbePersonalModelsResult>;
   onServiceModeChange?: (mode: AiServiceMode) => void;
+  showRememberKeysToggle?: boolean;
+  rememberKeysOnDevice?: boolean;
+  onChangeRememberKeysOnDevice?: (remember: boolean) => void;
 }>;
 
 function formatHostedOptionLabel(model: CloudServerModel, isDefault: boolean): string {
@@ -102,6 +100,7 @@ export function NoteServerSettingsSection({
   onTestConnection,
   onOpenAccount,
   cloudBaseUrl,
+  onChangeCloudBaseUrl,
   hasCloudAuth,
   serviceMode: controlledServiceMode,
   onChangeServiceMode,
@@ -111,7 +110,14 @@ export function NoteServerSettingsSection({
   fetchHostedCatalog,
   probePersonalModels,
   onServiceModeChange,
+  showRememberKeysToggle = false,
+  rememberKeysOnDevice = true,
+  onChangeRememberKeysOnDevice,
 }: NoteServerSettingsSectionProps) {
+  const { t } = useI18n();
+  const savedKeyStatusText = rememberKeysOnDevice
+    ? t('settings.savedOnDevice')
+    : t('settings.savedThisTabOnly');
   const cloudSyncAvailable = capabilities.cloudSync === true;
   const showModeSwitcher = cloudSyncAvailable && capabilities.byokMode === true;
   const hasPersonalCredentials =
@@ -128,6 +134,9 @@ export function NoteServerSettingsSection({
   );
   const serviceMode = controlledServiceMode ?? uncontrolledServiceMode;
   const [privateOpen, setPrivateOpen] = useState(false);
+  const [cloudUrlOpen, setCloudUrlOpen] = useState(false);
+  const [cloudUrlInput, setCloudUrlInput] = useState(cloudBaseUrl ?? '');
+  const [cloudUrlMessage, setCloudUrlMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Hosted catalog state
   const [catalog, setCatalog] = useState<CloudModelCatalog | null>(null);
@@ -172,7 +181,9 @@ export function NoteServerSettingsSection({
     }
     setSelfHealNotice(null);
     setPersonalProbeStatus(null);
-  }, [open, cloudSyncAvailable, hasCloudAuth, serviceModeStorage, controlledServiceMode]);
+    setCloudUrlInput(cloudBaseUrl ?? '');
+    setCloudUrlMessage(null);
+  }, [open, cloudSyncAvailable, hasCloudAuth, serviceModeStorage, controlledServiceMode, cloudBaseUrl]);
 
   const loadHostedCatalog = useCallback(async () => {
     if (!cloudSyncAvailable) return;
@@ -342,15 +353,48 @@ export function NoteServerSettingsSection({
     ];
   }, [personalModels]);
 
+  const thinkingEffortOptions: SelectOption[] = useMemo(
+    () => [
+      { value: 'model-default', label: t('noteServer.thinkingAuto') },
+      { value: 'low', label: t('noteServer.thinkingLow') },
+      { value: 'medium', label: t('noteServer.thinkingMedium') },
+      { value: 'high', label: t('noteServer.thinkingHigh') },
+      { value: 'custom', label: t('noteServer.thinkingCustom') },
+    ],
+    [t],
+  );
+
   const isGuestProfile = userProfile.provider === 'guest';
 
-  const connectionStatusText = testing
-    ? 'Checking...'
-    : testConnectionResult
-      ? testConnectionResult.ok
-        ? `Connected (${(testConnectionResult.latencyMs / 1000).toFixed(1)}s)`
-        : sanitizePlainError(testConnectionResult.error)
-      : null;
+  let connectionStatusText: string | null = null;
+  if (testing) {
+    connectionStatusText = t('noteServer.checking');
+  } else if (testConnectionResult) {
+    connectionStatusText = testConnectionResult.ok
+      ? t('settings.connected', { seconds: (testConnectionResult.latencyMs / 1000).toFixed(1) })
+      : sanitizePlainError(testConnectionResult.error);
+  }
+
+  let catalogStatusLabel = t('noteServer.availableModes');
+  if (catalogLoading) {
+    catalogStatusLabel = t('noteServer.loadingModes');
+  } else if (catalog && catalog.models.length === 0) {
+    catalogStatusLabel = t('noteServer.noModesEnabled');
+  }
+
+  let accessKeyHelper: string | undefined;
+  if (hasSavedApiKey) {
+    accessKeyHelper = clearApiKey
+      ? t('noteServer.willRemoveOnSave')
+      : t('noteServer.leaveBlankKey');
+  }
+
+  let cfSecretHelper: string | undefined;
+  if (hasSavedCfSecret) {
+    cfSecretHelper = clearCfAccessSecret
+      ? t('noteServer.willRemoveOnSave')
+      : t('noteServer.leaveBlankSecret');
+  }
 
   const fastSelectedInPersonal =
     personalModels.length > 0 &&
@@ -367,26 +411,26 @@ export function NoteServerSettingsSection({
         className="m-0 text-[13px] font-semibold"
         style={{ color: 'var(--text-primary)' }}
       >
-        Note Server
+        {t('noteServer.title')}
       </h3>
 
       {showModeSwitcher ? (
         <div className="flex flex-col gap-2">
           <SegmentedControl<AiServiceMode>
-            ariaLabel="Note service mode"
+            ariaLabel={t('noteServer.serviceModeAria')}
             fullWidth
             size="md"
             value={effectiveMode}
             onChange={handleModeChange}
             options={[
-              { value: 'hosted', label: 'Keyleaf Server' },
-              { value: 'personal', label: 'Personal Service' },
+              { value: 'hosted', label: t('noteServer.hostedMode') },
+              { value: 'personal', label: t('noteServer.personalMode') },
             ]}
           />
           <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
             {effectiveMode === 'hosted'
-              ? 'Managed note service with ready-to-use modes. No access key needed.'
-              : 'Connect your own server address and access key for free without server fees.'}
+              ? t('noteServer.hostedDesc')
+              : t('noteServer.personalDesc')}
           </span>
         </div>
       ) : null}
@@ -402,23 +446,51 @@ export function NoteServerSettingsSection({
               }}
             >
               <span className="text-[12.5px]" style={{ color: 'var(--text-primary)' }}>
-                Sign in to start live notes with Keyleaf Server.
+                {t('noteServer.signInBanner')}
               </span>
               {onOpenAccount ? (
                 <CustomButton variant="outline" visualSize="xs" onClick={onOpenAccount}>
-                  Sign in
+                  {t('common.signIn')}
                 </CustomButton>
               ) : null}
+            </div>
+          ) : hasCloudAuth ? (
+            <div
+              data-testid="note-server-connected-pill"
+              className="flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-[12.5px] font-medium"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+                color: 'var(--success-text)',
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Icon name="check" size={14} />
+                <span>Connected to Keyleaf Server</span>
+              </span>
+            </div>
+          ) : null}
+
+          {catalog && catalog.serverModeAvailable === false ? (
+            <div
+              role="alert"
+              data-testid="note-server-unavailable-alert"
+              className="rounded-lg px-3 py-2.5 text-[12.5px] leading-[1.45]"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--warning)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {catalog.serverModeReason === 'no_provider_keys'
+                ? 'Keyleaf Server is connected, but no AI service keys are configured on this server yet. Switch to Personal Service or ask your administrator to add a key.'
+                : 'Keyleaf Server is temporarily unavailable. Switch to Personal Service or try again later.'}
             </div>
           ) : null}
 
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-secondary)' }}>
-              {catalogLoading
-                ? 'Loading available modes...'
-                : catalog && catalog.models.length === 0
-                  ? 'No note modes are currently enabled on this server.'
-                  : 'Available server modes'}
+              {catalogStatusLabel}
             </span>
             <CustomButton
               variant="ghost"
@@ -426,7 +498,7 @@ export function NoteServerSettingsSection({
               loading={catalogLoading}
               onClick={() => void loadHostedCatalog()}
             >
-              Refresh modes
+              {t('noteServer.refreshModes')}
             </CustomButton>
           </div>
 
@@ -460,8 +532,8 @@ export function NoteServerSettingsSection({
 
           <CustomSelect
             id="settings-fast-mode"
-            label="Fast Note Mode"
-            helperText="Used for real-time notes during class"
+            label={t('noteServer.fastMode')}
+            helperText={t('noteServer.fastModeHelper')}
             value={settingsForm.liveModel.trim() || catalog?.defaultFastModel || DEFAULT_LIVE_MODEL}
             options={hostedFastOptions}
             disabled={catalogLoading && !catalog}
@@ -475,8 +547,8 @@ export function NoteServerSettingsSection({
 
           <CustomSelect
             id="settings-deep-mode"
-            label="Deep Summary Mode"
-            helperText="Used to clean up notes during pauses"
+            label={t('noteServer.deepMode')}
+            helperText={t('noteServer.deepModeHelper')}
             value={
               settingsForm.consolidatorModel.trim() ||
               catalog?.defaultDeepModel ||
@@ -505,15 +577,15 @@ export function NoteServerSettingsSection({
             >
               <div className="flex flex-col gap-1">
                 <span className="text-[14px] font-semibold" style={{ color: 'var(--danger-text)' }}>
-                  Could not unlock saved keys
+                  {t('noteServer.vaultCorruptedTitle')}
                 </span>
                 <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-                  Enter a new access key or reset saved keys to continue.
+                  {t('noteServer.vaultCorruptedDesc')}
                 </span>
               </div>
               <div>
                 <CustomButton variant="secondary" visualSize="sm" onClick={onResetSavedKeys}>
-                  Reset saved keys
+                  {t('noteServer.resetSavedKeys')}
                 </CustomButton>
               </div>
             </div>
@@ -521,7 +593,7 @@ export function NoteServerSettingsSection({
 
           <CustomInput
             id="settings-server-address"
-            label="Server Address"
+            label={t('noteServer.serverAddress')}
             placeholder="http://127.0.0.1:8045/v1"
             monospace
             spellCheck={false}
@@ -534,21 +606,15 @@ export function NoteServerSettingsSection({
           <div className="flex flex-col gap-1.5">
             <CustomInput
               id="settings-access-key"
-              label="Access Key"
+              label={t('noteServer.accessKey')}
               type="password"
               revealToggle
               monospace
               spellCheck={false}
               placeholder={
-                hasSavedApiKey && !clearApiKey ? 'Saved securely on this device' : undefined
+                hasSavedApiKey && !clearApiKey ? savedKeyStatusText : undefined
               }
-              helperText={
-                hasSavedApiKey
-                  ? clearApiKey
-                    ? 'Will be removed when you save'
-                    : 'Leave blank to keep saved key'
-                  : undefined
-              }
+              helperText={accessKeyHelper}
               value={settingsForm.apiKey}
               onChange={(e) => {
                 const nextVal = e.target.value;
@@ -566,7 +632,7 @@ export function NoteServerSettingsSection({
                     color: clearApiKey ? 'var(--danger-text)' : 'var(--success-text)',
                   }}
                 >
-                  {clearApiKey ? 'Marked for removal' : 'Saved securely on this device'}
+                  {clearApiKey ? t('settings.markedForRemoval') : savedKeyStatusText}
                 </span>
                 <CustomButton
                   variant="ghost"
@@ -574,7 +640,7 @@ export function NoteServerSettingsSection({
                   aria-label={clearApiKey ? 'Keep saved access key' : 'Clear saved access key'}
                   onClick={onToggleClearApiKey}
                 >
-                  {clearApiKey ? 'Keep' : 'Clear'}
+                  {clearApiKey ? t('noteServer.keep') : t('noteServer.clear')}
                 </CustomButton>
               </div>
             ) : null}
@@ -588,7 +654,7 @@ export function NoteServerSettingsSection({
               disabled={settingsForm.baseUrl.trim().length === 0}
               onClick={() => void handleProbePersonalModels()}
             >
-              {personalProbeLoading ? 'Checking modes...' : 'Check available modes'}
+              {personalProbeLoading ? t('noteServer.checkingModes') : t('noteServer.checkModes')}
             </CustomButton>
             {personalProbeStatus ? (
               <span
@@ -609,8 +675,8 @@ export function NoteServerSettingsSection({
             <div className="flex flex-col gap-2">
               <CustomSelect
                 id={fastSelectedInPersonal ? 'settings-fast-mode' : 'settings-fast-mode-picker'}
-                label="Fast Note Mode"
-                helperText={fastSelectedInPersonal ? 'Used for real-time notes during class' : undefined}
+                label={t('noteServer.fastMode')}
+                helperText={fastSelectedInPersonal ? t('noteServer.fastModeHelper') : undefined}
                 value={
                   fastSelectedInPersonal
                     ? settingsForm.liveModel.trim()
@@ -630,7 +696,7 @@ export function NoteServerSettingsSection({
                 <CustomInput
                   id="settings-fast-mode"
                   label="Custom fast mode name"
-                  helperText="Used for real-time notes during class"
+                  helperText={t('noteServer.fastModeHelper')}
                   placeholder="Enter a custom mode name"
                   monospace
                   spellCheck={false}
@@ -644,8 +710,8 @@ export function NoteServerSettingsSection({
           ) : (
             <CustomInput
               id="settings-fast-mode"
-              label="Fast Note Mode"
-              helperText="Used for real-time notes during class"
+              label={t('noteServer.fastMode')}
+              helperText={t('noteServer.fastModeHelper')}
               monospace
               spellCheck={false}
               value={settingsForm.liveModel}
@@ -659,8 +725,8 @@ export function NoteServerSettingsSection({
             <div className="flex flex-col gap-2">
               <CustomSelect
                 id={deepSelectedInPersonal ? 'settings-deep-mode' : 'settings-deep-mode-picker'}
-                label="Deep Summary Mode"
-                helperText={deepSelectedInPersonal ? 'Used to clean up notes during pauses' : undefined}
+                label={t('noteServer.deepMode')}
+                helperText={deepSelectedInPersonal ? t('noteServer.deepModeHelper') : undefined}
                 value={
                   deepSelectedInPersonal
                     ? settingsForm.consolidatorModel.trim()
@@ -680,7 +746,7 @@ export function NoteServerSettingsSection({
                 <CustomInput
                   id="settings-deep-mode"
                   label="Custom deep mode name"
-                  helperText="Used to clean up notes during pauses"
+                  helperText={t('noteServer.deepModeHelper')}
                   placeholder="Enter a custom mode name"
                   monospace
                   spellCheck={false}
@@ -697,8 +763,8 @@ export function NoteServerSettingsSection({
           ) : (
             <CustomInput
               id="settings-deep-mode"
-              label="Deep Summary Mode"
-              helperText="Used to clean up notes during pauses"
+              label={t('noteServer.deepMode')}
+              helperText={t('noteServer.deepModeHelper')}
               monospace
               spellCheck={false}
               value={settingsForm.consolidatorModel}
@@ -710,9 +776,9 @@ export function NoteServerSettingsSection({
 
           <CustomSelect
             id="settings-thinking-effort"
-            label="AI thinking"
+            label={t('noteServer.aiThinking')}
             value={settingsForm.thinkingEffortMode ?? 'model-default'}
-            options={THINKING_EFFORT_OPTIONS}
+            options={thinkingEffortOptions}
             onChange={(val) =>
               onChangeSettings((prev) => ({
                 ...prev,
@@ -721,8 +787,7 @@ export function NoteServerSettingsSection({
             }
           />
           <p className="m-0 text-[12px]" style={{ color: 'var(--text-secondary)' }}>
-            Automatic lets the model choose. Fast responds sooner; Deep may take longer. Some
-            models do not support every level.
+            {t('noteServer.thinkingDesc')}
           </p>
           {settingsForm.thinkingEffortMode === 'custom' ? (
             <CustomInput
@@ -754,7 +819,7 @@ export function NoteServerSettingsSection({
               className="flex min-h-[44px] w-full cursor-pointer items-center justify-between gap-2 px-3.5 text-left text-[13.5px] font-medium"
               style={{ color: 'var(--text-primary)' }}
             >
-              <span>Private Access</span>
+              <span>{t('noteServer.privateAccess')}</span>
               <Icon name={privateOpen ? 'chevron-down' : 'chevron-right'} size={16} />
             </button>
 
@@ -765,7 +830,7 @@ export function NoteServerSettingsSection({
               >
                 <CustomInput
                   id="settings-service-id"
-                  label="Service ID"
+                  label={t('noteServer.serviceId')}
                   monospace
                   spellCheck={false}
                   value={settingsForm.cfAccessClientId}
@@ -779,23 +844,17 @@ export function NoteServerSettingsSection({
                 <div className="flex flex-col gap-1.5">
                   <CustomInput
                     id="settings-service-secret"
-                    label="Service Secret"
+                    label={t('noteServer.serviceSecret')}
                     type="password"
                     revealToggle
                     monospace
                     spellCheck={false}
                     placeholder={
                       hasSavedCfSecret && !clearCfAccessSecret
-                        ? 'Saved securely on this device'
+                        ? savedKeyStatusText
                         : undefined
                     }
-                    helperText={
-                      hasSavedCfSecret
-                        ? clearCfAccessSecret
-                          ? 'Will be removed when you save'
-                          : 'Leave blank to keep saved secret'
-                        : undefined
-                    }
+                    helperText={cfSecretHelper}
                     value={settingsForm.cfAccessClientSecret}
                     onChange={(e) => {
                       const nextVal = e.target.value;
@@ -819,8 +878,8 @@ export function NoteServerSettingsSection({
                         }}
                       >
                         {clearCfAccessSecret
-                          ? 'Marked for removal'
-                          : 'Saved securely on this device'}
+                          ? t('settings.markedForRemoval')
+                          : savedKeyStatusText}
                       </span>
                       <CustomButton
                         variant="ghost"
@@ -832,7 +891,7 @@ export function NoteServerSettingsSection({
                         }
                         onClick={onToggleClearCfSecret}
                       >
-                        {clearCfAccessSecret ? 'Keep' : 'Clear'}
+                        {clearCfAccessSecret ? t('noteServer.keep') : t('noteServer.clear')}
                       </CustomButton>
                     </div>
                   ) : null}
@@ -840,12 +899,23 @@ export function NoteServerSettingsSection({
               </div>
             ) : null}
           </div>
+
+          {showRememberKeysToggle && onChangeRememberKeysOnDevice ? (
+            <CustomSwitch
+              id="settings-remember-keys-switch"
+              size="sm"
+              label={t('settings.rememberKeys')}
+              description={t('settings.rememberKeysDesc')}
+              checked={rememberKeysOnDevice}
+              onCheckedChange={onChangeRememberKeysOnDevice}
+            />
+          ) : null}
         </div>
       )}
 
       <div className="flex flex-wrap items-center gap-3">
         <CustomButton variant="secondary" visualSize="sm" loading={testing} onClick={onTestConnection}>
-          Test Connection
+          {t('noteServer.testConnection')}
         </CustomButton>
         {connectionStatusText ? (
           <span
@@ -864,6 +934,107 @@ export function NoteServerSettingsSection({
           </span>
         ) : null}
       </div>
+
+      {onChangeCloudBaseUrl ? (
+        <div className="pt-1">
+          <CustomButton
+            variant="ghost"
+            visualSize="xs"
+            aria-expanded={cloudUrlOpen}
+            onClick={() => setCloudUrlOpen((prev) => !prev)}
+          >
+            <Icon name={cloudUrlOpen ? 'chevron-down' : 'chevron-right'} size={14} />
+            <span>Custom Keyleaf Server</span>
+          </CustomButton>
+
+          {cloudUrlOpen ? (
+            <div
+              className="mt-2 flex flex-col gap-2.5 rounded-lg p-3"
+              style={{
+                backgroundColor: 'var(--bg-rail)',
+                border: '1px solid var(--border-hairline)',
+              }}
+            >
+              <CustomInput
+                id="settings-cloud-server-address"
+                label="Keyleaf Server Address"
+                placeholder="https://api.example.com"
+                monospace
+                spellCheck={false}
+                helperText="Connect to a self-hosted Keyleaf Server for account sync and hosted notes."
+                value={cloudUrlInput}
+                onChange={(e) => {
+                  setCloudUrlInput(e.target.value);
+                  setCloudUrlMessage(null);
+                }}
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <CustomButton
+                  variant="secondary"
+                  visualSize="xs"
+                  onClick={() => {
+                    const trimmed = cloudUrlInput.trim();
+                    if (trimmed.length === 0) {
+                      onChangeCloudBaseUrl(null);
+                      setCloudUrlMessage({ ok: true, text: 'Cleared custom server address.' });
+                      return;
+                    }
+                    try {
+                      const parsed = new URL(trimmed);
+                      const isLocal =
+                        parsed.protocol === 'http:' &&
+                        (parsed.hostname === '127.0.0.1' ||
+                          parsed.hostname === 'localhost' ||
+                          parsed.hostname === '::1' ||
+                          parsed.hostname === '[::1]');
+                      if (parsed.protocol !== 'https:' && !isLocal) {
+                        setCloudUrlMessage({
+                          ok: false,
+                          text: 'Use an https:// address (or localhost for local testing).',
+                        });
+                        return;
+                      }
+                      onChangeCloudBaseUrl(trimmed);
+                      setCloudUrlMessage({ ok: true, text: 'Keyleaf Server address updated.' });
+                    } catch {
+                      setCloudUrlMessage({
+                        ok: false,
+                        text: 'Enter a valid server address starting with https://.',
+                      });
+                    }
+                  }}
+                >
+                  Apply address
+                </CustomButton>
+                {cloudBaseUrl ? (
+                  <CustomButton
+                    variant="ghost"
+                    visualSize="xs"
+                    onClick={() => {
+                      setCloudUrlInput('');
+                      onChangeCloudBaseUrl(null);
+                      setCloudUrlMessage({ ok: true, text: 'Reset to default server.' });
+                    }}
+                  >
+                    Reset
+                  </CustomButton>
+                ) : null}
+              </div>
+              {cloudUrlMessage ? (
+                <span
+                  role="status"
+                  className="text-[12px] font-medium"
+                  style={{
+                    color: cloudUrlMessage.ok ? 'var(--success-text)' : 'var(--danger-text)',
+                  }}
+                >
+                  {cloudUrlMessage.text}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </section>
   );
 }

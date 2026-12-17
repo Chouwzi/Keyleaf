@@ -190,12 +190,14 @@ interface StoredNotebookPayload {
 
 function readSessionSecrets(
   secretStorage: Storage | null,
+  storageKey: string = PC_SECRETS_SESSION_KEY,
+  allowLegacyFallback: boolean = true,
 ): { secrets: Partial<NotebookStoredSecrets>; migratedFromLegacy: boolean } {
   if (!secretStorage) return { secrets: {}, migratedFromLegacy: false };
   try {
-    let raw = secretStorage.getItem(PC_SECRETS_SESSION_KEY);
+    let raw = secretStorage.getItem(storageKey);
     let migratedFromLegacy = false;
-    if (!raw) {
+    if (!raw && allowLegacyFallback) {
       raw = secretStorage.getItem(LEGACY_PC_SECRETS_SESSION_KEY);
       migratedFromLegacy = Boolean(raw);
     }
@@ -209,7 +211,7 @@ function readSessionSecrets(
     };
     if (migratedFromLegacy) {
       try {
-        secretStorage.setItem(PC_SECRETS_SESSION_KEY, raw);
+        secretStorage.setItem(storageKey, raw);
         secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
       } catch {
         // Ignore storage errors during best-effort migration
@@ -224,18 +226,43 @@ function readSessionSecrets(
 function writeSessionSecrets(
   secretStorage: Storage | null,
   secrets: NotebookStoredSecrets,
+  storageKey: string = PC_SECRETS_SESSION_KEY,
+  clearLegacyKey: boolean = true,
 ): void {
   if (!secretStorage) return;
   try {
-    secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
+    if (clearLegacyKey) {
+      secretStorage.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
+    }
     if (!secrets.apiKey && !secrets.cfAccessClientSecret) {
-      secretStorage.removeItem(PC_SECRETS_SESSION_KEY);
+      secretStorage.removeItem(storageKey);
       return;
     }
-    secretStorage.setItem(PC_SECRETS_SESSION_KEY, JSON.stringify(secrets));
+    secretStorage.setItem(storageKey, JSON.stringify(secrets));
   } catch {
     // Gracefully degrade to in-memory secrets when sessionStorage is unavailable
   }
+}
+
+export function scrubSessionSecrets(secretStorage?: Storage | null): void {
+  const target =
+    secretStorage !== undefined ? secretStorage : resolveSafeBrowserStorage('sessionStorage');
+  if (!target) return;
+  try {
+    target.removeItem(PC_SECRETS_SESSION_KEY);
+    target.removeItem(LEGACY_PC_SECRETS_SESSION_KEY);
+  } catch {
+    // Ignore restricted sessionStorage errors
+  }
+}
+
+export function persistSessionSecretsFallback(
+  secrets: NotebookStoredSecrets,
+  secretStorage?: Storage | null,
+): void {
+  const target =
+    secretStorage !== undefined ? secretStorage : resolveSafeBrowserStorage('sessionStorage');
+  writeSessionSecrets(target, secrets);
 }
 
 function readLegacyStudioPreferences(storage: Storage | null): Partial<StudioPreferences> | null {
@@ -258,6 +285,7 @@ export interface PcNotebookPersistenceOptions {
 export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter {
   private readonly storage: Storage | null;
   private readonly secretStorage: Storage | null;
+  private userScopeKey: string | null = null;
 
   constructor(options: PcNotebookPersistenceOptions = {}) {
     this.storage =
@@ -272,10 +300,33 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
           : resolveSafeBrowserStorage('sessionStorage');
   }
 
+  setUserScope(userId: string | null): void {
+    const cleaned =
+      typeof userId === 'string' && userId.trim().length > 0
+        ? userId.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 96) || null
+        : null;
+    this.userScopeKey = cleaned;
+  }
+
+  getUserScope(): string | null {
+    return this.userScopeKey;
+  }
+
+  private getActiveStorageKey(): string {
+    return this.userScopeKey ? `${STORAGE_KEY}:user:${this.userScopeKey}` : STORAGE_KEY;
+  }
+
+  private getActiveSecretsKey(): string {
+    return this.userScopeKey
+      ? `${PC_SECRETS_SESSION_KEY}:user:${this.userScopeKey}`
+      : PC_SECRETS_SESSION_KEY;
+  }
+
   load(defaults: NotebookPersistenceDefaults): NotebookPersistenceLoadResult {
+    const isUserScoped = this.userScopeKey !== null;
     const { secrets: sessionSecrets, migratedFromLegacy: migratedSecrets } =
-      readSessionSecrets(this.secretStorage);
-    const legacyPrefs = readLegacyStudioPreferences(this.storage);
+      readSessionSecrets(this.secretStorage, this.getActiveSecretsKey(), !isUserScoped);
+    const legacyPrefs = isUserScoped ? null : readLegacyStudioPreferences(this.storage);
     const defaultPreferences = normalizeStudioPreferences(
       legacyPrefs,
       defaults.preferences ?? DEFAULT_STUDIO_PREFERENCES,
@@ -283,9 +334,10 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
 
     if (this.storage) {
       try {
-        let raw = this.storage.getItem(STORAGE_KEY);
+        const activeKey = this.getActiveStorageKey();
+        let raw = this.storage.getItem(activeKey);
         let migratedNotebookKey = false;
-        if (!raw) {
+        if (!raw && !this.userScopeKey) {
           raw = this.storage.getItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
           migratedNotebookKey = Boolean(raw);
         }
@@ -314,7 +366,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                 ? rawSettings.baseUrl
                 : defaults.endpoint.baseUrl;
             const allowDefaultDevSecrets =
-              resolvedBaseUrl.trim() === defaults.endpoint.baseUrl.trim();
+              !isUserScoped && resolvedBaseUrl.trim() === defaults.endpoint.baseUrl.trim();
             const defaultApiKey = allowDefaultDevSecrets ? defaults.secrets.apiKey : '';
             const defaultCfSecret = allowDefaultDevSecrets
               ? defaults.secrets.cfAccessClientSecret
@@ -327,6 +379,12 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
               sessionSecrets.cfAccessClientSecret !== undefined
                 ? sessionSecrets.cfAccessClientSecret
                 : legacyCfSecret || defaultCfSecret;
+            const secretsFromFallbackDefault =
+              sessionSecrets.apiKey === undefined &&
+              sessionSecrets.cfAccessClientSecret === undefined &&
+              legacyApiKey.length === 0 &&
+              legacyCfSecret.length === 0 &&
+              (resolvedApiKey.length > 0 || resolvedCfSecret.length > 0);
 
             const needsSaveSecrets =
               migratedSecrets ||
@@ -391,6 +449,7 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
                 apiKey: resolvedApiKey,
                 cfAccessClientSecret: resolvedCfSecret,
               },
+              secretsFromFallbackDefault,
               needsSaveSnapshot:
                 migratedNotebookKey || needsSchemaMigration || hasLegacyLocalSecrets,
               needsSaveSecrets,
@@ -419,12 +478,22 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
       },
       secrets: {
         apiKey:
-          sessionSecrets.apiKey !== undefined ? sessionSecrets.apiKey : defaults.secrets.apiKey,
+          sessionSecrets.apiKey !== undefined
+            ? sessionSecrets.apiKey
+            : isUserScoped
+              ? ''
+              : defaults.secrets.apiKey,
         cfAccessClientSecret:
           sessionSecrets.cfAccessClientSecret !== undefined
             ? sessionSecrets.cfAccessClientSecret
-            : defaults.secrets.cfAccessClientSecret,
+            : isUserScoped
+              ? ''
+              : defaults.secrets.cfAccessClientSecret,
       },
+      secretsFromFallbackDefault:
+        sessionSecrets.apiKey === undefined &&
+        sessionSecrets.cfAccessClientSecret === undefined &&
+        (defaults.secrets.apiKey.length > 0 || defaults.secrets.cfAccessClientSecret.length > 0),
       needsSaveSecrets: migratedSecrets,
     };
   }
@@ -453,15 +522,31 @@ export class PcStorageNotebookPersistence implements NotebookPersistenceAdapter 
       revision: snapshot.revision,
     };
     try {
-      this.storage.setItem(STORAGE_KEY, JSON.stringify(payload));
-      this.storage.removeItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
+      this.storage.setItem(this.getActiveStorageKey(), JSON.stringify(payload));
+      if (!this.userScopeKey) {
+        this.storage.removeItem(LEGACY_PC_NOTEBOOK_STORAGE_KEY);
+      }
     } catch {
       // Ignore storage quota errors in restricted/private browsers
     }
   }
 
   saveSecrets(secrets: NotebookStoredSecrets): void {
-    writeSessionSecrets(this.secretStorage, secrets);
+    writeSessionSecrets(
+      this.secretStorage,
+      secrets,
+      this.getActiveSecretsKey(),
+      this.userScopeKey === null,
+    );
+  }
+
+  clearActiveSecrets(): void {
+    if (!this.secretStorage) return;
+    try {
+      this.secretStorage.removeItem(this.getActiveSecretsKey());
+    } catch {
+      // Ignore restricted storage environments
+    }
   }
 }
 

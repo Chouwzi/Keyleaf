@@ -4,6 +4,7 @@ import { AudioBookmarkNode } from './extensions/AudioBookmarkNode';
 import { BlockSchemaExtension } from './extensions/blockSchema';
 import { CalloutNode } from './extensions/CalloutNode';
 import { CodeBlockNode } from './extensions/CodeBlockNode';
+import { FindHighlightExtension } from './extensions/findHighlightPlugin';
 import { HighlightMark } from './extensions/HighlightMark';
 import { FontSizeMark, InlineDrawingNode, TextColorMark } from './extensions/richTextExtras';
 import { InlineMathNode } from './extensions/InlineMathNode';
@@ -33,6 +34,7 @@ export interface CreateLivingEditorOptions {
 
 export function buildLivingEditorExtensions(options: {
   onSeekAudio: (audioStartMs: number) => void;
+  onToggleBookmarkPlayback?: (blockId: string, audioStartMs: number, isClipPlaying: boolean) => void;
   getTheme: () => AppTheme;
   onEditBlock?: CreateLivingEditorOptions['onEditBlock'];
   onSlashPopoverDismiss?: CreateLivingEditorOptions['onSlashPopoverDismiss'];
@@ -42,6 +44,7 @@ export function buildLivingEditorExtensions(options: {
 
   return [
     createStarterExtension(),
+    FindHighlightExtension,
     HighlightMark,
     FontSizeMark,
     TextColorMark,
@@ -68,6 +71,7 @@ export function buildLivingEditorExtensions(options: {
     AudioBookmarkNode.configure({
       onSeekAudio: options.onSeekAudio,
       onSeekTimestamp,
+      onToggleBookmarkPlayback: options.onToggleBookmarkPlayback,
     }),
     TableBlockNode.configure({
       onSeekAudio: onSeekTimestamp,

@@ -1,10 +1,16 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   DEFAULT_EXPORT_OPTIONS,
   type LectureExportOptions,
 } from '../shared/noteFormatting';
+import {
+  STARRED_LECTURES_CHANGED,
+  STARRED_LECTURES_STORAGE_KEY,
+  readStarredLectureIds,
+  writeStarredLectureIds,
+} from '../shared/starredLectures';
 
-export type WorkspaceView = 'lecture' | 'home' | 'course' | 'welcome';
+export type WorkspaceView = 'lecture' | 'home' | 'course' | 'welcome' | 'ai-chat';
 
 export type ProfileProvider = 'guest' | 'email' | 'google' | 'facebook' | 'github';
 
@@ -20,10 +26,11 @@ export interface UserProfile {
 export interface WorkspaceUiPreferences {
   exportOptions: LectureExportOptions;
   lastActiveView: WorkspaceView;
+  mobileShowTimestamps: boolean;
 }
 
 export const USER_PROFILE_STORAGE_KEY = 'keyleaf_user_profile_v1';
-export const STARRED_LECTURES_STORAGE_KEY = 'keyleaf_starred_lectures_v1';
+export { STARRED_LECTURES_STORAGE_KEY, readStarredLectureIds, writeStarredLectureIds };
 export const WORKSPACE_UI_PREFS_STORAGE_KEY = 'keyleaf_workspace_ui_prefs_v1';
 
 export const GUEST_USER_PROFILE: UserProfile = {
@@ -38,6 +45,7 @@ export const GUEST_USER_PROFILE: UserProfile = {
 export const DEFAULT_WORKSPACE_UI_PREFERENCES: WorkspaceUiPreferences = {
   exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
   lastActiveView: 'lecture',
+  mobileShowTimestamps: false,
 };
 
 const VALID_PROVIDERS: ReadonlySet<string> = new Set([
@@ -48,10 +56,14 @@ const VALID_PROVIDERS: ReadonlySet<string> = new Set([
   'github',
 ]);
 
-const VALID_VIEWS: ReadonlySet<string> = new Set(['lecture', 'home', 'course', 'welcome']);
+const VALID_VIEWS: ReadonlySet<string> = new Set([
+  'lecture',
+  'home',
+  'course',
+  'welcome',
+  'ai-chat',
+]);
 const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-const MAX_STARRED_LECTURE_IDS = 500;
-const MAX_STARRED_ID_LENGTH = 128;
 
 function sanitizeStoredText(value: string): string {
   return value.replace(CONTROL_AND_BIDI_RE, '').trim();
@@ -151,54 +163,6 @@ export function writeStoredUserProfile(
   }
 }
 
-export function readStarredLectureIds(storage?: Storage | null): string[] {
-  const target = resolveStorage(storage);
-  if (!target) return [];
-  try {
-    const raw = target.getItem(STARRED_LECTURES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const unique = new Set<string>();
-    for (const item of parsed) {
-      if (typeof item === 'string') {
-        const clean = sanitizeStoredText(item);
-        if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH) {
-          unique.add(clean);
-          if (unique.size >= MAX_STARRED_LECTURE_IDS) break;
-        }
-      }
-    }
-    return Array.from(unique);
-  } catch {
-    return [];
-  }
-}
-
-export function writeStarredLectureIds(
-  ids: readonly string[],
-  storage?: Storage | null,
-): void {
-  const target = resolveStorage(storage);
-  if (!target) return;
-  try {
-    const unique: string[] = [];
-    const seen = new Set<string>();
-    for (const id of ids) {
-      if (typeof id !== 'string') continue;
-      const clean = sanitizeStoredText(id);
-      if (clean.length > 0 && clean.length <= MAX_STARRED_ID_LENGTH && !seen.has(clean)) {
-        seen.add(clean);
-        unique.push(clean);
-        if (unique.length >= MAX_STARRED_LECTURE_IDS) break;
-      }
-    }
-    target.setItem(STARRED_LECTURES_STORAGE_KEY, JSON.stringify(unique));
-  } catch {
-    // Ignore restricted storage environments
-  }
-}
-
 export function readWorkspaceUiPreferences(
   storage?: Storage | null,
 ): WorkspaceUiPreferences {
@@ -207,6 +171,7 @@ export function readWorkspaceUiPreferences(
     return {
       exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
       lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+      mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
     };
   }
   try {
@@ -215,6 +180,7 @@ export function readWorkspaceUiPreferences(
       return {
         exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
         lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+        mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
       };
     }
     const parsedRaw: unknown = JSON.parse(raw);
@@ -222,6 +188,7 @@ export function readWorkspaceUiPreferences(
       return {
         exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
         lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+        mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
       };
     }
     const parsed = parsedRaw as Partial<WorkspaceUiPreferences>;
@@ -248,11 +215,16 @@ export function readWorkspaceUiPreferences(
     const lastActiveView: WorkspaceView = VALID_VIEWS.has(String(parsed.lastActiveView))
       ? (parsed.lastActiveView as WorkspaceView)
       : DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView;
-    return { exportOptions, lastActiveView };
+    const mobileShowTimestamps =
+      typeof parsed.mobileShowTimestamps === 'boolean'
+        ? parsed.mobileShowTimestamps
+        : DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps;
+    return { exportOptions, lastActiveView, mobileShowTimestamps };
   } catch {
     return {
       exportOptions: { ...DEFAULT_EXPORT_OPTIONS },
       lastActiveView: DEFAULT_WORKSPACE_UI_PREFERENCES.lastActiveView,
+      mobileShowTimestamps: DEFAULT_WORKSPACE_UI_PREFERENCES.mobileShowTimestamps,
     };
   }
 }
@@ -301,6 +273,17 @@ export function useStarredLectures(): {
     () => new Set(readStarredLectureIds()),
   );
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleSync = () => {
+      setStarredIds(new Set(readStarredLectureIds()));
+    };
+    window.addEventListener(STARRED_LECTURES_CHANGED, handleSync);
+    return () => {
+      window.removeEventListener(STARRED_LECTURES_CHANGED, handleSync);
+    };
+  }, []);
+
   const isStarred = useCallback(
     (lectureId: string) => starredIds.has(lectureId),
     [starredIds],
@@ -310,12 +293,19 @@ export function useStarredLectures(): {
     if (!lectureId) return;
     setStarredIds((prev) => {
       const next = new Set(prev);
+      let nextStarred = false;
       if (next.has(lectureId)) {
         next.delete(lectureId);
+        nextStarred = false;
       } else {
         next.add(lectureId);
+        nextStarred = true;
       }
-      writeStarredLectureIds(Array.from(next));
+      writeStarredLectureIds(Array.from(next), undefined, {
+        source: 'local',
+        lectureId,
+        starred: nextStarred,
+      });
       return next;
     });
   }, []);
@@ -345,6 +335,10 @@ export function useWorkspaceUiPreferences(): {
           next.lastActiveView && VALID_VIEWS.has(next.lastActiveView)
             ? next.lastActiveView
             : prev.lastActiveView,
+        mobileShowTimestamps:
+          typeof next.mobileShowTimestamps === 'boolean'
+            ? next.mobileShowTimestamps
+            : prev.mobileShowTimestamps,
       };
       writeWorkspaceUiPreferences(merged);
       return merged;

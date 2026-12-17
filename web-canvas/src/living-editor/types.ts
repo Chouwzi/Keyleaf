@@ -1,9 +1,12 @@
+import type { Editor } from '@tiptap/core';
 import type { ReactNode, RefObject } from 'react';
 import type { IntentPayloadForOp, IntentReply, PlaybackTelemetryPayload } from '../bridge-client/hostLink';
 import type { EditorAttachmentHandle, EditorProjectionSink } from '../bridge-client/projectionCore';
 import type { AppTheme, ApplyPatchOpsPayload, BlockType, NoteBlock } from '../bridge-client/types';
+import type { AudioRecoveryView } from '../shared/audioRecoveryTypes';
 
 export type EditorMode = 'live' | 'edit';
+export type LivingEditorInstance = Editor;
 
 export interface LivingEditorProps {
   lectureId: string | null;
@@ -20,13 +23,19 @@ export interface LivingEditorProps {
   showJumpToLive?: boolean;
   theme: AppTheme;
   activePlaybackMs: number | null;
+  isPlayingAudio?: boolean;
   highlightedBlockId: string | null;
   restoreAnchorBlockId?: string | null;
   headerSlot?: ReactNode;
   bottomOverlayRef?: RefObject<HTMLElement | null>;
+  onEditorReady?: (editor: LivingEditorInstance | null) => void;
+  hideInlineToolbar?: boolean;
+  showTimestamps?: boolean;
+  enableMobileTimestampPeek?: boolean;
   onFinishEditing?: () => void;
   onAnchorRestored?: () => void;
   onSeekAudio: (lectureId: string, positionMs: number) => void;
+  onTogglePlayPause?: (lectureId: string) => void;
   onEditBlock?: (input: {
     lectureId: string;
     blockId: string;
@@ -42,6 +51,17 @@ export interface LivingEditorProps {
   onSaveAnchor?: (lectureId: string, blockId: string | null) => void;
   onPatchConsumed?: (revision: number) => void;
   onVisualBlocksChange?: (lectureId: string | null, hasBlocks: boolean) => void;
+  audioRecoveryByBlockId?: Readonly<Record<string, AudioRecoveryView>>;
+  onRetryAudioClip?: (lectureId: string, blockId: string) => void;
+  onRetryLectureAudioClips?: (lectureId: string) => void;
+  onDismissAudioClip?: (lectureId: string, blockId: string) => void;
+  onOpenSettings?: () => void;
+  onAboveViewportRecovery?: (info: {
+    lectureId: string;
+    blockId: string;
+    startMs: number;
+    endMs: number;
+  }) => void;
 }
 
 export interface EditorCallbacks {

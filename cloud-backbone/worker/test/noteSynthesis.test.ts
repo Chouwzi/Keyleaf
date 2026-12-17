@@ -3,19 +3,23 @@ import { encodeBytesToBase64Url, type PublicJwk } from '../src/auth';
 import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import {
+  buildGeminiSynthesisResponseSchema,
   DEFAULT_GEMINI_MODEL,
   NoteSynthesisModule,
   sanitizeAiMutations,
+  workerDemoteDegenerateTableToBullets,
+  workerStripMetaPlaceholderPrefixes,
   type SynthesisContextBlock,
 } from '../src/noteSynthesis';
-import { InMemorySyncStorageBackend, OpLogSyncEngine } from '../src/opLogSync';
-import { InMemoryR2Bucket } from '../src/r2Audio';
+import { OpLogSyncEngine } from '../src/opLogSync';
 import {
   CloudApiError,
   USER_ERROR_MESSAGES,
   validateUpstreamUrl,
   type WorkerEnv,
 } from '../src/types';
+import { InMemoryR2Bucket } from './inMemoryR2';
+import { InMemoryAdminStore, InMemorySyncStorageBackend } from './inMemoryStores';
 
 function buildValidOggOpusFixture(extraPayloadBytes: number = 128): Uint8Array<ArrayBuffer> {
   const opusHead = new Uint8Array([
@@ -197,7 +201,7 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
 
     expect(transcoderCalled).toBe(false);
     expect(observedUrl).toBe(
-      'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent',
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
     );
     expect(observedMime).toBe('audio/ogg');
     expect(observedRedirect).toBe('error');
@@ -580,7 +584,9 @@ describe('NoteSynthesisModule — ADR-003 Audio Routing, user_locked Protection 
       existingBlocks: sixBlocksWithoutNewHeading,
     });
 
-    expect(observed.system).toContain('  - ');
+    expect(observed.system).toContain('2-space indented sub-bullets');
+    expect(observed.system).not.toContain('**Key Concept**');
+    expect(observed.system).not.toContain('  - detail');
     expect(observed.system).toContain('blocksSinceHeading');
     expect(observed.system).toContain('1. ');
     expect(observed.context?.['blocksSinceHeading']).toBe(5);
@@ -1160,6 +1166,7 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
 
     const worker = createCloudBackboneWorker({
       syncEngine,
+      adminStore: new InMemoryAdminStore({ syncBackend: backend, clock: () => FIXED_NOW_MS }),
       jwksResolver: async () => ({ keys: [auth.publicJwk] }),
       clock: () => FIXED_NOW_MS,
       fetchFn: (async () =>
@@ -1404,6 +1411,8 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       ],
     });
     const worker = createCloudBackboneWorker({
+      syncEngine: new OpLogSyncEngine(new InMemorySyncStorageBackend(() => FIXED_NOW_MS)),
+      adminStore: new InMemoryAdminStore({ clock: () => FIXED_NOW_MS }),
       jwksResolver: async () => ({ keys: [auth.publicJwk] }),
       clock: () => FIXED_NOW_MS,
       fetchFn: (async (input: RequestInfo | URL) => {
@@ -1483,7 +1492,6 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
   });
 
   test('HIGH-02: synthesize, testModel, and checkProviderHealth quarantine HTTP 400 API_KEY_INVALID keys and fail over to healthy pool keys', async () => {
-    const { InMemoryAdminStore } = await import('../src/adminStore');
     const { GeminiKeyPool, GeminiKeyPoolRuntime } = await import('../src/geminiKeyPool');
 
     let now = FIXED_NOW_MS;
@@ -1569,5 +1577,725 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
 
     const providerProbe = await synth.checkProviderHealth('gemini');
     expect(providerProbe.ok).toBe(true);
+  });
+
+  test('#147 Part A & B (S9/S11): rejects silent PCM16 WAV with 0 upstream calls and validates/applies noteLanguage allowlist', async () => {
+    const buildSilentPcm16Wav = (samplesCount: number): Uint8Array => {
+      const dataSize = samplesCount * 2;
+      const buf = new ArrayBuffer(44 + dataSize);
+      const view = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      bytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+      view.setUint32(4, 36 + dataSize, true);
+      bytes.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+      bytes.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true); // PCM
+      view.setUint16(22, 1, true); // mono
+      view.setUint32(24, 16_000, true);
+      view.setUint32(28, 32_000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      bytes.set([0x64, 0x61, 0x74, 0x61], 36); // data
+      view.setUint32(40, dataSize, true);
+      return bytes;
+    };
+
+    const seenSystemPrompts: string[] = [];
+    let fetchCalls = 0;
+    const fetchSpy: typeof fetch = async (_url, init) => {
+      fetchCalls += 1;
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        system_instruction?: { parts?: Array<{ text?: string }> };
+      };
+      seenSystemPrompts.push(parsed.system_instruction?.parts?.[0]?.text ?? '');
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      verbatimTranscript: '',
+                      answerMd: null,
+                      citations: [],
+                      mutations: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const synth = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-key',
+      fetchFn: fetchSpy,
+    });
+
+    // 1. Silent 1s PCM16 WAV returns immediate empty result with 0 upstream calls (both synthesize & synthesizeStream)
+    const silentWavBase64 = bytesToBase64(buildSilentPcm16Wav(16_000));
+    const silentRes = await synth.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-silent-1',
+      audioWavBase64: silentWavBase64,
+      existingBlocks: [],
+    });
+    expect(silentRes.mutations).toHaveLength(0);
+    expect(silentRes.verbatimTranscript).toBe('');
+    expect(fetchCalls).toBe(0);
+
+    const silentStreamRes = await synth.synthesizeStream({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-silent-1',
+      audioWavBase64: silentWavBase64,
+      existingBlocks: [],
+    });
+    expect(silentStreamRes.status).toBe(200);
+    expect(fetchCalls).toBe(0);
+
+    // 2. Valid noteLanguage ('ja') injects smart language directive without OOP examples (S9 & S11)
+    await synth.synthesize({
+      action: 'polish',
+      lectureId: 'lec-lang-1',
+      preferences: { summaryStyle: 'study', noteLanguage: 'ja' },
+      existingBlocks: [],
+    });
+    expect(seenSystemPrompts).toHaveLength(1);
+    expect(seenSystemPrompts[0]).toContain('Japanese');
+    expect(seenSystemPrompts[0]).not.toMatch(/Object-Oriented Programming/i);
+
+    // 3. Invalid noteLanguage is strictly rejected (S9)
+    await expect(
+      synth.synthesize({
+        action: 'polish',
+        lectureId: 'lec-lang-bad',
+        preferences: { noteLanguage: 'klingon' as unknown as 'en' },
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'INVALID_REQUEST' });
+  });
+
+  test('Hosted Wave 2 parity: splits embedded ### headings, GFM pipe tables, raw admonitions, giant headings with bullets, and deduplicates identical intra-batch inserts', async () => {
+    const raw = [
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-mix-1',
+          type: 'paragraph',
+          contentMd: [
+            '### So sánh Thực chứng vs Chuẩn tắc',
+            '| Tiêu chí | Thực chứng | Chuẩn tắc |',
+            '| --- | --- | --- |',
+            '| Bản chất | Khách quan | Chủ quan |',
+            '> [!IMPORTANT] Exam Tip',
+            '> Phân biệt kỹ hai khái niệm này trong đề thi.',
+          ].join('\n'),
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-dup-1',
+          type: 'bullet',
+          contentMd: '- Chi phí cơ hội là giá trị của phương án tốt nhất bị bỏ qua.',
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-dup-2',
+          type: 'bullet',
+          contentMd: '- Chi phí cơ hội là giá trị của phương án tốt nhất bị bỏ qua.',
+          status: 'draft',
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: null,
+        block: {
+          id: 'w-giant-h2',
+          type: 'h2',
+          contentMd: '## Phân loại\n- Kinh tế vi mô\n- Kinh tế vĩ mô',
+          status: 'draft',
+        },
+      },
+    ];
+
+    const res = sanitizeAiMutations(raw, new Set());
+    const insertedBlocks = res.mutations
+      .filter((m): m is Extract<typeof m, { type: 'insert' }> => m.type === 'insert')
+      .map((m) => m.block);
+
+    // w-mix-1 split into h3 + table paragraph + native exam_tip callout (3)
+    // w-dup-2 dropped as exact duplicate (1 surviving)
+    // w-giant-h2 split into h2 + body (2) -> total 6
+    expect(insertedBlocks).toHaveLength(6);
+    expect(insertedBlocks[0]!.type).toBe('h3');
+    expect(insertedBlocks[0]!.contentMd).toBe('So sánh Thực chứng vs Chuẩn tắc');
+    expect(insertedBlocks[1]!.type).toBe('paragraph');
+    expect(insertedBlocks[1]!.contentMd).toContain('| Tiêu chí | Thực chứng | Chuẩn tắc |');
+    expect(insertedBlocks[2]!.type).toBe('callout');
+    expect(insertedBlocks[2]!.calloutKind).toBe('exam_tip');
+    expect(insertedBlocks[2]!.contentMd).toBe('Phân biệt kỹ hai khái niệm này trong đề thi.');
+    expect(res.absorbedBlockIdMap['w-dup-2']).toBe('w-dup-1');
+    expect(insertedBlocks[4]!.type).toBe('h2');
+    expect(insertedBlocks[4]!.contentMd).toBe('Phân loại');
+    expect(insertedBlocks[5]!.contentMd).toContain('Kinh tế vi mô');
+
+    // System instructions include delta anti-dup + idempotency guidance
+    const seenPrompts: Record<string, string> = {};
+    const mod = new NoteSynthesisModule({
+      geminiApiKey: 'test-key-parity',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+        };
+        const txt = parsed.system_instruction.parts[0]?.text ?? '';
+        if (txt.includes('(chunk_synthesis)')) seenPrompts['chunk'] = txt;
+        if (txt.includes('(polish)')) seenPrompts['polish'] = txt;
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: '{"mutations":[]}' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    await mod.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-p1',
+      transcriptHint: 'hello',
+      existingBlocks: [],
+    });
+    await mod.synthesize({ action: 'polish', lectureId: 'lec-p2', existingBlocks: [] });
+    expect(seenPrompts['chunk']).toContain('Delta & No Dupes');
+    expect(seenPrompts['polish']).toContain('Idempotency');
+  });
+
+  test('auto-detects AI Studio vs Vertex Express surface for AQ. keys, prevents workerd Illegal invocation, fails over mixed pools, and skips Gemini 3.1 thought parts', async () => {
+    let now = 1_765_450_000_000;
+    const store = new InMemoryAdminStore({ clock: () => now });
+    const env: WorkerEnv = { KEY_ENCRYPTION_SECRET: 'vault-vertex-express-test-secret-2026' };
+    const runtime = new GeminiKeyPoolRuntime();
+
+    const observedCalls: Array<{ url: string; method: string; key: string }> = [];
+    // Strict-`this` fetch simulator reproducing Cloudflare workerd `TypeError: Illegal invocation`
+    // whenever `fetch` is invoked as a class method (`this.fetchFn(...)` with `this !== globalThis`).
+    const strictWorkerdFetch = function (
+      this: unknown,
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ): Promise<Response> {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError('Illegal invocation');
+      }
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const headers = new Headers(init?.headers);
+      const key = headers.get('x-goog-api-key') ?? '';
+      observedCalls.push({ url, method, key });
+
+      if (key.startsWith('AIzaRateLimited')) {
+        return Promise.resolve(new Response('rate limited', { status: 429 }));
+      }
+      // Vertex Express key is rejected on AI Studio (403) and accepted on aiplatform.googleapis.com (200)
+      if (key === 'AQ.Ab8RN6VertexExpressKey001' && url.includes('generativelanguage.googleapis.com')) {
+        return Promise.resolve(new Response('permission denied on AI Studio', { status: 403 }));
+      }
+      // AI Studio AQ. key is rejected on Vertex (403) and accepted on generativelanguage.googleapis.com (200)
+      if (key === 'AQ.Ab8RN6AiStudioKey0000002' && url.includes('aiplatform.googleapis.com')) {
+        return Promise.resolve(new Response('permission denied on Vertex', { status: 403 }));
+      }
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        const sse =
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'Internal reasoning should never leak into JSON.' },
+                    { text: '{"verbatimTranscript":"Vertex streamed ok",' },
+                  ],
+                },
+              },
+            ],
+          })}\n\n` +
+          `data: ${JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [{ text: '"answerMd":"Clean answer","citations":[],"mutations":[]}' }],
+                },
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 20,
+              candidatesTokenCount: 12,
+              thoughtsTokenCount: 8,
+              totalTokenCount: 40,
+            },
+          })}\n\n`;
+        return Promise.resolve(
+          new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+        );
+      }
+
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    { thought: true, text: 'Chain of thought that must be skipped.' },
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Vertex ok',
+                        answerMd: 'Answer from Gemini 3.1 Flash-Lite',
+                        citations: [],
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+            usageMetadata: {
+              promptTokenCount: 15,
+              candidatesTokenCount: 10,
+              thoughtsTokenCount: 5,
+              totalTokenCount: 30,
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    } as typeof fetch;
+
+    const pool = new GeminiKeyPool({
+      store,
+      env,
+      runtime,
+      clock: () => now,
+      fetchFn: strictWorkerdFetch,
+    });
+    await pool.addKeys([
+      { apiKey: 'AIzaRateLimitedKey00001', label: 'Studio429', weight: 10 },
+      { apiKey: 'AQ.Ab8RN6VertexExpressKey001', label: 'VertexExpress', weight: 1 },
+    ]);
+    await pool.setStrategy('round_robin');
+
+    const synth = new NoteSynthesisModule({
+      geminiKeyPool: pool,
+      clock: () => now,
+      fetchFn: strictWorkerdFetch,
+    });
+
+    // 1. Mixed-pool failover: AIza -> AI Studio (429) -> rotates to Vertex AQ. -> tries AI Studio (403) -> falls back to aiplatform (200) and caches surface!
+    const synthResult = await synth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-vertex-1',
+      provider: 'gemini',
+      question: 'Summarize this lecture.',
+      existingBlocks: [],
+    });
+    expect(synthResult.model).toBe('gemini-3.1-flash-lite');
+    expect(synthResult.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(synthResult.usage?.thoughtTokens).toBe(5);
+    expect(observedCalls[0]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+    expect(observedCalls[1]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+    expect(observedCalls[2]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 2. Cached surface: Streaming SSE goes straight to aiplatform.googleapis.com with zero extra retry and skips thought parts!
+    const callsBeforeSse = observedCalls.length;
+    const sseRes = await synth.synthesizeStream({
+      action: 'ask',
+      lectureId: 'lec-vertex-2',
+      provider: 'gemini',
+      question: 'Stream answer',
+      existingBlocks: [],
+    });
+    const sseText = await sseRes.text();
+    expect(sseText).not.toContain('Internal reasoning should never leak');
+    expect(sseText).toContain('Clean answer');
+    expect(observedCalls.length - callsBeforeSse).toBe(1);
+    expect(observedCalls[callsBeforeSse]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:streamGenerateContent?alt=sse',
+    );
+
+    // 3. testModel & checkProviderHealth reuse cached vertex_express surface cleanly
+    const modelProbe = await synth.testModel('gemini', 'gemini-3.1-flash-lite');
+    expect(modelProbe.ok).toBe(true);
+    expect(modelProbe.sampleTokens?.totalTokens).toBe(30);
+
+    const healthProbe = await synth.checkProviderHealth('gemini');
+    expect(healthProbe.ok).toBe(true);
+
+    // 4. AI Studio AQ. key succeeds directly on generativelanguage.googleapis.com in a single call!
+    const aiStudioSynth = new NoteSynthesisModule({
+      geminiApiKey: 'AQ.Ab8RN6AiStudioKey0000002',
+      fetchFn: strictWorkerdFetch,
+    });
+    const beforeStudioCalls = observedCalls.length;
+    const studioRes = await aiStudioSynth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-studio-aq',
+      provider: 'gemini',
+      question: 'Direct AI Studio AQ key',
+      existingBlocks: [],
+    });
+    expect(studioRes.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(observedCalls.length - beforeStudioCalls).toBe(1);
+    expect(observedCalls[beforeStudioCalls]?.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 5. SSRF allowlist still blocks non-synthesis paths on aiplatform.googleapis.com and blocked hosts
+    await expect(
+      synth.synthesize({
+        action: 'ask',
+        lectureId: 'lec-ssrf',
+        provider: 'gemini',
+        question: 'Blocked path',
+        upstreamUrl: 'https://aiplatform.googleapis.com/v1/projects/evil/locations/global/endpoints',
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'UPSTREAM_HOST_BLOCKED' });
+
+    const restrictedSynth = new NoteSynthesisModule({
+      allowedUpstreamHosts: ['api.openai.com'],
+      geminiApiKey: 'AQ.Ab8RN6VertexExpressKey001',
+      fetchFn: strictWorkerdFetch,
+    });
+    await expect(
+      restrictedSynth.synthesize({
+        action: 'ask',
+        lectureId: 'lec-ssrf-2',
+        provider: 'gemini',
+        question: 'Blocked vertex host',
+        existingBlocks: [],
+      }),
+    ).rejects.toMatchObject({ status: 400, code: 'UPSTREAM_HOST_BLOCKED' });
+
+    // 6. HIGH-1: Vertex-only allowlist with explicit Vertex overrideUrl succeeds without touching ai_studio host
+    const vertexOnlySynth = new NoteSynthesisModule({
+      allowedUpstreamHosts: ['aiplatform.googleapis.com'],
+      geminiApiKey: 'AQ.Ab8RN6VertexExpressKey001',
+      fetchFn: strictWorkerdFetch,
+    });
+    const beforeVertexOverride = observedCalls.length;
+    const vertexOverrideRes = await vertexOnlySynth.synthesize({
+      action: 'ask',
+      lectureId: 'lec-vertex-override',
+      provider: 'gemini',
+      question: 'Explicit vertex override',
+      upstreamUrl:
+        'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+      existingBlocks: [],
+    });
+    expect(vertexOverrideRes.answerMd).toBe('Answer from Gemini 3.1 Flash-Lite');
+    expect(observedCalls.length - beforeVertexOverride).toBe(1);
+    expect(observedCalls[beforeVertexOverride]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite:generateContent',
+    );
+
+    // 7. MED-2: checkProviderHealth resolves dynamic Vertex probe model from catalog instead of stale default
+    await store.createModel({
+      id: 'gemini-custom-vertex',
+      displayName: 'Gemini Custom Vertex',
+      provider: 'gemini',
+      tier: 'fast',
+      roles: ['fast', 'deep'],
+      enabled: true,
+      supportsAudio: true,
+      supportsNativeOgg: true,
+      supportsStreaming: true,
+      priority: 1,
+      maxContextTokens: 1_048_576,
+      inputCostPer1mUsd: 0.25,
+      outputCostPer1mUsd: 1.5,
+      description: 'Custom default',
+      setAsDefaultFast: true,
+      setAsDefaultDeep: true,
+    });
+    const beforeDynHealth = observedCalls.length;
+    const dynHealth = await synth.checkProviderHealth('gemini');
+    expect(dynHealth.ok).toBe(true);
+    expect(observedCalls[beforeDynHealth]?.url).toBe(
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-custom-vertex:generateContent',
+    );
+  });
+
+  test('Notion-grade hosted prompt parity across auto/study/concise, item-weighted blocksSinceHeading, and nested list indentation preservation', async () => {
+    const capturedSystems: Record<string, string> = {};
+    const observedCtx: { context: Record<string, unknown> | null } = { context: null };
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          system_instruction: { parts: Array<{ text: string }> };
+          contents: Array<{ parts: Array<{ text?: string }> }>;
+        };
+        const sys = body.system_instruction.parts[0]?.text ?? '';
+        const ctx = JSON.parse(body.contents[0]?.parts[0]?.text ?? '{}') as Record<string, unknown>;
+        const styleMatch = /Style:\s*(\w+)\./.exec(sys);
+        if (styleMatch?.[1]) capturedSystems[styleMatch[1]] = sys;
+        observedCtx.context = ctx;
+
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Heap and Stack nested notes.',
+                        mutations: [],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const singleFiveBulletList: SynthesisContextBlock[] = [
+      { id: 'h-1', sortKey: '0001V', type: 'h2', contentMd: 'Lộ trình DSA', status: 'stable' },
+      {
+        id: 'b-1',
+        sortKey: '0002V',
+        type: 'bullet',
+        contentMd: [
+          '- **Mục 1**: Easy',
+          '  - **Chi tiết**: Khôi phục tư duy',
+          '- **Mục 2**: Medium',
+          '- **Mục 3**: HashMap',
+          '- **Mục 4**: Binary Search',
+          '- **Mục 5**: Daily Challenge',
+        ].join('\n'),
+        status: 'draft',
+      },
+    ];
+
+    for (const style of ['auto', 'study', 'concise'] as const) {
+      await module.synthesize({
+        action: style === 'concise' ? 'polish' : 'chunk_synthesis',
+        lectureId: 'lec-parity',
+        provider: 'gemini',
+        preferences: { summaryStyle: style },
+        existingBlocks: singleFiveBulletList,
+      });
+    }
+
+    for (const style of ['auto', 'study', 'concise'] as const) {
+      const prompt = capturedSystems[style] ?? '';
+      expect(prompt).toContain('singleton h1');
+      expect(prompt).not.toContain('**Key Concept**');
+      expect(prompt).not.toContain('  - detail');
+      expect(prompt).toContain('2-space indented sub-bullets');
+      expect(prompt).toContain('YouTube like/share/subscribe/comment');
+    }
+    expect(capturedSystems['concise']).toContain('Drop Zero-Omission');
+    expect(capturedSystems['study']).toContain('Study Guide');
+    // Single 5-top-item bullet block must weight blocksSinceHeading === 5 (not 1!)
+    expect(observedCtx.context?.['blocksSinceHeading']).toBe(5);
+
+    // Indented nested bullets split around an embedded heading preserve 2- and 3-level relative indentation
+    const splitRes = sanitizeAiMutations(
+      [
+        {
+          type: 'insert',
+          afterBlockId: null,
+          block: {
+            id: 'b-nested',
+            type: 'bullet',
+            contentMd: [
+              '  - **Heap & Stack**: Cấu trúc ưu tiên',
+              '    - **Heap**: Chọn cực trị $O(\\log n)$',
+              '      - **Ứng dụng**: Top-K',
+              '### Phần tiếp theo',
+              '  - **Trie**: Cây tiền tố',
+              '    - **Ứng dụng**: Autocomplete',
+            ].join('\n'),
+            status: 'draft',
+          },
+        },
+      ],
+      new Set(),
+    );
+    expect(splitRes.mutations).toHaveLength(3);
+    expect(splitRes.mutations[0]?.type === 'insert' && splitRes.mutations[0].block.contentMd).toBe(
+      '- **Heap & Stack**: Cấu trúc ưu tiên\n  - **Heap**: Chọn cực trị $O(\\log n)$\n    - **Ứng dụng**: Top-K',
+    );
+    expect(splitRes.mutations[1]?.type === 'insert' && splitRes.mutations[1].block.type).toBe('h3');
+    expect(splitRes.mutations[2]?.type === 'insert' && splitRes.mutations[2].block.contentMd).toBe(
+      '- **Trie**: Cây tiền tố\n  - **Ứng dụng**: Autocomplete',
+    );
+  });
+
+  test('Hosted meeting parity, flat OpenAPI-3.0 envelope responseSchema (LaTeX/code safe), and deterministic anti-slop guards', async () => {
+    // 1. Flat OpenAPI-3.0 envelope-only responseSchema checks (zero $ref, zero additionalProperties, no union arrays)
+    const polishSchema = buildGeminiSynthesisResponseSchema('polish');
+    const schemaJson = JSON.stringify(polishSchema);
+    expect(schemaJson).not.toContain('"$ref"');
+    expect(schemaJson).not.toContain('"additionalProperties"');
+    expect(schemaJson).toContain('"nullable":true');
+    expect(schemaJson).toContain('"suggestedQuestions"');
+    const chunkSchema = buildGeminiSynthesisResponseSchema('chunk_synthesis');
+    expect(JSON.stringify(chunkSchema)).not.toContain('"suggestedQuestions"');
+
+    // 2. Hosted meeting parity + Gemini generationConfig.responseSchema + LaTeX/code escaping round-trip
+    let observedBody: Record<string, unknown> | null = null;
+    const latexAndSlopReply = {
+      verbatimTranscript: 'Union-Find chạy O(alpha(N)) và chốt phương án dùng Postgres.',
+      answerMd: null,
+      citations: [],
+      mutations: [
+        {
+          type: 'insert',
+          afterBlockId: null,
+          block: {
+            id: 'b-slop-1',
+            type: 'bullet',
+            contentMd: '- **Key Concept**: Xây dựng lộ trình tập trung vào $O(\\alpha(N))$ và `diff[l] += val`.',
+            status: 'stable',
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'b-slop-1',
+          block: {
+            id: 'b-tbl-2row',
+            type: 'paragraph',
+            contentMd: [
+              '| Phương án | Ưu điểm | Nhược điểm | Kết luận |',
+              '| --- | --- | --- | --- |',
+              '| Postgres | ACID mạnh | Tốn RAM | Chọn |',
+              '| MongoDB | Linh hoạt | Thiếu join | Loại |',
+            ].join('\n'),
+            status: 'stable',
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'b-tbl-2row',
+          block: {
+            id: 'b-code-esc',
+            type: 'code',
+            codeLang: 'python',
+            contentMd: 'diff[l] += val\nif r + 1 < n:\n    diff[r + 1] -= val  # "Key Concept:" stays untouched in code',
+            status: 'stable',
+          },
+        },
+      ],
+    };
+
+    const mod = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-meeting-schema',
+      fetchFn: (async (_u: RequestInfo | URL, init?: RequestInit) => {
+        observedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(latexAndSlopReply) }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const meetingRes = await mod.synthesize({
+      action: 'polish',
+      lectureId: 'lec-meeting-parity',
+      provider: 'gemini',
+      preferences: { summaryStyle: 'meeting', noteLanguage: 'vi' },
+      existingBlocks: [],
+    });
+
+    const sysPrompt = (
+      observedBody?.['system_instruction'] as { parts?: Array<{ text?: string }> } | undefined
+    )?.parts?.[0]?.text ?? '';
+    expect(sysPrompt).toContain('"Đã chốt"');
+    expect(sysPrompt).toContain('"Việc cần làm"');
+    expect(sysPrompt).toContain('"Cần làm rõ thêm"');
+    expect(sysPrompt).toContain('để sau xem lại');
+    expect(sysPrompt).toContain('Phương án bị loại');
+    expect(sysPrompt).not.toContain('**Key Concept**');
+
+    const genCfg = observedBody?.['generationConfig'] as Record<string, unknown> | undefined;
+    expect(genCfg?.['responseMimeType']).toBe('application/json');
+    expect(genCfg?.['responseSchema']).toBeDefined();
+    expect(genCfg?.['maxOutputTokens']).toBe(8192);
+
+    // Leaked Key Concept: stripped while preserving LaTeX $O(\alpha(N))$ and inline code
+    expect(meetingRes.mutations[0]?.type === 'insert' && meetingRes.mutations[0].block.contentMd).toBe(
+      '- Xây dựng lộ trình tập trung vào $O(\\alpha(N))$ và `diff[l] += val`.',
+    );
+    // 2-row option comparison table PRESERVED in meeting mode!
+    expect(meetingRes.mutations[1]?.type === 'insert' && meetingRes.mutations[1].block.type).toBe(
+      'paragraph',
+    );
+    // Code block untouched (even when comment contains "Key Concept:")
+    expect(meetingRes.mutations[2]?.type === 'insert' && meetingRes.mutations[2].block.contentMd).toContain(
+      '"Key Concept:" stays untouched in code',
+    );
+
+    // 3. Deterministic anti-slop: 2-row table DEMOTED in auto/concise, prose-bloated >95ch table DEMOTED, and callouts CAPPED
+    const nonMeetingDemote = workerDemoteDegenerateTableToBullets(
+      [
+        '| Ứng dụng | Cơ chế |',
+        '| --- | --- |',
+        '| Liên thông | Tìm gốc chung |',
+        '| Kết nối | Hợp nhất tập hợp |',
+      ].join('\n'),
+      'concise',
+    );
+    expect(nonMeetingDemote.demoted).toBe(true);
+    expect(nonMeetingDemote.type).toBe('bullet');
+    expect(nonMeetingDemote.contentMd).toContain('**Liên thông**');
+
+    const stripped = workerStripMetaPlaceholderPrefixes(
+      '- Verified Answer: Dùng Difference Array $O(1)$\n  - Detail: cộng ở `l` và trừ ở `r+1`',
+    );
+    expect(stripped.strippedCount).toBe(2);
+    expect(stripped.text).toBe('- Dùng Difference Array $O(1)$\n  - Cộng ở `l` và trừ ở `r+1`');
+
+    const calloutCapped = sanitizeAiMutations(
+      [
+        { type: 'insert', afterBlockId: null, block: { id: 'c1', type: 'callout', calloutKind: 'note', contentMd: 'BLUF top thesis', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c1', block: { id: 'h2-1', type: 'h2', contentMd: 'Trụ cột 1', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'h2-1', block: { id: 'c2', type: 'callout', calloutKind: 'note', contentMd: 'Surplus note 1', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c2', block: { id: 'c3', type: 'callout', calloutKind: 'note', contentMd: 'Adjacent note 2', status: 'stable' } },
+        { type: 'insert', afterBlockId: 'c3', block: { id: 'c4', type: 'callout', calloutKind: 'warning', contentMd: 'Critical warning', status: 'stable' } },
+      ],
+      new Set(),
+      { style: 'concise', enforceAntiSlop: true },
+    );
+    const remainingCallouts = calloutCapped.mutations.filter(
+      (m) => m.type === 'insert' && m.block.type === 'callout',
+    );
+    expect(remainingCallouts).toHaveLength(2);
+    expect(
+      remainingCallouts.map((m) => (m.type === 'insert' ? m.block.id : '')),
+    ).toEqual(['c1', 'c4']);
   });
 });

@@ -86,9 +86,11 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     expect(courseStrip.textContent).toContain('Keyleaf');
     expect(courseStrip.querySelector('[data-brand-logo="keyleaf"] svg path')).not.toBeNull();
 
+    const courseCrumb = courseStrip.querySelector('[data-testid="nav-crumb-course"]');
+    expect(courseCrumb).not.toBeNull();
+    expect(courseCrumb?.textContent).toContain('Data Structures & Algorithms');
     const courseSwitcher = courseStrip.querySelector('[data-testid="top-course-switcher"]');
     expect(courseSwitcher).not.toBeNull();
-    expect(courseSwitcher?.textContent).toContain('Data Structures & Algorithms');
     const lectureSwitcher = courseStrip.querySelector('[data-testid="top-lecture-switcher"]');
     expect(lectureSwitcher).not.toBeNull();
     expect(courseStrip.querySelector('#sidebar-search')).not.toBeNull();
@@ -125,7 +127,7 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       askTab!.click();
     });
     expect(inspector.getAttribute('data-inspector-mode')).toBe('ask');
-    expect(inspector.textContent).toContain('Ask anything about this session');
+    expect(inspector.textContent).not.toContain('Ask anything about this session');
     expect(
       inspector.querySelector('input[placeholder="Ask a question about this session..."]'),
     ).not.toBeNull();
@@ -148,10 +150,12 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
     mockViewportWidth(390);
     const { el } = mountDemoShell();
 
-    // 1. Minimalist single-row mobile top bar (3 items: Menu | Title + Status | Controls)
+    // 1. Minimalist single-row mobile top bar (< Course | Title + Status | Rail + Controls)
     const mobileHeader = el.querySelector('header[data-studio-header="mobile"]') as HTMLElement;
     expect(mobileHeader).not.toBeNull();
-    expect(mobileHeader.querySelector('button[aria-label="Show sidebar"]')).not.toBeNull();
+    const backCourseBtn = mobileHeader.querySelector('[data-testid="mobile-back-to-course"]');
+    expect(backCourseBtn).not.toBeNull();
+    expect(backCourseBtn?.textContent).toContain('Data Structures & Algorithms');
     expect(mobileHeader.textContent).toContain('Balanced Search Trees & Graph Paths');
     expect(mobileHeader.textContent).toContain('Saved · Ready');
 
@@ -193,13 +197,11 @@ describe('Migrated Stitch v2 UI — PC Split Studio, Minimalist Mobile Dock, and
       sheetDialog.querySelector('[role="radiogroup"][aria-label="Audio source"]'),
     ).not.toBeNull();
 
-    // Close Studio controls and open the Floating Left Drawer from the header menu button
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-    });
-    const menuBtn = mobileHeader.querySelector(
+    // Open the Floating Left Drawer via Studio controls -> All courses & settings
+    const menuBtn = sheetDialog.querySelector(
       'button[aria-label="Show sidebar"]',
     ) as HTMLButtonElement;
+    expect(menuBtn).not.toBeNull();
     act(() => {
       menuBtn.click();
     });

@@ -10,6 +10,7 @@ import { BrowserLiveHostLink } from '../browserLiveHostLink';
 import { InMemoryHostLink } from '../inMemoryHostLink';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
+import { importVideoAudio } from './importVideoAudio';
 import { PcNotebookStore } from './pcStorage';
 
 function makeMemoryStorage(): Storage {
@@ -42,6 +43,22 @@ afterEach(() => {
 });
 
 describe('MED-01: Audio import validation and adapter lifecycle safety', () => {
+  it.each([['recording.ogg', 'video/ogg'], ['recording.m4a', 'video/mp4']])(
+    'accepts %s with its container MIME as audio', (name, type) => {
+      expect(validateImportedAudioFile(new File(['audio'], name, { type })))
+        .toMatchObject({ ok: true, videoExtension: null });
+    },
+  );
+
+  it('never sends video bytes to a hosted app for local extraction', async () => {
+    const send = vi.fn();
+    vi.stubGlobal('window', { location: new URL('https://app.keyleaf.example') });
+    vi.stubGlobal('fetch', send);
+    await expect(importVideoAudio(new File(['video'], 'class.mp4'), 'mp4', new AbortController().signal))
+      .rejects.toThrow('Open the local Keyleaf web app to import this video.');
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it.each([['lecture.mp4', 'video/mp4'], ['lecture.webm', 'video/webm'], ['lecture.MP4', ''], ['lecture.mkv', 'video/x-matroska']])(
     'validates %s against the 2 GB video boundary', (name, type) => {
       expect(validateImportedAudioFile(makeFakeOversizedAudioFile(name, type, MAX_SUMMARY_VIDEO_BYTES)).ok).toBe(true);

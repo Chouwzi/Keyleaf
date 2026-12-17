@@ -9,6 +9,8 @@ export interface CustomDialogProps {
   onClose: () => void;
   title: string;
   description?: string;
+  subheader?: ReactNode;
+  bodyRef?: RefObject<HTMLDivElement | null>;
   children: ReactNode;
   footer?: ReactNode;
   initialFocusRef?: RefObject<HTMLElement | null>;
@@ -21,6 +23,8 @@ export function CustomDialog({
   onClose,
   title,
   description,
+  subheader,
+  bodyRef,
   children,
   footer,
   initialFocusRef,
@@ -125,7 +129,9 @@ export function CustomDialog({
       >
         <div
           className="flex shrink-0 items-center justify-between gap-3 px-[22px] pt-[18px] pb-[14px]"
-          style={{ borderBottom: '1px solid var(--border-subtle)' }}
+          style={{
+            borderBottom: subheader ? 'none' : '1px solid var(--border-hairline)',
+          }}
         >
           <div className="min-w-0">
             <h2
@@ -157,14 +163,28 @@ export function CustomDialog({
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]">{children}</div>
+        {subheader ? (
+          <div
+            className="shrink-0 px-[22px] pb-3"
+            style={{ borderBottom: '1px solid var(--border-hairline)' }}
+          >
+            {subheader}
+          </div>
+        ) : null}
+
+        <div
+          ref={bodyRef}
+          className="kl-scroll-subtle flex-1 overflow-y-auto overscroll-contain px-[22px] py-[18px]"
+        >
+          {children}
+        </div>
 
         {footer ? (
           <div
             className="flex shrink-0 items-center justify-end gap-2 px-[22px] pt-[14px] pb-[18px]"
             style={{
               backgroundColor: 'var(--bg-rail)',
-              borderTop: '1px solid var(--border-subtle)',
+              borderTop: '1px solid var(--border-hairline)',
             }}
           >
             {footer}

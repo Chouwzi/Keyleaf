@@ -1,37 +1,74 @@
 import { isValidKey } from './fractionalIndex';
-import { classifyGeminiHttpError, type GeminiKeyPool } from './geminiKeyPool';
+import {
+  classifyGeminiHttpError,
+  shouldRetryGeminiAlternateSurface,
+  type GeminiErrorDiagnostic,
+  type GeminiKeyPool,
+} from './geminiKeyPool';
 import { validateOggMagicBytes } from './r2Audio';
 import {
   base64ToBytes,
+  bindDefaultFetch,
+  buildGeminiGenerateContentUrl,
   bytesToBase64,
   CloudApiError,
   DEFAULT_ALLOWED_UPSTREAM_HOSTS,
+  GEMINI_AI_STUDIO_HOST,
+  GEMINI_VERTEX_EXPRESS_HOST,
+  getGeminiSurfaceHost,
   isValidEntityId,
   isValidModelId,
   readBoundedResponseBytes,
+  resolveGeminiCandidateSurfaces,
   VALID_BLOCK_STATUSES,
   VALID_BLOCK_TYPES,
   VALID_CALLOUT_KINDS,
   VALID_CAPTURE_PACES,
   VALID_FINAL_REVIEW_DEPTHS,
   VALID_MODEL_PROVIDERS,
+  VALID_NOTE_LANGUAGES,
   VALID_SUMMARY_STYLES,
   VALID_SYNTHESIS_ACTIONS,
   validateUpstreamUrl,
   type BlockStatus,
   type BlockType,
   type CalloutKind,
+  type GeminiApiSurface,
+  type NoteLanguage,
   type StudioPreferences,
+  type SynthesisCacheStatus,
 } from './types';
 
 const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024; // 2 MiB
-export const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_WAV_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
-  gemini: ['generativelanguage.googleapis.com'],
+  gemini: [GEMINI_AI_STUDIO_HOST, GEMINI_VERTEX_EXPRESS_HOST],
   openai_transcriptions: ['api.openai.com'],
   openai_chat_input_audio: ['api.openai.com'],
 };
+
+interface GeminiContentPart {
+  text?: string;
+  thought?: boolean;
+}
+
+/**
+ * Extracts non-thought response text from Gemini `candidates[0].content.parts`,
+ * skipping internal reasoning parts (`thought: true`) emitted by Gemini 3.x models.
+ */
+function extractGeminiPartsText(parts: readonly GeminiContentPart[] | undefined): string {
+  if (!Array.isArray(parts) || parts.length === 0) {
+    return '';
+  }
+  let combined = '';
+  for (const part of parts) {
+    if (part && part.thought !== true && typeof part.text === 'string') {
+      combined += part.text;
+    }
+  }
+  return combined;
+}
 
 export type SynthesisAction = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
 
@@ -40,13 +77,13 @@ export type SynthesisProvider =
   | 'openai_transcriptions'
   | 'openai_chat_input_audio';
 
-export type AudioDeliveryMode =
+type AudioDeliveryMode =
   | 'ogg_passthrough'
   | 'wav_passthrough'
   | 'wav_transcode'
   | 'text_only';
 
-export type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
+type OggToWavTranscoder = (oggBytes: Uint8Array) => Promise<Uint8Array>;
 
 export interface SynthesisContextBlock {
   id: string;
@@ -77,7 +114,7 @@ export interface SynthesisRequestInput {
   existingBlocks: readonly SynthesisContextBlock[];
 }
 
-export interface SanitizedBlockPayload {
+interface SanitizedBlockPayload {
   id: string;
   sortKey?: string;
   type: BlockType;
@@ -89,7 +126,7 @@ export interface SanitizedBlockPayload {
   status: Exclude<BlockStatus, 'user_locked'>;
 }
 
-export type SanitizedBlockMutation =
+type SanitizedBlockMutation =
   | {
       type: 'insert';
       afterBlockId: string | null;
@@ -112,7 +149,7 @@ export type SanitizedBlockMutation =
       replacement: SanitizedBlockPayload;
     };
 
-export interface SynthesisCitation {
+interface SynthesisCitation {
   label: string;
   blockId: string | null;
   audioStartMs: number | null;
@@ -121,7 +158,11 @@ export interface SynthesisCitation {
 export interface SynthesisUsageMeta {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  thoughtTokens?: number;
   totalTokens: number;
+  tokensSaved?: number;
+  cacheStatus?: SynthesisCacheStatus;
   latencyMs: number;
   audioBytes: number;
 }
@@ -137,10 +178,11 @@ export interface SynthesisResult {
   citations: SynthesisCitation[];
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
+  suggestedQuestions?: string[];
   usage?: SynthesisUsageMeta;
 }
 
-export interface NoteSynthesisModuleConfig {
+interface NoteSynthesisModuleConfig {
   allowedUpstreamHosts?: readonly string[];
   geminiApiKey?: string;
   geminiKeyPool?: GeminiKeyPool;
@@ -153,7 +195,7 @@ export interface NoteSynthesisModuleConfig {
   clock?: () => number;
 }
 
-export const DEFAULT_GEMINI_MODEL = 'gemini-flash-lite-latest';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 
@@ -165,7 +207,7 @@ function decodeBase64Strict(base64: string): Uint8Array {
   return bytes;
 }
 
-export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
+function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   return (
     bytes.byteLength >= 44 &&
     bytes[0] === 0x52 && // R
@@ -179,14 +221,156 @@ export function hasRiffWaveHeader(bytes: Uint8Array): boolean {
   );
 }
 
+/**
+ * Inspects standard PCM16 RIFF/WAVE audio payloads and returns `false` when the
+ * audio contains only digital silence or low ambient hiss (preventing silent-audio
+ * LLM hallucinations and wasted upstream quota). Minimal non-PCM test headers
+ * without valid fmt/data metadata pass through untouched.
+ */
+export function hasAudiblePcm16WaveSpeech(bytes: Uint8Array): boolean {
+  if (!hasRiffWaveHeader(bytes)) return true;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 12;
+  let audioFormat = 0;
+  let numChannels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+  let dataStart = -1;
+  let dataLength = 0;
+
+  while (offset + 8 <= bytes.byteLength) {
+    const id =
+      String.fromCharCode(
+        bytes[offset]!,
+        bytes[offset + 1]!,
+        bytes[offset + 2]!,
+        bytes[offset + 3]!,
+      );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const payloadStart = offset + 8;
+    if (id === 'fmt ' && chunkSize >= 16 && payloadStart + 16 <= bytes.byteLength) {
+      audioFormat = view.getUint16(payloadStart, true);
+      numChannels = view.getUint16(payloadStart + 2, true);
+      sampleRate = view.getUint32(payloadStart + 4, true);
+      bitsPerSample = view.getUint16(payloadStart + 14, true);
+    } else if (id === 'data') {
+      dataStart = payloadStart;
+      dataLength = Math.min(chunkSize, Math.max(0, bytes.byteLength - payloadStart));
+      break;
+    }
+    const nextOffset = payloadStart + chunkSize + (chunkSize % 2);
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
+  }
+
+  // Only evaluate real PCM16 WAV payloads; pass synthetic minimal fixtures cleanly.
+  if (
+    audioFormat !== 1 ||
+    bitsPerSample !== 16 ||
+    numChannels < 1 ||
+    sampleRate < 8000 ||
+    dataStart < 0
+  ) {
+    return true;
+  }
+
+  const totalSamples = Math.floor(dataLength / 2);
+  if (totalSamples === 0) return false;
+  if (totalSamples < 3200) return true;
+
+  let peak = 0;
+  let sumSq = 0;
+  let activeFrames = 0;
+  const frameSize = 512;
+  for (let i = 0; i < totalSamples; i += 1) {
+    const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+    if (v > peak) peak = v;
+    sumSq += v * v;
+  }
+  const overallRms = Math.sqrt(sumSq / totalSamples);
+  if (overallRms < 0.0025 || peak < 0.006) return false;
+
+  for (let start = 0; start + 256 <= totalSamples; start += frameSize) {
+    const end = Math.min(totalSamples, start + frameSize);
+    let fSumSq = 0;
+    let fPeak = 0;
+    for (let i = start; i < end; i += 1) {
+      const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
+      if (v > fPeak) fPeak = v;
+      fSumSq += v * v;
+    }
+    const fRms = Math.sqrt(fSumSq / (end - start));
+    if (fRms >= 0.0035 && fPeak >= 0.008) {
+      activeFrames += 1;
+    }
+  }
+  const totalFrames = Math.max(1, Math.floor(totalSamples / frameSize));
+  const minFrames = totalFrames <= 4 ? 2 : 4;
+  return activeFrames >= minFrames;
+}
+
 const MAX_OUTLINE_HEADINGS = 20;
 const MAX_SYNTHESIS_MUTATIONS = 500;
-const LEADING_HEADING_HASH_RE = /^#{1,6}(?:\s+|$)/;
+const LEADING_HEADING_HASH_RE = /^#{1,6}(?:[ \t]+|$)/;
 const LINE_BREAK_RE = /\r\n|[\r\n\u0085\u2028\u2029]/;
 const LINE_BREAK_RUN_RE = /[\r\n\u0085\u2028\u2029]+/g;
 const LEADING_LINE_BREAKS_RE = /^[\r\n\u0085\u2028\u2029]+/;
 const SINGLE_LINE_HEADING_PREFIX_RE = /^(#{1,3})[ \t]/;
+const WORKER_ADMONITION_TAGS = new Set([
+  'NOTE',
+  'TIP',
+  'IMPORTANT',
+  'WARNING',
+  'CAUTION',
+  'DEFINITION',
+  'EXAM_TIP',
+  'EXAM-TIP',
+  'EXAM TIP',
+  'EXAMTIP',
+]);
+const WORKER_BRACE_TAGS = new Set(['exam_tip', 'definition', 'warning', 'note']);
 const ORDERED_LINE_PREFIX_RE = /^(\d+)[.)](?:[ \t]|$)/;
+
+function workerParseAtxHeadingLine(line: string): { level: number; rawTitle: string } | null {
+  let i = 0;
+  while (i < line.length && i < 3 && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let hashes = 0;
+  while (i + hashes < line.length && hashes < 6 && line[i + hashes] === '#') hashes += 1;
+  if (hashes === 0) return null;
+  const sep = line[i + hashes];
+  if (sep !== ' ' && sep !== '\t') return null;
+  const rawTitle = line.slice(i + hashes + 1).trim();
+  return rawTitle ? { level: hashes, rawTitle } : null;
+}
+
+function workerParseAdmonitionLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('>')) return null;
+  const afterGt = trimmed.slice(1).trimStart();
+  if (!afterGt.startsWith('[!')) return null;
+  const closeIdx = afterGt.indexOf(']');
+  if (closeIdx <= 2) return null;
+  const tag = afterGt.slice(2, closeIdx).trim().toUpperCase();
+  const normalizedTag = tag.replaceAll(/[\s-]+/g, '_');
+  if (!WORKER_ADMONITION_TAGS.has(tag) && normalizedTag !== 'EXAM_TIP') return null;
+  return { tag: normalizedTag, remainder: afterGt.slice(closeIdx + 1).trim() };
+}
+
+function workerParseBraceCalloutLine(line: string): { tag: string; remainder: string } | null {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{')) return null;
+  const closeIdx = trimmed.indexOf('}');
+  if (closeIdx <= 1 || closeIdx >= 20) return null;
+  const key = trimmed.slice(1, closeIdx).trim().toLowerCase();
+  if (!WORKER_BRACE_TAGS.has(key)) return null;
+  let rest = trimmed.slice(closeIdx + 1).trimStart();
+  if (rest.startsWith(':')) rest = rest.slice(1).trimStart();
+  return { tag: key, remainder: rest };
+}
+
+function workerIsAdmonitionOrBraceLine(line: string): boolean {
+  return workerParseAdmonitionLine(line) !== null || workerParseBraceCalloutLine(line) !== null;
+}
 
 function sanitizePromptSegment(raw: string | undefined, maxLength: number): string {
   if (!raw) return '';
@@ -265,9 +449,391 @@ function computeOutlineAndHeadingCadence(blocks: readonly SynthesisContextBlock[
   }
   const cappedOutline =
     outline.length > MAX_OUTLINE_HEADINGS ? outline.slice(-MAX_OUTLINE_HEADINGS) : outline;
-  const blocksSinceHeading =
-    lastHeadingIdx < 0 ? active.length : active.length - 1 - lastHeadingIdx;
+  let blocksSinceHeading = 0;
+  for (let i = lastHeadingIdx + 1; i < active.length; i += 1) {
+    const b = active[i]!;
+    if (b.type === 'bullet' || b.type === 'numbered') {
+      blocksSinceHeading += Math.max(1, countTopLevelListItems(b.contentMd));
+    } else {
+      blocksSinceHeading += 1;
+    }
+  }
   return { outline: cappedOutline, blocksSinceHeading };
+}
+
+export const WORKER_MEETING_OUTCOME_SECTIONS = [
+  'MEETING SECTIONS (in this order, each with a timestamp like [12:30] when known):',
+  '  1. "Đã chốt" (decided): only what the room actually agreed on. Quote the decision plainly.',
+  '  2. "Việc cần làm" (to do): each item needs an owner and a due date. If either was not said, do not invent it; put the item under "Cần làm rõ thêm" instead.',
+  '  3. "Cần làm rõ thêm" (needs clarification): hedges such as "để sau xem lại", "chắc là", "ai đó làm", or anything nobody has accepted yet.',
+  '  Write each of the three headings as a plain "h2" block whose contentMd is just the heading text — no leading "##" and no other words on that line.',
+].join('\n');
+
+export const WORKER_MEETING_HEDGE_RULE =
+  'Put a decision under "Đã chốt" only when the room agreed; a hedge or "để sau xem lại" belongs under "Cần làm rõ thêm", never as a decision.';
+
+export const WORKER_MEETING_DISCUSSION_TEMPLATE = [
+  'DISCUSSION (when the group weighs several options):',
+  '  - A comparison table with one row per option and columns for ưu điểm, nhược điểm, and kết luận.',
+  '  - Mark every rejected option with why it was dropped ("Phương án bị loại: X vì Y").',
+  '  - End with "Còn ý kiến trái chiều": the points where the room still disagrees, attributed to whoever raised them when the speaker is known.',
+].join('\n');
+
+const WORKER_LEAKED_META_LABELS: ReadonlySet<string> = new Set([
+  'key concept',
+  'key takeaway',
+  'key takeaways',
+  'key point',
+  'key points',
+  'main idea',
+  'core concept',
+  'core idea',
+  'sub-detail',
+  'sub detail',
+  'detail',
+  'verified answer',
+  'reasoning',
+  'key insight',
+  'key idea',
+  'thesis',
+  'bluf',
+  'bottom line',
+  'executive summary',
+]);
+
+const WORKER_MAX_MEAN_TABLE_CELL_CHARS = 95;
+const WORKER_GEMINI_MAX_OUTPUT_TOKENS = 8192;
+const WORKER_LIST_PREFIX_RE = /^[ \t]*(?:[-*•][ \t]+(?:\[[ xX]\][ \t]+)?|\d{1,3}[.)][ \t]+)?/;
+const WORKER_BOLD_META_RE = /^(\*\*|__)([^:：]{2,32})([:：])?\1(?:[ \t]*([:：]))?/;
+const WORKER_PLAIN_META_RE = /^([^:：]{2,32})[:：]/;
+const WORKER_NO_CAP_CHARS = new Set(['*', '`', '$', '=', '[', '_']);
+
+function workerStripLineMetaLabel(line: string): { line: string; stripped: boolean } {
+  const prefixMatch = WORKER_LIST_PREFIX_RE.exec(line);
+  const lead = prefixMatch ? prefixMatch[0] : '';
+  const body = line.slice(lead.length);
+
+  let consumed = 0;
+  let candidateLabel = '';
+  const boldMatch = WORKER_BOLD_META_RE.exec(body);
+  if (boldMatch && (boldMatch[3] || boldMatch[4])) {
+    candidateLabel = boldMatch[2]!.trim().toLowerCase();
+    consumed = boldMatch[0].length;
+  } else {
+    const plainMatch = WORKER_PLAIN_META_RE.exec(body);
+    if (plainMatch) {
+      candidateLabel = plainMatch[1]!.trim().toLowerCase();
+      consumed = plainMatch[0].length;
+    }
+  }
+  if (!consumed || !WORKER_LEAKED_META_LABELS.has(candidateLabel)) {
+    return { line, stripped: false };
+  }
+  const rest = body.slice(consumed).trimStart();
+  if (!rest) return { line, stripped: false };
+  const first = rest[0]!;
+  const formatted = WORKER_NO_CAP_CHARS.has(first)
+    ? rest
+    : `${first.toLocaleUpperCase()}${rest.slice(1)}`;
+  return { line: `${lead}${formatted}`, stripped: true };
+}
+
+export function workerStripMetaPlaceholderPrefixes(text: string): {
+  text: string;
+  strippedCount: number;
+} {
+  if (!text.includes(':') && !text.includes('：')) {
+    return { text, strippedCount: 0 };
+  }
+  const sourceLines = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  let strippedCount = 0;
+  let activeFence: string | null = null;
+  let insideMath = false;
+
+  const rewritten = sourceLines.map((rawLine) => {
+    const trimmed = rawLine.trim();
+    if (activeFence) {
+      if (trimmed.startsWith(activeFence)) activeFence = null;
+      return rawLine;
+    }
+    if (insideMath) {
+      if (trimmed === '$$') insideMath = false;
+      return rawLine;
+    }
+    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+      activeFence = trimmed.slice(0, 3);
+      return rawLine;
+    }
+    if (trimmed === '$$') {
+      insideMath = true;
+      return rawLine;
+    }
+    const res = workerStripLineMetaLabel(rawLine);
+    if (!res.stripped) return rawLine;
+    strippedCount += 1;
+    return res.line;
+  });
+  return { text: strippedCount > 0 ? rewritten.join('\n') : text, strippedCount };
+}
+
+function workerParsePipeCells(rowLine: string): string[] {
+  const stripped = rowLine
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/(?<!\\)\|$/, '');
+  const out: string[] = [];
+  let token = '';
+  let quoteMode: 'none' | 'code' | 'math' = 'none';
+  for (let idx = 0; idx < stripped.length; idx += 1) {
+    const ch = stripped[idx]!;
+    if (ch === '\\' && idx + 1 < stripped.length) {
+      token += ch + stripped[idx + 1]!;
+      idx += 1;
+      continue;
+    }
+    if (ch === '`' && quoteMode !== 'math') {
+      quoteMode = quoteMode === 'code' ? 'none' : 'code';
+      token += ch;
+    } else if (ch === '$' && quoteMode !== 'code') {
+      quoteMode = quoteMode === 'math' ? 'none' : 'math';
+      token += ch;
+    } else if (ch === '|' && quoteMode === 'none') {
+      out.push(token.trim());
+      token = '';
+    } else {
+      token += ch;
+    }
+  }
+  out.push(token.trim());
+  return out;
+}
+
+function workerFormatAnchorTerm(term: string): string {
+  const clean = term.trim();
+  if (!clean) return '';
+  return clean.startsWith('**') || clean.startsWith('`') || clean.startsWith('$') || clean.startsWith('==')
+    ? clean
+    : `**${clean}**`;
+}
+
+export function workerDemoteDegenerateTableToBullets(
+  contentMd: string,
+  style: StudioPreferences['summaryStyle'] = 'auto',
+): { type: 'paragraph' | 'bullet'; contentMd: string; demoted: boolean } {
+  const nonEmpty = contentMd
+    .replaceAll('\r\n', '\n')
+    .replaceAll('\r', '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length < 3 || !workerHasUnescapedPipe(nonEmpty[0]!) || !workerIsTableDelimiterLine(nonEmpty[1]!)) {
+    return { type: 'paragraph', contentMd, demoted: false };
+  }
+  const cols = workerParsePipeCells(nonEmpty[0]!);
+  if (cols.length < 2) return { type: 'paragraph', contentMd, demoted: false };
+
+  const bodyRows: string[][] = [];
+  for (const rowLine of nonEmpty.slice(2)) {
+    if (!workerHasUnescapedPipe(rowLine)) return { type: 'paragraph', contentMd, demoted: false };
+    if (!workerIsTableDelimiterLine(rowLine)) bodyRows.push(workerParsePipeCells(rowLine));
+  }
+  if (bodyRows.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+
+  const cellLengths = bodyRows.flatMap((row) => cols.map((_, c) => (row[c] ?? '').trim().length));
+  const avgCellLen = cellLengths.reduce((acc, n) => acc + n, 0) / Math.max(1, cellLengths.length);
+  const keepMeetingTwoOption = style === 'meeting' && bodyRows.length === 2;
+  if ((bodyRows.length >= 3 || keepMeetingTwoOption) && avgCellLen <= WORKER_MAX_MEAN_TABLE_CELL_CHARS) {
+    return { type: 'paragraph', contentMd, demoted: false };
+  }
+
+  const bullets: string[] = [];
+  for (const row of bodyRows) {
+    const primary = (row[0] ?? '').replace(/\s+/g, ' ').trim();
+    const pairs = cols
+      .slice(1)
+      .map((hdr, offset) => ({
+        hdr: hdr.replace(/\s+/g, ' ').trim(),
+        val: (row[offset + 1] ?? '').replace(/\s+/g, ' ').trim(),
+      }))
+      .filter((entry) => entry.val.length > 0);
+    if (!primary && pairs.length === 0) continue;
+    if (pairs.length === 0) {
+      bullets.push(`- ${primary}`);
+    } else if (primary && pairs.length <= 2 && pairs.reduce((s, p) => s + p.val.length, 0) <= 90) {
+      bullets.push(`- ${workerFormatAnchorTerm(primary)}: ${pairs.map((p) => p.val).join(' — ')}`);
+    } else {
+      bullets.push(`- ${workerFormatAnchorTerm(primary || pairs[0]!.hdr || pairs[0]!.val)}`);
+      for (const pair of pairs) {
+        bullets.push(`  - ${pair.hdr ? `${pair.hdr}: ` : ''}${pair.val}`);
+      }
+    }
+  }
+  if (bullets.length === 0) return { type: 'paragraph', contentMd, demoted: false };
+  return {
+    type: 'bullet',
+    contentMd: workerStripMetaPlaceholderPrefixes(bullets.join('\n')).text,
+    demoted: true,
+  };
+}
+
+/**
+ * Builds a strict flat OpenAPI-3.0 envelope-only `responseSchema` for Gemini native calls:
+ * zero `$ref`, zero `additionalProperties`, `nullable: true` (no union type arrays),
+ * leaving `contentMd` unconstrained STRING so LaTeX/code escaping never stalls grammar decoding.
+ */
+export function buildGeminiSynthesisResponseSchema(
+  action: SynthesisAction,
+): Record<string, unknown> {
+  const blockSchema: Record<string, unknown> = {
+    type: 'OBJECT',
+    properties: {
+      id: { type: 'STRING' },
+      sortKey: { type: 'STRING', nullable: true },
+      type: {
+        type: 'STRING',
+        enum: [
+          'h1',
+          'h2',
+          'h3',
+          'paragraph',
+          'bullet',
+          'numbered',
+          'callout',
+          'code',
+          'math',
+          'divider',
+          'audio_bookmark',
+        ],
+      },
+      contentMd: { type: 'STRING' },
+      codeLang: { type: 'STRING', nullable: true },
+      calloutKind: {
+        type: 'STRING',
+        enum: ['definition', 'warning', 'exam_tip', 'note'],
+        nullable: true,
+      },
+      audioStartMs: { type: 'INTEGER', nullable: true },
+      audioEndMs: { type: 'INTEGER', nullable: true },
+      status: {
+        type: 'STRING',
+        enum: ['draft', 'stable', 'retracted'],
+        nullable: true,
+      },
+    },
+    required: ['id', 'type', 'contentMd'],
+  };
+
+  const properties: Record<string, unknown> = {
+    verbatimTranscript: { type: 'STRING' },
+    answerMd: { type: 'STRING', nullable: true },
+    citations: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          label: { type: 'STRING' },
+          blockId: { type: 'STRING', nullable: true },
+          audioStartMs: { type: 'INTEGER', nullable: true },
+        },
+        required: ['label'],
+      },
+    },
+    mutations: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          type: { type: 'STRING', enum: ['insert', 'update', 'retract', 'replace'] },
+          afterBlockId: { type: 'STRING', nullable: true },
+          blockId: { type: 'STRING', nullable: true },
+          retractedBlockId: { type: 'STRING', nullable: true },
+          reason: { type: 'STRING', nullable: true },
+          supersededBy: { type: 'STRING', nullable: true },
+          block: { ...blockSchema, nullable: true },
+          replacement: { ...blockSchema, nullable: true },
+        },
+        required: ['type'],
+      },
+    },
+  };
+
+  const required = ['verbatimTranscript', 'answerMd', 'citations', 'mutations'];
+  if (action === 'polish' || action === 'rebuild') {
+    properties['suggestedQuestions'] = {
+      type: 'ARRAY',
+      items: { type: 'STRING' },
+      nullable: true,
+    };
+  }
+
+  return {
+    type: 'OBJECT',
+    properties,
+    required,
+  };
+}
+
+function buildWorkerStyleDirective(
+  style: StudioPreferences['summaryStyle'],
+  action: SynthesisAction,
+): string {
+  const isReview = action === 'polish' || action === 'rebuild';
+  switch (style) {
+    case 'study':
+      return isReview
+        ? 'Study Guide (high retention, 22-32% of speech): 1 singleton h1, 3-5 cohesive h2 concept modules (open with 1-2 causal prose sentences, worked examples, exact formulas/Big-O/code, 2-space indented sub-bullets). Keep English technical terms verbatim with a brief 3-6 word gloss on FIRST mention only. Earned GFM comparison tables (>=3 rows, max 2/15m); definition/exam_tip/warning callouts (<=1/h2). End with plain h2 "Ôn tập nhanh" (or "Quick Review" in EN) + 2-3 bare numbered retrieval questions with [MM:SS] jumps (no answer spoilers). Never emit generic English label prefixes.'
+        : 'Study Guide live capture: preserve conceptual depth, exact formulas, inequalities, Big-O, code, worked examples & traps; keep English terms verbatim (3-6 word gloss on first mention only); 2-space indented sub-bullets; definition/exam_tip/warning callouts (<=1/h2); defer comparative tables to full review. Never emit generic English label prefixes.';
+    case 'concise':
+      return isReview
+        ? 'Key Brief (top-down pyramid, 5-10% of speech: ~180-280w <=30m, ~300-500w 60-120m): Drop Zero-Omission—prune anecdotes, filler, and micro-derivations! Anatomy: 1 singleton h1 -> 1 top thesis "note" callout (2-3 sentences stating global conclusion FIRST) -> 3-4 MECE h2 pillars (2-3 crisp bullets each) -> concise recommendations/next steps. 0-1 GFM table max (strictly >=3 rows); <=2 callouts total; keep English terms bare (zero textbook glosses); never emit generic English label prefixes.'
+        : 'Key Brief live capture: lean single-line takeaways, key numbers, decisions, and rules only; skip anecdotes and micro-derivations; keep English terms bare (zero textbook glosses); no premature tables; <=1 callout total; never emit generic English label prefixes.';
+    case 'meeting':
+      return [
+        'Meeting Notes (outcome-bucketed, 8-15% of speech): 1 singleton h1 + 1-line meeting context -> outcome sections below with [MM:SS] anchors. Keep English technical terms bare; never fabricate owners or deadlines; <=2 callouts total (blockers/risks only); never emit generic English label prefixes.',
+        WORKER_MEETING_OUTCOME_SECTIONS,
+        WORKER_MEETING_DISCUSSION_TEMPLATE,
+      ].join('\n');
+    case 'custom':
+      return 'Custom style: follow the user instruction below faithfully while keeping grounded facts, clean hierarchy (1 singleton h1, cohesive h2/h3, <=5 flat bullets, 2-space indented sub-bullets), zero generic English label prefixes, and strict JSON.';
+    case 'auto':
+    default:
+      return isReview
+        ? 'Auto notes (balanced comprehension, 15-22% of speech): 1 singleton h1, 1-sentence context lead, 3-4 cohesive h2 chapters opening with 1-2 causal prose sentences + <=5 restrained bullets (2-space indented sub-bullets). Selective bold on real domain terms only; <=1 earned GFM table per 10m (strictly >=3 parallel rows); <=1 callout/h2; capture decisions and action items; never emit generic English label prefixes.'
+        : 'Auto live capture: calm chronological Notion rhythm—1 singleton h1, cohesive h2/h3 chapters with short causal prose + <=5 bullets (2-space indented sub-bullets), selective bold on real domain terms only; avoid premature <3-row tables; <=1 callout/h2; never emit generic English label prefixes.';
+  }
+}
+
+const WORKER_LANGUAGE_LABELS: Record<Exclude<NoteLanguage, 'auto'>, string> = {
+  vi: 'Vietnamese',
+  en: 'English',
+  ja: 'Japanese',
+  ko: 'Korean',
+  zh: 'Chinese',
+  fr: 'French',
+  de: 'German',
+  es: 'Spanish',
+  pt: 'Portuguese',
+  th: 'Thai',
+  id: 'Indonesian',
+};
+
+function buildWorkerLanguageDirective(noteLanguage: NoteLanguage | undefined): string {
+  if (!noteLanguage || noteLanguage === 'auto') {
+    return 'Language: Write notes in the speaker primary language. Keep technical terms, code symbols, equations, proper nouns, and bilingual English domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never transliterate or awkwardly translate established technical terms.';
+  }
+  const targetName = WORKER_LANGUAGE_LABELS[noteLanguage];
+  return `Language: Write explanatory prose, headings, and bullet summaries in ${targetName} regardless of spoken language. Preserve technical terms, code identifiers, formulas, proper nouns, and established domain vocabulary (e.g., "machine learning", "code", "debug", "API") in their natural original form; never force-translate standard technical terms.`;
+}
+
+function buildWorkerMeetingLocalizationNote(
+  style: StudioPreferences['summaryStyle'],
+  noteLanguage: NoteLanguage | undefined,
+): string {
+  if (style !== 'meeting' || !noteLanguage || noteLanguage === 'auto' || noteLanguage === 'vi') {
+    return '';
+  }
+  const targetName = WORKER_LANGUAGE_LABELS[noteLanguage];
+  return `Localize the three meeting section headings (Decisions / Action Items / Needs Clarification) to ${targetName} while keeping the exact same 3-section plain "h2" structure without "##".`;
 }
 
 function buildSystemInstruction(
@@ -279,28 +845,55 @@ function buildSystemInstruction(
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
   const glossary = sanitizePromptSegment(courseGlossary, 1000);
+  const languageDirective = buildWorkerLanguageDirective(preferences?.noteLanguage);
+  const meetingLocalization = buildWorkerMeetingLocalizationNote(style, preferences?.noteLanguage);
+  const silenceGuard =
+    action === 'chunk_synthesis'
+      ? 'Silence / noise & housekeeping guard: NEVER invent, guess, or recall lecture topics when audio is silent, static, clicks, or unintelligible noise. Also IGNORE non-substantive speaker/channel housekeeping (YouTube like/share/subscribe/comment outros, greetings, mic/screen checks, break announcements). If no substantive speech is audible, return verbatimTranscript:"" and mutations:[].'
+      : 'Housekeeping guard: drop/retract non-substantive speaker/channel housekeeping (YouTube like/share/subscribe/comment outros, greetings, mic/screen checks, break announcements) — never create headings or bullets for channel/meta chatter.';
   const lockedNote =
     lockedBlockIds.length > 0
       ? `LOCKED_READ_ONLY_BLOCK_IDS (NEVER modify, retract, or replace): ${lockedBlockIds.join(', ')}`
       : 'No user-locked blocks.';
 
-  const actionNote =
-    action === 'polish' || action === 'rebuild'
-      ? 'Reorganization: merge adjacent fragmented numbered blocks and insert missing h2/h3 section headings.'
-      : action === 'ask'
-        ? 'Format answerMd with clear headings, 2-space nested sub-bullets ("  - detail"), and continuous numbering.'
-        : '';
+  let actionNote: string;
+  if (action === 'polish' || action === 'rebuild') {
+    const reviewShape =
+      style === 'concise'
+        ? 'Synthesize ONE compact top-down Key Brief (<=15 blocks total, retracting superseded verbose originals): top thesis callout first, 3-4 MECE h2 pillars, concrete recommendations; zero repetition or housekeeping.'
+        : style === 'meeting'
+          ? `Synthesize ONE outcome-bucketed Meeting Note (<=25 blocks total, retracting superseded drafts) grouping settled decisions, owned action items, and open clarifications. ${WORKER_MEETING_HEDGE_RULE}`
+          : 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into cohesive h2 chapters following Style below, use causal prose + 2-space indented sub-bullets, emit GFM tables ONLY for >=3 parallel items with concise cells, merge adjacent fragmented numbered blocks, deduplicate paraphrased blocks, and retract YouTube/housekeeping spam.';
+    actionNote = `${reviewShape} Never insert rewrites without retracting superseded originals; if existingBlocks already match Style cleanly without redundancy, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).`;
+  } else if (action === 'ask') {
+    actionNote =
+      'Format answerMd with clear headings, 2-space indented sub-bullets, and continuous numbering.';
+  } else {
+    actionNote =
+      style === 'meeting'
+        ? `Delta & Meeting Fidelity: emit ONLY new substantive facts not already covered in existingBlocks; ${WORKER_MEETING_HEDGE_RULE}`
+        : 'Delta & No Dupes: emit ONLY new substantive facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
+  }
 
+  const expectedKeys =
+    action === 'polish' || action === 'rebuild'
+      ? 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations, suggestedQuestions.'
+      : 'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.';
+
+  // Static universal mechanics FIRST (prefix-cache friendly), Exclusive Style SECOND, Dynamic Glossary LAST
   const lines = [
     `Keyleaf hosted note synthesis (${action}).`,
-    `Style: ${style}.`,
+    silenceGuard,
+    'Headings & Atomic Blocks: strictly 1 singleton h1 total (start with h1/h2 when outline is empty and clear speech is heard); emit cohesive h2 (no 1-bullet orphan h2) or h3 on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks sparingly).',
+    'Lists & Restraint: bold only real domain terms from speech (never invent generic English prefixes); use 2-space indented sub-bullets for mechanisms or examples; never emit >5 flat top bullets in one list block; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...").',
+    lockedNote,
+    expectedKeys,
+    `Style: ${style}. ${buildWorkerStyleDirective(style, action)}`,
+    meetingLocalization,
+    actionNote,
+    languageDirective,
     custom ? `User instruction: ${custom}` : '',
     glossary ? `Course vocabulary: ${glossary}` : '',
-    'Headings: start with h1/h2 when outline is empty; emit real h2/h3 headings on topic shifts or when blocksSinceHeading >= 5 (never prefix heading contentMd with # or use bold-only bullet pseudo-headings).',
-    'Lists: use 2-space nested sub-bullets ("  - detail") for supporting points/examples; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...") instead of emitting separate 1. blocks.',
-    actionNote,
-    lockedNote,
-    'Return strict JSON with keys: verbatimTranscript, answerMd, citations, mutations.',
   ];
   return lines.filter((line) => line.length > 0).join('\n');
 }
@@ -368,8 +961,10 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
       }
     }
   } else if (isHeadingBlockType(type)) {
-    contentMd = stripHeadingPrefix(contentMd);
-    if (contentMd.length === 0) {
+    if (!LINE_BREAK_RE.test(contentMd)) {
+      contentMd = stripHeadingPrefix(contentMd);
+    }
+    if (stripHeadingPrefix(contentMd).length === 0) {
       return null;
     }
   }
@@ -416,6 +1011,582 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
   };
 }
 
+function workerMapAdmonitionKind(rawKind: string, bodyHint: string): CalloutKind {
+  const upper = rawKind.trim().toUpperCase().replaceAll(/[\s-]+/g, '_');
+  if (upper === 'EXAM_TIP' || upper === 'TIP') return 'exam_tip';
+  if (upper === 'IMPORTANT') {
+    return /exam\s*tip|trắc\s*nghiệm|đề\s*thi/i.test(bodyHint) ? 'exam_tip' : 'warning';
+  }
+  if (upper === 'WARNING' || upper === 'CAUTION') return 'warning';
+  if (upper === 'DEFINITION') return 'definition';
+  return 'note';
+}
+
+function workerIsDelimiterCell(part: string): boolean {
+  const cell = part.trim();
+  if (cell.length < 3) return false;
+  let start = 0;
+  let end = cell.length;
+  if (cell[start] === ':') start += 1;
+  if (end > start && cell[end - 1] === ':') end -= 1;
+  if (end - start < 3) return false;
+  for (let i = start; i < end; i += 1) {
+    if (cell[i] !== '-') return false;
+  }
+  return true;
+}
+
+function workerIsTableDelimiterLine(line: string): boolean {
+  let trimmed = line.trim();
+  if (!trimmed || !trimmed.includes('-')) return false;
+  if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+  const parts = trimmed.split('|');
+  return parts.length >= 2 && parts.every(workerIsDelimiterCell);
+}
+
+function workerHasUnescapedPipe(line: string): boolean {
+  let inCode = false;
+  let inMath = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      continue;
+    }
+    if (!inCode && ch === '$') {
+      inMath = !inMath;
+      continue;
+    }
+    if (!inCode && !inMath && ch === '|') return true;
+  }
+  return false;
+}
+
+function workerStripBlockquotePrefix(line: string): string {
+  const trimmedStart = line.trimStart();
+  if (!trimmedStart.startsWith('>')) return line;
+  const after = trimmedStart.slice(1);
+  return after.startsWith(' ') ? after.slice(1) : after;
+}
+
+function workerParseFirstCalloutHeader(
+  rawLine: string,
+  rawMd: string,
+): { kind: CalloutKind; remainder: string | null } | null {
+  const adm = workerParseAdmonitionLine(rawLine);
+  if (adm) {
+    return {
+      kind: workerMapAdmonitionKind(adm.tag, `${adm.remainder} ${rawMd}`),
+      remainder: adm.remainder && !/^exam\s*tip$/i.test(adm.remainder) ? adm.remainder : null,
+    };
+  }
+  const brace = workerParseBraceCalloutLine(rawLine);
+  if (brace) {
+    return {
+      kind: workerMapAdmonitionKind(brace.tag, rawMd),
+      remainder: brace.remainder || null,
+    };
+  }
+  return null;
+}
+
+function workerCleanCalloutContent(
+  rawMd: string,
+  fallbackKind: CalloutKind | null,
+): { calloutKind: CalloutKind; contentMd: string } {
+  const lines = rawMd.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+  let kind: CalloutKind = fallbackKind ?? 'note';
+  const cleaned: string[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const rawLine = lines[i]!;
+    const header = i === 0 ? workerParseFirstCalloutHeader(rawLine, rawMd) : null;
+    if (header) {
+      kind = header.kind;
+      if (header.remainder) cleaned.push(header.remainder);
+      continue;
+    }
+    cleaned.push(workerStripBlockquotePrefix(rawLine));
+  }
+
+  return { calloutKind: kind, contentMd: cleaned.join('\n').trim() };
+}
+
+function workerCleanHeadingLine(raw: string): string {
+  let text = raw.trim().replace(LEADING_HEADING_HASH_RE, '').trim();
+  while (text.endsWith('#')) {
+    const prev = text.slice(0, -1);
+    if (prev.length === 0 || prev.endsWith(' ') || prev.endsWith('\t') || prev.endsWith('#')) {
+      text = prev.trimEnd();
+    } else {
+      break;
+    }
+  }
+  if (text.startsWith('**') && text.endsWith('**') && text.length > 4) {
+    const inner = text.slice(2, -2);
+    if (!inner.includes('**')) text = inner.trim();
+  }
+  return text;
+}
+
+const WORKER_STRUCTURED_LINE_RE =
+  /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S|#{1,6}[ \t]+\S|>[ \t]*\[!|\{(?:exam_tip|definition|warning|note)\})/i;
+
+type WorkerAtomicPart = {
+  type: BlockType;
+  contentMd: string;
+  codeLang: string | null;
+  calloutKind: CalloutKind | null;
+};
+
+function workerStartsTableAt(lines: readonly string[], idx: number): boolean {
+  return (
+    idx + 1 < lines.length &&
+    workerHasUnescapedPipe(lines[idx]!) &&
+    workerIsTableDelimiterLine(lines[idx + 1]!)
+  );
+}
+
+function workerHasEmbeddedStructure(md: string): boolean {
+  const lines = md.split(LINE_BREAK_RE);
+  let headingCount = 0;
+  let hasSubheadingH3Plus = false;
+  let hasListOrBlank = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (workerIsAdmonitionOrBraceLine(line) || workerStartsTableAt(lines, i)) {
+      return true;
+    }
+    const hMatch = workerParseAtxHeadingLine(line);
+    if (hMatch) {
+      headingCount += 1;
+      if (hMatch.level >= 3) hasSubheadingH3Plus = true;
+    } else if (!line.trim() || /^[ \t]*(?:[-*•][ \t]+\S|\d{1,3}[.)][ \t]+\S)/.test(line)) {
+      hasListOrBlank = true;
+    }
+  }
+  return headingCount >= 2 || (headingCount >= 1 && (hasSubheadingH3Plus || hasListOrBlank));
+}
+
+function workerHeadingTypeForLevel(level: number): BlockType {
+  if (level === 1) return 'h1';
+  if (level === 2) return 'h2';
+  return 'h3';
+}
+
+function workerConsumeAdmonitionAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } {
+  const calloutLines = [lines[startIdx]!];
+  let j = startIdx + 1;
+  while (j < lines.length && lines[j]!.trimStart().startsWith('>')) {
+    calloutLines.push(lines[j]!);
+    j += 1;
+  }
+  const cleaned = workerCleanCalloutContent(calloutLines.join('\n'), null);
+  return {
+    part: cleaned.contentMd
+      ? { type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }
+      : null,
+    nextIdx: j,
+  };
+}
+
+function workerConsumeTableAt(
+  lines: readonly string[],
+  startIdx: number,
+): { part: WorkerAtomicPart; nextIdx: number } {
+  const tableLines = [lines[startIdx]!.trim(), lines[startIdx + 1]!.trim()];
+  let j = startIdx + 2;
+  while (j < lines.length && lines[j]!.trim().length > 0 && workerHasUnescapedPipe(lines[j]!)) {
+    tableLines.push(lines[j]!.trim());
+    j += 1;
+  }
+  return {
+    part: { type: 'paragraph', contentMd: tableLines.join('\n'), codeLang: null, calloutKind: null },
+    nextIdx: j,
+  };
+}
+
+function workerSplitHeadingParts(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const firstIdx = lines.findIndex((l) => l.trim().length > 0);
+  if (firstIdx < 0) return [];
+  const restLines = lines.slice(firstIdx + 1).filter((l) => l.trim().length > 0);
+  const hasStructuredBody =
+    restLines.some((l) => WORKER_STRUCTURED_LINE_RE.test(l)) ||
+    restLines.some((_, idx) => workerStartsTableAt(restLines, idx));
+  if (!hasStructuredBody) {
+    const collapsed = stripHeadingPrefix(rawContentMd);
+    return collapsed ? [{ type, contentMd: collapsed, codeLang: null, calloutKind: null }] : [];
+  }
+  const title = workerCleanHeadingLine(lines[firstIdx]!);
+  const out: WorkerAtomicPart[] = [];
+  if (title) out.push({ type, contentMd: title, codeLang: null, calloutKind: null });
+  const rest = lines.slice(firstIdx + 1).join('\n').trim();
+  if (rest) out.push(...workerSplitToAtomicParts('paragraph', rest, null, null));
+  return out;
+}
+
+function workerAdvanceFenceState(
+  trimmed: string,
+  state: { inFence: string | null; inMath: boolean },
+): boolean {
+  const isFenceBoundary = trimmed === '$$' || trimmed.startsWith('```') || trimmed.startsWith('~~~');
+  if (!state.inFence && !state.inMath && !isFenceBoundary) return false;
+  if (state.inFence && trimmed.startsWith(state.inFence)) state.inFence = null;
+  else if (!state.inFence && trimmed === '$$') state.inMath = !state.inMath;
+  else if (!state.inFence && !state.inMath && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
+    state.inFence = trimmed.slice(0, 3);
+  }
+  return true;
+}
+
+function workerTryConsumeEmbeddedPart(
+  lines: readonly string[],
+  idx: number,
+): { part: WorkerAtomicPart | null; nextIdx: number } | null {
+  const line = lines[idx]!;
+  const headingMatch = workerParseAtxHeadingLine(line);
+  if (headingMatch) {
+    const title = workerCleanHeadingLine(headingMatch.rawTitle);
+    return {
+      part: title
+        ? { type: workerHeadingTypeForLevel(headingMatch.level), contentMd: title, codeLang: null, calloutKind: null }
+        : null,
+      nextIdx: idx + 1,
+    };
+  }
+  if (workerIsAdmonitionOrBraceLine(line)) {
+    return workerConsumeAdmonitionAt(lines, idx);
+  }
+  if (workerStartsTableAt(lines, idx)) {
+    return workerConsumeTableAt(lines, idx);
+  }
+  return null;
+}
+
+function workerDedentLineBySpaces(line: string, minIndent: number): string {
+  if (line.trim().length === 0) return '';
+  let removed = 0;
+  let idx = 0;
+  while (idx < line.length && removed < minIndent) {
+    const ch = line[idx];
+    if (ch !== ' ' && ch !== '\t') break;
+    removed += ch === '\t' ? 2 : 1;
+    idx += 1;
+  }
+  const prefix = removed > minIndent ? ' '.repeat(removed - minIndent) : '';
+  return `${prefix}${line.slice(idx).trimEnd()}`;
+}
+
+function workerFindMinIndent(lines: readonly string[]): number {
+  let minIndent = Number.POSITIVE_INFINITY;
+  for (const line of lines) {
+    if (line.trim().length === 0) continue;
+    const indent = measureLineIndent(line);
+    if (indent < minIndent) minIndent = indent;
+  }
+  return Number.isFinite(minIndent) ? minIndent : 0;
+}
+
+function workerNormalizeListLines(rawLines: readonly string[]): string {
+  let start = 0;
+  while (start < rawLines.length && rawLines[start]!.trim().length === 0) start += 1;
+  let end = rawLines.length - 1;
+  while (end >= start && rawLines[end]!.trim().length === 0) end -= 1;
+  if (start > end) return '';
+
+  const slice = rawLines.slice(start, end + 1);
+  const minIndent = workerFindMinIndent(slice);
+  if (minIndent <= 0) {
+    return slice.map((line) => line.trimEnd()).join('\n');
+  }
+  return slice.map((line) => workerDedentLineBySpaces(line, minIndent)).join('\n');
+}
+
+function workerSplitBodyLines(type: BlockType, rawContentMd: string): WorkerAtomicPart[] {
+  const lines = rawContentMd.split(LINE_BREAK_RE);
+  const out: WorkerAtomicPart[] = [];
+  let buf: string[] = [];
+  const fenceState = { inFence: null as string | null, inMath: false };
+
+  const flushBuf = () => {
+    const joined =
+      type === 'bullet' || type === 'numbered'
+        ? workerNormalizeListLines(buf)
+        : buf.join('\n').trim();
+    buf = [];
+    if (joined) out.push({ type, contentMd: joined, codeLang: null, calloutKind: null });
+  };
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    if (workerAdvanceFenceState(line.trim(), fenceState)) {
+      buf.push(line);
+      i += 1;
+      continue;
+    }
+    const consumed = workerTryConsumeEmbeddedPart(lines, i);
+    if (consumed) {
+      flushBuf();
+      if (consumed.part) out.push(consumed.part);
+      i = consumed.nextIdx;
+      continue;
+    }
+    buf.push(line);
+    i += 1;
+  }
+  flushBuf();
+  return out;
+}
+
+function workerSplitToAtomicParts(
+  type: BlockType,
+  rawContentMd: string,
+  codeLang: string | null,
+  calloutKind: CalloutKind | null,
+): WorkerAtomicPart[] {
+  if (type === 'code' || type === 'math' || type === 'divider' || type === 'audio_bookmark') {
+    return [{ type, contentMd: rawContentMd, codeLang, calloutKind }];
+  }
+  if (isHeadingBlockType(type)) {
+    return workerSplitHeadingParts(type, rawContentMd);
+  }
+  if (type === 'callout') {
+    const cleaned = workerCleanCalloutContent(rawContentMd, calloutKind);
+    return cleaned.contentMd
+      ? [{ type: 'callout', contentMd: cleaned.contentMd, codeLang: null, calloutKind: cleaned.calloutKind }]
+      : [];
+  }
+  if (!workerHasEmbeddedStructure(rawContentMd)) {
+    return [{ type, contentMd: rawContentMd, codeLang: null, calloutKind: null }];
+  }
+  return workerSplitBodyLines(type, rawContentMd);
+}
+
+function workerApplyAtomicAntiSlop(
+  parts: WorkerAtomicPart[],
+  options?: { style?: StudioPreferences['summaryStyle']; demoteDegenerateTables?: boolean },
+): WorkerAtomicPart[] {
+  const out: WorkerAtomicPart[] = [];
+  for (const part of parts) {
+    if (
+      part.type === 'code' ||
+      part.type === 'math' ||
+      part.type === 'divider' ||
+      part.type === 'audio_bookmark' ||
+      isHeadingBlockType(part.type)
+    ) {
+      out.push(part);
+      continue;
+    }
+    let nextType: BlockType = part.type;
+    let nextMd = workerStripMetaPlaceholderPrefixes(part.contentMd).text;
+    if (options?.demoteDegenerateTables && nextType === 'paragraph') {
+      const demoted = workerDemoteDegenerateTableToBullets(nextMd, options.style ?? 'auto');
+      if (demoted.demoted) {
+        nextType = demoted.type;
+        nextMd = demoted.contentMd;
+      }
+    }
+    if (nextMd.trim().length > 0) {
+      out.push({ ...part, type: nextType, contentMd: nextMd });
+    }
+  }
+  return out;
+}
+
+function expandNormalizedBlockMutation(
+  mutation: SanitizedBlockMutation,
+  out: SanitizedBlockMutation[],
+  antiSlop?: { style?: StudioPreferences['summaryStyle']; demoteDegenerateTables?: boolean },
+): void {
+  if (mutation.type === 'retract') {
+    out.push(mutation);
+    return;
+  }
+  const sourceBlock = mutation.type === 'replace' ? mutation.replacement : mutation.block;
+  const parts = workerApplyAtomicAntiSlop(
+    workerSplitToAtomicParts(
+      sourceBlock.type,
+      sourceBlock.contentMd,
+      sourceBlock.codeLang,
+      sourceBlock.calloutKind,
+    ),
+    antiSlop,
+  );
+  if (parts.length === 0) return;
+
+  const first = parts[0]!;
+  const primaryBlock: SanitizedBlockPayload = {
+    ...sourceBlock,
+    type: first.type,
+    contentMd: first.contentMd,
+    codeLang: first.codeLang,
+    calloutKind: first.calloutKind,
+  };
+
+  if (mutation.type === 'insert') {
+    out.push({ type: 'insert', afterBlockId: mutation.afterBlockId, block: primaryBlock });
+  } else if (mutation.type === 'update') {
+    out.push({ type: 'update', block: primaryBlock });
+  } else {
+    out.push({
+      type: 'replace',
+      retractedBlockId: mutation.retractedBlockId,
+      reason: mutation.reason,
+      replacement: primaryBlock,
+    });
+  }
+
+  let prevId = primaryBlock.id;
+  for (let p = 1; p < parts.length; p += 1) {
+    const part = parts[p]!;
+    const childId = `${primaryBlock.id}_p${p}`;
+    out.push({
+      type: 'insert',
+      afterBlockId: prevId,
+      block: {
+        ...primaryBlock,
+        id: childId,
+        sortKey: undefined,
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: part.codeLang,
+        calloutKind: part.calloutKind,
+      },
+    });
+    prevId = childId;
+  }
+}
+
+export interface WorkerSanitizeMutationsOptions {
+  style?: StudioPreferences['summaryStyle'];
+  enforceAntiSlop?: boolean;
+}
+
+function workerCalloutPriority(kind: CalloutKind | null): number {
+  switch (kind) {
+    case 'warning':
+      return 4;
+    case 'exam_tip':
+      return 3;
+    case 'definition':
+      return 2;
+    case 'note':
+    default:
+      return 1;
+  }
+}
+
+function workerDemoteMutationCallout(mut: SanitizedBlockMutation): void {
+  if (mut.type === 'insert' || mut.type === 'update') {
+    mut.block = { ...mut.block, type: 'paragraph', calloutKind: null };
+  } else if (mut.type === 'replace') {
+    mut.replacement = { ...mut.replacement, type: 'paragraph', calloutKind: null };
+  }
+}
+
+function workerMutationBlock(mut: SanitizedBlockMutation): SanitizedBlockPayload | null {
+  if (mut.type === 'insert' || mut.type === 'update') return mut.block;
+  if (mut.type === 'replace') return mut.replacement;
+  return null;
+}
+
+function workerEnforceCalloutCaps(
+  mutations: SanitizedBlockMutation[],
+  style: StudioPreferences['summaryStyle'],
+): void {
+  // 1. Zero adjacent same-kind callouts across all styles
+  let prevCalloutKind: CalloutKind | null = null;
+  for (const mut of mutations) {
+    const blk = workerMutationBlock(mut);
+    if (!blk) continue;
+    if (blk.type === 'callout') {
+      const kind = blk.calloutKind ?? 'note';
+      if (prevCalloutKind === kind) {
+        workerDemoteMutationCallout(mut);
+        prevCalloutKind = null;
+      } else {
+        prevCalloutKind = kind;
+      }
+    } else {
+      prevCalloutKind = null;
+    }
+  }
+
+  // 2. Total cap <=2 in concise/meeting (keep first BLUF + highest-signal warning/exam_tip)
+  if (style === 'concise' || style === 'meeting') {
+    const callouts: Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }> = [];
+    let firstH2Idx = -1;
+    mutations.forEach((mut, idx) => {
+      const blk = workerMutationBlock(mut);
+      if (!blk) return;
+      if (blk.type === 'h2' && firstH2Idx < 0) firstH2Idx = idx;
+      if (blk.type === 'callout') callouts.push({ idx, mut, blk });
+    });
+    if (callouts.length > 2) {
+      const keep = new Set<number>();
+      if (style === 'concise') {
+        const topBluf = callouts.find((c) => firstH2Idx < 0 || c.idx < firstH2Idx);
+        if (topBluf) keep.add(topBluf.idx);
+      }
+      const rest = callouts
+        .filter((c) => !keep.has(c.idx))
+        .sort(
+          (a, b) =>
+            workerCalloutPriority(b.blk.calloutKind) - workerCalloutPriority(a.blk.calloutKind) ||
+            a.idx - b.idx,
+        );
+      for (const c of rest) {
+        if (keep.size >= 2) break;
+        keep.add(c.idx);
+      }
+      for (const c of callouts) {
+        if (!keep.has(c.idx)) workerDemoteMutationCallout(c.mut);
+      }
+    }
+    return;
+  }
+
+  // 3. <=1 callout per H2 section in auto/study/custom
+  const sections: Array<Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }>> = [];
+  let current: Array<{ idx: number; mut: SanitizedBlockMutation; blk: SanitizedBlockPayload }> = [];
+  mutations.forEach((mut, idx) => {
+    const blk = workerMutationBlock(mut);
+    if (!blk) return;
+    if (blk.type === 'h2') {
+      if (current.length > 0) sections.push(current);
+      current = [];
+      return;
+    }
+    if (blk.type === 'callout') current.push({ idx, mut, blk });
+  });
+  if (current.length > 0) sections.push(current);
+
+  for (const sec of sections) {
+    if (sec.length <= 1) continue;
+    const sorted = [...sec].sort(
+      (a, b) =>
+        workerCalloutPriority(b.blk.calloutKind) - workerCalloutPriority(a.blk.calloutKind) ||
+        a.idx - b.idx,
+    );
+    const keeperIdx = sorted[0]!.idx;
+    for (const c of sec) {
+      if (c.idx !== keeperIdx) workerDemoteMutationCallout(c.mut);
+    }
+  }
+}
+
 /**
  * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
  * from AI updates, retractions, replacements, or colliding inserts.
@@ -423,11 +1594,16 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
 export function sanitizeAiMutations(
   rawMutations: unknown,
   lockedBlockIds: ReadonlySet<string>,
+  options?: WorkerSanitizeMutationsOptions,
 ): {
   mutations: SanitizedBlockMutation[];
   skippedLockedBlockIds: string[];
   absorbedBlockIdMap: Record<string, string>;
 } {
+  const antiSlopOpts = {
+    style: options?.style ?? 'auto',
+    demoteDegenerateTables: options?.enforceAntiSlop === true,
+  };
   const mutations: SanitizedBlockMutation[] = [];
   const skippedLocked = new Set<string>();
   const absorbedBlockIdMap: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -455,7 +1631,11 @@ export function sanitizeAiMutations(
       const afterBlockId = isValidEntityId(candidate['afterBlockId'])
         ? candidate['afterBlockId']
         : null;
-      mutations.push({ type: 'insert', afterBlockId, block });
+      expandNormalizedBlockMutation(
+        { type: 'insert', afterBlockId, block },
+        mutations,
+        antiSlopOpts,
+      );
     } else if (kind === 'update') {
       const block = sanitizeBlockPayload(candidate['block']);
       if (!block) continue;
@@ -463,7 +1643,7 @@ export function sanitizeAiMutations(
         skippedLocked.add(block.id);
         continue;
       }
-      mutations.push({ type: 'update', block });
+      expandNormalizedBlockMutation({ type: 'update', block }, mutations, antiSlopOpts);
     } else if (kind === 'retract') {
       if (!isValidEntityId(candidate['blockId'])) continue;
       if (lockedBlockIds.has(candidate['blockId'])) {
@@ -488,12 +1668,16 @@ export function sanitizeAiMutations(
         skippedLocked.add(replacement.id);
         continue;
       }
-      mutations.push({
-        type: 'replace',
-        retractedBlockId: candidate['retractedBlockId'],
-        reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
-        replacement,
-      });
+      expandNormalizedBlockMutation(
+        {
+          type: 'replace',
+          retractedBlockId: candidate['retractedBlockId'],
+          reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
+          replacement,
+        },
+        mutations,
+        antiSlopOpts,
+      );
     }
   }
 
@@ -579,21 +1763,81 @@ export function sanitizeAiMutations(
     });
   }
 
-  const coalesced: SanitizedBlockMutation[] = entries.map((entry) => {
+  const coalesced: SanitizedBlockMutation[] = [];
+  const seenInsertKeys = new Map<string, string>();
+  for (const entry of entries) {
     if (entry.lines && entry.mutation.type === 'insert') {
       entry.mutation.block = {
         ...entry.mutation.block,
         contentMd: entry.lines.join('\n'),
       };
     }
-    return entry.mutation;
-  });
+    const mut = entry.mutation;
+    if (
+      mut.type === 'insert' &&
+      mut.block.type !== 'divider' &&
+      mut.block.type !== 'audio_bookmark' &&
+      mut.block.contentMd.trim().length > 0
+    ) {
+      const normKey = `${mut.block.type}::${mut.block.contentMd.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' ').trim()}`;
+      const existingId = seenInsertKeys.get(normKey);
+      const isReferenced =
+        referencedIds.has(mut.block.id) || (insertIdCounts.get(mut.block.id) ?? 0) > 1;
+      if (existingId && !isReferenced) {
+        absorbedBlockIdMap[mut.block.id] = existingId;
+        continue;
+      }
+      if (!existingId) {
+        seenInsertKeys.set(normKey, mut.block.id);
+      }
+    }
+    coalesced.push(mut);
+  }
+
+  if (options?.enforceAntiSlop) {
+    workerEnforceCalloutCaps(coalesced, antiSlopOpts.style);
+  }
 
   return {
     mutations: coalesced,
     skippedLockedBlockIds: [...skippedLocked],
     absorbedBlockIdMap,
   };
+}
+
+const SUGGESTION_QUOTE_CHARS = new Set(['"', "'", '“', '”', '‘', '’']);
+const SUGGESTION_EMOJI_RE = /(?:\p{Extended_Pictographic}|\u200d|\ufe0f)/gu;
+
+function stripSurroundingSuggestionQuotes(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && SUGGESTION_QUOTE_CHARS.has(value[start]!)) start += 1;
+  while (end > start && SUGGESTION_QUOTE_CHARS.has(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
+
+function sanitizeSuggestedQuestions(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const base = item
+      .replace(SUGGESTION_EMOJI_RE, '')
+      .replace(/[*_`~#]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^(?:[-*•–—]|\d+[.)])\s+/, '')
+      .trim();
+    const cleaned = stripSurroundingSuggestionQuotes(base).trim();
+    if (cleaned.length < 6 || cleaned.length > 120) continue;
+    const key = cleaned.normalize('NFC').toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+    if (out.length >= 2) break;
+  }
+  return out;
 }
 
 function sanitizeCitations(
@@ -697,6 +1941,12 @@ function validatePreferences(raw: unknown): Partial<StudioPreferences> | undefin
   ) {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
+  if (
+    p['noteLanguage'] !== undefined &&
+    (typeof p['noteLanguage'] !== 'string' || !VALID_NOTE_LANGUAGES.has(p['noteLanguage']))
+  ) {
+    throw new CloudApiError(400, 'INVALID_REQUEST');
+  }
   if (p['customSummaryPrompt'] !== undefined && typeof p['customSummaryPrompt'] !== 'string') {
     throw new CloudApiError(400, 'INVALID_REQUEST');
   }
@@ -734,12 +1984,46 @@ function safeNonNegInt(val: unknown): number {
   return typeof val === 'number' && Number.isFinite(val) && val >= 0 ? Math.floor(val) : 0;
 }
 
-export interface ProviderProbeResult {
+interface GeminiUsageMetadataRaw {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  cachedContentTokenCount?: number;
+  thoughtsTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+interface ParsedTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  thoughtTokens: number;
+  totalTokens: number;
+}
+
+function parseGeminiUsageMetadata(raw?: GeminiUsageMetadataRaw): ParsedTokenUsage {
+  const inputTokens = safeNonNegInt(raw?.promptTokenCount);
+  const outputTokens = safeNonNegInt(raw?.candidatesTokenCount);
+  const cachedInputTokens = Math.min(inputTokens, safeNonNegInt(raw?.cachedContentTokenCount));
+  const thoughtTokens = safeNonNegInt(raw?.thoughtsTokenCount);
+  const computedTotal = inputTokens + outputTokens + thoughtTokens;
+  const reportedTotal = safeNonNegInt(raw?.totalTokenCount);
+  const totalTokens = Math.max(reportedTotal, computedTotal);
+  return { inputTokens, outputTokens, cachedInputTokens, thoughtTokens, totalTokens };
+}
+
+interface ProviderProbeResult {
   ok: boolean;
   responseMs: number;
   providerStatus: number;
   summary: string;
-  sampleTokens?: { inputTokens: number; outputTokens: number; totalTokens: number };
+  diagnostic?: GeminiErrorDiagnostic;
+  sampleTokens?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
+    totalTokens: number;
+  };
 }
 
 /**
@@ -762,6 +2046,7 @@ export class NoteSynthesisModule {
   private readonly fetchFn: typeof fetch;
   private readonly oggToWavTranscoder?: OggToWavTranscoder;
   private readonly clock: () => number;
+  private singleKeyGeminiSurface?: GeminiApiSurface;
 
   constructor(config: NoteSynthesisModuleConfig = {}) {
     this.allowedHosts = config.allowedUpstreamHosts ?? DEFAULT_ALLOWED_UPSTREAM_HOSTS;
@@ -772,7 +2057,7 @@ export class NoteSynthesisModule {
     this.defaultOpenAiTranscriptionModel =
       config.defaultOpenAiTranscriptionModel ?? DEFAULT_OPENAI_TRANSCRIPTION_MODEL;
     this.defaultOpenAiChatModel = config.defaultOpenAiChatModel ?? DEFAULT_OPENAI_CHAT_MODEL;
-    this.fetchFn = config.fetchFn ?? fetch;
+    this.fetchFn = bindDefaultFetch(config.fetchFn);
     this.oggToWavTranscoder = config.oggToWavTranscoder;
     this.clock = config.clock ?? (() => Date.now());
   }
@@ -793,6 +2078,7 @@ export class NoteSynthesisModule {
     model: string,
     overrideUrl?: string,
     stream: boolean = false,
+    surface?: GeminiApiSurface,
   ): URL {
     // Pin allowed hosts strictly to this provider so API keys can never be sent cross-provider.
     const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
@@ -803,10 +2089,16 @@ export class NoteSynthesisModule {
       if (validated.search !== '' || validated.hash !== '') {
         throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
       }
+      const host = validated.hostname.toLowerCase();
       // Prevent same-host confused-deputy path pivoting onto non-synthesis API routes.
       const pathOk =
         (provider === 'gemini' &&
-          /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+          ((host === GEMINI_AI_STUDIO_HOST &&
+            /^\/v1beta\/models\/[A-Za-z0-9._-]+:generateContent$/.test(validated.pathname)) ||
+            (host === GEMINI_VERTEX_EXPRESS_HOST &&
+              /^\/v1\/publishers\/google\/models\/[A-Za-z0-9._-]+:generateContent$/.test(
+                validated.pathname,
+              )))) ||
         (provider === 'openai_transcriptions' && validated.pathname === '/v1/audio/transcriptions') ||
         (provider === 'openai_chat_input_audio' && validated.pathname === '/v1/chat/completions');
       if (!pathOk) {
@@ -815,13 +2107,27 @@ export class NoteSynthesisModule {
       return validated;
     }
     switch (provider) {
-      case 'gemini':
+      case 'gemini': {
+        if (surface !== undefined) {
+          const surfaceHost = getGeminiSurfaceHost(surface);
+          const allowedTarget = providerHosts.filter((host) => host === surfaceHost);
+          return validateUpstreamUrl(
+            buildGeminiGenerateContentUrl(model, surface, stream),
+            allowedTarget,
+          );
+        }
+        // Preflight check before key selection: require at least one allowed Gemini host.
+        if (providerHosts.length === 0) {
+          throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+        }
+        const preflightSurface: GeminiApiSurface = providerHosts.includes(GEMINI_AI_STUDIO_HOST)
+          ? 'ai_studio'
+          : 'vertex_express';
         return validateUpstreamUrl(
-          stream
-            ? `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`
-            : `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+          buildGeminiGenerateContentUrl(model, preflightSurface, stream),
           providerHosts,
         );
+      }
       case 'openai_transcriptions':
         return validateUpstreamUrl(
           'https://api.openai.com/v1/audio/transcriptions',
@@ -833,6 +2139,84 @@ export class NoteSynthesisModule {
           providerHosts,
         );
     }
+  }
+
+  /**
+   * Executes a Gemini HTTP request across candidate surfaces for an API key:
+   * `AIza...` keys only target AI Studio; `AQ.` keys try their cached surface first
+   * (defaulting to AI Studio) and automatically retry once on the alternate surface
+   * (Vertex AI Express Mode <-> AI Studio) if rejected with 401/403.
+   */
+  private async fetchGeminiAcrossSurfaces(params: {
+    apiKey: string;
+    preferredSurface?: GeminiApiSurface;
+    onSurfaceWin?: (surface: GeminiApiSurface) => void;
+    overrideUrl?: URL;
+    buildRequest: (surface: GeminiApiSurface) => { url: URL; init: RequestInit };
+  }): Promise<
+    | { ok: true; response: Response }
+    | {
+        ok: false;
+        status: number;
+        retryAfterHeader: string | null;
+        diagnostic?: GeminiErrorDiagnostic;
+      }
+  > {
+    if (params.overrideUrl) {
+      const overrideSurface: GeminiApiSurface =
+        params.overrideUrl.hostname.toLowerCase() === GEMINI_VERTEX_EXPRESS_HOST
+          ? 'vertex_express'
+          : 'ai_studio';
+      const built = params.buildRequest(overrideSurface);
+      const res = await this.fetchFn(params.overrideUrl.toString(), built.init);
+      if (res.ok) {
+        return { ok: true, response: res };
+      }
+      const classified = await classifyGeminiHttpError(res, overrideSurface);
+      return {
+        ok: false,
+        status: classified.status,
+        retryAfterHeader: classified.retryAfterHeader,
+        diagnostic: classified.diagnostic,
+      };
+    }
+
+    const surfaces = resolveGeminiCandidateSurfaces(
+      params.apiKey,
+      this.allowedHosts,
+      params.preferredSurface,
+    );
+    if (surfaces.length === 0) {
+      throw new CloudApiError(400, 'UPSTREAM_HOST_BLOCKED');
+    }
+
+    let lastStatus = 502;
+    let lastRetryAfter: string | null = null;
+    let lastDiagnostic: GeminiErrorDiagnostic | undefined;
+    for (let i = 0; i < surfaces.length; i += 1) {
+      const surface = surfaces[i]!;
+      const built = params.buildRequest(surface);
+      const res = await this.fetchFn(built.url.toString(), built.init);
+      if (res.ok) {
+        params.onSurfaceWin?.(surface);
+        return { ok: true, response: res };
+      }
+      const classified = await classifyGeminiHttpError(res, surface);
+      lastStatus = classified.status;
+      lastRetryAfter = classified.retryAfterHeader;
+      lastDiagnostic = classified.diagnostic;
+      if (shouldRetryGeminiAlternateSurface(lastStatus, lastDiagnostic) && i + 1 < surfaces.length) {
+        continue;
+      }
+      break;
+    }
+
+    return {
+      ok: false,
+      status: lastStatus,
+      retryAfterHeader: lastRetryAfter,
+      diagnostic: lastDiagnostic,
+    };
   }
 
   private prepareRequest(input: SynthesisRequestInput, stream: boolean = false) {
@@ -945,6 +2329,7 @@ export class NoteSynthesisModule {
       provider,
       model,
       upstreamUrl,
+      hasExplicitUpstreamUrl: input.upstreamUrl !== undefined,
       lockedBlockIds,
       audioOggBytes,
       audioWavBytes,
@@ -963,6 +2348,8 @@ export class NoteSynthesisModule {
     lockedBlockIds: ReadonlySet<string>;
     inputTokens: number;
     outputTokens: number;
+    cachedInputTokens?: number;
+    thoughtTokens?: number;
     totalTokens: number;
     latencyMs: number;
     audioBytes: number;
@@ -971,12 +2358,25 @@ export class NoteSynthesisModule {
     const { mutations, skippedLockedBlockIds, absorbedBlockIdMap } = sanitizeAiMutations(
       parsed['mutations'],
       params.lockedBlockIds,
+      {
+        style: params.input.preferences?.summaryStyle ?? 'auto',
+        enforceAntiSlop: true,
+      },
     );
 
     const verbatimTranscript =
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';
     const answerMd = typeof parsed['answerMd'] === 'string' ? parsed['answerMd'] : null;
     const citations = sanitizeCitations(parsed['citations'], absorbedBlockIdMap);
+    const suggestedQuestions =
+      params.input.action === 'polish' || params.input.action === 'rebuild'
+        ? sanitizeSuggestedQuestions(parsed['suggestedQuestions'] ?? parsed['suggested_questions'])
+        : [];
+    const cachedInputTokens = Math.min(params.inputTokens, safeNonNegInt(params.cachedInputTokens));
+    const thoughtTokens = safeNonNegInt(params.thoughtTokens);
+    const computedTotal = params.inputTokens + params.outputTokens + thoughtTokens;
+    const totalTokens = Math.max(safeNonNegInt(params.totalTokens), computedTotal);
+    const cacheStatus: SynthesisCacheStatus = cachedInputTokens > 0 ? 'prompt_hit' : 'miss';
 
     return {
       action: params.input.action,
@@ -989,10 +2389,15 @@ export class NoteSynthesisModule {
       citations,
       mutations,
       skippedLockedBlockIds,
+      ...(suggestedQuestions.length > 0 ? { suggestedQuestions } : {}),
       usage: {
         inputTokens: params.inputTokens,
         outputTokens: params.outputTokens,
-        totalTokens: params.totalTokens || params.inputTokens + params.outputTokens,
+        cachedInputTokens,
+        thoughtTokens,
+        totalTokens,
+        tokensSaved: cachedInputTokens,
+        cacheStatus,
         latencyMs: params.latencyMs,
         audioBytes: params.audioBytes,
       },
@@ -1014,10 +2419,39 @@ export class NoteSynthesisModule {
       contextPayload,
     } = prep;
 
+    if (
+      input.action === 'chunk_synthesis' &&
+      audioWavBytes &&
+      !audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(audioWavBytes)
+    ) {
+      return {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider,
+        model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes,
+        },
+      };
+    }
+
     let audioDeliveryMode: AudioDeliveryMode = 'text_only';
     let rawModelText = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let thoughtTokens = 0;
     let totalTokens = 0;
 
     if (provider === 'gemini') {
@@ -1042,30 +2476,38 @@ export class NoteSynthesisModule {
         });
       }
 
-      const response = await this.fetchGeminiUpstream(upstreamUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+      const response = await this.fetchGeminiUpstream({
+        model,
+        stream: false,
+        overrideUrl: prep.hasExplicitUpstreamUrl ? upstreamUrl : undefined,
+        init: {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemInstruction }] },
+            contents: [{ role: 'user', parts }],
+            generationConfig: {
+              responseMimeType: 'application/json',
+              responseSchema: buildGeminiSynthesisResponseSchema(input.action),
+              maxOutputTokens: WORKER_GEMINI_MAX_OUTPUT_TOKENS,
+            },
+          }),
         },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: 'user', parts }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
       });
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
+        candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
+        usageMetadata?: GeminiUsageMetadataRaw;
       };
-      rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
-      inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-      outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
-      totalTokens = safeNonNegInt(body.usageMetadata?.totalTokenCount);
+      rawModelText = extractGeminiPartsText(body.candidates?.[0]?.content?.parts) || '{}';
+      const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
+      inputTokens = parsedUsage.inputTokens;
+      outputTokens = parsedUsage.outputTokens;
+      cachedInputTokens = parsedUsage.cachedInputTokens;
+      thoughtTokens = parsedUsage.thoughtTokens;
+      totalTokens = parsedUsage.totalTokens;
     } else if (provider === 'openai_transcriptions') {
       const activeAudio = audioOggBytes ?? audioWavBytes;
       if (!activeAudio) {
@@ -1100,11 +2542,17 @@ export class NoteSynthesisModule {
       const body = (await this.readBoundedUpstreamJson(response)) as {
         text?: string;
         mutations?: unknown;
-        usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
+        usage?: {
+          input_tokens?: number;
+          output_tokens?: number;
+          total_tokens?: number;
+          input_token_details?: { cached_tokens?: number };
+        };
       };
       inputTokens = safeNonNegInt(body.usage?.input_tokens);
       outputTokens = safeNonNegInt(body.usage?.output_tokens);
-      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+      cachedInputTokens = Math.min(inputTokens, safeNonNegInt(body.usage?.input_token_details?.cached_tokens));
+      totalTokens = Math.max(safeNonNegInt(body.usage?.total_tokens), inputTokens + outputTokens);
       if (typeof body.text === 'string' && body.mutations === undefined) {
         rawModelText = JSON.stringify({
           verbatimTranscript: body.text,
@@ -1177,12 +2625,32 @@ export class NoteSynthesisModule {
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         choices?: Array<{ message?: { content?: string } }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        usage?: {
+          prompt_tokens?: number;
+          completion_tokens?: number;
+          total_tokens?: number;
+          prompt_tokens_details?: { cached_tokens?: number };
+          completion_tokens_details?: { reasoning_tokens?: number };
+        };
       };
       rawModelText = body.choices?.[0]?.message?.content ?? '{}';
       inputTokens = safeNonNegInt(body.usage?.prompt_tokens);
-      outputTokens = safeNonNegInt(body.usage?.completion_tokens);
-      totalTokens = safeNonNegInt(body.usage?.total_tokens);
+      const rawCompletionTokens = safeNonNegInt(body.usage?.completion_tokens);
+      cachedInputTokens = Math.min(
+        inputTokens,
+        safeNonNegInt(body.usage?.prompt_tokens_details?.cached_tokens),
+      );
+      // OpenAI completion_tokens ALREADY includes reasoning_tokens; split cleanly so
+      // totalTokens = inputTokens + outputTokens + thoughtTokens never double-counts or double-bills.
+      thoughtTokens = Math.min(
+        rawCompletionTokens,
+        safeNonNegInt(body.usage?.completion_tokens_details?.reasoning_tokens),
+      );
+      outputTokens = Math.max(0, rawCompletionTokens - thoughtTokens);
+      totalTokens = Math.max(
+        safeNonNegInt(body.usage?.total_tokens),
+        inputTokens + outputTokens + thoughtTokens,
+      );
     }
 
     const latencyMs = Math.max(0, this.clock() - startedAt);
@@ -1195,6 +2663,8 @@ export class NoteSynthesisModule {
       lockedBlockIds,
       inputTokens,
       outputTokens,
+      cachedInputTokens,
+      thoughtTokens,
       totalTokens,
       latencyMs,
       audioBytes,
@@ -1209,14 +2679,50 @@ export class NoteSynthesisModule {
    */
   async synthesizeStream(
     input: SynthesisRequestInput,
-    onComplete?: (result: SynthesisResult) => Promise<void> | void,
+    onComplete?: (result: SynthesisResult, meta?: { cancelled: boolean }) => Promise<void> | void,
   ): Promise<Response> {
     const startedAt = this.clock();
     const prep = this.prepareRequest(input, input.provider === undefined || input.provider === 'gemini');
 
+    if (
+      input.action === 'chunk_synthesis' &&
+      prep.audioWavBytes &&
+      !prep.audioOggBytes &&
+      !hasAudiblePcm16WaveSpeech(prep.audioWavBytes)
+    ) {
+      const silentResult: SynthesisResult = {
+        action: input.action,
+        lectureId: input.lectureId,
+        provider: prep.provider,
+        model: prep.model,
+        audioDeliveryMode: 'wav_passthrough',
+        verbatimTranscript: '',
+        answerMd: null,
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          latencyMs: Math.max(0, this.clock() - startedAt),
+          audioBytes: prep.audioBytes,
+        },
+      };
+      if (onComplete) await onComplete(silentResult);
+      const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: silentResult.model, provider: silentResult.provider })}\n\n`;
+      return new Response(statusFrame + formatSynthesisSse(silentResult), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
     if (prep.provider !== 'gemini') {
       const result = await this.synthesize(input);
-      if (onComplete) await onComplete(result);
+      if (onComplete) await onComplete(result, { cancelled: false });
       const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
       return new Response(statusFrame + formatSynthesisSse(result), {
         status: 200,
@@ -1247,30 +2753,36 @@ export class NoteSynthesisModule {
       });
     }
 
-    const upstreamResponse = await this.fetchGeminiUpstream(prep.upstreamUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
+    const upstreamResponse = await this.fetchGeminiUpstream({
+      model: prep.model,
+      stream: true,
+      overrideUrl: prep.hasExplicitUpstreamUrl ? prep.upstreamUrl : undefined,
+      init: {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream, application/json',
+        },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: prep.systemInstruction }] },
+          contents: [{ role: 'user', parts }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: buildGeminiSynthesisResponseSchema(input.action),
+            maxOutputTokens: WORKER_GEMINI_MAX_OUTPUT_TOKENS,
+          },
+        }),
       },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: prep.systemInstruction }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { responseMimeType: 'application/json' },
-      }),
     });
 
     const contentType = (upstreamResponse.headers.get('content-type') ?? '').toLowerCase();
     if (!contentType.includes('text/event-stream') || !upstreamResponse.body) {
       const body = (await this.readBoundedUpstreamJson(upstreamResponse)) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        usageMetadata?: {
-          promptTokenCount?: number;
-          candidatesTokenCount?: number;
-          totalTokenCount?: number;
-        };
+        candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
+        usageMetadata?: GeminiUsageMetadataRaw;
       };
-      const rawModelText = body.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const rawModelText = extractGeminiPartsText(body.candidates?.[0]?.content?.parts) || '{}';
+      const parsedUsage = parseGeminiUsageMetadata(body.usageMetadata);
       const result = this.finalizeResult({
         input,
         provider: prep.provider,
@@ -1278,13 +2790,15 @@ export class NoteSynthesisModule {
         audioDeliveryMode,
         rawModelText,
         lockedBlockIds: prep.lockedBlockIds,
-        inputTokens: safeNonNegInt(body.usageMetadata?.promptTokenCount),
-        outputTokens: safeNonNegInt(body.usageMetadata?.candidatesTokenCount),
-        totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount),
+        inputTokens: parsedUsage.inputTokens,
+        outputTokens: parsedUsage.outputTokens,
+        cachedInputTokens: parsedUsage.cachedInputTokens,
+        thoughtTokens: parsedUsage.thoughtTokens,
+        totalTokens: parsedUsage.totalTokens,
         latencyMs: Math.max(0, this.clock() - startedAt),
         audioBytes: prep.audioBytes,
       });
-      if (onComplete) await onComplete(result);
+      if (onComplete) await onComplete(result, { cancelled: false });
       const statusFrame = `event: status\ndata: ${JSON.stringify({ stage: 'completed', model: result.model, provider: result.provider })}\n\n`;
       return new Response(statusFrame + formatSynthesisSse(result), {
         status: 200,
@@ -1305,6 +2819,8 @@ export class NoteSynthesisModule {
     let accumulatedText = '';
     let inputTokens = 0;
     let outputTokens = 0;
+    let cachedInputTokens = 0;
+    let thoughtTokens = 0;
     let totalTokens = 0;
 
     const recordFinalUsage = async (): Promise<SynthesisResult> => {
@@ -1315,8 +2831,10 @@ export class NoteSynthesisModule {
           : accumulatedText.length > 0
             ? Math.max(1, Math.ceil(accumulatedText.length / 4))
             : 0;
-      const effectiveTotalTokens =
-        totalTokens > 0 ? totalTokens : inputTokens + effectiveOutputTokens;
+      const effectiveTotalTokens = Math.max(
+        totalTokens,
+        inputTokens + effectiveOutputTokens + thoughtTokens,
+      );
 
       const result = this.finalizeResult({
         input,
@@ -1327,6 +2845,8 @@ export class NoteSynthesisModule {
         lockedBlockIds: prep.lockedBlockIds,
         inputTokens,
         outputTokens: effectiveOutputTokens,
+        cachedInputTokens,
+        thoughtTokens,
         totalTokens: effectiveTotalTokens,
         latencyMs: Math.max(0, this.clock() - startedAt),
         audioBytes: prep.audioBytes,
@@ -1335,7 +2855,7 @@ export class NoteSynthesisModule {
       if (!accountingRecorded) {
         accountingRecorded = true;
         if (onComplete) {
-          await onComplete(result);
+          await onComplete(result, { cancelled });
         }
       }
       return result;
@@ -1364,23 +2884,21 @@ export class NoteSynthesisModule {
           if (!jsonPayload || jsonPayload === '[DONE]') return;
           try {
             const chunkObj = JSON.parse(jsonPayload) as {
-              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-              usageMetadata?: {
-                promptTokenCount?: number;
-                candidatesTokenCount?: number;
-                totalTokenCount?: number;
-              };
+              candidates?: Array<{ content?: { parts?: GeminiContentPart[] } }>;
+              usageMetadata?: GeminiUsageMetadataRaw;
             };
-            const piece = chunkObj.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+            const piece = extractGeminiPartsText(chunkObj.candidates?.[0]?.content?.parts);
             if (piece) {
               accumulatedText += piece;
               enqueue(`event: delta\ndata: ${JSON.stringify({ text: piece })}\n\n`);
             }
             if (chunkObj.usageMetadata) {
-              inputTokens = safeNonNegInt(chunkObj.usageMetadata.promptTokenCount) || inputTokens;
-              outputTokens =
-                safeNonNegInt(chunkObj.usageMetadata.candidatesTokenCount) || outputTokens;
-              totalTokens = safeNonNegInt(chunkObj.usageMetadata.totalTokenCount) || totalTokens;
+              const u = parseGeminiUsageMetadata(chunkObj.usageMetadata);
+              inputTokens = u.inputTokens || inputTokens;
+              outputTokens = u.outputTokens || outputTokens;
+              cachedInputTokens = u.cachedInputTokens || cachedInputTokens;
+              thoughtTokens = u.thoughtTokens || thoughtTokens;
+              totalTokens = Math.max(u.totalTokens, totalTokens);
             }
           } catch {
             // Ignore malformed partial SSE frames safely.
@@ -1469,56 +2987,58 @@ export class NoteSynthesisModule {
     }
 
     if (provider === 'gemini') {
-      const url = this.resolveUpstreamUrl('gemini', model);
       const requestBody = JSON.stringify({
         contents: [{ role: 'user', parts: [{ text: prompt.slice(0, 200) }] }],
-        generationConfig: { maxOutputTokens: 32 },
+        generationConfig: { maxOutputTokens: 64 },
       });
 
       if (this.geminiKeyPool) {
         const rotated = await this.geminiKeyPool.executeWithRotation<ProviderProbeResult>(
-          async (apiKey) => {
-            const res = await this.fetchFn(url.toString(), {
-              method: 'POST',
-              redirect: 'error',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey,
-              },
-              body: requestBody,
+          async (apiKey, meta) => {
+            const attempt = await this.fetchGeminiAcrossSurfaces({
+              apiKey,
+              preferredSurface: meta.preferredSurface,
+              onSurfaceWin: meta.setPreferredSurface,
+              buildRequest: (surface) => ({
+                url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
+                init: {
+                  method: 'POST',
+                  redirect: 'error',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-goog-api-key': apiKey,
+                  },
+                  body: requestBody,
+                },
+              }),
             });
-            if (!res.ok) {
-              const classified = await classifyGeminiHttpError(res);
+            if (!attempt.ok) {
               return {
                 ok: false,
-                status: classified.status,
-                retryAfterHeader: classified.retryAfterHeader,
+                status: attempt.status,
+                retryAfterHeader: attempt.retryAfterHeader,
+                diagnostic: attempt.diagnostic,
               };
             }
             try {
-              const body = (await this.readBoundedUpstreamJson(res)) as {
-                usageMetadata?: {
-                  promptTokenCount?: number;
-                  candidatesTokenCount?: number;
-                  totalTokenCount?: number;
-                };
+              const body = (await this.readBoundedUpstreamJson(attempt.response)) as {
+                usageMetadata?: GeminiUsageMetadataRaw;
               };
-              const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-              const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+              const u = parseGeminiUsageMetadata(body.usageMetadata);
               return {
                 ok: true,
-                status: res.status,
+                status: attempt.response.status,
                 value: {
                   ok: true,
                   responseMs: Math.max(0, this.clock() - startedAt),
-                  providerStatus: res.status,
+                  providerStatus: attempt.response.status,
                   summary: `Model ${model} responded normally.`,
                   sampleTokens: {
-                    inputTokens,
-                    outputTokens,
-                    totalTokens:
-                      safeNonNegInt(body.usageMetadata?.totalTokenCount) ||
-                      inputTokens + outputTokens,
+                    inputTokens: u.inputTokens,
+                    outputTokens: u.outputTokens,
+                    cachedInputTokens: u.cachedInputTokens,
+                    thoughtTokens: u.thoughtTokens,
+                    totalTokens: u.totalTokens,
                   },
                 },
               };
@@ -1552,9 +3072,13 @@ export class NoteSynthesisModule {
           ok: false,
           responseMs: rotated.latencyMs,
           providerStatus: rotated.lastStatus ?? 502,
-          summary: rotated.lastStatus
-            ? `Upstream Gemini service returned status ${rotated.lastStatus}.`
-            : 'Could not reach the Gemini service.',
+          summary:
+            rotated.lastStatus === 404
+              ? `Model ${model} was not found on Google Gemini (status 404).`
+              : rotated.lastStatus
+                ? `Upstream Gemini service returned status ${rotated.lastStatus}.`
+                : 'Could not reach the Gemini service.',
+          ...(rotated.lastDiagnostic ? { diagnostic: rotated.lastDiagnostic } : {}),
         };
       }
 
@@ -1567,46 +3091,59 @@ export class NoteSynthesisModule {
         };
       }
       try {
-        const res = await this.fetchFn(url.toString(), {
-          method: 'POST',
-          redirect: 'error',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': this.geminiApiKey,
+        const attempt = await this.fetchGeminiAcrossSurfaces({
+          apiKey: this.geminiApiKey,
+          preferredSurface: this.singleKeyGeminiSurface,
+          onSurfaceWin: (surface) => {
+            this.singleKeyGeminiSurface = surface;
           },
-          body: requestBody,
+          buildRequest: (surface) => ({
+            url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
+            init: {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': this.geminiApiKey,
+              },
+              body: requestBody,
+            },
+          }),
         });
         const responseMs = Math.max(0, this.clock() - startedAt);
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => undefined);
+        if (!attempt.ok) {
           return {
             ok: false,
             responseMs,
-            providerStatus: res.status,
-            summary: `Upstream Gemini service returned status ${res.status}.`,
+            providerStatus: attempt.status,
+            summary:
+              attempt.status === 404
+                ? `Model ${model} was not found on Google Gemini (status 404).`
+                : `Upstream Gemini service returned status ${attempt.status}.`,
+            ...(attempt.diagnostic ? { diagnostic: attempt.diagnostic } : {}),
           };
         }
-        const body = (await this.readBoundedUpstreamJson(res)) as {
-          usageMetadata?: {
-            promptTokenCount?: number;
-            candidatesTokenCount?: number;
-            totalTokenCount?: number;
-          };
+        const body = (await this.readBoundedUpstreamJson(attempt.response)) as {
+          usageMetadata?: GeminiUsageMetadataRaw;
         };
-        const inputTokens = safeNonNegInt(body.usageMetadata?.promptTokenCount);
-        const outputTokens = safeNonNegInt(body.usageMetadata?.candidatesTokenCount);
+        const u = parseGeminiUsageMetadata(body.usageMetadata);
         return {
           ok: true,
           responseMs,
-          providerStatus: res.status,
+          providerStatus: attempt.response.status,
           summary: `Model ${model} responded normally.`,
           sampleTokens: {
-            inputTokens,
-            outputTokens,
-            totalTokens: safeNonNegInt(body.usageMetadata?.totalTokenCount) || inputTokens + outputTokens,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            cachedInputTokens: u.cachedInputTokens,
+            thoughtTokens: u.thoughtTokens,
+            totalTokens: u.totalTokens,
           },
         };
-      } catch {
+      } catch (err) {
+        if (err instanceof CloudApiError) {
+          throw err;
+        }
         return {
           ok: false,
           responseMs: Math.max(0, this.clock() - startedAt),
@@ -1630,6 +3167,49 @@ export class NoteSynthesisModule {
     });
   }
 
+  private buildGeminiHealthProbe(
+    apiKey: string,
+    surface: GeminiApiSurface,
+    vertexProbeModel: string = this.defaultGeminiModel,
+  ): { url: URL; init: RequestInit } {
+    const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
+    if (surface === 'vertex_express') {
+      const hosts = [GEMINI_VERTEX_EXPRESS_HOST].filter((h) => configuredSet.has(h));
+      const url = validateUpstreamUrl(
+        buildGeminiGenerateContentUrl(vertexProbeModel, 'vertex_express', false),
+        hosts,
+      );
+      return {
+        url,
+        init: {
+          method: 'POST',
+          redirect: 'error',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
+            generationConfig: { maxOutputTokens: 16 },
+          }),
+        },
+      };
+    }
+    const hosts = [GEMINI_AI_STUDIO_HOST].filter((h) => configuredSet.has(h));
+    const url = validateUpstreamUrl(
+      `https://${GEMINI_AI_STUDIO_HOST}/v1beta/models?pageSize=1`,
+      hosts,
+    );
+    return {
+      url,
+      init: {
+        method: 'GET',
+        redirect: 'error',
+        headers: { 'x-goog-api-key': apiKey },
+      },
+    };
+  }
+
   /**
    * Executes a read-only provider health check (used by `/v1/admin/system/providers/:id/health-check`).
    */
@@ -1637,29 +3217,25 @@ export class NoteSynthesisModule {
     const startedAt = this.clock();
     if (providerId === 'gemini') {
       if (this.geminiKeyPool) {
-        const configuredSet = new Set(this.allowedHosts.map((h) => h.trim().toLowerCase()));
-        const hosts = ['generativelanguage.googleapis.com'].filter((h) => configuredSet.has(h));
-        const validatedUrl = validateUpstreamUrl(
-          'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-          hosts,
-        );
+        const vertexProbeModel = await this.geminiKeyPool.resolveVertexProbeModel();
         const rotated = await this.geminiKeyPool.executeWithRotation<number>(
-          async (apiKey) => {
-            const res = await this.fetchFn(validatedUrl.toString(), {
-              method: 'GET',
-              redirect: 'error',
-              headers: { 'x-goog-api-key': apiKey },
+          async (apiKey, meta) => {
+            const attempt = await this.fetchGeminiAcrossSurfaces({
+              apiKey,
+              preferredSurface: meta.preferredSurface,
+              onSurfaceWin: meta.setPreferredSurface,
+              buildRequest: (surface) => this.buildGeminiHealthProbe(apiKey, surface, vertexProbeModel),
             });
-            if (!res.ok) {
-              const classified = await classifyGeminiHttpError(res);
+            if (!attempt.ok) {
               return {
                 ok: false,
-                status: classified.status,
-                retryAfterHeader: classified.retryAfterHeader,
+                status: attempt.status,
+                retryAfterHeader: attempt.retryAfterHeader,
+                diagnostic: attempt.diagnostic,
               };
             }
-            await res.body?.cancel().catch(() => undefined);
-            return { ok: true, status: res.status, value: res.status };
+            await attempt.response.body?.cancel().catch(() => undefined);
+            return { ok: true, status: attempt.response.status, value: attempt.response.status };
           },
           { throwOnFailure: false },
         );
@@ -1694,20 +3270,54 @@ export class NoteSynthesisModule {
           summary: rotated.lastStatus
             ? `Google Gemini returned status ${rotated.lastStatus}.`
             : 'Could not reach Google Gemini service.',
+          ...(rotated.lastDiagnostic ? { diagnostic: rotated.lastDiagnostic } : {}),
         };
       }
 
-      return this.probeGetEndpoint({
-        apiKey: this.geminiApiKey,
-        missingKeySummary: 'Gemini provider secret is not configured.',
-        host: 'generativelanguage.googleapis.com',
-        url: 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1',
-        headers: { 'x-goog-api-key': this.geminiApiKey ?? '' },
-        okSummary: 'Google Gemini service is healthy and authenticated.',
-        statusSummary: (status) => `Google Gemini returned status ${status}.`,
-        networkErrorSummary: 'Could not reach Google Gemini service.',
-        startedAt,
-      });
+      if (!this.geminiApiKey || this.geminiApiKey.startsWith('REPLACE_WITH_')) {
+        return {
+          ok: false,
+          responseMs: 0,
+          providerStatus: 0,
+          summary: 'Gemini provider secret is not configured.',
+        };
+      }
+      try {
+        const attempt = await this.fetchGeminiAcrossSurfaces({
+          apiKey: this.geminiApiKey,
+          preferredSurface: this.singleKeyGeminiSurface,
+          onSurfaceWin: (surface) => {
+            this.singleKeyGeminiSurface = surface;
+          },
+          buildRequest: (surface) => this.buildGeminiHealthProbe(this.geminiApiKey, surface),
+        });
+        if (attempt.ok) {
+          await attempt.response.body?.cancel().catch(() => undefined);
+          return {
+            ok: true,
+            responseMs: Math.max(0, this.clock() - startedAt),
+            providerStatus: attempt.response.status,
+            summary: 'Google Gemini service is healthy and authenticated.',
+          };
+        }
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: attempt.status,
+          summary: `Google Gemini returned status ${attempt.status}.`,
+          ...(attempt.diagnostic ? { diagnostic: attempt.diagnostic } : {}),
+        };
+      } catch (err) {
+        if (err instanceof CloudApiError) {
+          throw err;
+        }
+        return {
+          ok: false,
+          responseMs: Math.max(0, this.clock() - startedAt),
+          providerStatus: 502,
+          summary: 'Could not reach Google Gemini service.',
+        };
+      }
     }
     return this.probeGetEndpoint({
       apiKey: this.openaiApiKey,
@@ -1789,31 +3399,44 @@ export class NoteSynthesisModule {
     return parsed as Record<string, unknown>;
   }
 
-  private async fetchGeminiUpstream(
-    url: URL,
-    init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string },
-  ): Promise<Response> {
+  private async fetchGeminiUpstream(params: {
+    model: string;
+    stream: boolean;
+    overrideUrl?: URL;
+    init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
+  }): Promise<Response> {
+    const { model, stream, overrideUrl, init } = params;
     if (this.geminiKeyPool) {
-      const rotated = await this.geminiKeyPool.executeWithRotation<Response>(async (apiKey) => {
-        const res = await this.fetchFn(url.toString(), {
-          method: init.method,
-          headers: {
-            ...init.headers,
-            'x-goog-api-key': apiKey,
-          },
-          body: init.body,
-          redirect: 'error',
-        });
-        if (!res.ok) {
-          const classified = await classifyGeminiHttpError(res);
-          return {
-            ok: false,
-            status: classified.status,
-            retryAfterHeader: classified.retryAfterHeader,
-          };
-        }
-        return { ok: true, status: res.status, value: res };
-      });
+      const rotated = await this.geminiKeyPool.executeWithRotation<Response>(
+        async (apiKey, meta) => {
+          const attempt = await this.fetchGeminiAcrossSurfaces({
+            apiKey,
+            preferredSurface: meta.preferredSurface,
+            onSurfaceWin: meta.setPreferredSurface,
+            overrideUrl,
+            buildRequest: (surface) => ({
+              url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
+              init: {
+                method: init.method,
+                headers: {
+                  ...init.headers,
+                  'x-goog-api-key': apiKey,
+                },
+                body: init.body,
+                redirect: 'error',
+              },
+            }),
+          });
+          if (!attempt.ok) {
+            return {
+              ok: false,
+              status: attempt.status,
+              retryAfterHeader: attempt.retryAfterHeader,
+            };
+          }
+          return { ok: true, status: attempt.response.status, value: attempt.response };
+        },
+      );
       if (!rotated.ok) {
         throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
       }
@@ -1824,11 +3447,34 @@ export class NoteSynthesisModule {
     if (this.geminiApiKey) {
       headers['x-goog-api-key'] = this.geminiApiKey;
     }
-    return this.safeUpstreamFetch(url, {
-      method: init.method,
-      headers,
-      body: init.body,
-    });
+    try {
+      const attempt = await this.fetchGeminiAcrossSurfaces({
+        apiKey: this.geminiApiKey,
+        preferredSurface: this.singleKeyGeminiSurface,
+        onSurfaceWin: (surface) => {
+          this.singleKeyGeminiSurface = surface;
+        },
+        overrideUrl,
+        buildRequest: (surface) => ({
+          url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
+          init: {
+            method: init.method,
+            headers,
+            body: init.body,
+            redirect: 'error',
+          },
+        }),
+      });
+      if (!attempt.ok) {
+        throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+      }
+      return attempt.response;
+    } catch (err) {
+      if (err instanceof CloudApiError) {
+        throw err;
+      }
+      throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
+    }
   }
 
   private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {

@@ -22,8 +22,14 @@ import {
   FIREFOX_TAB_AUDIO_SHORT_HINT,
   FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE,
 } from '../shared/browserCaptureSupport';
+import {
+  NOTE_LANGUAGE_STORAGE_KEY,
+  readStoredNoteLanguage,
+  writeStoredNoteLanguage,
+  type NoteLanguage,
+} from '../shared/noteLanguage';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
-import { NewLectureModeDialog } from './NewLectureModeDialog';
+import { NewLectureModeDialog, type NewLectureStartOptions } from './NewLectureModeDialog';
 import { WorkspaceShell } from './WorkspaceShell';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -859,5 +865,122 @@ describe('+ New Lecture capture mode selection flow', () => {
     expect(document.querySelector('[data-testid="new-lecture-mode-app_zoom"]')?.textContent).toContain(
       'Zoom Audio',
     );
+  });
+
+  it('#147 Part B (S10): NewLectureModeDialog keeps 1-click start, applies per-session meeting override without overwriting auto, and picks secondary language from More popover', () => {
+    window.localStorage.removeItem(NOTE_LANGUAGE_STORAGE_KEY);
+    const onChangeSummaryStyle = vi.fn();
+    const onConfirmStart = vi.fn<
+      (courseId: string, sourceId: string, options?: NewLectureStartOptions) => void
+    >();
+    let currentLang: NoteLanguage = readStoredNoteLanguage();
+    const onChangeNoteLanguage = vi.fn((lang: NoteLanguage) => {
+      currentLang = lang;
+      writeStoredNoteLanguage(lang);
+    });
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const renderDialog = () => {
+      act(() => {
+        root!.render(
+          <NewLectureModeDialog
+            open={true}
+            courses={[
+              {
+                id: 'c1',
+                title: 'Distributed Systems',
+                colorHex: '#2563EB',
+                glossaryHint: '',
+                createdAt: 1,
+                updatedAt: 1,
+              },
+            ]}
+            initialCourseId="c1"
+            allowCourseChange={false}
+            captureSources={[
+              { id: 'mic_default', label: 'Microphone', kind: 'mic' },
+              { id: 'meeting_tab', label: 'Online meeting', kind: 'meeting' },
+            ]}
+            activeSourceId="mic_default"
+            tabAudioSupport={{
+              supported: true,
+              browser: 'chromium',
+              browserLabel: 'Chrome',
+              reason: 'supported',
+              unsupportedMessage: null,
+              shortHint: null,
+            }}
+            summaryStyle="auto"
+            onChangeSummaryStyle={onChangeSummaryStyle}
+            noteLanguage={currentLang}
+            onChangeNoteLanguage={onChangeNoteLanguage}
+            onClose={vi.fn()}
+            onConfirmStart={onConfirmStart}
+          />,
+        );
+      });
+    };
+
+    renderDialog();
+
+    // Open More popover and pick 日本語 -> persists 'ja' and updates 4th segment label
+    const moreBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-language-more"]',
+    );
+    expect(moreBtn).not.toBeNull();
+    act(() => {
+      moreBtn!.click();
+    });
+    const jaOpt = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-language-opt-ja"]',
+    );
+    expect(jaOpt).not.toBeNull();
+    act(() => {
+      jaOpt!.click();
+    });
+    expect(onChangeNoteLanguage).toHaveBeenCalledWith('ja');
+    expect(readStoredNoteLanguage()).toBe('ja');
+
+    renderDialog();
+    expect(
+      document.body.querySelector('[data-testid="new-lecture-language-more"]')?.textContent,
+    ).toContain('日本語');
+
+    // Clicking Online Meeting while summaryStyle === 'auto' keeps sessionStyleOverride: null
+    // (Auto infers style organically from speech/captions instead of silently hijacking Tab Audio lectures into meeting mode)
+    const meetingBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-mode-meeting"]',
+    );
+    act(() => {
+      meetingBtn!.click();
+    });
+    expect(onChangeSummaryStyle).not.toHaveBeenCalled();
+    expect(onConfirmStart).toHaveBeenCalledWith('c1', 'meeting_tab', {
+      sessionStyleOverride: null,
+    });
+
+    // 1-line expectation subtitle renders cleanly under the Note Style selector
+    expect(
+      document.body.querySelector('[data-testid="new-lecture-style-desc"]')?.textContent,
+    ).toBeTruthy();
+
+    // Explicitly toggling Study Guide calls onChangeSummaryStyle('study') and keeps sessionStyleOverride: null
+    const studyBtn = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-style-study"]',
+    );
+    act(() => {
+      studyBtn!.click();
+    });
+    expect(onChangeSummaryStyle).toHaveBeenCalledWith('study');
+    act(() => {
+      meetingBtn!.click();
+    });
+    expect(onConfirmStart).toHaveBeenLastCalledWith('c1', 'meeting_tab', {
+      sessionStyleOverride: null,
+    });
+    window.localStorage.removeItem(NOTE_LANGUAGE_STORAGE_KEY);
   });
 });
