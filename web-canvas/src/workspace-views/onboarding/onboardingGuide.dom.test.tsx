@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, type ReactElement } from 'react';
+import { act, useState, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -542,28 +542,45 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
   it('renders Replay guide row in SettingsDialog and closes before launching replay', () => {
     const onClose = vi.fn();
     const onReplayOnboarding = vi.fn();
+    const onSetTheme = vi.fn();
 
-    mountElement(
-      <ToastProvider>
-        <SettingsDialog
-          open
-          settings={BASE_SETTINGS}
-          theme="light"
-          permissions={{
-            microphoneGranted: true,
-            notificationsGranted: true,
-            batteryUnrestricted: true,
-          }}
-          testConnectionResult={null}
-          onClose={onClose}
-          onSave={vi.fn()}
-          onTestConnection={vi.fn()}
-          onSetTheme={vi.fn()}
-          onRequestPermission={vi.fn()}
-          onReplayOnboarding={onReplayOnboarding}
-        />
-      </ToastProvider>,
+    function SettingsHarness() {
+      const [currentTheme, setCurrentTheme] = useState<'light' | 'dark'>('light');
+      return (
+        <ToastProvider>
+          <SettingsDialog
+            open
+            settings={BASE_SETTINGS}
+            theme={currentTheme}
+            permissions={{
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            }}
+            testConnectionResult={null}
+            onClose={onClose}
+            onSave={vi.fn()}
+            onTestConnection={vi.fn()}
+            onSetTheme={(next) => {
+              onSetTheme(next);
+              setCurrentTheme(next);
+            }}
+            onRequestPermission={vi.fn()}
+            onReplayOnboarding={onReplayOnboarding}
+          />
+        </ToastProvider>
+      );
+    }
+
+    mountElement(<SettingsHarness />);
+
+    // Previewing dark theme without saving must revert to initial light theme when clicking Replay guide
+    const darkRadio = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
+      (btn) => btn.textContent?.trim() === 'Dark',
     );
+    expect(darkRadio).not.toBeUndefined();
+    act(() => darkRadio!.click());
+    expect(onSetTheme).toHaveBeenCalledWith('dark');
 
     const replaySection = document.body.querySelector(
       '[data-testid="settings-onboarding-section"]',
@@ -576,6 +593,7 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
     expect(replayBtn?.textContent).toContain('Replay guide');
 
     act(() => replayBtn!.click());
+    expect(onSetTheme).toHaveBeenLastCalledWith('light');
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onReplayOnboarding).toHaveBeenCalledTimes(1);
   });
@@ -723,12 +741,34 @@ describe('SettingsDialog replay row & WorkspaceShell onboarding integration', ()
       expect(fakeRoot.getAttribute('aria-hidden')).toBe('true');
       expect((fakeRoot as HTMLElement & { inert?: boolean }).inert).toBe(true);
 
-      // Background workspace shortcuts (Ctrl+K, single-key 'r') are shielded in capture phase
+      // Background workspace shortcuts (Ctrl+K, Ctrl+Shift+E, Alt+S, Alt+1, single-key r/n) are shielded
       act(() => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e', ctrlKey: true, shiftKey: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', altKey: true, cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, cancelable: true }));
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'n', cancelable: true }));
       });
       expect(bgShortcutSpy).not.toHaveBeenCalled();
+
+      // Browser/OS and accessibility shortcuts (Ctrl+R reload, Ctrl+W close, Ctrl+L address bar, Ctrl+C copy, Ctrl++ zoom) pass through untouched
+      const browserEvents = [
+        new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, cancelable: true }),
+        new KeyboardEvent('keydown', { key: 'w', ctrlKey: true, cancelable: true }),
+        new KeyboardEvent('keydown', { key: 'l', ctrlKey: true, cancelable: true }),
+        new KeyboardEvent('keydown', { key: 'c', ctrlKey: true, cancelable: true }),
+        new KeyboardEvent('keydown', { key: '+', ctrlKey: true, cancelable: true }),
+      ];
+      act(() => {
+        for (const ev of browserEvents) {
+          window.dispatchEvent(ev);
+        }
+      });
+      expect(bgShortcutSpy).toHaveBeenCalledTimes(browserEvents.length);
+      for (const ev of browserEvents) {
+        expect(ev.defaultPrevented).toBe(false);
+      }
 
       // Only Step 1 target is focusable; dimmed targets are tabIndex=-1 and pointer-events-none
       const step1Target = document.body.querySelector<HTMLElement>(

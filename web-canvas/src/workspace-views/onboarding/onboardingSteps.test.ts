@@ -99,6 +99,32 @@ describe('onboardingStorage & onboardingSteps', () => {
         }),
       ),
     ).toBeNull();
+    expect(
+      readOnboardingRecord(
+        memoryStorage({
+          [ONBOARDING_STORAGE_KEY]: JSON.stringify({ version: 1, status: 'completed', updatedAt: -1 }),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readOnboardingRecord(
+        memoryStorage({
+          [ONBOARDING_STORAGE_KEY]: JSON.stringify({
+            version: 1,
+            status: 'completed',
+            updatedAt: 100,
+            padding: 'x'.repeat(1200),
+          }),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      readOnboardingRecord(
+        memoryStorage({
+          [ONBOARDING_STORAGE_KEY]: '{"__proto__":{"version":1,"status":"completed","updatedAt":1}}',
+        }),
+      ),
+    ).toBeNull();
 
     const throwingStorage = {
       getItem: () => {

@@ -53,6 +53,12 @@ export function OnboardingPracticeStage({
   const isMockRecording = practiceState.mockRecordingPhase === 'recording';
   const hasMockNotes = practiceState.mockRecordingPhase !== 'idle';
   const simulatedClock = useSimulatedClock(practiceState.mockRecordingPhase);
+  let desktopAiTabBackground = 'transparent';
+  if (practiceState.mockAiOpened) {
+    desktopAiTabBackground = 'var(--bg-elevated)';
+  } else if (activeStepId === 'studio-ai') {
+    desktopAiTabBackground = 'var(--accent-soft)';
+  }
 
   const renderSampleNotes = () => (
     <div className="flex flex-col gap-3.5" data-testid="practice-note-blocks">
@@ -683,11 +689,7 @@ export function OnboardingPracticeStage({
                   activeStepId === 'studio-ai' ? '' : 'pointer-events-none'
                 }`}
                 style={{
-                  backgroundColor: practiceState.mockAiOpened
-                    ? 'var(--bg-elevated)'
-                    : activeStepId === 'studio-ai'
-                      ? 'var(--accent-soft)'
-                      : 'transparent',
+                  backgroundColor: desktopAiTabBackground,
                   color:
                     practiceState.mockAiOpened || activeStepId === 'studio-ai'
                       ? 'var(--accent-text)'

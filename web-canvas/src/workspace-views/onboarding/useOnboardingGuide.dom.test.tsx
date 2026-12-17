@@ -495,6 +495,82 @@ describe('useOnboardingGuide', () => {
     });
     expect(hook.current.stepIndex).toBe(2);
   });
+
+  it('aborts active walkthrough and clears pending timers on authBlocked, welcome view, or live capture without polluting storage', () => {
+    vi.useFakeTimers();
+    const hook = mountGuideHook(makeBaseOptions());
+    act(() => {
+      hook.current.startTour();
+      hook.current.triggerStepAction('create-course');
+      hook.current.triggerStepAction('start-lecture');
+    });
+    expect(hook.current.phase).toBe('active');
+    expect(hook.current.practiceState.mockRecordingPhase).toBe('recording');
+
+    // Session revocation (authBlocked=true) aborts active tour and cancels pending mock timer
+    hook.rerender(makeBaseOptions({ authBlocked: true }));
+    expect(hook.current.phase).toBe('idle');
+    expect(hook.current.stepIndex).toBe(0);
+    expect(hook.current.practiceState.mockRecordingPhase).toBe('idle');
+    expect(readOnboardingRecord()).toBeNull();
+
+    // startTour / replayGuide are blocked while authBlocked
+    act(() => {
+      hook.current.startTour();
+      hook.current.replayGuide();
+      vi.advanceTimersByTime(2000);
+    });
+    expect(hook.current.phase).toBe('idle');
+
+    // Re-authenticating does NOT resurrect stale Step 2 state; returns cleanly to invite
+    hook.rerender(makeBaseOptions({ authBlocked: false }));
+    expect(hook.current.phase).toBe('invite');
+
+    // Entering active mode then navigating to welcome view aborts active tour cleanly
+    act(() => {
+      hook.current.startTour();
+    });
+    expect(hook.current.phase).toBe('active');
+    hook.rerender(makeBaseOptions({ activeView: 'welcome' }));
+    expect(hook.current.phase).toBe('idle');
+
+    // Starting live capture externally aborts active tour cleanly
+    hook.rerender(makeBaseOptions({ activeView: 'lecture' }));
+    act(() => {
+      hook.current.replayGuide();
+    });
+    expect(hook.current.phase).toBe('active');
+    hook.rerender(makeBaseOptions({ activeView: 'lecture', isCapturing: true }));
+    expect(hook.current.phase).toBe('idle');
+    expect(readOnboardingRecord()).toBeNull();
+  });
+
+  it('gates ?onboarding=1 while on welcome view or actively capturing, and allows Escape when only an inert background dialog exists', () => {
+    window.history.replaceState(null, '', '/?onboarding=1');
+    const hook = mountGuideHook(makeBaseOptions({ activeView: 'welcome' }));
+    expect(hook.current.phase).toBe('idle');
+
+    hook.rerender(makeBaseOptions({ activeView: 'lecture', isCapturing: true }));
+    expect(hook.current.phase).toBe('idle');
+
+    hook.rerender(makeBaseOptions({ activeView: 'lecture', isCapturing: false }));
+    expect(hook.current.phase).toBe('active');
+
+    // Background dialog inside inert/aria-hidden #root must NOT block Escape dismissal
+    const inertRoot = document.createElement('div');
+    inertRoot.setAttribute('aria-hidden', 'true');
+    inertRoot.setAttribute('inert', '');
+    const bgDialog = document.createElement('div');
+    bgDialog.setAttribute('role', 'dialog');
+    inertRoot.appendChild(bgDialog);
+    document.body.appendChild(inertRoot);
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    });
+    expect(hook.current.phase).toBe('idle');
+    expect(readOnboardingRecord()?.status).toBe('dismissed');
+  });
 });
 
 describe('useTargetGeometry DOM integration', () => {
@@ -552,5 +628,63 @@ describe('useTargetGeometry DOM integration', () => {
     expect(latest.targetElement).toBeNull();
     expect(latest.targetRect).toBeNull();
     expect(latest.layout).toBeNull();
+  });
+
+  it('resolves special-character targetId without CSS selector injection errors and ignores animated style mutations', async () => {
+    vi.useFakeTimers();
+    let latest!: TargetGeometryResult;
+    const trickyId = 'target"with\\\nnewline';
+
+    const target = document.createElement('button');
+    target.setAttribute('data-onboarding-target', trickyId);
+    const rectSpy = vi.spyOn(target, 'getBoundingClientRect').mockReturnValue({
+      x: 40,
+      y: 60,
+      left: 40,
+      top: 60,
+      right: 160,
+      bottom: 104,
+      width: 120,
+      height: 44,
+      toJSON: () => ({}),
+    } as DOMRect);
+    document.body.appendChild(target);
+
+    const animatedOrb = document.createElement('div');
+    document.body.appendChild(animatedOrb);
+
+    function Harness() {
+      const cardRef = useRef<HTMLDivElement | null>(null);
+      latest = useTargetGeometry({
+        targetId: trickyId,
+        active: true,
+        isCompact: false,
+        cardRef,
+      });
+      return <div ref={cardRef} />;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    act(() => {
+      root!.render(<Harness />);
+    });
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(latest.targetElement).toBe(target);
+
+    const callsAfterSettled = rectSpy.mock.calls.length;
+
+    // Rapid inline style mutations (e.g. 60fps FluidDropletOrb ripple ticks) must NOT re-trigger measurement
+    await act(async () => {
+      animatedOrb.style.transform = 'scale(1.2)';
+      animatedOrb.style.opacity = '0.6';
+      await Promise.resolve();
+      vi.advanceTimersByTime(50);
+    });
+    expect(rectSpy.mock.calls.length).toBe(callsAfterSettled);
   });
 });

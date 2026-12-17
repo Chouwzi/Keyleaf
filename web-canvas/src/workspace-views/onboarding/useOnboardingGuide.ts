@@ -56,7 +56,11 @@ function hasOpenDomDialog(): boolean {
   }
   const dialogs = document.body.querySelectorAll('[role="dialog"], [role="alertdialog"]');
   for (const node of dialogs) {
-    if (node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('hidden')) {
+    if (
+      node.getAttribute('aria-hidden') === 'true' ||
+      node.hasAttribute('hidden') ||
+      node.closest('[aria-hidden="true"], [inert]') !== null
+    ) {
       continue;
     }
     return true;
@@ -114,6 +118,9 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   const queryOverrideConsumedRef = useRef<boolean>(false);
   const onOpenSettingsRef = useRef(onOpenSettingsAfterComplete);
   const hasOpenWorkspaceOverlayRef = useRef(hasOpenWorkspaceOverlay);
+  const isBlockedForActiveTour = authBlocked || activeView === 'welcome' || isCapturing;
+  const blockedForActiveTourRef = useRef<boolean>(isBlockedForActiveTour);
+  blockedForActiveTourRef.current = isBlockedForActiveTour;
 
   useEffect(() => {
     onOpenSettingsRef.current = onOpenSettingsAfterComplete;
@@ -134,10 +141,20 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   useEffect(() => clearPendingTimer, [clearPendingTimer]);
 
   useEffect(() => {
+    if (phase === 'active' && isBlockedForActiveTour) {
+      clearPendingTimer();
+      phaseRef.current = 'idle';
+      stepIndexRef.current = 0;
+      setPhase('idle');
+      setStepIndex(0);
+      setPracticeState(INITIAL_PRACTICE_STATE);
+      return;
+    }
+
     if (
       !queryOverrideConsumedRef.current &&
       hydrated &&
-      !authBlocked &&
+      !isBlockedForActiveTour &&
       hasOnboardingQueryOverride()
     ) {
       queryOverrideConsumedRef.current = true;
@@ -154,11 +171,9 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
     const isEligibleForFirstRun =
       hydrated &&
       !cloudSyncing &&
-      !authBlocked &&
-      activeView !== 'welcome' &&
+      !isBlockedForActiveTour &&
       courseCount === 0 &&
-      lectureCount === 0 &&
-      !isCapturing;
+      lectureCount === 0;
 
     if (phase === 'invite' && !isEligibleForFirstRun) {
       clearPendingTimer();
@@ -180,13 +195,11 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
       setPhase('invite');
     }
   }, [
-    activeView,
-    authBlocked,
     clearPendingTimer,
     cloudSyncing,
     courseCount,
     hydrated,
-    isCapturing,
+    isBlockedForActiveTour,
     lectureCount,
     phase,
   ]);
@@ -251,6 +264,9 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   }, [clearPendingTimer]);
 
   const startTour = useCallback(() => {
+    if (blockedForActiveTourRef.current) {
+      return;
+    }
     clearPendingTimer();
     phaseRef.current = 'active';
     stepIndexRef.current = 0;
@@ -261,6 +277,9 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
   }, [clearPendingTimer]);
 
   const replayGuide = useCallback(() => {
+    if (blockedForActiveTourRef.current) {
+      return;
+    }
     clearPendingTimer();
     phaseRef.current = 'active';
     stepIndexRef.current = 0;
@@ -383,16 +402,17 @@ export function useOnboardingGuide(options: UseOnboardingGuideOptions): Onboardi
     const nextIndex = currentIndex + 1;
     stepIndexRef.current = nextIndex;
     setStepIndex(nextIndex);
-    setPracticeState((prev) => ({
-      sampleCourseCreated: prev.sampleCourseCreated || nextIndex >= 1,
-      mockRecordingPhase:
-        nextIndex >= 2
-          ? 'captured'
-          : prev.mockRecordingPhase === 'recording'
-            ? 'captured'
-            : prev.mockRecordingPhase,
-      mockAiOpened: prev.mockAiOpened || nextIndex >= 3,
-    }));
+    setPracticeState((prev) => {
+      let mockRecordingPhase: PracticeStageState['mockRecordingPhase'] = prev.mockRecordingPhase;
+      if (nextIndex >= 2 || prev.mockRecordingPhase === 'recording') {
+        mockRecordingPhase = 'captured';
+      }
+      return {
+        sampleCourseCreated: prev.sampleCourseCreated || nextIndex >= 1,
+        mockRecordingPhase,
+        mockAiOpened: prev.mockAiOpened || nextIndex >= 3,
+      };
+    });
   }, [clearPendingTimer, completeGuide]);
 
   useEffect(() => {

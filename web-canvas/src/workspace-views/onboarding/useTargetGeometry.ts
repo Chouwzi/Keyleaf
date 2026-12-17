@@ -52,19 +52,17 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-function escapeSelectorValue(value: string): string {
-  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    return CSS.escape(value);
-  }
-  return value.replace(/["\\]/g, '\\$&');
-}
-
 function findTargetElement(targetId: string): HTMLElement | null {
-  if (typeof document === 'undefined') {
+  if (typeof document === 'undefined' || !targetId) {
     return null;
   }
-  const escaped = escapeSelectorValue(targetId);
-  return document.querySelector<HTMLElement>(`[data-onboarding-target="${escaped}"]`);
+  const candidates = document.querySelectorAll<HTMLElement>('[data-onboarding-target]');
+  for (const element of candidates) {
+    if (element.getAttribute('data-onboarding-target') === targetId) {
+      return element;
+    }
+  }
+  return null;
 }
 
 function readBorderRadiusPx(element: HTMLElement): number {
@@ -132,7 +130,7 @@ function isInternalOverlayNode(node: Node): boolean {
   }
   return (
     element.closest(
-      '.kl-ghost-cursor, .kl-onboarding-scrim, .kl-onboarding-halo, .kl-onboarding-card',
+      '.kl-ghost-cursor, .kl-onboarding-scrim, .kl-onboarding-halo, .kl-onboarding-card, [data-testid="onboarding-live-region"]',
     ) !== null
   );
 }
@@ -413,7 +411,7 @@ export function useTargetGeometry(params: UseTargetGeometryParams): TargetGeomet
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['data-onboarding-target', 'class', 'style', 'hidden'],
+        attributeFilter: ['data-onboarding-target', 'hidden'],
       });
     }
 

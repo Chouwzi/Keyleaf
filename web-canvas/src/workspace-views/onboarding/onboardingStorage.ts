@@ -1,6 +1,11 @@
 import type { OnboardingPersistedRecord, OnboardingPersistedStatus } from './onboardingTypes';
 
 export const ONBOARDING_STORAGE_KEY = 'keyleaf_onboarding_guide_v1';
+const MAX_ONBOARDING_STORAGE_LENGTH = 1024;
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 function resolveReadStorage(
   storage?: Pick<Storage, 'getItem'> | null,
@@ -36,7 +41,7 @@ export function readOnboardingRecord(
   try {
     const target = resolveReadStorage(storage);
     const raw = target?.getItem(ONBOARDING_STORAGE_KEY);
-    if (!raw) {
+    if (!raw || raw.length > MAX_ONBOARDING_STORAGE_LENGTH) {
       return null;
     }
     const parsed: unknown = JSON.parse(raw);
@@ -45,10 +50,14 @@ export function readOnboardingRecord(
     }
     const record = parsed as Record<string, unknown>;
     if (
+      !hasOwn(record, 'version') ||
+      !hasOwn(record, 'status') ||
+      !hasOwn(record, 'updatedAt') ||
       record.version !== 1 ||
       !isPersistedStatus(record.status) ||
       typeof record.updatedAt !== 'number' ||
-      !Number.isFinite(record.updatedAt)
+      !Number.isFinite(record.updatedAt) ||
+      record.updatedAt < 0
     ) {
       return null;
     }

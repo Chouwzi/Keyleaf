@@ -20,6 +20,52 @@ export type OnboardingSpotlightOverlayProps = Readonly<{
   isCompact: boolean;
 }>;
 
+function hasActiveModalDialog(): boolean {
+  if (typeof document === 'undefined') {
+    return false;
+  }
+  const modals = document.querySelectorAll('[role="dialog"][aria-modal="true"], [role="alertdialog"]');
+  for (const node of modals) {
+    if (
+      node.getAttribute('aria-hidden') === 'true' ||
+      node.hasAttribute('hidden') ||
+      node.closest('[aria-hidden="true"], [inert]') !== null
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isBackgroundWorkspaceShortcut(event: KeyboardEvent): boolean {
+  const lowerKey = event.key.toLowerCase();
+  const isPrimaryMod = (event.ctrlKey || event.metaKey) && !event.altKey;
+  if (isPrimaryMod) {
+    return (
+      lowerKey === 'k' ||
+      lowerKey === 'f' ||
+      lowerKey === 'z' ||
+      lowerKey === 'y' ||
+      (lowerKey === 'e' && event.shiftKey)
+    );
+  }
+  const isAltOnly = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+  if (isAltOnly) {
+    return (
+      lowerKey === 's' ||
+      event.code === 'KeyS' ||
+      /^[1-4]$/.test(event.key) ||
+      /^Digit[1-4]$/.test(event.code)
+    );
+  }
+  const isPlainKey = !event.ctrlKey && !event.metaKey && !event.altKey;
+  if (isPlainKey) {
+    return lowerKey === 'r' || lowerKey === 'n';
+  }
+  return false;
+}
+
 function readMediaMatch(query: string): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
@@ -136,7 +182,7 @@ export function OnboardingSpotlightOverlay({
       if (event.defaultPrevented) {
         return;
       }
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+      if (hasActiveModalDialog()) {
         return;
       }
       if (event.key === 'Tab' && portalRef.current) {
@@ -146,12 +192,9 @@ export function OnboardingSpotlightOverlay({
       if (event.key === 'Escape') {
         return;
       }
-      // Shield background workspace window shortcuts (Ctrl/Cmd+K/F/Z/Y/Shift+E, r, n, Alt+1..4)
-      // while allowing normal Enter / Space button activation inside the portal.
-      if (event.key === 'Enter' || event.key === ' ') {
-        return;
-      }
-      if (event.ctrlKey || event.metaKey || event.altKey || event.key.length === 1) {
+      // Shield only Keyleaf's registered background workspace shortcuts so browser/OS
+      // and accessibility chords (Ctrl/Cmd+R/W/T/L/C/+/-/0, Alt+Arrows, etc.) still work.
+      if (isBackgroundWorkspaceShortcut(event)) {
         event.preventDefault();
         event.stopImmediatePropagation();
       }
@@ -174,7 +217,7 @@ export function OnboardingSpotlightOverlay({
 
       const restoreTarget = previousFocusRef.current;
       previousFocusRef.current = null;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+      if (hasActiveModalDialog()) {
         return;
       }
       if (restoreTarget && restoreTarget.isConnected) {
@@ -267,15 +310,52 @@ export function OnboardingSpotlightOverlay({
   const isLastStep = controller.stepIndex >= controller.totalSteps - 1;
   const actionCue = t(isCoarsePointer ? 'onboarding.cueTouch' : 'onboarding.cuePointer');
 
-  const desktopCardStyle: CSSProperties | undefined = !isCompact
-    ? layout
+  let desktopCardStyle: CSSProperties | undefined;
+  if (!isCompact) {
+    desktopCardStyle = layout
       ? ({
           top: `${layout.cardTop}px`,
           left: `${layout.cardLeft}px`,
           '--kl-beak-offset': `${layout.beakOffset}px`,
         } as CSSProperties)
-      : { top: '84px', left: '24px' }
-    : undefined;
+      : { top: '84px', left: '24px' };
+  }
+
+  let footerActionButton: ReactElement;
+  if (isLastStep) {
+    footerActionButton = (
+      <CustomButton
+        variant="primary"
+        visualSize="sm"
+        data-testid="onboarding-done"
+        onClick={() => controller.completeGuide({ openSettings: false })}
+      >
+        {t('onboarding.doneAction')}
+      </CustomButton>
+    );
+  } else if (controller.mode === 'replay') {
+    footerActionButton = (
+      <CustomButton
+        variant="secondary"
+        visualSize="sm"
+        data-testid="onboarding-next-step"
+        onClick={controller.advanceStep}
+      >
+        {t('onboarding.nextStep')}
+      </CustomButton>
+    );
+  } else {
+    footerActionButton = (
+      <CustomButton
+        variant="ghost"
+        visualSize="sm"
+        data-testid="onboarding-skip-step"
+        onClick={controller.advanceStep}
+      >
+        {t('onboarding.skipStep')}
+      </CustomButton>
+    );
+  }
 
   return createPortal(
     <div
@@ -421,34 +501,7 @@ export function OnboardingSpotlightOverlay({
         <div className="-mb-1.5 flex items-center justify-between gap-2">
           <span className="kl-onboarding-card-cue">{actionCue}</span>
 
-          {isLastStep ? (
-            <CustomButton
-              variant="primary"
-              visualSize="sm"
-              data-testid="onboarding-done"
-              onClick={() => controller.completeGuide({ openSettings: false })}
-            >
-              {t('onboarding.doneAction')}
-            </CustomButton>
-          ) : controller.mode === 'replay' ? (
-            <CustomButton
-              variant="secondary"
-              visualSize="sm"
-              data-testid="onboarding-next-step"
-              onClick={controller.advanceStep}
-            >
-              {t('onboarding.nextStep')}
-            </CustomButton>
-          ) : (
-            <CustomButton
-              variant="ghost"
-              visualSize="sm"
-              data-testid="onboarding-skip-step"
-              onClick={controller.advanceStep}
-            >
-              {t('onboarding.skipStep')}
-            </CustomButton>
-          )}
+          {footerActionButton}
         </div>
       </section>
 

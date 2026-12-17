@@ -875,7 +875,7 @@ export function SettingsDialog({
                   visualSize="sm"
                   data-testid="settings-replay-onboarding"
                   onClick={() => {
-                    onClose();
+                    handleCancel();
                     onReplayOnboarding();
                   }}
                 >
