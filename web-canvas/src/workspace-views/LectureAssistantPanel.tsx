@@ -27,7 +27,7 @@ import {
   privateBlockIds,
   readPrivateNoteSnapshot,
 } from '../shared/notePrivacy';
-import { cn, CustomButton, CustomInput, Icon, Popover } from '../ui-primitives';
+import { cn, CustomButton, CustomInput, Icon, Popover, Tooltip } from '../ui-primitives';
 import { usePrivateNotes } from './NotePrivacyControls';
 import { sanitizePlainError } from './plainErrors';
 
@@ -927,7 +927,7 @@ export function LectureAssistantPanel({
                         <Icon name="check" size={14} />
                         <span className="truncate">
                           {turn.appliedEdit.undone
-                            ? 'Restored previous notes'
+                            ? t('lectureAssistantPanel.restored')
                             : turn.appliedEdit.summary}
                         </span>
                       </span>
@@ -935,27 +935,44 @@ export function LectureAssistantPanel({
                         <CustomButton
                           variant="secondary"
                           size="sm"
+                          data-testid="qa-undo-edit-btn"
                           onClick={() => onUndoEdit(lectureId, turn.appliedEdit!.actionId)}
                         >
-                          <span>Undo</span>
+                          <span>{t('lectureAssistantPanel.undo')}</span>
                         </CustomButton>
                       ) : null}
                     </div>
                   ) : null}
                   {turn.citations && turn.citations.length > 0 && onSelectCitation ? (
-                    <div className="mt-2.5 flex flex-wrap gap-2">
-                      {turn.citations.map((cit) => (
-                        <CustomButton
-                          key={cit.label}
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => onSelectCitation(cit)}
-                        >
-                          <span className="font-mono text-[12px] tabular-nums">
-                            Jump to {cit.label}
-                          </span>
-                        </CustomButton>
-                      ))}
+                    <div className="mt-2.5 flex min-w-0 max-w-full flex-wrap gap-2">
+                      {turn.citations.map((cit) => {
+                        const jumpBtn = (
+                          <CustomButton
+                            key={cit.label}
+                            variant="secondary"
+                            size="sm"
+                            className="min-w-0 max-w-full"
+                            pillClassName="min-w-0 max-w-full overflow-hidden"
+                            onClick={() => onSelectCitation(cit)}
+                          >
+                            <span className="block min-w-0 max-w-full truncate font-mono text-[12px] tabular-nums">
+                              Jump to {cit.label}
+                            </span>
+                          </CustomButton>
+                        );
+                        return cit.label.length > 26 ? (
+                          <Tooltip
+                            key={cit.label}
+                            content={cit.label}
+                            placement="top"
+                            wrapperClassName="min-w-0 max-w-full"
+                          >
+                            {jumpBtn}
+                          </Tooltip>
+                        ) : (
+                          jumpBtn
+                        );
+                      })}
                     </div>
                   ) : null}
                 </div>

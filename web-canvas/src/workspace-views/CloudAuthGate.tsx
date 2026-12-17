@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import type { AppTheme } from '../bridge-client';
+import { useI18n } from '../i18n';
 import { Icon, KeyleafLogo } from '../ui-primitives';
 import { useOptionalCloudSession } from './useCloudSession';
 import type { UserProfile } from './useWorkspaceStorage';
@@ -25,6 +26,7 @@ export function CloudAuthGate({
   onToggleTheme,
   children,
 }: CloudAuthGateProps) {
+  const { t } = useI18n();
   const cloud = useOptionalCloudSession();
 
   if (!cloud || (!cloud.authBootstrapping && !cloud.requiresAuthGate)) {
@@ -50,7 +52,7 @@ export function CloudAuthGate({
           style={{ color: 'var(--text-secondary)' }}
         >
           <Icon name="refresh-cw" size={15} className="animate-spin" />
-          <span>Connecting to Keyleaf...</span>
+          <span>{t('auth.connecting')}</span>
         </div>
       </div>
     );

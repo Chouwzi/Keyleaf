@@ -1283,7 +1283,8 @@ describe('CloudSyncClient and HostedSynthesisBridge vision & visual cues wiring'
 
     expect(seenRequests).toHaveLength(1);
     expect(seenRequests[0]!.url).toBe('https://cloud.keyleaf.app/v1/synthesis/visual_grounding');
-    expect(seenRequests[0]!.signal).toBe(controller.signal);
+    expect(seenRequests[0]!.signal).toBeDefined();
+    expect(seenRequests[0]!.signal?.aborted).toBe(false);
     expect(seenRequests[0]!.body['upstreamUrl']).toBeUndefined();
     expect(Array.isArray(seenRequests[0]!.body['frames'])).toBe(true);
     expect((seenRequests[0]!.body['frames'] as unknown[]).length).toBe(2);
@@ -1527,5 +1528,70 @@ describe('CloudSyncClient and HostedSynthesisBridge vision & visual cues wiring'
       model: 'gemini-2.5-flash',
     });
     expect(cappedSse.visualCues).toHaveLength(12);
+  });
+
+  it('aborts hanging CloudSyncClient.requestVisualGrounding calls cleanly via bounded request timeout', async () => {
+    let sawAbort = false;
+    const hangingFetch = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          if (init?.signal?.aborted) {
+            sawAbort = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+            return;
+          }
+          init?.signal?.addEventListener('abort', () => {
+            sawAbort = true;
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    ) as unknown as typeof fetch;
+
+    const client = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: hangingFetch,
+      visualGroundingTimeoutMs: 40,
+    });
+
+    const outcome = await Promise.race([
+      client
+        .requestVisualGrounding({
+          lectureId: 'lec_timeout_1',
+          mode: 'ground',
+          frames: [{ mimeType: 'image/webp', capturedAtMs: 1000, bytes: makeWebpBytes(64) }],
+        })
+        .then(() => 'RESOLVED')
+        .catch(() => 'REJECTED'),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 350)),
+    ]);
+
+    expect(outcome).toBe('REJECTED');
+    expect(sawAbort).toBe(true);
+
+    // Caller AbortSignal still cancels in-flight request immediately before timeout
+    sawAbort = false;
+    const callerController = new AbortController();
+    const slowClient = new CloudSyncClient({
+      baseUrl: 'https://cloud.keyleaf.app',
+      getAuthToken: () => 'jwt-token',
+      fetchFn: hangingFetch,
+      visualGroundingTimeoutMs: 5_000,
+    });
+    const pending = slowClient.requestVisualGrounding(
+      {
+        lectureId: 'lec_abort_1',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1000, bytes: makeWebpBytes(64) }],
+      },
+      callerController.signal,
+    );
+    callerController.abort();
+    await expect(pending).rejects.toBeDefined();
+    expect(sawAbort).toBe(true);
   });
 });

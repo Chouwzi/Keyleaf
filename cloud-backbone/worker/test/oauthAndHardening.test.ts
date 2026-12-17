@@ -729,6 +729,113 @@ describe('Zero-Dep Social OAuth, Truthful /v1/models, BYOK Guard, D1 Health Fast
     expect(missingAsset.status).toBe(404);
   });
 
+  test('PWA static asset headers: /app/sw.js no-cache, /app/manifest.webmanifest Content-Type + cache, /app/icons & /app/screenshots cache, without weakening security headers', async () => {
+    const worker = createCloudBackboneWorker({ clock: () => BASE_NOW, logSink: () => {} });
+    const env: WorkerEnv = {
+      ASSETS: {
+        fetch: async (req: Request) => {
+          const path = new URL(req.url).pathname;
+          if (path === '/app/sw.js') {
+            return new Response('self.addEventListener("fetch", () => {});', {
+              status: 200,
+              headers: { 'Content-Type': 'text/plain' },
+            });
+          }
+          if (path === '/app/manifest.webmanifest') {
+            return new Response('{"name":"Keyleaf"}', {
+              status: 200,
+              headers: { 'Content-Type': 'application/octet-stream' },
+            });
+          }
+          if (path === '/app/icons/icon-192.png') {
+            return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+              status: 200,
+              headers: { 'Content-Type': 'image/png' },
+            });
+          }
+          if (path === '/app/screenshots/wide-workspace.webp') {
+            return new Response(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+              status: 200,
+              headers: { 'Content-Type': 'image/webp' },
+            });
+          }
+          if (path === '/app/index.html') {
+            return new Response('<html>app</html>', {
+              status: 200,
+              headers: { 'Content-Type': 'text/html' },
+            });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      },
+    };
+
+    const assertAppSecurityHeaders = (res: Response) => {
+      expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+      expect(res.headers.get('content-security-policy')).toContain("worker-src 'self' blob:");
+      expect(res.headers.get('x-frame-options')).toBe('DENY');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+      expect(res.headers.get('strict-transport-security')).toBe('max-age=31536000; includeSubDomains');
+      expect(res.headers.get('permissions-policy')).toContain('microphone=(self)');
+    };
+
+    // /app/sw.js must NEVER be stale-cached and gets clean JS Content-Type + full security headers
+    const swRes = await worker.fetch(new Request('https://keyleaf.test/app/sw.js'), env);
+    expect(swRes.status).toBe(200);
+    expect(swRes.headers.get('cache-control')).toBe('no-cache, no-store, must-revalidate');
+    expect(swRes.headers.get('content-type')).toBe('application/javascript; charset=utf-8');
+    assertAppSecurityHeaders(swRes);
+
+    // /app/manifest.webmanifest gets application/manifest+json + 1h cache + full security headers
+    const manifestRes = await worker.fetch(
+      new Request('https://keyleaf.test/app/manifest.webmanifest'),
+      env,
+    );
+    expect(manifestRes.status).toBe(200);
+    expect(manifestRes.headers.get('content-type')).toBe('application/manifest+json; charset=utf-8');
+    expect(manifestRes.headers.get('cache-control')).toBe('public, max-age=3600');
+    assertAppSecurityHeaders(manifestRes);
+
+    // /app/icons/* and /app/screenshots/* get clean cache headers + full security headers
+    const iconRes = await worker.fetch(
+      new Request('https://keyleaf.test/app/icons/icon-192.png'),
+      env,
+    );
+    expect(iconRes.status).toBe(200);
+    expect(iconRes.headers.get('cache-control')).toBe(
+      'public, max-age=86400, stale-while-revalidate=604800',
+    );
+    assertAppSecurityHeaders(iconRes);
+
+    const shotRes = await worker.fetch(
+      new Request('https://keyleaf.test/app/screenshots/wide-workspace.webp'),
+      env,
+    );
+    expect(shotRes.status).toBe(200);
+    expect(shotRes.headers.get('cache-control')).toBe(
+      'public, max-age=86400, stale-while-revalidate=604800',
+    );
+    assertAppSecurityHeaders(shotRes);
+
+    // Attacker / lookalike paths must NOT match /app/sw.js or /app/manifest.webmanifest rules
+    const swLookalike = await worker.fetch(new Request('https://keyleaf.test/app/sw.js.evil'), env);
+    expect(swLookalike.status).toBe(404);
+    expect(swLookalike.headers.get('cache-control')).toBeNull();
+    assertAppSecurityHeaders(swLookalike);
+
+    // Missing .webmanifest (11-char extension) returns real 404 rather than SPA index.html
+    const missingManifest = await worker.fetch(
+      new Request('https://keyleaf.test/app/other.webmanifest'),
+      env,
+    );
+    expect(missingManifest.status).toBe(404);
+    expect(missingManifest.headers.get('content-type')).not.toBe(
+      'application/manifest+json; charset=utf-8',
+    );
+    assertAppSecurityHeaders(missingManifest);
+  });
+
   test('OAuth security regressions: blocks email/password & Facebook pre-hijacking, allows verified Google<->GitHub merge, and blocks promoted-admin OAuth login & exchange', async () => {
     const db = await SqliteD1TestDatabase.createMigrated();
     const privateJwk = await generateTestEs256PrivateJwkJson('oauth-sec-reg-1');

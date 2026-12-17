@@ -65,13 +65,19 @@ describe('App under React.StrictMode', () => {
     // Demo dataset should be hydrated
     expect(container.textContent).toContain('Balanced Search Trees & Shortest Paths');
 
-    // Start Lecture button MUST work under StrictMode
+    // Start Lecture button opens setup dialog and starts cleanly under StrictMode
     const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Start Lecture'),
     );
     expect(startBtn).toBeDefined();
     await act(async () => {
       startBtn!.click();
+      await Promise.resolve();
+    });
+    const micChoice = document.body.querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]');
+    expect(micChoice).not.toBeNull();
+    await act(async () => {
+      micChoice!.click();
       await Promise.resolve();
     });
 

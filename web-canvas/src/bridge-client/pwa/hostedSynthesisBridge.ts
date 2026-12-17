@@ -23,6 +23,7 @@ import {
   type CloudSanitizedBlockPayload,
   type CloudSynthesisAction,
   type CloudSynthesisContextBlock,
+  type CloudSynthesisPriorTurn,
   type CloudSynthesisRequest,
   type CloudSynthesisResult,
   type CloudVisualGroundingActiveEntityInput,
@@ -100,6 +101,8 @@ export interface HostedPolishOutput {
 export interface HostedAskInput {
   lectureId: string;
   question: string;
+  priorTurns?: readonly CloudSynthesisPriorTurn[];
+  allowUserLocked?: boolean;
   settings: Pick<AppSettings, 'consolidatorModel'>;
   preferences?: Partial<StudioPreferences> & { noteLanguage?: string };
   courseGlossary?: string;
@@ -243,6 +246,7 @@ export function convertCloudMutationsToBlockDeltas(
   options: {
     existingBlocks: readonly NoteBlock[];
     protectedBlockIds?: ReadonlySet<string>;
+    allowUserLocked?: boolean;
     nextRevision: number;
     nowMs: number;
     defaultAudioStartMs?: number;
@@ -259,7 +263,10 @@ export function convertCloudMutationsToBlockDeltas(
   const blockedIds = new Set<string>(options.protectedBlockIds ?? []);
   for (const block of options.existingBlocks) {
     existingById.set(block.id, block);
-    if (block.status === 'user_locked' || isScreenCaptureBlock(block)) {
+    if (
+      isScreenCaptureBlock(block) ||
+      (!options.allowUserLocked && block.status === 'user_locked')
+    ) {
       blockedIds.add(block.id);
     }
   }
@@ -595,6 +602,9 @@ export class HostedSynthesisBridge {
           lectureId: input.lectureId,
           model,
           question: input.question,
+          ...(input.priorTurns && input.priorTurns.length > 0
+            ? { priorTurns: input.priorTurns }
+            : {}),
           fullTranscript,
           courseGlossary: input.courseGlossary,
           preferences: input.preferences,
@@ -634,6 +644,7 @@ export class HostedSynthesisBridge {
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
       protectedBlockIds: input.protectedBlockIds,
+      allowUserLocked: input.allowUserLocked === true,
       nextRevision: input.nextRevision,
       nowMs: this.clock(),
       style: input.preferences?.summaryStyle,

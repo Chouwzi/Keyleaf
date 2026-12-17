@@ -46,12 +46,38 @@ function isQuotaExceededError(error: unknown): boolean {
   return false;
 }
 
+const IDB_OPEN_TIMEOUT_MS = 4_000;
+
 function openVisuals(): Promise<IDBDatabase> {
   if (connection) return connection;
   const invalidate = () => {
     if (connection === opening) connection = undefined;
   };
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    let settled = false;
+    const settleResolve = (db: IDBDatabase) => {
+      if (settled) {
+        try {
+          db.close();
+        } catch {
+          // Ignore close error on late open
+        }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(db);
+    };
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      settleReject(new Error('Could not open attachments on this device right now.'));
+    }, IDB_OPEN_TIMEOUT_MS);
+
     const request = indexedDB.open(DATABASE, DATABASE_VERSION);
     request.onupgradeneeded = () => {
       const database = request.result;
@@ -72,12 +98,16 @@ function openVisuals(): Promise<IDBDatabase> {
         database.createObjectStore(CAPTURE_FILES, { keyPath: 'id' });
       }
     };
-    request.onerror = () => reject(new Error('Could not open attachments on this device.', { cause: request.error }));
+    request.onblocked = () => {
+      settleReject(new Error('Attachments are open in another window. Close extra tabs and try again.'));
+    };
+    request.onerror = () =>
+      settleReject(new Error('Could not open attachments on this device.', { cause: request.error }));
     request.onsuccess = () => {
       const database = request.result;
       database.onclose = invalidate;
       database.onversionchange = () => { invalidate(); database.close(); };
-      resolve(database);
+      settleResolve(database);
     };
   }).catch((error: unknown) => { invalidate(); throw error; });
   connection = opening;

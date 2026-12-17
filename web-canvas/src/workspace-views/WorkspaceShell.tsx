@@ -18,6 +18,7 @@ import {
   useCaptureFacet,
   useCaptureTelemetry,
   useDocumentFacet,
+  useDocumentHistory,
   useHostCapabilities,
   useHostRuntime,
   useOptionalHostRuntime,
@@ -120,6 +121,7 @@ import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
 import { NewLectureModeDialog, type NewLectureStartOptions } from './NewLectureModeDialog';
+import { PwaInstallBanner, usePwaWorkspaceEffects } from './PwaInstallControl';
 import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
@@ -152,6 +154,7 @@ import {
 import { WelcomeSignInView } from './WelcomeSignInView';
 import { PostSessionStudioView } from './studio/PostSessionStudioView';
 import { StudioLauncherPopover } from './studio/StudioLauncherPopover';
+import { OnboardingSpotlightOverlay, useOnboardingGuide } from './onboarding';
 
 function deriveShortCourseCode(title: string): string {
   const words = title
@@ -238,6 +241,118 @@ function findLatestLectureForCourse(
     }
   }
   return latest;
+}
+
+type RestoreDeletedBlocksArg = Parameters<
+  NonNullable<Parameters<typeof LivingEditor>[0]['onRestoreDeletedBlocks']>
+>[0];
+
+function areAllBlocksPresent(
+  blocks: ReadonlyArray<{ id: string }>,
+  targetIds: readonly string[],
+): boolean {
+  const present = new Set(blocks.map((block) => block.id));
+  return targetIds.every((id) => present.has(id));
+}
+
+function doesBlockMatchPayload(
+  blocks: ReadonlyArray<{ id: string; type: string; contentMd: string; codeLang: string | null }>,
+  payload: RestoreDeletedBlocksArg['modifiedPayloads'][number],
+): boolean {
+  const block = blocks.find((candidate) => candidate.id === payload.blockId);
+  return Boolean(
+    block &&
+      block.type === payload.type &&
+      block.contentMd === payload.contentMd &&
+      (block.codeLang ?? null) === (payload.codeLang ?? null),
+  );
+}
+
+async function runBoundedUndoSteps(
+  maxSteps: number,
+  isSatisfied: () => boolean,
+  isSameLecture: () => boolean,
+  undoStep: () => Promise<{ ok: boolean }>,
+): Promise<boolean> {
+  let didUndo = false;
+  for (let step = 0; step < maxSteps; step += 1) {
+    if (!isSameLecture() || isSatisfied()) break;
+    const res = await undoStep();
+    if (!res.ok) break;
+    didUndo = true;
+  }
+  return didUndo;
+}
+
+export function reconcileLecturesForDisplay(
+  lectures: readonly Lecture[],
+  audioStatus: Readonly<{
+    captureState: AudioStatusPayload['captureState'] | 'FINALIZING';
+    lectureId: string | null;
+  }>,
+): readonly Lecture[] {
+  const isActivelyRecording =
+    audioStatus.captureState === 'RECORDING' && Boolean(audioStatus.lectureId);
+
+  if (isActivelyRecording) {
+    let changed = false;
+    const next = lectures.map((lecture) => {
+      if (lecture.status === 'RECORDING' && lecture.id !== audioStatus.lectureId) {
+        changed = true;
+        return {
+          ...lecture,
+          status: lecture.endedAt !== null ? ('COMPLETED' as const) : ('PAUSED' as const),
+        };
+      }
+      return lecture;
+    });
+    return changed ? next : lectures;
+  }
+
+  if (audioStatus.captureState === 'PAUSED' && Boolean(audioStatus.lectureId)) {
+    let changed = false;
+    const next = lectures.map((lecture) => {
+      if (lecture.status !== 'RECORDING') return lecture;
+      changed = true;
+      const nextStatus =
+        lecture.id === audioStatus.lectureId
+          ? ('PAUSED' as const)
+          : lecture.endedAt !== null
+            ? ('COMPLETED' as const)
+            : ('PAUSED' as const);
+      return { ...lecture, status: nextStatus };
+    });
+    return changed ? next : lectures;
+  }
+
+  let recordingCount = 0;
+  let matchingActiveId: string | null = null;
+  let latestRecording: Lecture | null = null;
+  for (const lecture of lectures) {
+    if (lecture.status !== 'RECORDING') continue;
+    recordingCount += 1;
+    if (audioStatus.lectureId && lecture.id === audioStatus.lectureId) {
+      matchingActiveId = lecture.id;
+    }
+    if (!latestRecording || lecture.startedAt > latestRecording.startedAt) {
+      latestRecording = lecture;
+    }
+  }
+
+  if (recordingCount <= 1) {
+    return lectures;
+  }
+
+  const keepId = matchingActiveId ?? latestRecording?.id ?? null;
+  return lectures.map((lecture) => {
+    if (lecture.status === 'RECORDING' && lecture.id !== keepId) {
+      return {
+        ...lecture,
+        status: lecture.endedAt !== null ? ('COMPLETED' as const) : ('PAUSED' as const),
+      };
+    }
+    return lecture;
+  });
 }
 
 function isTestConnectionResultData(data: unknown): data is TestConnectionResultPayload {
@@ -362,6 +477,8 @@ function WorkspaceShellInner() {
   const capabilities = useHostCapabilities();
   const { preferences, savePreferences } = useStudioPreferences();
   const audioRecovery = useAudioRecovery();
+  const docHistory = useDocumentHistory(doc.state.activeLectureId);
+  const [editorForceSyncNonce, setEditorForceSyncNonce] = useState(0);
   const cloudSession = useCloudSession(runtime);
   const { profile: userProfile, saveProfile, signOutToGuest } = cloudSession;
   const { starredIds, isStarred, toggleStarred } = useStarredLectures();
@@ -901,14 +1018,23 @@ function WorkspaceShellInner() {
     onOpenSettings: () => setSettingsOpen(true),
   });
 
+  const reconciledLectures = useMemo(
+    () =>
+      reconcileLecturesForDisplay(doc.state.lectures, {
+        captureState: capture.state.captureState,
+        lectureId: capture.state.lectureId,
+      }),
+    [doc.state.lectures, capture.state.captureState, capture.state.lectureId],
+  );
+
   const activeCourse = useMemo(
     () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
     [doc.state.courses, doc.state.activeCourseId],
   );
 
   const activeLecture = useMemo(
-    () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
-    [doc.state.lectures, doc.state.activeLectureId],
+    () => reconciledLectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
+    [reconciledLectures, doc.state.activeLectureId],
   );
 
   const interruptedLecture = useMemo(() => {
@@ -1052,10 +1178,110 @@ function WorkspaceShellInner() {
     setSessionFindOpen(false);
   }, [activeView, doc.state.activeLectureId]);
 
-  // Global keyboard shortcuts: Ctrl/Cmd+K opens Global Search; Ctrl/Cmd+F opens In-Session Find Bar
+  const handleDocumentUndo = useCallback(async () => {
+    const res = await docHistory.undo();
+    if (res.ok) {
+      setEditorForceSyncNonce((n) => n + 1);
+      pushToast({
+        id: 'history-feedback',
+        kind: 'info',
+        title: t('history.undoneToast'),
+      });
+    }
+  }, [docHistory, pushToast, t]);
+
+  const handleDocumentRedo = useCallback(async () => {
+    const res = await docHistory.redo();
+    if (res.ok) {
+      setEditorForceSyncNonce((n) => n + 1);
+      pushToast({
+        id: 'history-feedback',
+        kind: 'info',
+        title: t('history.redoneToast'),
+      });
+    }
+  }, [docHistory, pushToast, t]);
+
+  const restoreDeletedQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const handleRestoreDeletedBlocks = useCallback(
+    (request: RestoreDeletedBlocksArg): Promise<void> => {
+      const run = async () => {
+        const isSameLecture = () => runtime.read().document.activeLectureId === request.lectureId;
+        if (!isSameLecture()) return;
+
+        const restoredDeleted = await runBoundedUndoSteps(
+          request.restoredBlockIds.length,
+          () => areAllBlocksPresent(runtime.read().document.blocks, request.restoredBlockIds),
+          isSameLecture,
+          docHistory.undo,
+        );
+        const revertedModified = await runBoundedUndoSteps(
+          request.modifiedPayloads.length,
+          () =>
+            request.modifiedPayloads.every((payload) =>
+              doesBlockMatchPayload(runtime.read().document.blocks, payload),
+            ),
+          isSameLecture,
+          docHistory.undo,
+        );
+
+        if (!isSameLecture()) return;
+        const currentBlocks = runtime.read().document.blocks;
+        for (const payload of request.modifiedPayloads) {
+          if (!doesBlockMatchPayload(currentBlocks, payload)) {
+            await doc.editBlock(payload);
+          }
+        }
+        for (const blockId of request.deletedBlockIds) {
+          await doc.deleteBlock(request.lectureId, blockId);
+        }
+
+        if (restoredDeleted || revertedModified) {
+          setEditorForceSyncNonce((n) => n + 1);
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('history.undoneToast'),
+          });
+        }
+      };
+      const next = restoreDeletedQueueRef.current.then(run, run);
+      restoreDeletedQueueRef.current = next;
+      return next;
+    },
+    [doc, docHistory.undo, pushToast, runtime, t],
+  );
+
+  const handleDeleteBlockWithUndo = useCallback(
+    async (lectureId: string, blockId: string): Promise<IntentReply> => {
+      const reply = await doc.deleteBlock(lectureId, blockId);
+      if (reply.ok) {
+        pushToast({
+          id: 'block-deleted',
+          kind: 'info',
+          title: t('history.sectionDeleted'),
+          ...(docHistory.supported
+            ? {
+                action: {
+                  label: t('history.undo'),
+                  onClick: () => {
+                    void handleDocumentUndo();
+                  },
+                },
+              }
+            : {}),
+        });
+      }
+      return reply;
+    },
+    [doc, docHistory.supported, handleDocumentUndo, pushToast, t],
+  );
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K Global Search, Ctrl/Cmd+F Find, Ctrl/Cmd+Shift+E Edit, Ctrl/Cmd+Z/Y Undo/Redo
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented) return;
+      if (document.querySelector('[data-testid="onboarding-portal"]')) return;
       if (!(event.ctrlKey || event.metaKey)) return;
       const key = event.key.toLowerCase();
 
@@ -1093,6 +1319,47 @@ function WorkspaceShellInner() {
         return;
       }
 
+      if (
+        (key === 'z' || key === 'y') &&
+        !event.altKey &&
+        activeView === 'lecture' &&
+        lectureMode === 'notes' &&
+        doc.state.activeLectureId
+      ) {
+        if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) {
+          return;
+        }
+        const target = event.target as HTMLElement | null;
+        if (target) {
+          const tag = target.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+            return;
+          }
+          if (target.isContentEditable && !target.closest('.ProseMirror')) {
+            return;
+          }
+        }
+        const isRedo = key === 'y' || (key === 'z' && event.shiftKey);
+        if (isRedo) {
+          if (editorMode === 'edit' && activeEditor && !activeEditor.isDestroyed && activeEditor.can().redo()) {
+            return;
+          }
+          if (docHistory.state.canRedo) {
+            event.preventDefault();
+            void handleDocumentRedo();
+          }
+        } else {
+          if (editorMode === 'edit' && activeEditor && !activeEditor.isDestroyed && activeEditor.can().undo()) {
+            return;
+          }
+          if (docHistory.state.canUndo) {
+            event.preventDefault();
+            void handleDocumentUndo();
+          }
+        }
+        return;
+      }
+
       if (key === 'e' && event.shiftKey && !event.altKey && activeView === 'lecture') {
         if (!doc.state.activeLectureId) return;
         if (capture.state.captureState === 'FINALIZING' || pendingCaptureOp !== null) return;
@@ -1116,12 +1383,18 @@ function WorkspaceShellInner() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [
+    activeEditor,
     activeView,
     capture.state.captureState,
     doc,
+    docHistory.state.canRedo,
+    docHistory.state.canUndo,
     editorMode,
     globalSearchOpen,
     handleChangeEditorMode,
+    handleDocumentRedo,
+    handleDocumentUndo,
+    lectureMode,
     openSessionFind,
     pendingCaptureOp,
     runtime,
@@ -1177,8 +1450,8 @@ function WorkspaceShellInner() {
   }, [activeView, isCompact, sidebarOpen]);
 
   const courseLectures = useMemo(
-    () => doc.state.lectures.filter((l) => l.courseId === doc.state.activeCourseId),
-    [doc.state.lectures, doc.state.activeCourseId],
+    () => reconciledLectures.filter((l) => l.courseId === doc.state.activeCourseId),
+    [reconciledLectures, doc.state.activeCourseId],
   );
 
   const redactedSettings = useMemo(
@@ -1406,13 +1679,26 @@ function WorkspaceShellInner() {
   const handleUndoQaEdit = useCallback(
     (lectureId: string, actionId: string): boolean => {
       void doc.runAssistant({ action: 'undoQa', lectureId, actionId }).then((reply) => {
-        if (reply.ok) {
-          handleChangeEditorMode('live');
+        const undone =
+          reply.ok && (reply.data as { undone?: boolean } | undefined)?.undone === true;
+        if (undone) {
+          setEditorForceSyncNonce((n) => n + 1);
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('lectureAssistantPanel.restored'),
+          });
+        } else {
+          pushToast({
+            id: 'history-feedback',
+            kind: 'info',
+            title: t('history.unavailableUndo'),
+          });
         }
       });
       return true;
     },
-    [doc, handleChangeEditorMode],
+    [doc, pushToast, t],
   );
 
   const handleClearQa = useCallback(
@@ -1720,6 +2006,13 @@ function WorkspaceShellInner() {
       handleStartLecture(courseId);
     },
     [handleStartLecture, runtime],
+  );
+
+  const handleRequestLectureForCourse = useCallback(
+    (courseId: string) => {
+      handleRequestNewLecture(courseId, false);
+    },
+    [handleRequestNewLecture],
   );
 
   const handleConfirmNewLectureMode = useCallback(
@@ -2798,6 +3091,46 @@ function WorkspaceShellInner() {
   );
   const captureBusy =
     pendingCaptureOp !== null || capture.state.captureState === 'FINALIZING';
+  usePwaWorkspaceEffects({
+    isRecording: capture.state.captureState === 'RECORDING',
+    isCaptureBusy: isCapturing || pendingCaptureOp !== null,
+    isNativeHost,
+    hydrated: doc.hydrated,
+    authBlocked: cloudSession.authBootstrapping || cloudSession.requiresAuthGate,
+    defaultCourseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
+    onOpenLibrary: openHomeView,
+    onOpenNewLecture: (courseId) => setNewLecturePrompt({ courseId, allowCourseChange: true }),
+    onCreateCourse: () => {
+      setEditingCourse(null);
+      setCourseDialogOpen(true);
+    },
+  });
+  const hasOpenWorkspaceOverlay =
+    courseDialogOpen ||
+    newLecturePrompt !== null ||
+    settingsOpen ||
+    globalSearchOpen ||
+    exportModalOpen ||
+    confirmDialog !== null ||
+    fileSummaryLecture !== null ||
+    sidebarOpen ||
+    studioControlsOpen ||
+    studioRailSheetOpen ||
+    mobileAskSheetOpen ||
+    desktopAskOpen ||
+    homeAskOpen ||
+    courseAskCourseId !== null;
+  const onboarding = useOnboardingGuide({
+    hydrated: doc.hydrated,
+    cloudSyncing: cloudSession.syncStatus?.status === 'syncing',
+    authBlocked: cloudSession.authBootstrapping || cloudSession.requiresAuthGate,
+    activeView,
+    courseCount: doc.state.courses.length,
+    lectureCount: doc.state.lectures.length,
+    isCapturing,
+    hasOpenWorkspaceOverlay,
+    onOpenSettingsAfterComplete: () => setSettingsOpen(true),
+  });
   const editorHasVisualBlocks =
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const isActiveLectureCapturing =
@@ -3263,7 +3596,7 @@ function WorkspaceShellInner() {
       isMeetingSource={activeCaptureSource?.kind === 'meeting'}
       meetingTabAudioFallback={meetingTabAudioFallback}
       pendingCaptureSourceKind={pendingCaptureSourceKind}
-      onStartLecture={handleStartLecture}
+      onStartLecture={handleRequestLectureForCourse}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
       onResumeLecture={handleResumeLecture}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
@@ -3305,31 +3638,60 @@ function WorkspaceShellInner() {
     />
   );
 
+  const sharedLectureHeaderProps = {
+    theme: vault.state.theme,
+    activeCourse,
+    activeLecture,
+    canEditNotes: canEditActiveLectureNotes,
+    audioStatus: capture.state,
+    isOnline,
+    editorMode,
+    exportResult,
+    scrollProgress,
+    captureSources: capture.state.captureSources,
+    activeSourceId: capture.state.activeSourceId,
+    pendingCaptureSourceKind,
+    supportsLectureQa,
+    refinementStatus: displayRefinement,
+    isStarred: activeLecture ? isStarred(activeLecture.id) : false,
+    onOpenSidebar: () => setSidebarOpen(true),
+    onOpenStudioControls: openMobileControls,
+    onOpenCourseDetail: openCourseDetail,
+    onOpenExportModal: () => setExportModalOpen(true),
+    onToggleStarred: handleToggleStarred,
+    onToggleTheme: () =>
+      void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light'),
+    onStartLecture: handleRequestLectureForCourse,
+    onPauseLecture: (lectureId: string) => void capture.pause(lectureId),
+    onResumeLecture: handleResumeLecture,
+    onRequestStopLecture: (lectureId: string, requiresConfirm: boolean) => {
+      if (requiresConfirm) {
+        setConfirmDialog({ type: 'end-lecture', lectureId });
+      } else {
+        handleStopLectureWithFeedback(lectureId);
+      }
+    },
+    onChangeEditorMode: handleChangeEditorMode,
+    onSelectSource: handleSelectCaptureSource,
+    onExport: handleExportMarkdown,
+    onClearExportResult: () => setExportResult(null),
+  };
+
   const renderDesktopMetaBar = () => (
     <LectureHeader
+      {...sharedLectureHeaderProps}
       isCompact={false}
       isDesktop={isWide}
-      theme={vault.state.theme}
-      activeCourse={activeCourse}
-      activeLecture={activeLecture}
-      canEditNotes={canEditActiveLectureNotes}
-      audioStatus={capture.state}
-      isOnline={isOnline}
-      editorMode={editorMode}
-      exportResult={exportResult}
-      scrollProgress={scrollProgress}
-      captureSources={capture.state.captureSources}
-      activeSourceId={capture.state.activeSourceId}
-      pendingCaptureSourceKind={pendingCaptureSourceKind}
-      supportsLectureQa={supportsLectureQa}
-      refinementStatus={displayRefinement}
-      isStarred={activeLecture ? isStarred(activeLecture.id) : false}
       showSheetTitle={!hasDocumentH1 && !isCapturing && activeLecture?.status !== 'RECORDING'}
       hideQuickMarkBar={!isCompact && studioRailOpen}
       privateCount={privateNoteCount}
       canPlayAudio={canPlayActiveSession}
       isPlayingAudio={showPlayer}
       isFindOpen={sessionFindOpen}
+      canUndo={docHistory.state.canUndo}
+      canRedo={docHistory.state.canRedo}
+      onUndo={() => void handleDocumentUndo()}
+      onRedo={() => void handleDocumentRedo()}
       studioMode={isLectureStudioActive ? 'studio' : 'notes'}
       showStudioSwitch={canOpenLectureStudio}
       onChangeStudioMode={handleChangeLectureMode}
@@ -3339,26 +3701,6 @@ function WorkspaceShellInner() {
         setExternalRailToolPanel('privacy');
       }}
       onPlaySessionAudio={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
-      onOpenSidebar={() => setSidebarOpen(true)}
-      onOpenStudioControls={openMobileControls}
-      onOpenCourseDetail={openCourseDetail}
-      onOpenExportModal={() => setExportModalOpen(true)}
-      onToggleStarred={handleToggleStarred}
-      onToggleTheme={() =>
-        void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
-      }
-      onStartLecture={handleStartLecture}
-      onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-      onResumeLecture={handleResumeLecture}
-      onRequestStopLecture={(lectureId, requiresConfirm) => {
-        if (requiresConfirm) {
-          setConfirmDialog({ type: 'end-lecture', lectureId });
-        } else {
-          handleStopLectureWithFeedback(lectureId);
-        }
-      }}
-      onChangeEditorMode={handleChangeEditorMode}
-      onSelectSource={handleSelectCaptureSource}
       onOpenAsk={() => {
         if (studioRailOpen) {
           setStudioExternalTab('ask');
@@ -3366,8 +3708,6 @@ function WorkspaceShellInner() {
           setDesktopAskOpen(true);
         }
       }}
-      onExport={handleExportMarkdown}
-      onClearExportResult={() => setExportResult(null)}
       onQuickMark={handleQuickMark}
     />
   );
@@ -3468,6 +3808,55 @@ function WorkspaceShellInner() {
                 <span>{privateNoteCount}</span>
               </span>
             </button>
+          ) : null}
+
+          {!isEditing && (docHistory.state.canUndo || docHistory.state.canRedo) ? (
+            <div
+              data-testid="mobile-history-controls"
+              role="group"
+              aria-label={`${t('history.undo')} / ${t('history.redo')}`}
+              className="inline-flex shrink-0 items-center"
+            >
+              <button
+                type="button"
+                data-testid="mobile-undo-btn"
+                aria-label={t('history.undo')}
+                disabled={!docHistory.state.canUndo}
+                onClick={() => void handleDocumentUndo()}
+                className="kl-hit-target-btn group -mr-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span
+                  className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-l-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-hairline)',
+                    borderRight: 0,
+                  }}
+                >
+                  <Icon name="undo" size={13} />
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="mobile-redo-btn"
+                aria-label={t('history.redo')}
+                disabled={!docHistory.state.canRedo}
+                onClick={() => void handleDocumentRedo()}
+                className="kl-hit-target-btn group -ml-1.5 inline-flex size-[44px] min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 disabled:cursor-not-allowed disabled:opacity-35"
+              >
+                <span
+                  className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-r-lg transition-colors duration-150 group-hover:bg-[var(--bg-hover)]"
+                  style={{
+                    backgroundColor: 'var(--bg-subtle)',
+                    color: 'var(--text-primary)',
+                    border: '1px solid var(--border-hairline)',
+                  }}
+                >
+                  <Icon name="redo" size={13} />
+                </span>
+              </button>
+            </div>
           ) : null}
 
           {canEditActiveLectureNotes && !isEditing ? (
@@ -3598,7 +3987,7 @@ function WorkspaceShellInner() {
           isCompact={isCompact}
           theme={vault.state.theme}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           activeCourseId={doc.state.activeCourseId}
           initialLibraryTab={homeLibraryTab}
           starredLectureIds={starredIds}
@@ -3607,7 +3996,7 @@ function WorkspaceShellInner() {
             supportsLectureQa && runtime.courseQa ? (
               <HomeAskPill
                 courses={doc.state.courses}
-                lectures={doc.state.lectures}
+                lectures={reconciledLectures}
                 selectedScopeId={homeAskScopeId}
                 onChangeScopeId={setHomeAskScopeId}
                 inspectorOpen={homeAskOpen}
@@ -3667,7 +4056,7 @@ function WorkspaceShellInner() {
           isCompact={isCompact}
           theme={vault.state.theme}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           starredLectureIds={starredIds}
           userProfile={userProfile}
           aiChat={runtime.aiChat}
@@ -3695,7 +4084,7 @@ function WorkspaceShellInner() {
           theme={vault.state.theme}
           course={viewedCourse}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           starredLectureIds={starredIds}
           supportsLectureQa={supportsLectureQa}
           askInspectorOpen={courseAskCourseId === viewedCourse.id}
@@ -3717,7 +4106,7 @@ function WorkspaceShellInner() {
               studioArtifacts={runtime.studioArtifacts}
               activeLectureId={doc.state.activeLectureId}
               activeLectureBlocks={doc.state.blocks}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               userName={userProfile.name}
               accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
               noteLanguage={noteLanguage}
@@ -3789,7 +4178,7 @@ function WorkspaceShellInner() {
             <TopCourseStrip
               courses={doc.state.courses}
               activeCourseId={doc.state.activeCourseId}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               activeLectureId={doc.state.activeLectureId}
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
@@ -3843,7 +4232,7 @@ function WorkspaceShellInner() {
               isCompact={true}
               courses={doc.state.courses}
               activeCourseId={doc.state.activeCourseId}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               activeLectureId={doc.state.activeLectureId}
               blocks={doc.state.blocks}
               theme={vault.state.theme}
@@ -3897,7 +4286,7 @@ function WorkspaceShellInner() {
                 open={sessionSidebarOpen}
                 course={activeCourse}
                 courses={doc.state.courses}
-                lectures={doc.state.lectures}
+                lectures={reconciledLectures}
                 activeLectureId={doc.state.activeLectureId}
                 starredLectureIds={starredIds}
                 onToggle={handleToggleSessionSidebar}
@@ -3905,6 +4294,10 @@ function WorkspaceShellInner() {
                 onOpenCourseDetail={openCourseDetail}
                 onSelectCourse={(courseId) => void doc.selectCourse(courseId)}
                 onSelectLecture={handleSelectLecture}
+                onStartLecture={handleRequestLectureForCourse}
+                onNewBlankNote={handleCreateBlankNote}
+                onImportAudioFile={(courseId, file) => void handleImportAudioFile(courseId, file)}
+                isCapturing={isCapturing}
                 onRenameLecture={handleRenameLecture}
                 onDeleteLecture={(lecture) =>
                   setConfirmDialog({
@@ -3924,52 +4317,16 @@ function WorkspaceShellInner() {
             <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
               {isCompact ? (
                 <LectureHeader
+                  {...sharedLectureHeaderProps}
                   isCompact={true}
                   isDesktop={false}
-                  theme={vault.state.theme}
-                  activeCourse={activeCourse}
-                  activeLecture={activeLecture}
-                  canEditNotes={canEditActiveLectureNotes}
-                  audioStatus={capture.state}
-                  isOnline={isOnline}
-                  editorMode={editorMode}
-                  exportResult={exportResult}
-                  scrollProgress={scrollProgress}
-                  captureSources={capture.state.captureSources}
-                  activeSourceId={capture.state.activeSourceId}
-                  pendingCaptureSourceKind={pendingCaptureSourceKind}
-                  supportsLectureQa={supportsLectureQa}
-                  refinementStatus={displayRefinement}
-                  isStarred={activeLecture ? isStarred(activeLecture.id) : false}
                   hasToolsBadge={openTaskCount > 0 || privateNoteCount > 0}
-                  onOpenSidebar={() => setSidebarOpen(true)}
-                  onOpenStudioControls={openMobileControls}
                   onOpenStudioRail={
                     activeLecture !== null || doc.state.courses.length > 0
                       ? openMobileStudioRail
                       : undefined
                   }
-                  onOpenCourseDetail={openCourseDetail}
-                  onOpenExportModal={() => setExportModalOpen(true)}
-                  onToggleStarred={handleToggleStarred}
-                  onToggleTheme={() =>
-                    void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
-                  }
-                  onStartLecture={handleStartLecture}
-                  onPauseLecture={(lectureId) => void capture.pause(lectureId)}
-                  onResumeLecture={handleResumeLecture}
-                  onRequestStopLecture={(lectureId, requiresConfirm) => {
-                    if (requiresConfirm) {
-                      setConfirmDialog({ type: 'end-lecture', lectureId });
-                    } else {
-                      handleStopLectureWithFeedback(lectureId);
-                    }
-                  }}
-                  onChangeEditorMode={handleChangeEditorMode}
-                  onSelectSource={handleSelectCaptureSource}
                   onOpenAsk={openMobileAskSheet}
-                  onExport={handleExportMarkdown}
-                  onClearExportResult={() => setExportResult(null)}
                 />
               ) : (
                 <div
@@ -4013,11 +4370,6 @@ function WorkspaceShellInner() {
                 }}
               />
 
-              <RefinementStatusBanner
-                status={displayRefinement}
-                activeLectureId={doc.state.activeLectureId}
-              />
-
               {isMeetingCaptureActive && (
                 <SmartCaptureToolbarButton
                   status={smartCaptureStatus}
@@ -4030,6 +4382,12 @@ function WorkspaceShellInner() {
                   }
                 />
               )}
+
+              <RefinementStatusBanner
+                status={displayRefinement}
+                activeLectureId={doc.state.activeLectureId}
+                stackedBelowCapture={isMeetingCaptureActive}
+              />
 
               {isCompact && canOpenLectureStudio ? (
                 <div
@@ -4149,7 +4507,7 @@ function WorkspaceShellInner() {
                     isCompact={isCompact}
                     pendingCaptureSourceKind={pendingCaptureSourceKind}
                     onStartLecture={
-                      activeCourse ? () => handleStartLecture(activeCourse.id) : undefined
+                      activeCourse ? () => handleRequestLectureForCourse(activeCourse.id) : undefined
                     }
                     onNewBlankNote={
                       activeCourse ? () => handleCreateBlankNote(activeCourse.id) : undefined
@@ -4176,7 +4534,7 @@ function WorkspaceShellInner() {
                     studioArtifacts={runtime.studioArtifacts}
                     activeLectureId={doc.state.activeLectureId}
                     activeLectureBlocks={doc.state.blocks}
-                    lectures={doc.state.lectures}
+                    lectures={reconciledLectures}
                     userName={userProfile.name}
                     accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
                     noteLanguage={noteLanguage}
@@ -4294,6 +4652,12 @@ function WorkspaceShellInner() {
                           lectureId={doc.state.activeLectureId}
                           revision={doc.state.revision}
                           hydrateGeneration={doc.generation}
+                          forceSyncNonce={editorForceSyncNonce}
+                          canDocumentUndo={docHistory.state.canUndo}
+                          canDocumentRedo={docHistory.state.canRedo}
+                          onDocumentUndo={() => void handleDocumentUndo()}
+                          onDocumentRedo={() => void handleDocumentRedo()}
+                          onRestoreDeletedBlocks={handleRestoreDeletedBlocks}
                           blocks={doc.state.blocks}
                           attachEditor={doc.attachEditor}
                           observePlaybackTelemetry={playback.observeTelemetry}
@@ -4323,7 +4687,7 @@ function WorkspaceShellInner() {
                           onSeekAudio={(lectureId, ms) => void seekFromWorkspace(lectureId, ms)}
                           onTogglePlayPause={(lectureId) => void togglePlayPauseFromWorkspace(lectureId)}
                           onEditBlock={(input) => void doc.editBlock(input)}
-                          onDeleteBlock={(lectureId, blockId) => void doc.deleteBlock(lectureId, blockId)}
+                          onDeleteBlock={handleDeleteBlockWithUndo}
                           onDismissCapture={(input) => void handleDismissScreenCapture(input)}
                           onCreateBlock={async (input, replaceBlockId) => {
                             const reply = replaceBlockId
@@ -4377,6 +4741,10 @@ function WorkspaceShellInner() {
                   isEditing={editorMode === 'edit' && canEditActiveLectureNotes}
                   studioRailOpen={studioRailOpen}
                   onFinishEditing={() => handleChangeEditorMode('live')}
+                  canDocumentUndo={docHistory.state.canUndo}
+                  canDocumentRedo={docHistory.state.canRedo}
+                  onDocumentUndo={() => void handleDocumentUndo()}
+                  onDocumentRedo={() => void handleDocumentRedo()}
                   pill={{
                     theme: vault.state.theme,
                     audioStatus: dockAudioStatus,
@@ -4384,7 +4752,7 @@ function WorkspaceShellInner() {
                     canEdit: canEditActiveLectureNotes,
                     isEditing: editorMode === 'edit',
                     canAskAi: Boolean(activeLecture && supportsLectureQa),
-                    onStart: handleStartLecture,
+                    onStart: handleRequestLectureForCourse,
                     onPause: (lectureId) => void capture.pause(lectureId),
                     onResume: handleResumeLecture,
                     onRequestStop: (lectureId, requiresConfirm) => {
@@ -4457,6 +4825,10 @@ function WorkspaceShellInner() {
                   <MobileEditDock
                     editor={activeEditor}
                     onFinishEditing={() => handleChangeEditorMode('live')}
+                    canDocumentUndo={docHistory.state.canUndo}
+                    canDocumentRedo={docHistory.state.canRedo}
+                    onDocumentUndo={() => void handleDocumentUndo()}
+                    onDocumentRedo={() => void handleDocumentRedo()}
                     shellRef={mobileEditDockRef}
                     lifted={showPlayer}
                   />
@@ -4489,7 +4861,7 @@ function WorkspaceShellInner() {
                     canAskAi={Boolean(activeLecture && supportsLectureQa)}
                     isAskAiOpen={mobileAskSheetOpen}
                     onOpenAskAi={openMobileAskSheet}
-                    onStart={handleStartLecture}
+                    onStart={handleRequestLectureForCourse}
                     onPause={(lectureId) => void capture.pause(lectureId)}
                     onResume={handleResumeLecture}
                     onRequestStop={(lectureId, requiresConfirm) => {
@@ -4519,6 +4891,10 @@ function WorkspaceShellInner() {
         </>
       )}
       </div>
+      {!isCapturing &&
+      (activeView === 'home' || (activeView === 'lecture' && doc.state.courses.length === 0)) ? (
+        <PwaInstallBanner />
+      ) : null}
 
       {isCompact && viewedCourse && runtime.courseQa ? (
         <CourseAskSheet
@@ -4568,7 +4944,7 @@ function WorkspaceShellInner() {
           },
           onStartLecture: (courseId) => {
             setStudioRailSheetOpen(false);
-            handleStartLecture(courseId);
+            handleRequestLectureForCourse(courseId);
           },
         })}
       </MobileStudioRailSheet>
@@ -4645,7 +5021,7 @@ function WorkspaceShellInner() {
         theme={vault.state.theme}
         initialQuery={globalSearchInitialQuery}
         courses={doc.state.courses}
-        lectures={doc.state.lectures}
+        lectures={reconciledLectures}
         activeBlocks={doc.state.blocks}
         searchQuery={doc.state.searchQuery ?? ''}
         searchHits={doc.state.searchHits ?? []}
@@ -4755,6 +5131,7 @@ function WorkspaceShellInner() {
           openWelcomeView();
         }}
         onSignOut={handleRequestSignOut}
+        onReplayOnboarding={onboarding.replayGuide}
       />
 
       <ConfirmDialogs
@@ -4798,6 +5175,12 @@ function WorkspaceShellInner() {
             description: title,
           });
         }}
+      />
+
+      <OnboardingSpotlightOverlay
+        controller={onboarding}
+        theme={vault.state.theme}
+        isCompact={isCompact}
       />
 
       <ToastViewport isCompact={isCompact} />

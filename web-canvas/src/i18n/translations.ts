@@ -1,7 +1,13 @@
+import authMessages from './authMessages.json';
+
 export type Language = 'vi' | 'en';
 
 export const DEFAULT_LANGUAGE: Language = 'en';
 export const LANGUAGE_STORAGE_KEY = 'keyleaf.language.v1';
+export const LANDING_LANGUAGE_STORAGE_KEY = 'keyleaf:landing_lang';
+
+const authEn = authMessages.en satisfies Record<keyof typeof authMessages.vi, string>;
+const authVi = authMessages.vi satisfies Record<keyof typeof authMessages.en, string>;
 
 const en = {
   'common.cancel': 'Cancel',
@@ -290,10 +296,24 @@ const en = {
   'sessionSidebar.lectureOptions': 'Session options for {title}',
   'sessionSidebar.stopRecordingBeforeDeleting': 'Only completed sessions can be deleted',
   'sessionSidebar.openSidebar': 'Open sidebar',
+  'sessionSidebar.newSession': 'New session',
+  'sessionSidebar.recordSession': 'Start recording',
+  'sessionSidebar.newBlankNote': 'New blank note',
+  'sessionSidebar.importAudio': 'Import audio',
   'lectureAssistantPanel.askAQuestion': 'Ask a question',
   'lectureAssistantPanel.askAQuestionAbout': 'Ask a question about this session...',
   'lectureAssistantPanel.sendQuestion': 'Send question',
   'lectureAssistantPanel.suggested': 'Suggested',
+  'lectureAssistantPanel.undo': 'Undo',
+  'lectureAssistantPanel.restored': 'Restored previous notes',
+  'history.undo': 'Undo',
+  'history.redo': 'Redo',
+  'history.undoTooltip': 'Undo (Ctrl+Z)',
+  'history.redoTooltip': 'Redo (Ctrl+Shift+Z)',
+  'history.undoneToast': 'Undone',
+  'history.redoneToast': 'Redone',
+  'history.sectionDeleted': 'Section deleted',
+  'history.unavailableUndo': 'No earlier version available to undo.',
   'assistantActions.open': 'More actions',
   'assistantActions.buildRecap': 'Build study recap',
   'assistantActions.rebuildRecap': 'Rebuild study recap',
@@ -335,9 +355,9 @@ const en = {
   'toolbar.linkApply': 'Apply',
   'toolbar.linkRemove': 'Remove',
   'toolbar.undo': 'Undo',
-  'toolbar.undo.tip': 'Revert your last change (Ctrl/+Z).',
+  'toolbar.undo.tip': 'Revert your last change (Ctrl+Z).',
   'toolbar.redo': 'Redo',
-  'toolbar.redo.tip': 'Restore the change you undid (Ctrl/+Shift+Z).',
+  'toolbar.redo.tip': 'Restore the change you undid (Ctrl+Shift+Z).',
 
   'meetingCopies.title': 'Copy the session',
   'meetingCopies.chatShort': 'Chat',
@@ -973,6 +993,66 @@ const en = {
   'audioRecovery.manualSilenceToast': 'Clip {time} had no main lecture content',
   'confirm.signOutPendingAudioTitle': 'Sign out with pending audio clips?',
   'confirm.signOutPendingAudioDesc': 'You have {count} audio clip(s) waiting for notes. Signing out removes temporary audio stored on this device.',
+  'pwa.settingsTitle': 'Install app',
+  'pwa.settingsInstalledDesc': 'Running as an installed app on this device.',
+  'pwa.settingsAvailableDesc': 'Open Keyleaf in its own window with quick offline access.',
+  'pwa.settingsIosDesc': 'Add Keyleaf to your Home Screen from Safari.',
+  'pwa.settingsChromiumHintDesc': 'Use your browser address bar or menu to install Keyleaf on this device.',
+  'pwa.settingsUnsupportedDesc': 'Open Keyleaf in Chrome, Edge, or Safari on iPhone and iPad to install it as an app.',
+  'pwa.installedBadge': 'Installed',
+  'pwa.installAction': 'Install Keyleaf',
+  'pwa.bannerRegionAria': 'Install Keyleaf app',
+  'pwa.bannerTitle': 'Install Keyleaf on this device',
+  'pwa.bannerDesc': 'Launch faster in a dedicated window with offline access.',
+  'pwa.bannerIosDesc': 'Add Keyleaf to your Home Screen in Safari for full-screen access.',
+  'pwa.dismissAction': 'Dismiss install prompt',
+  'pwa.iosGuideTitle': 'Install Keyleaf',
+  'pwa.iosGuideSubtitle': 'Add Keyleaf to your Home Screen in Safari for full-screen access.',
+  'pwa.iosGuideStep1Title': 'Tap the Share button',
+  'pwa.iosGuideStep1Desc': 'Find the Share icon in the Safari toolbar.',
+  'pwa.iosGuideStep2Title': 'Tap Add to Home Screen',
+  'pwa.iosGuideStep2Desc': 'Scroll the menu, select Add to Home Screen, then tap Add.',
+  'pwa.iosGuideDone': 'Got it',
+  'pwa.updateAvailableTitle': 'Update available',
+  'pwa.updateAvailableDesc': 'A newer version of Keyleaf is ready to load.',
+  'pwa.updateAction': 'Reload',
+  ...authEn,
+  'settings.replayGuide': 'Interactive guide',
+  'settings.replayGuideDesc': 'Walk through courses, mock recording, and Ask AI in 30 seconds.',
+  'settings.replayGuideAction': 'Replay guide',
+  'onboarding.inviteAria': 'Quick interactive guide',
+  'onboarding.inviteTitle': 'Quick 30s interactive tour',
+  'onboarding.inviteDesc': 'Try course setup, mock recording, and Ask AI. Nothing is saved.',
+  'onboarding.inviteStart': 'Start tour',
+  'onboarding.regionAria': 'Interactive first-time guide',
+  'onboarding.practiceBadge': 'Interactive preview',
+  'onboarding.stepCounter': '{current} / {total}',
+  'onboarding.skipAll': 'Skip',
+  'onboarding.closeAria': 'Close guide',
+  'onboarding.skipStep': 'Skip step',
+  'onboarding.nextStep': 'Next',
+  'onboarding.doneAction': 'Done',
+  'onboarding.cuePointer': 'Click the highlighted button',
+  'onboarding.cueTouch': 'Tap the highlighted button',
+  'onboarding.step1Title': 'Create your first course',
+  'onboarding.step1BodyPointer': 'Click to organize your lectures by course.',
+  'onboarding.step1BodyTouch': 'Tap to organize your lectures by course.',
+  'onboarding.step2Title': 'Try a mock recording',
+  'onboarding.step2BodyPointer': 'Click to preview live capture and structured notes.',
+  'onboarding.step2BodyTouch': 'Tap to preview live capture and structured notes.',
+  'onboarding.step3Title': 'Ask AI with timestamps',
+  'onboarding.step3BodyPointer': 'Click to open Ask AI with linked audio timestamps.',
+  'onboarding.step3BodyTouch': 'Tap to open Ask AI with linked audio timestamps.',
+  'onboarding.step4Title': 'Settings and replay',
+  'onboarding.step4BodyPointer': 'Click to switch language, note style, or replay anytime.',
+  'onboarding.step4BodyTouch': 'Tap to switch language, note style, or replay anytime.',
+  'onboarding.practiceCourseTitle': 'Algorithms',
+  'onboarding.practiceLectureTitle': 'Binary Search Overview',
+  'onboarding.practiceMockRecording': 'Mock recording preview...',
+  'onboarding.practiceNoteHeading': 'Key Concept',
+  'onboarding.practiceNoteBody': 'Divide the sorted range in half each step for logarithmic lookup.',
+  'onboarding.practiceAiQuestion': 'Why does binary search require sorted input?',
+  'onboarding.practiceAiAnswer': 'Ordering lets each comparison safely eliminate half of the remaining items.',
 } as const;
 
 export type TranslationKey = keyof typeof en;
@@ -1264,10 +1344,24 @@ const vi: Record<TranslationKey, string> = {
   'sessionSidebar.lectureOptions': 'Tùy chọn buổi học cho {title}',
   'sessionSidebar.stopRecordingBeforeDeleting': 'Chỉ có thể xóa các buổi học đã hoàn tất',
   'sessionSidebar.openSidebar': 'Mở thanh bên',
+  'sessionSidebar.newSession': 'Buổi học mới',
+  'sessionSidebar.recordSession': 'Bắt đầu ghi âm',
+  'sessionSidebar.newBlankNote': 'Tạo ghi chú trống',
+  'sessionSidebar.importAudio': 'Nhập tệp ghi âm',
   'lectureAssistantPanel.askAQuestion': 'Đặt câu hỏi',
   'lectureAssistantPanel.askAQuestionAbout': 'Hỏi về buổi học này...',
   'lectureAssistantPanel.sendQuestion': 'Gửi câu hỏi',
   'lectureAssistantPanel.suggested': 'Gợi ý',
+  'lectureAssistantPanel.undo': 'Hoàn tác',
+  'lectureAssistantPanel.restored': 'Đã khôi phục ghi chú trước đó',
+  'history.undo': 'Hoàn tác',
+  'history.redo': 'Làm lại',
+  'history.undoTooltip': 'Hoàn tác (Ctrl+Z)',
+  'history.redoTooltip': 'Làm lại (Ctrl+Shift+Z)',
+  'history.undoneToast': 'Đã hoàn tác',
+  'history.redoneToast': 'Đã làm lại',
+  'history.sectionDeleted': 'Đã xóa mục',
+  'history.unavailableUndo': 'Không còn bản lưu trước đó để hoàn tác.',
   'assistantActions.open': 'Thêm tùy chọn',
   'assistantActions.buildRecap': 'Tạo bản ôn tập',
   'assistantActions.rebuildRecap': 'Tạo lại bản ôn tập',
@@ -1309,9 +1403,9 @@ const vi: Record<TranslationKey, string> = {
   'toolbar.linkApply': 'Áp dụng',
   'toolbar.linkRemove': 'Gỡ bỏ',
   'toolbar.undo': 'Hoàn tác',
-  'toolbar.undo.tip': 'Hủy thay đổi gần nhất (Ctrl/+Z).',
+  'toolbar.undo.tip': 'Hủy thay đổi gần nhất (Ctrl+Z).',
   'toolbar.redo': 'Làm lại',
-  'toolbar.redo.tip': 'Khôi phục thay đổi vừa hoàn tác (Ctrl/+Shift+Z).',
+  'toolbar.redo.tip': 'Khôi phục thay đổi vừa hoàn tác (Ctrl+Shift+Z).',
 
   'meetingCopies.title': 'Sao chép nhanh buổi họp',
   'meetingCopies.chatShort': 'Nhắn tin',
@@ -1947,12 +2041,106 @@ const vi: Record<TranslationKey, string> = {
   'audioRecovery.manualSilenceToast': 'Đoạn {time} không có nội dung chính',
   'confirm.signOutPendingAudioTitle': 'Đăng xuất khi còn đoạn âm thanh chờ ghi chú?',
   'confirm.signOutPendingAudioDesc': 'Còn {count} đoạn âm thanh đang chờ bổ sung ghi chú. Đăng xuất sẽ xóa âm thanh tạm thời trên thiết bị này.',
+  'pwa.settingsTitle': 'Cài đặt ứng dụng',
+  'pwa.settingsInstalledDesc': 'Đang chạy như ứng dụng đã cài đặt trên thiết bị này.',
+  'pwa.settingsAvailableDesc': 'Mở Keyleaf trong cửa sổ riêng và truy cập nhanh khi ngoại tuyến.',
+  'pwa.settingsIosDesc': 'Thêm Keyleaf vào Màn hình chính từ Safari.',
+  'pwa.settingsChromiumHintDesc': 'Dùng biểu tượng cài đặt trên thanh địa chỉ hoặc menu trình duyệt để cài đặt Keyleaf.',
+  'pwa.settingsUnsupportedDesc': 'Mở Keyleaf bằng Chrome, Edge hoặc Safari trên iPhone và iPad để cài đặt như ứng dụng.',
+  'pwa.installedBadge': 'Đã cài đặt',
+  'pwa.installAction': 'Cài đặt Keyleaf',
+  'pwa.bannerRegionAria': 'Cài đặt ứng dụng Keyleaf',
+  'pwa.bannerTitle': 'Cài đặt Keyleaf trên thiết bị này',
+  'pwa.bannerDesc': 'Mở nhanh trong cửa sổ riêng và sử dụng thuận tiện khi ngoại tuyến.',
+  'pwa.bannerIosDesc': 'Thêm Keyleaf vào Màn hình chính từ Safari để dùng toàn màn hình.',
+  'pwa.dismissAction': 'Ẩn gợi ý cài đặt',
+  'pwa.iosGuideTitle': 'Cài đặt Keyleaf',
+  'pwa.iosGuideSubtitle': 'Thêm Keyleaf vào Màn hình chính từ Safari để dùng toàn màn hình.',
+  'pwa.iosGuideStep1Title': 'Chạm nút Chia sẻ',
+  'pwa.iosGuideStep1Desc': 'Tìm biểu tượng Chia sẻ trên thanh công cụ Safari.',
+  'pwa.iosGuideStep2Title': 'Chọn Thêm vào MH chính',
+  'pwa.iosGuideStep2Desc': 'Cuộn menu, chọn Thêm vào MH chính rồi chạm Thêm.',
+  'pwa.iosGuideDone': 'Đã hiểu',
+  'pwa.updateAvailableTitle': 'Có bản cập nhật mới',
+  'pwa.updateAvailableDesc': 'Phiên bản mới của Keyleaf đã sẵn sàng.',
+  'pwa.updateAction': 'Tải lại',
+  ...authVi,
+  'settings.replayGuide': 'Hướng dẫn tương tác',
+  'settings.replayGuideDesc': 'Xem nhanh cách tạo môn, ghi âm mẫu và hỏi AI trong 30 giây.',
+  'settings.replayGuideAction': 'Xem lại hướng dẫn',
+  'onboarding.inviteAria': 'Gợi ý hướng dẫn nhanh',
+  'onboarding.inviteTitle': 'Làm quen Keyleaf trong 30 giây',
+  'onboarding.inviteDesc': 'Xem thử tạo môn, ghi âm mẫu và hỏi AI. Không lưu dữ liệu mẫu.',
+  'onboarding.inviteStart': 'Bắt đầu hướng dẫn',
+  'onboarding.regionAria': 'Hướng dẫn tương tác lần đầu',
+  'onboarding.practiceBadge': 'Chế độ hướng dẫn mẫu',
+  'onboarding.stepCounter': '{current} / {total}',
+  'onboarding.skipAll': 'Bỏ qua',
+  'onboarding.closeAria': 'Đóng hướng dẫn',
+  'onboarding.skipStep': 'Bỏ qua bước',
+  'onboarding.nextStep': 'Tiếp theo',
+  'onboarding.doneAction': 'Bắt đầu dùng',
+  'onboarding.cuePointer': 'Tự nhấn nút đang sáng',
+  'onboarding.cueTouch': 'Tự chạm nút đang sáng',
+  'onboarding.step1Title': 'Tạo môn học đầu tiên',
+  'onboarding.step1BodyPointer': 'Nhấn để tạo môn học và gom gọn các bài giảng.',
+  'onboarding.step1BodyTouch': 'Chạm để tạo môn học và gom gọn các bài giảng.',
+  'onboarding.step2Title': 'Ghi âm bài giảng mẫu',
+  'onboarding.step2BodyPointer': 'Nhấn để xem thử ghi âm và tự động tạo ghi chú.',
+  'onboarding.step2BodyTouch': 'Chạm để xem thử ghi âm và tự động tạo ghi chú.',
+  'onboarding.step3Title': 'Hỏi AI theo mốc thời gian',
+  'onboarding.step3BodyPointer': 'Nhấn để mở Hỏi AI kèm dẫn chứng mốc ghi âm.',
+  'onboarding.step3BodyTouch': 'Chạm để mở Hỏi AI kèm dẫn chứng mốc ghi âm.',
+  'onboarding.step4Title': 'Cài đặt và xem lại hướng dẫn',
+  'onboarding.step4BodyPointer': 'Nhấn để đổi ngôn ngữ, kiểu ghi chú hoặc xem lại.',
+  'onboarding.step4BodyTouch': 'Chạm để đổi ngôn ngữ, kiểu ghi chú hoặc xem lại.',
+  'onboarding.practiceCourseTitle': 'Giải thuật',
+  'onboarding.practiceLectureTitle': 'Tổng quan Tìm kiếm nhị phân',
+  'onboarding.practiceMockRecording': 'Đang mô phỏng ghi âm...',
+  'onboarding.practiceNoteHeading': 'Ý chính',
+  'onboarding.practiceNoteBody': 'Chia đôi dãy đã sắp xếp sau mỗi bước để tìm nhanh theo logarit.',
+  'onboarding.practiceAiQuestion': 'Vì sao tìm kiếm nhị phân cần dãy đã sắp xếp?',
+  'onboarding.practiceAiAnswer': 'Thứ tự tăng dần giúp mỗi lần so sánh loại bỏ an toàn một nửa phần tử còn lại.',
 };
 
 export const TRANSLATIONS: Record<Language, Record<TranslationKey, string>> = { en, vi };
 
 export function isLanguage(value: unknown): value is Language {
   return value === 'vi' || value === 'en';
+}
+
+export function detectBrowserLanguage(
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
+  const source =
+    nav !== undefined
+      ? nav
+      : typeof window !== 'undefined' && window.navigator
+        ? window.navigator
+        : null;
+  if (!source) return DEFAULT_LANGUAGE;
+
+  const candidates: string[] = [];
+  if (Array.isArray(source.languages)) {
+    for (const item of source.languages) {
+      if (typeof item === 'string') candidates.push(item);
+    }
+  }
+  if (typeof source.language === 'string') {
+    candidates.push(source.language);
+  }
+
+  for (const raw of candidates) {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'vi' || normalized.startsWith('vi-') || normalized.startsWith('vi_')) {
+      return 'vi';
+    }
+    if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
+      return 'en';
+    }
+  }
+
+  return DEFAULT_LANGUAGE;
 }
 
 export function translate(
@@ -1967,13 +2155,19 @@ export function translate(
   );
 }
 
-export function readStoredLanguage(storage?: Pick<Storage, 'getItem'>): Language {
+export function readStoredLanguage(
+  storage?: Pick<Storage, 'getItem'>,
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-    const raw = target?.getItem(LANGUAGE_STORAGE_KEY);
-    return isLanguage(raw) ? raw : DEFAULT_LANGUAGE;
+    const primary = target?.getItem(LANGUAGE_STORAGE_KEY);
+    if (isLanguage(primary)) return primary;
+    const sharedLanding = target?.getItem(LANDING_LANGUAGE_STORAGE_KEY);
+    if (isLanguage(sharedLanding)) return sharedLanding;
+    return detectBrowserLanguage(nav);
   } catch {
-    return DEFAULT_LANGUAGE;
+    return detectBrowserLanguage(nav);
   }
 }
 
@@ -1981,6 +2175,7 @@ export function writeStoredLanguage(language: Language, storage?: Pick<Storage, 
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
     target?.setItem(LANGUAGE_STORAGE_KEY, language);
+    target?.setItem(LANDING_LANGUAGE_STORAGE_KEY, language);
   } catch {
     // Storage can be unavailable (private mode); the choice then lasts for this session only.
   }

@@ -105,6 +105,7 @@ test('waits for audio permission before reporting a successful recording', async
   await page.getByRole('button', { name: 'Create Course', exact: true }).click();
   const start = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
   await start.click();
+  await page.getByTestId('new-lecture-mode-mic').click();
   await expect(page.getByText('Recording started', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Recording could not start', { exact: true })).toBeVisible();
   await expect(page.getByText('Recording started', { exact: true })).toHaveCount(0);
@@ -217,6 +218,7 @@ test('keeps meeting capture idle with clear guidance until screen selection comp
 
   const start = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
   await start.click();
+  await page.getByTestId('new-lecture-mode-meeting').click();
 
   const rail = page.locator('aside[aria-label="Lecture overview"]');
   const hasDesktopRail = await rail.isVisible();

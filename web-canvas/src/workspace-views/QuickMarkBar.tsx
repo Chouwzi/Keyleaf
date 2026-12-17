@@ -84,8 +84,8 @@ export function QuickMarkBar({
             }}
             className={
               floating
-                ? 'kl-focus-ring inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] motion-safe:active:scale-[0.97]'
-                : 'group kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none'
+                ? 'kl-hit-target-btn kl-focus-inset inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center gap-1.5 rounded-l-full px-3 text-[12.5px] font-medium whitespace-nowrap transition-colors hover:bg-[var(--bg-hover)] motion-safe:active:scale-[0.97]'
+                : 'group kl-hit-target-btn relative inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none focus-visible:z-10'
             }
             style={
               floating
@@ -99,7 +99,7 @@ export function QuickMarkBar({
                 <span>{t('quickMark.markMoment')}</span>
               </>
             ) : (
-              <span className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-l-[8px] bg-[var(--bg-subtle)] px-2.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text-primary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] motion-safe:group-active:scale-[0.97]">
+              <span className="kl-hit-target-pill inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-l-[8px] bg-[var(--bg-subtle)] px-2.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text-primary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] motion-safe:group-active:scale-[0.97]">
                 <Icon name="bookmark" size={15} />
                 <span>{t('quickMark.markMoment')}</span>
               </span>
@@ -127,8 +127,8 @@ export function QuickMarkBar({
             onClick={() => setOpen((wasOpen) => !wasOpen)}
             className={
               floating
-                ? 'kl-focus-ring inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center transition-colors hover:bg-[var(--bg-hover)] motion-safe:active:scale-[0.97]'
-                : 'group kl-focus-ring inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none'
+                ? 'kl-hit-target-btn kl-focus-inset inline-flex size-11 min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center rounded-r-full transition-colors hover:bg-[var(--bg-hover)] motion-safe:active:scale-[0.97]'
+                : 'group kl-hit-target-btn relative inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none focus-visible:z-10'
             }
             style={
               floating
@@ -139,7 +139,7 @@ export function QuickMarkBar({
             {floating ? (
               <Icon name="chevron-down" size={15} />
             ) : (
-              <span className="inline-flex h-9 w-full items-center justify-center rounded-r-[8px] border-l border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] group-hover:text-[var(--text-primary)] motion-safe:group-active:scale-[0.97]">
+              <span className="kl-hit-target-pill inline-flex h-9 w-full items-center justify-center rounded-r-[8px] border-l border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] transition-[background-color,color,transform] duration-150 ease-out group-hover:bg-[var(--border-hairline)] group-hover:text-[var(--text-primary)] motion-safe:group-active:scale-[0.97]">
                 <Icon name="chevron-down" size={14} />
               </span>
             )}
@@ -166,10 +166,12 @@ export function QuickMarkBar({
               aria-keyshortcuts={`Alt+${mark.shortcut}`}
               className="w-full justify-between"
               style={{ justifyContent: 'space-between' }}
-              onClick={() => {
+              onClick={(event) => {
                 setOpen(false);
                 onMark(mark.kind);
-                menuTriggerRef.current?.focus();
+                if (event.detail === 0) {
+                  menuTriggerRef.current?.focus();
+                }
               }}
             >
               <span className="inline-flex items-center gap-2">

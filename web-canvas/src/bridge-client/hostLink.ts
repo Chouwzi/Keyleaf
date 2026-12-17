@@ -2,6 +2,7 @@ import type { AudioRecoveryBridge } from '../shared/audioRecoveryTypes';
 import type { AiChatBridge } from './aiChatTypes';
 import type { AiServiceMode, ProbePersonalModelsResult } from './aiServiceConfig';
 import type { CourseQaBridge } from './courseQaTypes';
+import type { DocumentHistoryBridge } from './documentHistoryTypes';
 import type { CloudSyncStatusSnapshot } from './pwa/cloudSyncCoordinator';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import type { QaAppliedEditSummary, QaCitation, QaTurn, RefinementPhase, RefinementStatus } from './transport';
@@ -533,6 +534,7 @@ export interface HostLink {
   readonly aiChat?: AiChatBridge;
   readonly studioArtifacts?: StudioArtifactsBridge;
   readonly audioRecovery?: AudioRecoveryBridge;
+  readonly documentHistory?: DocumentHistoryBridge;
 }
 
 // ─── Strict Runtime Validators Matching contracts/seam/*.schema.json ─────────

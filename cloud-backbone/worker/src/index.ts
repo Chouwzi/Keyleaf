@@ -113,7 +113,8 @@ const STATIC_ASSET_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' https:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
 const APP_ASSET_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
-const STATIC_FILE_EXTENSION_RE = /\.[a-z0-9]{1,8}$/i;
+const STATIC_FILE_EXTENSION_RE = /\.[a-z0-9]{1,12}$/i;
+const APP_PWA_MEDIA_PATH_RE = /^\/app\/(?:icons|screenshots)\/[a-z0-9][a-z0-9._-]*$/i;
 
 interface CloudBackboneDependencies {
   syncEngine?: OpLogSyncEngine;
@@ -179,6 +180,21 @@ function applyStaticAssetSecurityHeaders(response: Response, pathname: string = 
       ? 'camera=(), microphone=(self), display-capture=(self), geolocation=(), payment=()'
       : 'camera=(), microphone=(), geolocation=(), payment=()',
   );
+  if (pathname === '/app/sw.js') {
+    headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    if (response.status === 200) {
+      headers.set('Content-Type', 'application/javascript; charset=utf-8');
+    }
+  } else if (pathname === '/app/manifest.webmanifest' && response.status === 200) {
+    headers.set('Content-Type', 'application/manifest+json; charset=utf-8');
+    headers.set('Cache-Control', 'public, max-age=3600');
+  } else if (
+    response.status === 200 &&
+    !pathname.includes('..') &&
+    APP_PWA_MEDIA_PATH_RE.test(pathname)
+  ) {
+    headers.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -2108,6 +2124,10 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
 
           const synthesisModule = buildSynthesisModule(adminStore);
 
+          const rawPriorTurns = action === 'ask' && Array.isArray(body['priorTurns'])
+            ? (body['priorTurns'] as SynthesisRequestInput['priorTurns'])
+            : undefined;
+
           const synthesisInput: SynthesisRequestInput = {
             action: action as SynthesisAction,
             lectureId: typeof body['lectureId'] === 'string' ? body['lectureId'] : '',
@@ -2118,6 +2138,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
             transcriptHint: body['transcriptHint'] as string | undefined,
             fullTranscript: body['fullTranscript'] as string | undefined,
             question: body['question'] as string | undefined,
+            ...(rawPriorTurns && rawPriorTurns.length > 0 ? { priorTurns: rawPriorTurns } : {}),
             courseGlossary: body['courseGlossary'] as string | undefined,
             preferences: body['preferences'] as SynthesisRequestInput['preferences'],
             enableVisualCues: body['enableVisualCues'] as boolean | undefined,

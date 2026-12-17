@@ -440,7 +440,7 @@ export class InMemorySyncStorageBackend implements SyncStorageBackend {
       const prepared = prepareInsertBlock(userId, op, existing, updatedAt);
       if ('error' in prepared) return prepared.error;
       this.blocks.set(blockKey, prepared.block);
-      nextRevision = 1;
+      nextRevision = prepared.block.revision;
       triggerRebalance = prepared.triggerRebalance;
     } else if (op.opKind === 'replace_block') {
       const repId =

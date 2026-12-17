@@ -1,6 +1,6 @@
 import { Editor } from '@tiptap/core';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-import { TextSelection } from '@tiptap/pm/state';
+import { EditorState, TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { EditorAttachmentHandle } from '../bridge-client/projectionCore';
@@ -39,7 +39,10 @@ import {
   type DeferredAnchorState,
   type DeferredInsertEntry,
 } from './sync/deferredAnchorResolver';
-import { useBlockEditSync } from './sync/useBlockEditSync';
+import {
+  useBlockEditSync,
+  type RestoreDeletedBlocksRequest,
+} from './sync/useBlockEditSync';
 import { buildLivingEditorExtensions } from './createLivingEditor';
 import { formatTimestampMs, type LivingEditorProps } from './types';
 import { useMobileTimestampPeek } from './useMobileTimestampPeek';
@@ -53,6 +56,31 @@ import {
 
 const DEFERRED_COMPOSITION_FLUSH_DELAY_MS = 30;
 const MAX_DEFERRED_COMPOSITION_FLUSH_ATTEMPTS = 100;
+
+function replaceEditorContentWithoutHistory(
+  targetEditor: Editor,
+  nextBlocks: NoteBlock[],
+  resetHistory = false,
+): void {
+  const pmDoc = targetEditor.state.schema.nodeFromJSON(noteBlocksToDoc(nextBlocks));
+  if (resetHistory) {
+    const freshState = EditorState.create({
+      doc: pmDoc,
+      schema: targetEditor.state.schema,
+      plugins: targetEditor.state.plugins,
+    });
+    targetEditor.view.updateState(freshState);
+    targetEditor.view.dispatch(
+      targetEditor.state.tr.setMeta('preventUpdate', true).setMeta('addToHistory', false),
+    );
+    return;
+  }
+  const tr = targetEditor.state.tr
+    .replaceWith(0, targetEditor.state.doc.content.size, pmDoc.content)
+    .setMeta('preventUpdate', true)
+    .setMeta('addToHistory', false);
+  targetEditor.view.dispatch(tr);
+}
 
 type SlashMenuContext = Readonly<{
   anchorPos: number;
@@ -224,6 +252,10 @@ function isNodeUserLocked(doc: ProseMirrorNode, blockId: string): boolean {
   return range?.node.attrs.status === 'user_locked';
 }
 
+function isFailedDeleteResult(value: unknown): boolean {
+  return value === false || (isPlainObject(value) && value.ok === false);
+}
+
 function resolveSelectionBlockId(editor: Editor): string | null {
   if (editor.isDestroyed) return null;
   const { doc, selection } = editor.state;
@@ -315,6 +347,12 @@ function mergeBlocksPreservingLocked(
 export function LivingEditor({
   lectureId,
   hydrateGeneration,
+  forceSyncNonce = 0,
+  canDocumentUndo = false,
+  canDocumentRedo = false,
+  onDocumentUndo,
+  onDocumentRedo,
+  onRestoreDeletedBlocks,
   blocks,
   pendingPatch = null,
   attachEditor,
@@ -351,7 +389,9 @@ export function LivingEditor({
   onDismissAudioClip,
   onOpenSettings,
   onAboveViewportRecovery,
-}: LivingEditorProps) {
+}: LivingEditorProps & {
+  onRestoreDeletedBlocks?: (request: RestoreDeletedBlocksRequest) => Promise<void> | void;
+}) {
   const editorFrameRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const { t } = useI18n();
@@ -418,6 +458,12 @@ export function LivingEditor({
 
   const onDeleteRef = useRef(onDeleteBlock);
   onDeleteRef.current = onDeleteBlock;
+
+  const onDocumentUndoRef = useRef(onDocumentUndo);
+  onDocumentUndoRef.current = onDocumentUndo;
+
+  const onRestoreDeletedBlocksRef = useRef(onRestoreDeletedBlocks);
+  onRestoreDeletedBlocksRef.current = onRestoreDeletedBlocks;
 
   const onDismissCaptureRef = useRef(onDismissCapture);
   onDismissCaptureRef.current = onDismissCapture;
@@ -600,13 +646,15 @@ export function LivingEditor({
   const resetLivePipelineState = (clearPendingEdits = false) => {
     diffEngineRef.current?.dispose();
     editSync.clearRetracting();
-    if (clearPendingEdits) editSync.clearPendingEdits();
+    if (clearPendingEdits) {
+      editSync.clearPendingEdits();
+      explicitlyDeletedBlockIdsRef.current.clear();
+    }
     pendingReplacementsRef.current.clear();
     retractedSlotRef.current.clear();
     pendingDeferredInsertsRef.current.clear();
     replacedDeferredRef.current.clear();
     clearDeferredCompositionPatches();
-    explicitlyDeletedBlockIdsRef.current.clear();
     appliedPatchRevisionsRef.current.clear();
   };
 
@@ -617,6 +665,8 @@ export function LivingEditor({
     return composingBlockIdRef.current ?? resolveSelectionBlockId(ed);
   };
 
+  const requestDeleteBlockRef = useRef<(targetLectureId: string, blockId: string) => void>(() => {});
+  const restoreDeletedBlocksRef = useRef<(request: RestoreDeletedBlocksRequest) => void>(() => {});
   const editSync = useBlockEditSync({
     getLectureId: () => lectureIdRef.current,
     getHydratedLectureId: () => hydratedLectureRef.current,
@@ -625,7 +675,62 @@ export function LivingEditor({
       blocksRef.current.find((block) => block.id === blockId)?.revision,
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
+    getOnDeleteBlock: () => requestDeleteBlockRef.current,
+    isBlockDeletedOnHost: (targetLectureId, blockId) =>
+      lectureIdRef.current === targetLectureId &&
+      (explicitlyDeletedBlockIdsRef.current.has(blockId) ||
+        !blocksRef.current.some((block) => block.id === blockId)),
+    getOnRestoreDeletedBlocks: () => restoreDeletedBlocksRef.current,
   });
+  requestDeleteBlockRef.current = (targetLectureId, blockId) => {
+    explicitlyDeletedBlockIdsRef.current.add(blockId);
+    editSync.cancelPendingForBlock(blockId);
+    const rollbackDeleteMark = () => {
+      explicitlyDeletedBlockIdsRef.current.delete(blockId);
+      editSync.unmarkLocallyDeleted(blockId);
+    };
+    try {
+      const result: unknown = onDeleteRef.current?.(targetLectureId, blockId);
+      if (isFailedDeleteResult(result)) {
+        rollbackDeleteMark();
+      } else if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).then((resolved) => {
+          if (isFailedDeleteResult(resolved)) {
+            rollbackDeleteMark();
+          }
+        }, rollbackDeleteMark);
+      }
+    } catch {
+      rollbackDeleteMark();
+    }
+  };
+  restoreDeletedBlocksRef.current = (request) => {
+    for (const blockId of request.restoredBlockIds) {
+      explicitlyDeletedBlockIdsRef.current.delete(blockId);
+    }
+    if (onRestoreDeletedBlocksRef.current) {
+      for (const blockId of request.deletedBlockIds) {
+        explicitlyDeletedBlockIdsRef.current.add(blockId);
+      }
+      void Promise.resolve(onRestoreDeletedBlocksRef.current(request));
+      return;
+    }
+    void (async () => {
+      const undoFn = onDocumentUndoRef.current;
+      if (undoFn) {
+        for (let i = 0; i < request.restoredBlockIds.length; i += 1) {
+          await Promise.resolve(undoFn());
+        }
+      }
+      for (const payload of request.modifiedPayloads) {
+        onLockRef.current?.(payload.lectureId, payload.blockId);
+        await Promise.resolve(onEditRef.current?.(payload));
+      }
+      for (const blockId of request.deletedBlockIds) {
+        requestDeleteBlockRef.current(request.lectureId, blockId);
+      }
+    })();
+  };
   editSync.reconcileHostBlocks(blocks);
 
   const syncVisualBlocks = (ed: Editor | null) => {
@@ -723,18 +828,7 @@ export function LivingEditor({
       onDeleteBlock: (blockId) => {
         const activeLectureId = lectureIdRef.current;
         if (!activeLectureId) return;
-        explicitlyDeletedBlockIdsRef.current.add(blockId);
-        editSync.cancelPendingForBlock(blockId);
-        try {
-          const result: unknown = onDeleteRef.current?.(activeLectureId, blockId);
-          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-            void Promise.resolve(result).catch(() => {
-              explicitlyDeletedBlockIdsRef.current.delete(blockId);
-            });
-          }
-        } catch {
-          explicitlyDeletedBlockIdsRef.current.delete(blockId);
-        }
+        requestDeleteBlockRef.current(activeLectureId, blockId);
       },
       onDismissCapture: (input) => {
         const activeLectureId = lectureIdRef.current;
@@ -845,9 +939,19 @@ export function LivingEditor({
     }
     editSync.flushAll(targetEditor, ignoreStaleComposition);
     const pendingLocalEditIds = editSync.pendingLocalEditIds();
+    const hostBlockIds = new Set(blocksRef.current.map((block) => block.id));
+    for (const deletedId of Array.from(explicitlyDeletedBlockIdsRef.current)) {
+      if (!hostBlockIds.has(deletedId)) {
+        explicitlyDeletedBlockIdsRef.current.delete(deletedId);
+      }
+    }
+    const incomingBlocks =
+      explicitlyDeletedBlockIdsRef.current.size > 0
+        ? blocksRef.current.filter((block) => !explicitlyDeletedBlockIdsRef.current.has(block.id))
+        : blocksRef.current;
     const merged = mergeBlocksPreservingLocked(
       targetEditor.state.doc,
-      blocksRef.current,
+      incomingBlocks,
       pendingLocalEditIds,
     );
     pendingHydrateSyncRef.current = false;
@@ -858,13 +962,13 @@ export function LivingEditor({
       Boolean(scrollAnchorRef.current && !scrollAnchorRef.current.isPinned());
     if (preserveUnpinnedSameLecture && scrollAnchorRef.current) {
       const hydrateSnap = scrollAnchorRef.current.captureViewportAnchor();
-      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(targetEditor, merged, false);
       if (hydrateSnap) {
         scrollAnchorRef.current.restoreViewportAnchor(hydrateSnap);
         scrollAnchorRef.current.schedulePostPortalAnchorRestore(hydrateSnap);
       }
     } else {
-      targetEditor.commands.setContent(noteBlocksToDoc(merged), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(targetEditor, merged, false);
     }
     syncVisualBlocks(targetEditor);
     const hasHighlightTarget = Boolean(
@@ -1351,7 +1455,7 @@ export function LivingEditor({
       hydratedLectureRef.current = lectureId;
       hydratedGenRef.current = hydrateGeneration;
       blocksSignatureRef.current = sig;
-      editor.commands.setContent(noteBlocksToDoc(blocks), { emitUpdate: false });
+      replaceEditorContentWithoutHistory(editor, blocks, true);
       scrollAnchorRef.current?.resetPinned(true);
       if (restoreAnchorBlockId || hasHighlightedTarget) {
         scrollAnchorRef.current?.refreshObservedBlocks();
@@ -1418,6 +1522,26 @@ export function LivingEditor({
     }
     syncVisualBlocks(editor);
   }, [editor, editSync, lectureId, hydrateGeneration, blocks, pendingPatch, restoreAnchorBlockId, highlightedBlockId]);
+
+  const lastForceSyncNonceRef = useRef(forceSyncNonce);
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    if (forceSyncNonce === lastForceSyncNonceRef.current) return;
+    lastForceSyncNonceRef.current = forceSyncNonce;
+    editSync.clearPendingEdits();
+    resetLivePipelineState(true);
+    pendingHydrateSyncRef.current = false;
+    hydratedLectureRef.current = lectureId;
+    hydratedGenRef.current = hydrateGeneration;
+    blocksSignatureRef.current = computeBlocksSignature(lectureId, blocksRef.current);
+    const snap = scrollAnchorRef.current?.captureViewportAnchor();
+    replaceEditorContentWithoutHistory(editor, blocksRef.current, true);
+    if (snap && scrollAnchorRef.current) {
+      scrollAnchorRef.current.restoreViewportAnchor(snap);
+      scrollAnchorRef.current.schedulePostPortalAnchorRestore(snap);
+    }
+    syncVisualBlocks(editor);
+  }, [editor, editSync, forceSyncNonce, hydrateGeneration, lectureId, blocks]);
 
   // Restore saved scroll anchor independently so StrictMode remounts re-schedule cleanly
   useEffect(() => {
@@ -2177,7 +2301,14 @@ export function LivingEditor({
         </div>
       ) : null}
       {mode === 'edit' && !hideInlineToolbar ? (
-        <EditFormattingBar editor={editor} onFinishEditing={onFinishEditing} />
+        <EditFormattingBar
+          editor={editor}
+          onFinishEditing={onFinishEditing}
+          canDocumentUndo={canDocumentUndo}
+          canDocumentRedo={canDocumentRedo}
+          onDocumentUndo={onDocumentUndo}
+          onDocumentRedo={onDocumentRedo}
+        />
       ) : null}
       <EditorContextMenu editor={editor} enabled={mode === 'edit'} />
       <div ref={scrollContainerRef} className="vn-canvas-scroll flex-1">

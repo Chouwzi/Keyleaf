@@ -38,6 +38,22 @@ const DEFAULT_HEADERS = `/*
   Permissions-Policy: camera=(), microphone=(self), display-capture=(self), geolocation=(), payment=()
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'
 
+/app/sw.js
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/app/manifest.webmanifest
+  Content-Type: application/manifest+json; charset=utf-8
+  Cache-Control: public, max-age=3600
+
+/app/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/app/icons/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/app/screenshots/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
 /admin/*
   Strict-Transport-Security: max-age=31536000; includeSubDomains
   X-Frame-Options: DENY

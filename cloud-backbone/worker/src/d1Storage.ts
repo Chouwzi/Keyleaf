@@ -758,12 +758,45 @@ export class D1SyncStorageBackend implements SyncStorageBackend {
     if (op.opKind === 'insert_block') {
       const prepared = prepareInsertBlock(uid, op, existing, updatedAt);
       if ('error' in prepared) return prepared.error;
-      const inserted = await this.insertNoteBlockIfAbsent(prepared.block);
-      if (!inserted) {
-        const latest = await this.getBlockById(uid, op.entityId);
-        return makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', latest?.revision ?? 1);
+      if (prepared.reviveRetracted && existing) {
+        const b = prepared.block;
+        const reviveRes = await this.db
+          .prepare(
+            `UPDATE note_blocks
+             SET type = ?, content_md = ?, code_lang = ?, callout_kind = ?, audio_start_ms = ?,
+                 audio_end_ms = ?, sort_key = ?, status = ?, superseded_by = NULL, revision = ?, updated_at = ?
+             WHERE user_id = ? AND lecture_id = ? AND id = ? AND status = 'retracted' AND revision = ?`,
+          )
+          .bind(
+            b.type,
+            b.contentMd,
+            b.codeLang,
+            b.calloutKind,
+            b.audioStartMs,
+            b.audioEndMs,
+            b.sortKey,
+            b.status,
+            b.revision,
+            b.updatedAt,
+            uid,
+            op.lectureId,
+            op.entityId,
+            existing.revision,
+          )
+          .run();
+        if (asInt(reviveRes.meta?.changes, 0) !== 1) {
+          const latest = await this.getBlockById(uid, op.entityId);
+          return makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', latest?.revision ?? 1);
+        }
+        nextRevision = b.revision;
+      } else {
+        const inserted = await this.insertNoteBlockIfAbsent(prepared.block);
+        if (!inserted) {
+          const latest = await this.getBlockById(uid, op.entityId);
+          return makeSyncResult(op.clientOpId, 'CONFLICT', 'BLOCK_ALREADY_EXISTS', latest?.revision ?? 1);
+        }
+        nextRevision = prepared.block.revision;
       }
-      nextRevision = 1;
       triggerRebalance = prepared.triggerRebalance;
     } else if (op.opKind === 'replace_block') {
       const repId =

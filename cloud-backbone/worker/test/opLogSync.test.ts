@@ -489,4 +489,53 @@ describe('OpLogSyncEngine — Idempotency, user_locked CAS, Cross-Tenant Isolati
     expect(maxRebalanceOp!.clientOpId).toBe(`rebalance:${maxLenLectureId}:1`);
     expect(maxRebalanceOp!.clientOpId.length).toBeLessThanOrEqual(160);
   });
+
+  test('user insert_block cleanly revives a previously retracted block on Undo while AI insert_block still conflicts', async () => {
+    await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-revive-seed',
+        lectureId: LECTURE_1,
+        entityId: 'blk-revive-1',
+        opKind: 'insert_block',
+        actor: 'ai_synthesis',
+        payload: { sortKey: 'V', contentMd: 'Original note block' },
+      },
+      {
+        clientOpId: 'op-revive-retract',
+        lectureId: LECTURE_1,
+        entityId: 'blk-revive-1',
+        opKind: 'retract_block',
+        actor: 'ai_synthesis',
+        baseRevision: 1,
+        payload: {},
+      },
+    ]);
+
+    // AI cannot re-insert an already-retracted block id
+    const aiConflict = await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-revive-ai-conflict',
+        lectureId: LECTURE_1,
+        entityId: 'blk-revive-1',
+        opKind: 'insert_block',
+        actor: 'ai_synthesis',
+        payload: { sortKey: 'V', contentMd: 'AI revive should fail' },
+      },
+    ]);
+    expect(aiConflict.results[0]?.outcome).toBe('CONFLICT');
+
+    // User Undo revives the retracted block cleanly with bumped revision
+    const userRevive = await engine.pushOps(USER_A, [
+      {
+        clientOpId: 'op-revive-user-undo',
+        lectureId: LECTURE_1,
+        entityId: 'blk-revive-1',
+        opKind: 'insert_block',
+        actor: 'user',
+        payload: { sortKey: 'V', contentMd: 'Original note block', status: 'stable' },
+      },
+    ]);
+    expect(userRevive.results[0]?.outcome).toBe('APPLIED');
+    expect(userRevive.results[0]?.revision).toBe(3);
+  });
 });

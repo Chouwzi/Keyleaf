@@ -21,7 +21,10 @@ import { exportPcLectureMarkdown, getVisualBlockKind } from '../shared/noteForma
 import { readStoredNoteLanguage } from '../shared/noteLanguage';
 import {
   PRIVATE_NOTES_CHANGED,
+  parsePrivateNoteSettings,
+  privateBlockIds,
   readPrivateNoteArrays,
+  readPrivateNoteSnapshot,
   setPrivateNotesUserScope,
   type PrivateNotesChangeDetail,
 } from '../shared/notePrivacy';
@@ -66,6 +69,11 @@ import {
   type WriteOnlySecrets,
 } from './hostLink';
 import type { AudioRecoveryStore } from './live-browser/audioRecoveryStore';
+import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
+import {
+  hasH1BlockDelta,
+  hasNewOrChangedH1Block,
+} from './live-browser/lectureAutoTitle';
 import {
   type CaptureActionResult,
   LiveSessionController,
@@ -92,6 +100,7 @@ import {
   writeRememberKeysPreference,
 } from './live-browser/pcSecretVault';
 import type { AiChatBridge } from './aiChatTypes';
+import type { DocumentHistoryBridge } from './documentHistoryTypes';
 import {
   LIBRARY_QA_SCOPE_ID,
   type CourseQaBridge,
@@ -122,7 +131,14 @@ import {
   buildStudioSourceContext,
   extractPrivacyInfo,
 } from './live-browser/studioSourceContext';
-import { cleanTutorAnswer, runLiveLectureQaTurn, undoLiveLectureQaEdit } from './live-browser/pcTutorChat';
+import {
+  cleanTutorAnswer,
+  isExplicitEditOrDeleteNoteRequest,
+  isPureDeleteNoteRequest,
+  resolveDeterministicDeleteTargets,
+  runLiveLectureQaTurn,
+  undoLiveLectureQaEdit,
+} from './live-browser/pcTutorChat';
 import {
   classifyPipelineError,
   type ClassifiedPipelineError,
@@ -271,6 +287,7 @@ export interface BrowserLiveHostLinkOptions {
   secretSessionStorage?: Storage | null;
   studioArtifactsStore?: StudioArtifactsStore;
   audioRecoveryStore?: AudioRecoveryStore;
+  documentHistoryStore?: DocumentHistoryStore;
   smartCaptureOrchestrator?: SmartCaptureOrchestrator;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -334,7 +351,9 @@ export class BrowserLiveHostLink implements HostLink {
   readonly aiChat: AiChatBridge;
   readonly studioArtifacts: StudioArtifactsBridge;
   readonly audioRecovery: AudioRecoveryBridge;
+  readonly documentHistory: DocumentHistoryBridge;
   private readonly studioStore: StudioArtifactsStore;
+  private readonly historyStore: DocumentHistoryStore;
   private readonly generations: Record<HostDomain, number> = {
     notebook: 0,
     capture: 0,
@@ -398,6 +417,13 @@ export class BrowserLiveHostLink implements HostLink {
     };
 
     this.studioStore = options.studioArtifactsStore ?? new StudioArtifactsStore();
+    this.historyStore = options.documentHistoryStore ?? new DocumentHistoryStore({ clock: this.clock });
+    this.documentHistory = {
+      getState: (lectureId) => this.historyStore.getStateSync(lectureId),
+      subscribe: (listener) => this.historyStore.subscribe(listener),
+      undo: (lectureId) => this.undoDocumentStep(lectureId),
+      redo: (lectureId) => this.redoDocumentStep(lectureId),
+    };
     this.studioArtifacts = {
       getScopeSummary: async (scope) => {
         const counts = await this.studioStore.getScopeCounts(scope, this.clock());
@@ -606,6 +632,12 @@ export class BrowserLiveHostLink implements HostLink {
         onLectureListChanged: () => {
           this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
         },
+        onLectureLifecycleChanged: (lectureId, immediate = true) => {
+          const changed = this.store.getLectures().find((l) => l.id === lectureId);
+          if (changed) {
+            this.enqueueLectureUpsert(changed, immediate);
+          }
+        },
         onLiveCaption: (lectureId, text, timestampMs) => {
           this.emit({
             frame: 'telemetry',
@@ -651,8 +683,12 @@ export class BrowserLiveHostLink implements HostLink {
   start(): void {
     this.disposed = false;
     this.sessionController.markStarted();
+    if (this.sessionController.getCaptureState() === 'IDLE') {
+      this.sessionController.reconcileStaleRecordingLectures(null);
+    }
     void this.ensureSecretsHydrated();
     void this.sessionController.hydrateAudioRecovery();
+    void this.historyStore.hydrateAllForCurrentScope().catch(() => undefined);
     if (this.win && this.attachedMessageWindow !== this.win) {
       if (this.attachedMessageWindow) {
         this.unsubscribeMeetingWorkspace?.();
@@ -718,6 +754,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.authUnauthorizedListeners.clear();
     this.aiChatEngine.abortAll();
     this.studioStore.close();
+    this.historyStore.close();
     this.sessionController.dispose();
     this.player.cleanup();
     this.listeners.clear();
@@ -743,12 +780,23 @@ export class BrowserLiveHostLink implements HostLink {
     return this.sessionController.getLectureStyleState(lectureId);
   }
 
-  switchLectureStyle(
+  async switchLectureStyle(
     lectureId: string,
     style: NoteSummaryStyle,
     options?: { customPrompt?: string },
   ): Promise<SwitchLectureStyleResult> {
-    return this.sessionController.switchLectureStyle(lectureId, style, options);
+    const beforeBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+    const result = await this.sessionController.switchLectureStyle(lectureId, style, options);
+    if (result.ok && !result.appliedLiveBiasOnly) {
+      this.historyStore.recordMutation({
+        lectureId,
+        source: 'style_switch',
+        label: `Switched style to ${style}`,
+        beforeBlocks,
+        afterBlocks: this.store.getBlocks(lectureId),
+      });
+    }
+    return result;
   }
 
   applyLiveStyleNow(lectureId: string): Promise<SwitchLectureStyleResult> {
@@ -814,7 +862,8 @@ export class BrowserLiveHostLink implements HostLink {
   notifyCloudAuthChanged(authenticated: boolean, userId?: string | null): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (!authenticated) {
-      const hadCloudUser = this.activeCloudUserId !== null;
+      const prevCloudUserId = this.activeCloudUserId;
+      const hadCloudUser = prevCloudUserId !== null;
       const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
@@ -839,6 +888,7 @@ export class BrowserLiveHostLink implements HostLink {
         : Promise.resolve();
       const done = this.syncCoordinator?.onAuthChanged(false) ?? Promise.resolve();
       if (hadCloudUser) {
+        const signedOutUserId = prevCloudUserId;
         setStarredLecturesUserScope(null);
         setPrivateNotesUserScope(null);
         this.store.clearDocumentDataInMemory();
@@ -846,6 +896,16 @@ export class BrowserLiveHostLink implements HostLink {
         this.courseQaTurns.clear();
         this.aiChatEngine.setUserScope(null);
         this.studioStore.setUserScope(null);
+        this.historyStore.setUserScope(null);
+        void this.historyStore
+          .purgeScope(signedOutUserId)
+          .then(() => {
+            if (!this.disposed && this.activeCloudUserId === null) {
+              return this.historyStore.hydrateAllForCurrentScope();
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
         this.emitNotebookReset();
         this.emitPlaybackReset();
       }
@@ -870,6 +930,18 @@ export class BrowserLiveHostLink implements HostLink {
       this.courseQaTurns.clear();
       this.aiChatEngine.setUserScope(nextUserId);
       this.studioStore.setUserScope(nextUserId);
+      this.historyStore.setUserScope(nextUserId);
+      void (prevCloudUserId !== null
+        ? this.historyStore.purgeScope(prevCloudUserId)
+        : Promise.resolve()
+      )
+        .then(() => {
+          if (!this.disposed && this.activeCloudUserId === nextUserId) {
+            return this.historyStore.hydrateAllForCurrentScope();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
       void this.sessionController
         .handleUserScopeChange({
           nextUserId,
@@ -883,10 +955,20 @@ export class BrowserLiveHostLink implements HostLink {
           return undefined;
         })
         .catch(() => undefined);
+      this.sessionController.reconcileStaleRecordingLectures(null, {
+        emitListDelta: false,
+        syncImmediate: false,
+      });
       this.emitNotebookReset();
       this.emitPlaybackReset();
     } else {
       this.sessionController.resetPipelineRecoveryState(true);
+      if (this.sessionController.getCaptureState() === 'IDLE') {
+        this.sessionController.reconcileStaleRecordingLectures(null, {
+          emitListDelta: true,
+          syncImmediate: false,
+        });
+      }
     }
 
     this.emitVaultReset();
@@ -1093,6 +1175,9 @@ export class BrowserLiveHostLink implements HostLink {
         ]);
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
+        for (const deletedId of deletedLectureIds) {
+          void this.historyStore.deleteLecture(deletedId).catch(() => undefined);
+        }
         this.enqueueCourseDelete(courseId, deletedLectureIds);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -1116,6 +1201,7 @@ export class BrowserLiveHostLink implements HostLink {
         void this.studioStore.deleteScope('lecture', frame.payload.lectureId);
         this.removeLectureAttachments([frame.payload.lectureId]);
         this.sessionController.cleanupDeletedLecture(frame.payload.lectureId);
+        void this.historyStore.deleteLecture(frame.payload.lectureId).catch(() => undefined);
         this.enqueueLectureDelete(frame.payload.lectureId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -1132,6 +1218,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.sessionController.markLectureUserRenamed(frame.payload.lectureId);
         this.enqueueLectureUpsert(updatedLecture);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -1139,11 +1226,18 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.editBlock': {
-        const existing = this.store
-          .getBlocks(frame.payload.lectureId)
-          .find((b) => b.id === frame.payload.blockId);
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
+        const existing = beforeBlocks.find((b) => b.id === frame.payload.blockId);
         const mutations = this.store.applyUserEditBlock(frame.payload);
         if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_edit',
+            label: 'Edited section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+            coalesceBlockId: frame.payload.blockId,
+          });
           this.sessionController.recordUserBlockEdit(
             frame.payload.lectureId,
             frame.payload.blockId,
@@ -1157,11 +1251,12 @@ export class BrowserLiveHostLink implements HostLink {
           );
         }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
-        this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        this.finishUserBlockMutation(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
       case 'notebook.createBlock': {
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         // A block typed while the lecture is recording or paused still belongs to
         // the moment in the audio, so keep stamping until capture actually ends.
         const captureState = this.sessionController.getCaptureState();
@@ -1173,6 +1268,15 @@ export class BrowserLiveHostLink implements HostLink {
           ...frame.payload,
           ...(isRecordingLecture ? { audioStartMs: elapsedMs, audioEndMs: elapsedMs } : {}),
         });
+        if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_create',
+            label: 'Added section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+          });
+        }
         for (const mutation of mutations) {
           if (mutation.type === 'insert') {
             this.sessionController.recordUserBlockEdit(
@@ -1183,15 +1287,13 @@ export class BrowserLiveHostLink implements HostLink {
           }
         }
         this.enqueueBlockDeltasForSync(frame.payload.lectureId, mutations, 'user');
-        this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        this.finishUserBlockMutation(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
       case 'notebook.deleteBlock': {
-        const deletedBlock =
-          this.store
-            .getBlocks(frame.payload.lectureId)
-            .find((b) => b.id === frame.payload.blockId) ?? null;
+        const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
+        const deletedBlock = beforeBlocks.find((b) => b.id === frame.payload.blockId) ?? null;
         const wasUserLocked = deletedBlock?.status === 'user_locked';
         const cleanup = this.extractScreenCaptureCleanup(deletedBlock ?? undefined);
         if (cleanup) {
@@ -1210,6 +1312,13 @@ export class BrowserLiveHostLink implements HostLink {
           frame.payload.blockId,
         );
         if (mutations.length > 0) {
+          this.historyStore.recordMutation({
+            lectureId: frame.payload.lectureId,
+            source: 'manual_delete',
+            label: 'Deleted section',
+            beforeBlocks,
+            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
+          });
           this.sessionController.recordUserBlockDelete(
             frame.payload.lectureId,
             frame.payload.blockId,
@@ -1263,8 +1372,6 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'capture.pause': {
         this.sessionController.pauseCapture(frame.payload.lectureId);
-        const paused = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
-        if (paused) this.enqueueLectureUpsert(paused);
         this.replyOk(frame.intentId);
         return;
       }
@@ -1578,6 +1685,20 @@ export class BrowserLiveHostLink implements HostLink {
     });
   }
 
+  private finishUserBlockMutation(
+    intentId: string,
+    lectureId: string,
+    mutations: ReturnType<NotebookStore['applyUserEditBlock']>,
+  ): void {
+    if (hasH1BlockDelta(mutations)) {
+      this.sessionController.maybeAutoTitleLecture(lectureId, {
+        allowBodyFallback: false,
+        onlyFromH1: true,
+      });
+    }
+    this.emitBlockMutationResult(intentId, lectureId, mutations);
+  }
+
   private emitBlockMutationResult(
     intentId: string,
     lectureId: string,
@@ -1845,8 +1966,6 @@ export class BrowserLiveHostLink implements HostLink {
             this.sessionSummaryStyleOverride,
           );
         }
-        const started = this.store.getLectures().find((l) => l.id === res.lectureId);
-        if (started) this.enqueueLectureUpsert(started);
       } else {
         this.sessionSummaryStyleOverride = null;
       }
@@ -2062,6 +2181,91 @@ export class BrowserLiveHostLink implements HostLink {
     return result;
   }
 
+  private readProtectedPrivateBlockIds(
+    lectureId: string,
+    blocks: readonly NoteBlock[],
+  ): ReadonlySet<string> {
+    try {
+      const { marked, publicIds } = parsePrivateNoteSettings(readPrivateNoteSnapshot(lectureId));
+      return privateBlockIds(blocks, marked, publicIds);
+    } catch {
+      // Fail closed: if privacy store is unreadable, protect every block from AI access.
+      return new Set(blocks.map((b) => b.id));
+    }
+  }
+
+  private async undoDocumentStep(lectureId: string): Promise<{
+    ok: boolean;
+    label?: string;
+    source?: import('./documentHistoryTypes').DocumentHistorySource;
+    restoredBlockCount?: number;
+  }> {
+    if (this.disposed || !lectureId) return { ok: false };
+    if (this.sessionController.isConsolidatingOrDraining()) return { ok: false };
+    const beforeUndoBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+    const entry = await this.historyStore.popUndo(lectureId, beforeUndoBlocks);
+    if (!entry) return { ok: false };
+
+    const nextRev = this.store.getRevision() + 1;
+    const restored = entry.beforeBlocks.map((b) => ({ ...b, revision: nextRev }));
+    this.store.setBlocks(lectureId, restored);
+    if (entry.qaActionId) {
+      this.qaUndoSnapshots.delete(`${lectureId}:${entry.qaActionId}`);
+      this.qaUndoSnapshots.delete(entry.qaActionId);
+      const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
+        t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
+          ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
+          : t,
+      );
+      this.store.setQaTurns(lectureId, updatedTurns);
+    }
+    this.syncBlockSnapshotDiff(lectureId, beforeUndoBlocks, this.store.getBlocks(lectureId), 'user');
+    this.emitNotebookReset();
+    return {
+      ok: true,
+      label: entry.label,
+      source: entry.source,
+      restoredBlockCount: restored.length,
+    };
+  }
+
+  private async redoDocumentStep(lectureId: string): Promise<{
+    ok: boolean;
+    label?: string;
+    source?: import('./documentHistoryTypes').DocumentHistorySource;
+    restoredBlockCount?: number;
+  }> {
+    if (this.disposed || !lectureId) return { ok: false };
+    if (this.sessionController.isConsolidatingOrDraining()) return { ok: false };
+    const beforeRedoBlocks = this.store.getBlocks(lectureId).map((b) => ({ ...b }));
+    const entry = await this.historyStore.popRedo(lectureId, beforeRedoBlocks);
+    if (!entry) return { ok: false };
+
+    const nextRev = this.store.getRevision() + 1;
+    const restored = entry.afterBlocks.map((b) => ({ ...b, revision: nextRev }));
+    this.store.setBlocks(lectureId, restored);
+    if (entry.qaActionId) {
+      this.qaUndoSnapshots.set(
+        `${lectureId}:${entry.qaActionId}`,
+        entry.beforeBlocks.map((b) => ({ ...b })),
+      );
+      const updatedTurns = this.store.getQaTurns(lectureId).map((t) =>
+        t.appliedEdit && t.appliedEdit.actionId === entry.qaActionId
+          ? { ...t, appliedEdit: { ...t.appliedEdit, undone: false } }
+          : t,
+      );
+      this.store.setQaTurns(lectureId, updatedTurns);
+    }
+    this.syncBlockSnapshotDiff(lectureId, beforeRedoBlocks, this.store.getBlocks(lectureId), 'user');
+    this.emitNotebookReset();
+    return {
+      ok: true,
+      label: entry.label,
+      source: entry.source,
+      restoredBlockCount: restored.length,
+    };
+  }
+
   // ─── Assistant Workflows (notebook.runAssistant) ───────────────────────────
 
   private async handleRunAssistant(
@@ -2080,32 +2284,105 @@ export class BrowserLiveHostLink implements HostLink {
             }
             const course = this.store.getCourses().find((c) => c.id === lecture.courseId);
             const existingBlocks = this.store.getBlocks(p.lectureId);
+            const protectedBlockIds = this.readProtectedPrivateBlockIds(p.lectureId, existingBlocks);
             const recentTranscripts = this.sessionController.getRecentTranscripts(p.lectureId);
+            const prevTurns = this.store.getQaTurns(p.lectureId);
+            const priorTurns = prevTurns.slice(-6).map((t) => ({
+              role: t.role,
+              contentMd: t.contentMd,
+              ...(t.appliedEdit ? { editSummary: t.appliedEdit.summary } : {}),
+            }));
+            const allowUserLockedForAsk = isExplicitEditOrDeleteNoteRequest(p.question);
             const askRes = await this.hostedBridge.askQuestion({
               lectureId: p.lectureId,
               question: p.question,
+              priorTurns,
+              allowUserLocked: allowUserLockedForAsk,
               settings: this.store.getInternalSettings(),
               preferences: this.getEffectiveCapturePreferences(),
               courseGlossary: course?.glossaryHint ?? '',
               recentTranscripts,
               existingBlocks,
+              protectedBlockIds,
               nextRevision: this.store.getRevision() + 1,
             });
             this.syncHostedFallbackModel('deep', askRes.fallbackModelUsed);
 
             const now = this.clock();
-            let appliedCount = 0;
-            let actionId: string | null = null;
-            if (askRes.deltas.length > 0) {
-              const snapshot = existingBlocks.map((b) => ({ ...b }));
-              appliedCount = this.commitHostedBlockDeltas(p.lectureId, askRes.deltas);
-              if (appliedCount > 0) {
-                actionId = `qa_edit_${now}_${Math.random().toString(36).slice(2, 6)}`;
-                this.qaUndoSnapshots.set(actionId, snapshot);
+            const isPureDelete = isPureDeleteNoteRequest(p.question);
+            let effectiveDeltas: BlockDelta[] = askRes.deltas;
+            let resolvedAnswerMd = askRes.answerMd;
+
+            // Guard against rogue insert-only hallucinations when user explicitly asked to delete.
+            if (
+              isPureDelete &&
+              effectiveDeltas.length > 0 &&
+              effectiveDeltas.every((d) => d.type === 'insert')
+            ) {
+              effectiveDeltas = [];
+            }
+
+            // Deterministic fallback when user issued an explicit delete command and the server
+            // returned 0 mutations (e.g. model hallucinated "Đã xóa" without emitting retracts,
+            // or an older Worker omitted retract support for locked blocks).
+            if (isPureDelete && effectiveDeltas.length === 0) {
+              const fallbackIds = resolveDeterministicDeleteTargets(
+                p.question,
+                existingBlocks,
+                protectedBlockIds,
+              );
+              if (fallbackIds.length > 0) {
+                effectiveDeltas = fallbackIds.map((blockId) => ({
+                  type: 'retract' as const,
+                  blockId,
+                }));
+                resolvedAnswerMd = `Đã xóa ${fallbackIds.length} mục ghi chú theo yêu cầu.`;
+              } else {
+                resolvedAnswerMd =
+                  'Không tìm thấy đoạn ghi chú khớp để xóa. Hãy nêu rõ tiêu đề mục cần xóa hoặc chỉnh trực tiếp trên ghi chú.';
               }
             }
 
-            const prevTurns = this.store.getQaTurns(p.lectureId);
+            let appliedCount = 0;
+            let actionId: string | null = null;
+            let editSummary: string | null = null;
+            if (effectiveDeltas.length > 0) {
+              const snapshot = existingBlocks.map((b) => ({ ...b }));
+              const appliedDeltas = this.store.applyBlockDeltas(p.lectureId, effectiveDeltas, {
+                allowUserLocked: allowUserLockedForAsk,
+              });
+              appliedCount = appliedDeltas.length;
+              if (appliedCount > 0) {
+                const isDeleteOnly = appliedDeltas.every((d) => d.type === 'retract');
+                actionId = `qa_edit_${now}_${Math.random().toString(36).slice(2, 6)}`;
+                editSummary = isDeleteOnly
+                  ? `Deleted ${appliedCount} note ${appliedCount === 1 ? 'section' : 'sections'}`
+                  : `Updated ${appliedCount} note ${appliedCount === 1 ? 'section' : 'sections'}`;
+                this.qaUndoSnapshots.set(`${p.lectureId}:${actionId}`, snapshot);
+                this.historyStore.recordMutation({
+                  lectureId: p.lectureId,
+                  source: isDeleteOnly ? 'ai_delete' : 'ai_edit',
+                  label: editSummary,
+                  beforeBlocks: snapshot,
+                  afterBlocks: this.store.getBlocks(p.lectureId),
+                  qaActionId: actionId,
+                });
+                this.syncBlockSnapshotDiff(
+                  p.lectureId,
+                  snapshot,
+                  this.store.getBlocks(p.lectureId),
+                  'user',
+                );
+                if (hasH1BlockDelta(appliedDeltas)) {
+                  this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                    allowBodyFallback: false,
+                    onlyFromH1: true,
+                    emitListDelta: false,
+                  });
+                }
+              }
+            }
+
             const userTurn: QaTurn = {
               id: `qa_u_${now}_${Math.random().toString(36).slice(2, 6)}`,
               lectureId: p.lectureId,
@@ -2118,15 +2395,15 @@ export class BrowserLiveHostLink implements HostLink {
               lectureId: p.lectureId,
               role: 'assistant',
               contentMd:
-                askRes.answerMd ||
+                resolvedAnswerMd ||
                 (appliedCount > 0 ? 'Updated your lecture notes.' : 'No additional answer returned.'),
               createdAt: now + 1,
               citations: askRes.citations,
-              ...(actionId
+              ...(actionId && editSummary
                 ? {
                     appliedEdit: {
                       actionId,
-                      summary: `Updated ${appliedCount} note ${appliedCount === 1 ? 'section' : 'sections'}`,
+                      summary: editSummary,
                       changedCount: appliedCount,
                     },
                   }
@@ -2157,7 +2434,28 @@ export class BrowserLiveHostLink implements HostLink {
             },
           });
           if (mutated) {
-            this.syncBlockSnapshotDiff(p.lectureId, beforeAskBlocks, this.store.getBlocks(p.lectureId), 'ai_synthesis');
+            const afterAskBlocks = this.store.getBlocks(p.lectureId);
+            const lastAppliedEdit = turns.at(-1)?.appliedEdit;
+            this.historyStore.recordMutation({
+              lectureId: p.lectureId,
+              source:
+                lastAppliedEdit?.summary.startsWith('Deleted') ||
+                afterAskBlocks.length < beforeAskBlocks.length
+                  ? 'ai_delete'
+                  : 'ai_edit',
+              label: lastAppliedEdit?.summary ?? 'AI edit',
+              beforeBlocks: beforeAskBlocks,
+              afterBlocks: afterAskBlocks,
+              qaActionId: lastAppliedEdit?.actionId ?? null,
+            });
+            this.syncBlockSnapshotDiff(p.lectureId, beforeAskBlocks, afterAskBlocks, 'user');
+            if (hasNewOrChangedH1Block(beforeAskBlocks, afterAskBlocks)) {
+              this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                allowBodyFallback: false,
+                onlyFromH1: true,
+                emitListDelta: false,
+              });
+            }
             this.emitNotebookReset();
           } else {
             this.emitNotebookDelta({ qaTurns: turns });
@@ -2167,7 +2465,7 @@ export class BrowserLiveHostLink implements HostLink {
         }
         case 'undoQa': {
           const beforeUndoBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
-          const undone = undoLiveLectureQaEdit({
+          let undone = undoLiveLectureQaEdit({
             store: this.store as unknown as PcNotebookStore,
             undoSnapshots: this.qaUndoSnapshots,
             lectureId: p.lectureId,
@@ -2175,7 +2473,44 @@ export class BrowserLiveHostLink implements HostLink {
             onBlocksMutated: () => this.emitNotebookReset(),
           });
           if (undone) {
-            this.syncBlockSnapshotDiff(p.lectureId, beforeUndoBlocks, this.store.getBlocks(p.lectureId), 'user');
+            void this.historyStore
+              .undoByQaActionId(p.lectureId, p.actionId, beforeUndoBlocks)
+              .catch(() => undefined);
+            this.syncBlockSnapshotDiff(
+              p.lectureId,
+              beforeUndoBlocks,
+              this.store.getBlocks(p.lectureId),
+              'user',
+            );
+          } else {
+            // Fallback to reload-persistent IndexedDB history so Undo inside Ask AI works
+            // even after a full browser page reload.
+            const persistedEntry = await this.historyStore.undoByQaActionId(
+              p.lectureId,
+              p.actionId,
+              beforeUndoBlocks,
+            );
+            if (persistedEntry) {
+              const nextRev = this.store.getRevision() + 1;
+              this.store.setBlocks(
+                p.lectureId,
+                persistedEntry.beforeBlocks.map((b) => ({ ...b, revision: nextRev })),
+              );
+              const updatedTurns = this.store.getQaTurns(p.lectureId).map((t) =>
+                t.appliedEdit && t.appliedEdit.actionId === p.actionId
+                  ? { ...t, appliedEdit: { ...t.appliedEdit, undone: true } }
+                  : t,
+              );
+              this.store.setQaTurns(p.lectureId, updatedTurns);
+              this.syncBlockSnapshotDiff(
+                p.lectureId,
+                beforeUndoBlocks,
+                this.store.getBlocks(p.lectureId),
+                'user',
+              );
+              this.emitNotebookReset();
+              undone = true;
+            }
           }
           this.replyOk(frame.intentId, {
             undone,
@@ -2189,6 +2524,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyOk(frame.intentId);
           return;
         case 'polish': {
+          const beforePolishBlocks = this.store.getBlocks(p.lectureId).map((b) => ({ ...b }));
           const result = await this.sessionController.polishLecture(p.lectureId, {
             emitToastResult: false,
           });
@@ -2203,6 +2539,15 @@ export class BrowserLiveHostLink implements HostLink {
           if (result.status === 'error') {
             this.replyError(frame.intentId, result.errorCode, result.message);
             return;
+          }
+          if (result.updated) {
+            this.historyStore.recordMutation({
+              lectureId: p.lectureId,
+              source: 'polish',
+              label: 'Polished notes',
+              beforeBlocks: beforePolishBlocks,
+              afterBlocks: this.store.getBlocks(p.lectureId),
+            });
           }
           this.replyOk(frame.intentId, {
             ok: true,
@@ -2275,7 +2620,13 @@ export class BrowserLiveHostLink implements HostLink {
           }
         },
         storeBridge: {
-          applyRemoteSyncOps: (ops) => this.store.applyRemoteSyncOps(ops),
+          applyRemoteSyncOps: (ops) =>
+            this.store.applyRemoteSyncOps(ops, {
+              activeRecordingLectureId:
+                this.sessionController.getCaptureState() === 'RECORDING'
+                  ? this.sessionController.getRecordingLectureId()
+                  : null,
+            }),
           applyRebalanceKeyMap: (lectureId, keyMap) =>
             this.store.applyRebalanceKeyMap(lectureId, keyMap),
           exportBootstrapSyncOps: () => this.store.exportBootstrapSyncOps(),
@@ -2632,10 +2983,6 @@ export class BrowserLiveHostLink implements HostLink {
       slot === 'fast' ? { liveModel: model } : { consolidatorModel: model },
     );
     this.emitVaultReset();
-  }
-
-  private commitHostedBlockDeltas(lectureId: string, deltas: readonly BlockDelta[]): number {
-    return this.sessionController.commitHostedBlockDeltas(lectureId, deltas);
   }
 
   private classifyHostedOrPipelineError(err: unknown): ClassifiedPipelineError {
