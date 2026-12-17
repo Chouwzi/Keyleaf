@@ -357,7 +357,7 @@ export function SessionSidebar({
                           ref={audioInputRef}
                           type="file"
                           accept="audio/*,.mp3,.m4a,.wav,.ogg,.webm,.aac,.flac"
-                          className="sr-only"
+                          className="hidden"
                           tabIndex={-1}
                           aria-hidden="true"
                           onChange={(event) => {
