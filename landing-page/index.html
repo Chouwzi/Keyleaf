@@ -1,49 +1,49 @@
 <!doctype html>
-<html lang="vi" data-type="software" data-radius="soft" data-buttons="pill" data-motion>
+<html lang="vi">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)" />
-    <meta name="page-type" content="software" />
-    <meta name="site-kind" content="software" />
-    <title>Keyleaf: sổ tay ghi chú trực tiếp cho học và họp</title>
+    <title>Keyleaf: Nghe trọn vẹn. Ghi chú tự thành hình.</title>
     <meta
       name="description"
-      content="Biến bài giảng và cuộc họp song ngữ Việt Anh thành ghi chú có công thức toán, sơ đồ, đoạn mã, khối tự khóa và mốc nghe lại theo giây. Tài khoản miễn phí $0, tự động lưu trên máy chủ Keyleaf."
+      content="Biến bài giảng và cuộc họp song ngữ Việt Anh thành ghi chú có công thức toán, sơ đồ, đoạn mã, phần tự sửa được bảo vệ và mốc nghe lại theo giây. Tài khoản miễn phí $0, tự động lưu trên máy chủ Keyleaf."
     />
+    <link rel="canonical" href="https://keyleaf.app/" />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Keyleaf: sổ tay ghi chú trực tiếp cho học và họp" />
+    <meta property="og:url" content="https://keyleaf.app/" />
+    <meta property="og:title" content="Keyleaf: Nghe trọn vẹn. Ghi chú tự thành hình." />
     <meta
       property="og:description"
-      content="Ghi chú trực tiếp có công thức toán, sơ đồ, đoạn mã, khối tự khóa và hỏi đáp kèm mốc thời gian. Đăng ký miễn phí để lưu và đồng bộ trên máy chủ Keyleaf."
+      content="Ghi chú trực tiếp có công thức toán, sơ đồ, đoạn mã, phần tự sửa được bảo vệ và hỏi đáp kèm mốc thời gian. Đăng ký miễn phí để lưu và đồng bộ trên máy chủ Keyleaf."
     />
-    <meta property="og:image" content="/assets/shots/hero-workspace-vi-light-1280w.webp" />
+    <meta property="og:image" content="https://keyleaf.app/og-card.svg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Keyleaf: sổ tay ghi chú trực tiếp cho học và họp" />
+    <meta name="twitter:title" content="Keyleaf: Nghe trọn vẹn. Ghi chú tự thành hình." />
     <meta
       name="twitter:description"
       content="Ghi chú trực tiếp có công thức toán, sơ đồ, đoạn mã và mốc nghe lại theo giây. Tài khoản miễn phí $0, lưu và đồng bộ trên máy chủ Keyleaf."
     />
-    <meta name="twitter:image" content="/assets/shots/hero-workspace-vi-light-1280w.webp" />
+    <meta name="twitter:image" content="https://keyleaf.app/og-card.svg" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preload" href="/assets/fonts/ibm-plex-sans-vietnamese-400-normal.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/assets/fonts/ibm-plex-sans-vietnamese-500-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/assets/fonts/ibm-plex-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/assets/fonts/ibm-plex-sans-latin-500-normal.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="/assets/moments/pinned-chapters/moment.css" />
     <link rel="stylesheet" href="/styles.css" />
-    <script src="/assets/boot.js"></script>
-    <link rel="modulepreload" href="/assets/moments/moments.js" />
-    <link rel="modulepreload" href="/assets/moments/lib.js" />
-    <link rel="modulepreload" href="/assets/moments/pinned-chapters/moment.js" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
         "@type": "SoftwareApplication",
         "name": "Keyleaf",
+        "url": "https://keyleaf.app/",
         "applicationCategory": "ProductivityApplication",
         "operatingSystem": "Web, Windows, macOS, Android, iOS",
-        "description": "Live bilingual lecture and meeting notebook with structured notes, math equations, diagrams, code blocks, clickable audio timestamps, protected manual edits, and automatic server sync across devices.",
+        "description": "Live bilingual lecture and meeting notebook with structured notes, math equations, diagrams, code blocks, clickable audio timestamps, protected personal edits, and automatic server sync across devices.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -53,13 +53,13 @@
     </script>
   </head>
   <body>
-    <!-- deal: software | hero product | nav-centre | moment pinned-chapters | rhythm surface-pairs+footer-dark | close-type | buttons pill | type plex (self-hosted IBM Plex Sans 400/500) -->
-    <header class="nav nav--centre">
-      <div class="wrap nav__bar">
-        <a class="skip-link" href="#top" data-i18n="skip_link">Chuyển thẳng tới nội dung chính</a>
+    <a class="skip-link" href="#main-content" data-i18n="skip_link">Chuyển thẳng tới nội dung chính</a>
 
+    <!-- Sticky Liquid Glass Navigation (Only Liquid Glass Functional Layer) -->
+    <header class="nav" id="site-nav">
+      <div class="wrap nav__bar">
         <a class="nav__logo" href="#top" aria-label="Keyleaf">
-          <svg class="brand-mark" viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
+          <svg class="brand-mark" viewBox="0 0 512 512" width="22" height="22" aria-hidden="true">
             <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
           </svg>
           <span>Keyleaf</span>
@@ -67,24 +67,41 @@
 
         <nav class="nav__links" aria-label="Điều hướng chính" data-i18n-aria="nav_aria">
           <a class="nav__link" href="#features" data-i18n="nav_features">Tính năng</a>
+          <a class="nav__link" href="#capture" data-i18n="nav_capture">Thiết bị</a>
           <a class="nav__link" href="#privacy" data-i18n="nav_privacy">Quyền riêng tư</a>
           <a class="nav__link" href="#pricing" data-i18n="nav_pricing">Bảng giá</a>
-          <a class="nav__link" href="#about" data-i18n="nav_about">Giới thiệu</a>
+          <a class="nav__link" href="#faq" data-i18n="nav_faq">Hỏi đáp</a>
         </nav>
 
         <div class="nav__actions">
-          <button
-            type="button"
+          <div
             class="lang-switch"
             id="lang-switch"
-            aria-label="Chuyển ngôn ngữ giữa tiếng Việt và tiếng Anh"
+            role="group"
+            aria-label="Chọn ngôn ngữ giao diện"
             data-i18n-aria="lang_aria"
           >
-            <span class="lang-pill" data-lang-pill="vi" data-active="true">VI</span>
-            <span class="lang-pill" data-lang-pill="en" data-active="false">EN</span>
-          </button>
+            <button
+              type="button"
+              class="lang-pill"
+              data-lang-btn="vi"
+              aria-pressed="true"
+              aria-label="Tiếng Việt"
+            >
+              VI
+            </button>
+            <button
+              type="button"
+              class="lang-pill"
+              data-lang-btn="en"
+              aria-pressed="false"
+              aria-label="English"
+            >
+              EN
+            </button>
+          </div>
 
-          <a class="btn btn--primary nav__cta" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
+          <a class="btn btn--tinted nav__cta" href="/app/" data-i18n="nav_cta">Mở ứng dụng</a>
 
           <button
             type="button"
@@ -93,618 +110,422 @@
             aria-expanded="false"
             aria-controls="mobile-nav"
             aria-label="Mở trình đơn điều hướng"
-            data-i18n-aria="menu_aria"
+            data-i18n-aria="menu_open_aria"
           >
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-              <line x1="3" y1="6" x2="17" y2="6" />
-              <line x1="3" y1="14" x2="17" y2="14" />
+            <svg class="nav__toggle-icon nav__toggle-icon--open" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <line x1="3" y1="6.5" x2="17" y2="6.5" />
+              <line x1="3" y1="13.5" x2="17" y2="13.5" />
+            </svg>
+            <svg class="nav__toggle-icon nav__toggle-icon--close" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <line x1="4.5" y1="4.5" x2="15.5" y2="15.5" />
+              <line x1="15.5" y1="4.5" x2="4.5" y2="15.5" />
             </svg>
           </button>
         </div>
       </div>
-
-      <div class="nav__sheet" id="mobile-nav" hidden>
-        <div class="wrap nav__sheet-inner">
-          <ul class="nav__sheet-list">
-            <li><a href="#features" data-sheet-link data-i18n="nav_features">Tính năng</a></li>
-            <li><a href="#capture" data-sheet-link data-i18n="nav_capture">Thu âm &amp; Di động</a></li>
-            <li><a href="#privacy" data-sheet-link data-i18n="nav_privacy">Quyền riêng tư</a></li>
-            <li><a href="#pricing" data-sheet-link data-i18n="nav_pricing">Bảng giá</a></li>
-            <li><a href="#about" data-sheet-link data-i18n="nav_about">Giới thiệu</a></li>
-            <li><a href="#faq" data-sheet-link data-i18n="nav_faq">Câu hỏi thường gặp</a></li>
-          </ul>
-          <a class="btn btn--primary btn--block" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
-        </div>
-      </div>
     </header>
 
+    <!-- Decoupled Top-Level Mobile Navigation Drawer (never inside backdrop-filter header) -->
+    <div class="nav-drawer" id="mobile-nav" hidden>
+      <div class="nav-drawer__backdrop" data-drawer-backdrop aria-hidden="true"></div>
+      <nav class="nav-drawer__panel" aria-label="Trình đơn điều hướng" data-i18n-aria="nav_drawer_aria">
+        <div class="wrap nav-drawer__inner">
+          <ul class="nav-drawer__list">
+            <li><a href="#features" data-drawer-link data-i18n="nav_features">Tính năng</a></li>
+            <li><a href="#capture" data-drawer-link data-i18n="nav_capture">Thiết bị</a></li>
+            <li><a href="#privacy" data-drawer-link data-i18n="nav_privacy">Quyền riêng tư</a></li>
+            <li><a href="#pricing" data-drawer-link data-i18n="nav_pricing">Bảng giá</a></li>
+            <li><a href="#faq" data-drawer-link data-i18n="nav_faq">Hỏi đáp</a></li>
+          </ul>
+          <a class="btn btn--primary btn--block" href="/app/" data-drawer-link data-i18n="cta_primary">Mở ứng dụng web</a>
+        </div>
+      </nav>
+    </div>
+
     <main id="main-content">
-      <!-- Screen 1: Product Stage Hero (Real Keyleaf Web Canvas 2x Retina Screenshot) -->
-      <section class="hero hero--product" id="top" data-enter aria-labelledby="hero-h">
+      <!-- Chapter 1: Monumental Typographic Hero + Hairline Factual Ledger -->
+      <section class="band band--canvas hero" id="top" aria-labelledby="hero-h">
         <div class="wrap">
-          <div class="hero-text">
-            <div class="hero__head grid">
-              <div class="hero__text span-6">
-                <h1 id="hero-h" class="hero__title" data-i18n="hero_h1">
-                  Sổ tay ghi chú trực tiếp Keyleaf
-                </h1>
-              </div>
-              <div class="hero__aside span-6 start-7">
-                <p class="hero__lead" data-i18n="hero_lead">
-                  Biến lời giảng và cuộc họp song ngữ thành ghi chú có công thức toán, sơ đồ, đoạn mã và mốc nghe lại theo giây. Tài khoản miễn phí $0, tự động lưu trên máy chủ Keyleaf.
-                </p>
-                <div class="btn-row">
-                  <a class="btn btn--primary" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
-                  <a class="btn btn--secondary" href="#features" data-i18n="hero_cta_secondary">Xem tính năng</a>
-                </div>
-                <p class="hero__meta" data-i18n="hero_meta">
-                  Web, macOS, Windows, Android, iOS và Chrome cho Google Meet · Tài khoản Keyleaf miễn phí, tự động lưu trên máy chủ
-                </p>
-              </div>
-            </div>
-
-            <div class="hero__stage" data-enter-media>
-              <div class="app-window">
-                <picture class="shot-pic" data-shot="hero-workspace" data-sizes="(max-width: 639px) 342px, (max-width: 1279px) 928px, 1280px" data-widths="720,1280,2400">
-                  <source
-                    media="(prefers-color-scheme: dark)"
-                    type="image/webp"
-                    srcset="/assets/shots/hero-workspace-vi-dark-720w.webp 720w, /assets/shots/hero-workspace-vi-dark-1280w.webp 1280w, /assets/shots/hero-workspace-vi-dark-2400w.webp 2400w"
-                    sizes="(max-width: 639px) 342px, (max-width: 1279px) 928px, 1280px"
-                  />
-                  <source
-                    type="image/webp"
-                    srcset="/assets/shots/hero-workspace-vi-light-720w.webp 720w, /assets/shots/hero-workspace-vi-light-1280w.webp 1280w, /assets/shots/hero-workspace-vi-light-2400w.webp 2400w"
-                    sizes="(max-width: 639px) 342px, (max-width: 1279px) 928px, 1280px"
-                  />
-                  <img
-                    class="shot-img"
-                    src="/assets/shots/hero-workspace-vi-light-1280w.webp"
-                    alt="Giao diện ứng dụng Keyleaf hiển thị bài giảng Chia để trị và Merge Sort với công thức Định lý Master, ghi chú tự khóa và mốc thời gian nghe lại"
-                    data-i18n-alt="alt_hero"
-                    width="2400"
-                    height="1500"
-                    fetchpriority="high"
-                    decoding="async"
-                  />
-                </picture>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Screens 2-3: Dealt Moment (pinned-chapters, 3 Real Keyleaf Views) -->
-      <section class="section section--h2 section--m2" id="features" data-moment="pinned-chapters" aria-labelledby="features-h">
-        <div class="wrap mo-pc__grid">
-          <div class="mo-pc__text">
-            <h2 id="features-h" class="section-title" data-i18n="feat_h2">
-              Ghi chú Keyleaf tự sắp xếp theo mạch nói
-            </h2>
-            <ol class="mo-pc__steps">
-              <li class="mo-pc__step" data-step-index="0">
-                <h3 data-i18n="feat_1_title">Tách công thức, sơ đồ và mã vào ghi chú</h3>
-                <p data-i18n="feat_1_body">
-                  Nhận diện biểu thức, sơ đồ cây và đoạn mã trong bài giảng song ngữ Việt và Anh để bạn tập trung theo dõi giảng viên.
-                </p>
-                <figure class="mo-pc__visual">
-                  <picture class="shot-pic" data-shot="feature-visuals-code" data-sizes="(max-width: 639px) 342px, 628px" data-widths="720,1280">
-                    <source
-                      media="(prefers-color-scheme: dark)"
-                      type="image/webp"
-                      srcset="/assets/shots/feature-visuals-code-vi-dark-720w.webp 720w, /assets/shots/feature-visuals-code-vi-dark-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <source
-                      type="image/webp"
-                      srcset="/assets/shots/feature-visuals-code-vi-light-720w.webp 720w, /assets/shots/feature-visuals-code-vi-light-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <img
-                      class="shot-img"
-                      src="/assets/shots/feature-visuals-code-vi-light-1280w.webp"
-                      alt="Trang ghi chú Keyleaf hiển thị sơ đồ cây đệ quy Merge Sort và đoạn mã Python có đánh dấu cú pháp kèm mốc thời gian"
-                      data-i18n-alt="alt_visuals"
-                      width="1280"
-                      height="800"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </picture>
-                </figure>
-              </li>
-
-              <li class="mo-pc__step" data-step-index="1">
-                <h3 data-i18n="feat_2_title">Bảo vệ ghi chú tự sửa và hỏi đáp theo giây</h3>
-                <p data-i18n="feat_2_body">
-                  Mọi dòng bạn chỉnh sửa giữa buổi đều khóa khỏi ghi đè. Trợ lý trả lời từ buổi học kèm nút nhảy về đúng giây gốc.
-                </p>
-                <figure class="mo-pc__visual">
-                  <picture class="shot-pic" data-shot="feature-qa-tutor" data-sizes="(max-width: 639px) 342px, 628px" data-widths="720,1280">
-                    <source
-                      media="(prefers-color-scheme: dark)"
-                      type="image/webp"
-                      srcset="/assets/shots/feature-qa-tutor-vi-dark-720w.webp 720w, /assets/shots/feature-qa-tutor-vi-dark-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <source
-                      type="image/webp"
-                      srcset="/assets/shots/feature-qa-tutor-vi-light-720w.webp 720w, /assets/shots/feature-qa-tutor-vi-light-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <img
-                      class="shot-img"
-                      src="/assets/shots/feature-qa-tutor-vi-light-1280w.webp"
-                      alt="Khung trợ lý Hỏi AI trên Keyleaf trả lời câu hỏi về độ phức tạp kèm nút nhảy tới mốc 04:28 và 08:10 cùng khối ghi chú tự khóa"
-                      data-i18n-alt="alt_qa"
-                      width="1280"
-                      height="800"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </picture>
-                </figure>
-              </li>
-
-              <li class="mo-pc__step" data-step-index="2">
-                <h3 data-i18n="feat_3_title">Quản lý ghi chú bài giảng theo từng môn học</h3>
-                <p data-i18n="feat_3_body">
-                  Tách rõ từng môn học và dự án kèm thời lượng bản ghi, dấu sao ôn tập và tìm kiếm nhanh toàn thư viện ngay khi ngoại tuyến.
-                </p>
-                <figure class="mo-pc__visual">
-                  <picture class="shot-pic" data-shot="feature-library" data-sizes="(max-width: 639px) 342px, 628px" data-widths="720,1280">
-                    <source
-                      media="(prefers-color-scheme: dark)"
-                      type="image/webp"
-                      srcset="/assets/shots/feature-library-vi-dark-720w.webp 720w, /assets/shots/feature-library-vi-dark-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <source
-                      type="image/webp"
-                      srcset="/assets/shots/feature-library-vi-light-720w.webp 720w, /assets/shots/feature-library-vi-light-1280w.webp 1280w"
-                      sizes="(max-width: 639px) 342px, 628px"
-                    />
-                    <img
-                      class="shot-img"
-                      src="/assets/shots/feature-library-vi-light-1280w.webp"
-                      alt="Thư viện bài giảng Keyleaf nhóm theo các môn CS204 Giải thuật, Product Sync Q4, Toán rời rạc và Machine Learning 101"
-                      data-i18n-alt="alt_library"
-                      width="1280"
-                      height="800"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  </picture>
-                </figure>
-              </li>
-            </ol>
-          </div>
-          <div class="mo-pc__visuals frame" aria-hidden="true"></div>
-        </div>
-      </section>
-
-      <!-- Screen 4: Capture & Mobile Study Split (Real Mobile Canvas + Studio Sheet) -->
-      <section class="section ground-surface" id="capture" aria-labelledby="capture-h">
-        <div class="wrap grid split-grid">
-          <div class="split-copy span-6">
-            <h2 id="capture-h" class="section-title" data-i18n="cap_h2">Ghi chú Keyleaf từ lớp học tới Google Meet</h2>
-            <p class="section-lead" data-i18n="cap_lead">
-              Thu trực tiếp bằng micro trên máy, theo dõi Google Meet qua bảng cạnh Chrome không cần bot tham gia, hoặc tải lên bản ghi âm và video có sẵn.
+          <div class="hero__lockup">
+            <h1 id="hero-h" class="hero__title">
+              <span class="hero__line" data-i18n="hero_h1_line1">Nghe trọn vẹn.</span>
+              <span class="hero__line" data-i18n="hero_h1_line2">Ghi chú tự thành hình.</span>
+            </h1>
+            <p class="hero__lead" data-i18n="hero_lead">
+              Biến bài giảng và cuộc họp song ngữ Việt Anh thành trang ghi chú mạch lạc có công thức toán, đoạn mã, phần tự sửa được bảo vệ và mốc nghe lại theo giây.
             </p>
-            <ul class="rows">
-              <li>
-                <span class="rows__name" data-i18n="plat_web">Ứng dụng Web và Chrome cho Google Meet</span>
-                <span class="rows__value rows__value--ready" data-i18n="plat_ready">Sẵn sàng ngay</span>
-              </li>
-              <li>
-                <span class="rows__name" data-i18n="plat_mobile">Android, iOS và iPadOS</span>
-                <span class="rows__value" data-i18n="plat_preview">Bản thử nghiệm</span>
-              </li>
-              <li>
-                <span class="rows__name" data-i18n="plat_desktop">Windows và macOS</span>
-                <span class="rows__value" data-i18n="plat_preview">Bản thử nghiệm</span>
-              </li>
-            </ul>
-            <a class="link" href="/app/" data-i18n="cap_link">
-              <span>Mở Keyleaf trên trình duyệt</span>
-              <svg class="m-arrow" width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M1.5 6h8.5" />
-                <path d="M6.5 2.5 10 6l-3.5 3.5" />
-              </svg>
-            </a>
+            <div class="btn-row btn-row--center">
+              <a class="btn btn--primary" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
+              <a class="btn btn--secondary" href="#features" data-i18n="hero_cta_secondary">Xem cách hoạt động</a>
+            </div>
           </div>
 
-          <div class="mobile-stage frame span-6 start-7">
-            <figure class="phone-frame">
-              <picture class="shot-pic" data-shot="feature-mobile" data-bilingual="false" data-sizes="(max-width: 639px) 165px, 280px" data-widths="480,720">
-                <source
-                  media="(prefers-color-scheme: dark)"
-                  type="image/webp"
-                  srcset="/assets/shots/feature-mobile-vi-dark-480w.webp 480w, /assets/shots/feature-mobile-vi-dark-720w.webp 720w"
-                  sizes="(max-width: 639px) 165px, 280px"
-                />
-                <source
-                  type="image/webp"
-                  srcset="/assets/shots/feature-mobile-vi-light-480w.webp 480w, /assets/shots/feature-mobile-vi-light-720w.webp 720w"
-                  sizes="(max-width: 639px) 165px, 280px"
-                />
-                <img
-                  class="shot-img"
-                  src="/assets/shots/feature-mobile-vi-light-480w.webp"
-                  alt="Màn hình Keyleaf trên điện thoại hiển thị bài giảng Chia để trị với công thức toán và nút thu âm nổi"
-                  data-i18n-alt="alt_mobile"
-                  width="480"
-                  height="1039"
-                  loading="lazy"
-                  decoding="async"
-                />
-              </picture>
-            </figure>
-
-            <figure class="phone-frame">
-              <picture class="shot-pic" data-shot="feature-mobile-qa" data-bilingual="false" data-sizes="(max-width: 639px) 165px, 280px" data-widths="480,720">
-                <source
-                  media="(prefers-color-scheme: dark)"
-                  type="image/webp"
-                  srcset="/assets/shots/feature-mobile-qa-vi-dark-480w.webp 480w, /assets/shots/feature-mobile-qa-vi-dark-720w.webp 720w"
-                  sizes="(max-width: 639px) 165px, 280px"
-                />
-                <source
-                  type="image/webp"
-                  srcset="/assets/shots/feature-mobile-qa-vi-light-480w.webp 480w, /assets/shots/feature-mobile-qa-vi-light-720w.webp 720w"
-                  sizes="(max-width: 639px) 165px, 280px"
-                />
-                <img
-                  class="shot-img"
-                  src="/assets/shots/feature-mobile-qa-vi-light-480w.webp"
-                  alt="Bảng trợ lý Hỏi AI và bộ theo dõi thu âm trên điện thoại với các mốc nhảy 04:28 và 08:10"
-                  data-i18n-alt="alt_mobile_qa"
-                  width="480"
-                  height="1039"
-                  loading="lazy"
-                  decoding="async"
-                />
-              </picture>
-            </figure>
-          </div>
+          <dl class="hero-ledger" aria-label="Điểm cốt lõi của Keyleaf" data-i18n-aria="hero_ledger_aria">
+            <div class="hero-ledger__item">
+              <dt data-i18n="hl_1_k">Song ngữ Việt và Anh</dt>
+              <dd data-i18n="hl_1_v">Giữ đúng thuật ngữ chuyên ngành, công thức toán và đoạn mã nguồn.</dd>
+            </div>
+            <div class="hero-ledger__item">
+              <dt data-i18n="hl_2_k">Khóa phần bạn tự sửa</dt>
+              <dd data-i18n="hl_2_v">Mọi dòng chú thích bạn thêm giữa buổi không bao giờ bị ghi đè.</dd>
+            </div>
+            <div class="hero-ledger__item">
+              <dt data-i18n="hl_3_k">Nghe lại đúng từng giây</dt>
+              <dd data-i18n="hl_3_v">Mỗi đoạn ghi chú gắn mốc thời gian [mm:ss] dẫn thẳng về bản ghi gốc.</dd>
+            </div>
+            <div class="hero-ledger__item">
+              <dt data-i18n="hl_4_k">Tài khoản miễn phí $0</dt>
+              <dd data-i18n="hl_4_v">Tự động lưu và đồng bộ mọi môn học trên máy chủ Keyleaf.</dd>
+            </div>
+          </dl>
         </div>
       </section>
 
-      <!-- Screen 5: Account & Server Sync Architecture Visual + Borderless Hairline Privacy Matrix -->
-      <section class="section" id="privacy" aria-labelledby="privacy-h">
+      <!-- Chapter 2: Features (Asymmetric Hairline-Ruled Editorial Rows) -->
+      <section class="band band--grouped" id="features" aria-labelledby="features-h">
         <div class="wrap">
           <div class="section-head">
-            <h2 id="privacy-h" class="section-title" data-i18n="priv_h2">Biết rõ ghi chú Keyleaf nằm ở đâu</h2>
-            <p class="section-lead" data-i18n="priv_lead">
-              Mọi môn học lưu riêng theo tài khoản trên máy chủ Keyleaf. Bạn chọn dùng khóa AI cá nhân hoặc Cloud Pro.
-            </p>
+            <h2 id="features-h" class="section-title">
+              <span class="heading-lead" data-i18n="feat_h2_lead">Sổ tay tự định hình theo mạch nói.</span>
+              <span class="heading-muted" data-i18n="feat_h2_muted">Không còn cảnh vừa chép công thức vừa bỏ lỡ lời giảng.</span>
+            </h2>
           </div>
 
-          <figure class="arch-diagram frame">
-            <svg class="arch-svg" viewBox="0 0 960 280" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Sơ đồ luồng dữ liệu Keyleaf từ nguồn thu âm vào tài khoản miễn phí lưu trên máy chủ Keyleaf và tùy chọn Cloud Pro AI" data-i18n-aria="alt_arch">
-              <rect x="20" y="64" width="248" height="152" rx="16" class="arch-box" />
-              <g class="arch-icon" transform="translate(132 88)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="9" y="2" width="6" height="12" rx="3" />
-                <path d="M5 10a7 7 0 0 0 14 0" />
-                <line x1="12" y1="17" x2="12" y2="21" />
-              </g>
-              <text x="144" y="144" text-anchor="middle" class="arch-title" data-i18n="arch_src_title">Micro · Google Meet</text>
-              <text x="144" y="176" text-anchor="middle" class="arch-sub" data-i18n="arch_src_sub">Tệp ghi âm và video</text>
+          <ul class="editorial-rows">
+            <li class="editorial-row">
+              <h3 class="editorial-row__title" data-i18n="feat_1_title">Công thức toán, sơ đồ và đoạn mã</h3>
+              <p class="editorial-row__body" data-i18n="feat_1_body">
+                Nhận diện và tách riêng biểu thức toán học, bảng so sánh, sơ đồ cây và đoạn mã nguồn ngay khi giảng viên trình bày bằng tiếng Việt xen kẽ tiếng Anh.
+              </p>
+            </li>
 
-              <path d="M 268 140 L 326 140" class="arch-line" />
-              <path d="M 318 133 L 328 140 L 318 147" class="arch-arrow" />
+            <li class="editorial-row">
+              <h3 class="editorial-row__title" data-i18n="feat_2_title">Bảo vệ nguyên vẹn phần bạn tự sửa</h3>
+              <p class="editorial-row__body" data-i18n="feat_2_body">
+                Bất kỳ dòng nào bạn chỉnh sửa hoặc chú thích giữa buổi đều được khóa bảo vệ khỏi ghi đè, để các đoạn lời giảng mới xếp gọn xung quanh mà không làm thay đổi chữ của bạn.
+              </p>
+            </li>
 
-              <rect x="332" y="34" width="296" height="212" rx="18" class="arch-box arch-box--primary" />
-              <g class="arch-icon arch-icon--accent" transform="translate(468 62)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="3" y="4" width="18" height="12" rx="2" />
-                <line x1="2" y1="20" x2="22" y2="20" />
-              </g>
-              <text x="480" y="124" text-anchor="middle" class="arch-title" data-i18n="arch_local_title">Tài khoản Keyleaf ($0)</text>
-              <text x="480" y="158" text-anchor="middle" class="arch-sub" data-i18n="arch_local_sub">Lưu &amp; đồng bộ máy chủ</text>
-              <text x="480" y="190" text-anchor="middle" class="arch-sub" data-i18n="arch_local_key">Dùng khóa AI cá nhân</text>
+            <li class="editorial-row">
+              <h3 class="editorial-row__title" data-i18n="feat_3_title">Nghe lại theo mốc và hỏi đáp có dẫn chứng</h3>
+              <p class="editorial-row__body" data-i18n="feat_3_body">
+                Mỗi ý chính đều gắn mốc thời gian [mm:ss] để nghe lại đúng câu giảng viên giải thích. Phần hỏi đáp bám sát nội dung buổi học và trỏ thẳng về đoạn ghi chú gốc.
+              </p>
+            </li>
 
-              <path d="M 628 140 L 686 140" class="arch-line arch-line--opt" />
-              <path d="M 678 133 L 688 140 L 678 147" class="arch-arrow" />
-
-              <rect x="692" y="64" width="248" height="152" rx="16" class="arch-box" />
-              <g class="arch-icon" transform="translate(804 88)" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.8 8.3 4 4 0 0 0 6.5 19Z" />
-              </g>
-              <text x="816" y="144" text-anchor="middle" class="arch-title" data-i18n="arch_cloud_title">Cloud Pro (Tùy chọn)</text>
-              <text x="816" y="176" text-anchor="middle" class="arch-sub" data-i18n="arch_cloud_sub">Keyleaf Server AI sẵn có</text>
-            </svg>
-          </figure>
-
-          <div class="compare" role="table" aria-label="Đối chiếu gói Cá nhân miễn phí và Cloud Pro" data-i18n-aria="priv_table_aria">
-            <div class="compare__row compare__row--head grid" role="row">
-              <div class="compare__col span-4" role="columnheader" data-i18n="tbl_col_area">Hạng mục</div>
-              <div class="compare__col span-4" role="columnheader" data-i18n="tbl_col_local">Cá nhân · Miễn phí &amp; BYOK</div>
-              <div class="compare__col compare__col--accent span-4" role="columnheader" data-i18n="tbl_col_cloud">Keyleaf Cloud Pro (Tùy chọn)</div>
-            </div>
-
-            <div class="compare__row grid" role="row">
-              <div class="compare__label span-4" role="rowheader" data-i18n="tbl_r1_label">Lưu &amp; đồng bộ ghi chú</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cá nhân · BYOK" data-i18n="tbl_r1_local">Lưu trên máy chủ Keyleaf, đồng bộ mọi máy.</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cloud Pro" data-i18n="tbl_r1_cloud">Lưu máy chủ Keyleaf kèm sao lưu trọn gói.</div>
-            </div>
-
-            <div class="compare__row grid" role="row">
-              <div class="compare__label span-4" role="rowheader" data-i18n="tbl_r2_label">Xử lý AI trực tiếp</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cá nhân · BYOK" data-i18n="tbl_r2_local">Dùng khóa truy cập AI cá nhân bạn tự chọn.</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cloud Pro" data-i18n="tbl_r2_cloud">Sẵn sàng qua máy chủ Keyleaf, không cần khóa.</div>
-            </div>
-
-            <div class="compare__row grid" role="row">
-              <div class="compare__label span-4" role="rowheader" data-i18n="tbl_r3_label">Tài khoản đăng nhập</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cá nhân · BYOK" data-i18n="tbl_r3_local">Tài khoản Keyleaf miễn phí, không cần thẻ.</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cloud Pro" data-i18n="tbl_r3_cloud">Đăng nhập email mật khẩu hoặc tài khoản liên kết.</div>
-            </div>
-
-            <div class="compare__row grid" role="row">
-              <div class="compare__label span-4" role="rowheader" data-i18n="tbl_r4_label">Xuất và xóa dữ liệu</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cá nhân · BYOK" data-i18n="tbl_r4_local">Xuất PDF, tệp ghi chú hoặc xóa tài khoản ngay.</div>
-              <div class="compare__cell span-4" role="cell" data-col-label="Cloud Pro" data-i18n="tbl_r4_cloud">Xuất PDF, tệp ghi chú hoặc xóa bản trên máy chủ.</div>
-            </div>
-          </div>
+            <li class="editorial-row">
+              <h3 class="editorial-row__title" data-i18n="feat_4_title">Thư viện gọn gàng theo từng môn học</h3>
+              <p class="editorial-row__body" data-i18n="feat_4_body">
+                Phân loại toàn bộ bài giảng và cuộc họp theo từng môn học kèm thời lượng bản ghi âm, đánh dấu phần trọng tâm và tìm kiếm nhanh xuyên suốt thư viện của bạn.
+              </p>
+            </li>
+          </ul>
         </div>
       </section>
 
-      <!-- Screen 6: Calm Two-Tier Pricing + Understated Teams Block -->
-      <section class="section section--m2 ground-surface" id="pricing" aria-labelledby="pricing-h">
+      <!-- Chapter 3: Capture & Platform Availability Ledger -->
+      <section class="band band--canvas" id="capture" aria-labelledby="capture-h">
+        <div class="wrap split-editorial">
+          <div class="split-editorial__lead">
+            <h2 id="capture-h" class="section-title">
+              <span class="heading-lead" data-i18n="cap_h2_lead">Từ giảng đường đến Google Meet.</span>
+              <span class="heading-muted" data-i18n="cap_h2_muted">Một không gian gọn nhẹ trên mọi thiết bị.</span>
+            </h2>
+            <p class="section-lead" data-i18n="cap_lead">
+              Thu trực tiếp bằng micro trên máy, theo dõi Google Meet qua bảng cạnh Chrome mà không cần bot tham gia cuộc gọi, hoặc tải lên tệp ghi âm và video bài giảng có sẵn.
+            </p>
+            <a class="text-link" href="/app/" data-i18n="cap_link">Mở Keyleaf ngay trên trình duyệt</a>
+          </div>
+
+          <ul class="platform-ledger" aria-label="Tình trạng hỗ trợ nền tảng" data-i18n-aria="cap_list_aria">
+            <li class="platform-row">
+              <div class="platform-row__info">
+                <span class="platform-row__name" data-i18n="plat_web">Ứng dụng Web</span>
+                <span class="platform-row__note" data-i18n="plat_web_note">Chạy trực tiếp trên trình duyệt máy tính và di động</span>
+              </div>
+              <span class="platform-status platform-status--ready">
+                <span class="status-dot status-dot--ready" aria-hidden="true"></span>
+                <span data-i18n="plat_ready">Sẵn sàng ngay</span>
+              </span>
+            </li>
+
+            <li class="platform-row">
+              <div class="platform-row__info">
+                <span class="platform-row__name" data-i18n="plat_chrome">Bảng cạnh Chrome cho Google Meet</span>
+                <span class="platform-row__note" data-i18n="plat_chrome_note">Ghi chú song song cuộc họp mà không cần bot tham gia</span>
+              </div>
+              <span class="platform-status platform-status--ready">
+                <span class="status-dot status-dot--ready" aria-hidden="true"></span>
+                <span data-i18n="plat_ready">Sẵn sàng ngay</span>
+              </span>
+            </li>
+
+            <li class="platform-row">
+              <div class="platform-row__info">
+                <span class="platform-row__name" data-i18n="plat_mobile">Android, iOS và iPadOS</span>
+                <span class="platform-row__note" data-i18n="plat_mobile_note">Ứng dụng cho điện thoại và máy tính bảng</span>
+              </div>
+              <span class="platform-status">
+                <span class="status-dot status-dot--preview" aria-hidden="true"></span>
+                <span data-i18n="plat_preview">Bản thử nghiệm</span>
+              </span>
+            </li>
+
+            <li class="platform-row">
+              <div class="platform-row__info">
+                <span class="platform-row__name" data-i18n="plat_desktop">Windows và macOS</span>
+                <span class="platform-row__note" data-i18n="plat_desktop_note">Ứng dụng cài đặt cho máy tính để bàn</span>
+              </div>
+              <span class="platform-status">
+                <span class="status-dot status-dot--preview" aria-hidden="true"></span>
+                <span data-i18n="plat_preview">Bản thử nghiệm</span>
+              </span>
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- Chapter 4: Privacy & Data Ownership Flow (Semantic HTML/CSS Hairline Columns) -->
+      <section class="band band--grouped" id="privacy" aria-labelledby="privacy-h">
         <div class="wrap">
-          <div class="grid pricing-grid">
-            <div class="pricing-intro span-4">
-              <h2 id="pricing-h" class="section-title" data-i18n="price_h2">Bảng giá Keyleaf</h2>
-              <p class="section-lead" data-i18n="price_lead">
-                Tài khoản cá nhân miễn phí mãi mãi, lưu và đồng bộ ghi chú trên máy chủ Keyleaf. Chỉ trả phí khi cần Keyleaf AI tích hợp sẵn.
-              </p>
+          <div class="section-head">
+            <h2 id="privacy-h" class="section-title">
+              <span class="heading-lead" data-i18n="priv_h2_lead">Biết rõ ghi chú của bạn nằm ở đâu.</span>
+              <span class="heading-muted" data-i18n="priv_h2_muted">Đồng bộ riêng tư và chủ động hoàn toàn dữ liệu.</span>
+            </h2>
+          </div>
 
-              <div class="teams-note">
-                <h3 class="teams-note__title" data-i18n="teams_title">Keyleaf cho nhóm và trường học</h3>
-                <p class="teams-note__body" data-i18n="teams_body">
-                  Ưu đãi cho lớp học, câu lạc bộ học thuật và nhóm nghiên cứu cần hạn mức dùng chung.
-                </p>
-                <a
-                  class="link"
-                  href="https://github.com/Chouwzi/Keyleaf/issues/new"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  data-i18n="teams_cta"
-                >
-                  <span>Liên hệ nhóm phát triển</span>
-                  <svg class="m-arrow" width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M1.5 6h8.5" />
-                    <path d="M6.5 2.5 10 6l-3.5 3.5" />
-                  </svg>
-                </a>
+          <ol class="flow-ledger" aria-label="Luồng lưu trữ và đồng bộ dữ liệu Keyleaf" data-i18n-aria="priv_flow_aria">
+            <li class="flow-col">
+              <h3 class="flow-col__title" data-i18n="flow_1_title">Thu và xử lý theo phiên</h3>
+              <p class="flow-col__body" data-i18n="flow_1_body">
+                Âm thanh từ micro, Google Meet hoặc tệp ghi âm tải lên được chuyển thành ghi chú có cấu trúc trong phiên làm việc riêng của tài khoản bạn.
+              </p>
+            </li>
+
+            <li class="flow-col flow-col--accent">
+              <h3 class="flow-col__title" data-i18n="flow_2_title">Lưu và đồng bộ trên máy chủ Keyleaf</h3>
+              <p class="flow-col__body" data-i18n="flow_2_body">
+                Mọi môn học tự động lưu trên máy chủ Keyleaf và đồng bộ giữa các thiết bị ngay từ tài khoản miễn phí $0. Bạn chọn dùng khóa truy cập AI cá nhân hoặc Cloud Pro.
+              </p>
+            </li>
+
+            <li class="flow-col">
+              <h3 class="flow-col__title" data-i18n="flow_3_title">Xuất tệp và xóa dữ liệu bất kỳ lúc nào</h3>
+              <p class="flow-col__body" data-i18n="flow_3_body">
+                Xuất bản in PDF hoặc tệp ghi chú bất cứ khi nào cần ôn tập. Xóa từng buổi học hay xóa toàn bộ tài khoản trên máy chủ ngay lập tức, không khóa dữ liệu.
+              </p>
+            </li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- Chapter 5: Pricing (Clean Two-Column Architectural Comparison) -->
+      <section class="band band--canvas" id="pricing" aria-labelledby="pricing-h">
+        <div class="wrap">
+          <div class="section-head">
+            <h2 id="pricing-h" class="section-title">
+              <span class="heading-lead" data-i18n="price_h2_lead">Bắt đầu miễn phí.</span>
+              <span class="heading-muted" data-i18n="price_h2_muted">Chỉ nâng cấp khi cần Keyleaf AI tích hợp sẵn.</span>
+            </h2>
+          </div>
+
+          <div class="pricing-grid">
+            <article class="plan-col">
+              <div class="plan-col__head">
+                <h3 class="plan-col__name" data-i18n="t1_name">Tài khoản Cá nhân</h3>
               </div>
-
-              <p class="lockin-note" data-i18n="lockin_note">
-                Không khóa dữ liệu: xuất mọi ghi chú bất cứ lúc nào và vẫn giữ tài khoản miễn phí kèm đồng bộ máy chủ nếu dừng Cloud Pro.
-              </p>
-            </div>
-
-            <article class="card card--plan span-4 start-5">
-              <div class="plan__head">
-                <div class="plan__title-row">
-                  <svg class="plan__icon" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="12" rx="2" />
-                    <line x1="2" y1="20" x2="22" y2="20" />
-                  </svg>
-                  <h3 class="plan__name" data-i18n="t1_name">Sổ tay Cá nhân · BYOK</h3>
-                </div>
+              <div class="plan-col__price">
+                <span class="plan-col__amount" data-i18n="t1_price">$0</span>
+                <span class="plan-col__period" data-i18n="t1_period">Miễn phí mãi mãi, không cần thẻ thanh toán</span>
               </div>
-              <p class="plan__price">
-                <span class="mono-num">$0</span>
-                <span class="plan__period" data-i18n="t1_period">Tài khoản miễn phí mãi mãi</span>
-              </p>
-              <ul class="plan__list">
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t1_f1">Lưu và đồng bộ mọi môn học trên máy chủ Keyleaf</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t1_f2">Dùng khóa truy cập AI cá nhân (BYOK) không giới hạn</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t1_f3">Đầy đủ công thức toán, sơ đồ, mốc nghe lại và khối khóa</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t1_f4">Xuất tệp ghi chú và bản in PDF mọi lúc</span>
-                </li>
+              <ul class="plan-col__list">
+                <li data-i18n="t1_f1">Lưu và đồng bộ tự động mọi môn học trên máy chủ Keyleaf</li>
+                <li data-i18n="t1_f2">Kết nối khóa truy cập AI cá nhân của riêng bạn không giới hạn</li>
+                <li data-i18n="t1_f3">Đầy đủ công thức toán, sơ đồ, mốc nghe lại và khóa phần tự sửa</li>
+                <li data-i18n="t1_f4">Xuất tệp ghi chú và bản in PDF bất cứ lúc nào</li>
               </ul>
-              <div class="plan__foot">
-                <a class="btn btn--secondary btn--block" href="/app/" data-i18n="t1_cta">Đăng ký miễn phí</a>
+              <div class="plan-col__foot">
+                <a class="btn btn--secondary btn--block" href="/app/" data-i18n="t1_cta">Tạo tài khoản miễn phí</a>
               </div>
             </article>
 
-            <article class="card card--plan is-featured span-4 start-9">
-              <div class="plan__head">
-                <div class="plan__title-row">
-                  <svg class="plan__icon plan__icon--accent" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.8 8.3 4 4 0 0 0 6.5 19Z" />
-                  </svg>
-                  <h3 class="plan__name" data-i18n="t2_name">Keyleaf Cloud Pro</h3>
-                </div>
-                <span class="plan__badge" data-i18n="t2_badge">Early Access Beta</span>
+            <article class="plan-col plan-col--featured">
+              <div class="plan-col__head">
+                <h3 class="plan-col__name" data-i18n="t2_name">Keyleaf Cloud Pro</h3>
+                <span class="plan-col__badge" data-i18n="t2_badge">Mở dùng thử</span>
               </div>
-              <p class="plan__price">
-                <span data-i18n="t2_price">Miễn phí Beta</span>
-                <span class="plan__period" data-i18n="t2_period">Dự kiến $9 / tháng sau giai đoạn Beta</span>
-              </p>
-              <ul class="plan__list">
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t2_f1">Mọi tính năng Cá nhân và đồng bộ đa thiết bị</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t2_f2">Keyleaf Server AI tích hợp sẵn ngay khi đăng nhập</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t2_f3">Lưu trữ máy chủ bảo vệ nguyên vẹn mọi đoạn đã khóa</span>
-                </li>
-                <li>
-                  <svg class="plan__check" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 9.5 7 13 14.5 5.5" /></svg>
-                  <span data-i18n="t2_f4">Chuyển đổi linh hoạt giữa máy chủ Keyleaf và khóa cá nhân</span>
-                </li>
+              <div class="plan-col__price">
+                <span class="plan-col__amount" data-i18n="t2_price">Miễn phí</span>
+                <span class="plan-col__period" data-i18n="t2_period">Trong giai đoạn mở dùng thử, dự kiến $9 mỗi tháng sau đó</span>
+              </div>
+              <ul class="plan-col__list">
+                <li data-i18n="t2_f1">Mọi tính năng của tài khoản Cá nhân và đồng bộ đa thiết bị</li>
+                <li data-i18n="t2_f2">Keyleaf Server AI tích hợp sẵn ngay khi đăng nhập, không cần cấu hình</li>
+                <li data-i18n="t2_f3">Chuyển đổi linh hoạt giữa máy chủ Keyleaf và khóa cá nhân</li>
+                <li data-i18n="t2_f4">Dừng nâng cấp vẫn giữ nguyên tài khoản miễn phí và toàn bộ ghi chú</li>
               </ul>
-              <div class="plan__foot">
+              <div class="plan-col__foot">
                 <a class="btn btn--primary btn--block" href="/app/" data-i18n="t2_cta">Dùng thử Cloud Pro</a>
               </div>
             </article>
           </div>
+
+          <div class="teams-row">
+            <p class="teams-row__text" data-i18n="teams_body">
+              Cần triển khai cho lớp học, câu lạc bộ học thuật hoặc nhóm nghiên cứu?
+            </p>
+            <a
+              class="text-link"
+              href="https://github.com/Chouwzi/Keyleaf/issues/new"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-i18n="teams_cta"
+            >
+              Liên hệ nhóm phát triển
+            </a>
+          </div>
         </div>
       </section>
 
-      <!-- Screen 7: Authentic About Story + Open Hairline FAQ -->
-      <section class="section section--faq section--m2" id="about" aria-labelledby="about-h">
-        <div class="wrap grid split-grid">
-          <div class="about-col span-6">
-            <div class="about-head-row">
-              <h2 id="about-h" class="section-title" data-i18n="about_h2">Về sổ tay Keyleaf</h2>
-              <svg class="brand-mark brand-mark--about" viewBox="0 0 512 512" width="28" height="28" aria-hidden="true">
-                <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
-              </svg>
-            </div>
+      <!-- Chapter 6: About Story & Progressive-Disclosure FAQ -->
+      <section class="band band--grouped" id="about" aria-labelledby="about-h">
+        <div class="wrap split-about">
+          <div class="about-col">
+            <h2 id="about-h" class="section-title" data-i18n="about_h2">Về Keyleaf</h2>
             <p class="about-prose" data-i18n="about_p1">
-              Keyleaf do bốn kỹ sư xây dựng sau nhiều năm vừa chép công thức vừa đuổi theo mạch giảng. Công cụ chép lời thông thường đổ ra một khối chữ rời rạc và hay ghi đè mất phần bạn tự bổ sung.
+              Keyleaf được xây dựng bởi bốn kỹ sư từng nhiều năm vừa chép công thức trên bảng vừa cố theo kịp mạch giảng. Các công cụ chép lời thông thường đổ ra một khối chữ rời rạc và dễ ghi đè lên phần bạn tự bổ sung.
             </p>
             <p class="about-prose" data-i18n="about_p2">
-              Dự án đang ở giai đoạn phát triển công khai cùng những người dùng sớm. Không có biểu trưng khách hàng giả hay thống kê tự dựng: bạn có thể mở ứng dụng web và kiểm chứng trong hai phút.
+              Chúng tôi phát triển Keyleaf công khai cùng sinh viên và các nhóm học thuật muốn có một cuốn sổ tay trực tiếp gọn gàng, đáng tin cậy cho những buổi học và cuộc họp song ngữ Việt Anh.
             </p>
             <a
-              class="link"
+              class="text-link"
               href="https://github.com/Chouwzi/Keyleaf"
               target="_blank"
               rel="noopener noreferrer"
               data-i18n="about_github"
             >
-              <span>Xem mã nguồn trên GitHub</span>
-              <svg class="m-arrow" width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M1.5 6h8.5" />
-                <path d="M6.5 2.5 10 6l-3.5 3.5" />
-              </svg>
+              Xem mã nguồn trên GitHub
             </a>
           </div>
 
-          <div class="faq-col span-6 start-7" id="faq">
-            <h3 class="faq-heading" data-i18n="faq_h3">Câu hỏi thường gặp về Keyleaf</h3>
-            <dl class="faq">
-              <div class="faq__item">
-                <dt data-i18n="faq_1_q">Có cần tạo tài khoản trước khi sử dụng Keyleaf không?</dt>
-                <dd data-i18n="faq_1_a">
-                  Có. Đăng ký tài khoản Keyleaf miễn phí bằng email để bắt đầu sử dụng và tự động lưu, đồng bộ mọi bài giảng trên máy chủ Keyleaf mà không cần thẻ thanh toán.
-                </dd>
-              </div>
-              <div class="faq__item">
-                <dt data-i18n="faq_2_q">Khi mình sửa ghi chú giữa buổi, AI có ghi đè mất không?</dt>
-                <dd data-i18n="faq_2_a">
-                  Không. Bất kỳ khối nào bạn chỉnh sửa đều được tự động khóa bảo vệ để các đoạn lời giảng mới xếp gọn xung quanh mà không sửa chữ của bạn.
-                </dd>
-              </div>
-              <div class="faq__item">
-                <dt data-i18n="faq_3_q">Keyleaf có xử lý được lớp học xen kẽ tiếng Việt và tiếng Anh không?</dt>
-                <dd data-i18n="faq_3_a">
-                  Có. Keyleaf giữ đúng thuật ngữ chuyên ngành, công thức toán và đoạn mã khi người nói trộn lẫn tiếng Việt và tiếng Anh trong cùng một câu.
-                </dd>
-              </div>
-              <div class="faq__item">
-                <dt data-i18n="faq_4_q">Đổi thiết bị hoặc ngừng Cloud Pro thì dữ liệu đi đâu?</dt>
-                <dd data-i18n="faq_4_a">
-                  Đăng nhập lại trên trình duyệt hoặc thiết bị mới để tải đủ toàn bộ môn học và ghi chú từ máy chủ. Nếu dừng Cloud Pro, tài khoản miễn phí vẫn lưu máy chủ và xuất tệp bình thường.
-                </dd>
-              </div>
-              <div class="faq__item">
-                <dt data-i18n="faq_5_q">Có thể tải tệp ghi âm hoặc video bài giảng ghi sẵn lên không?</dt>
-                <dd data-i18n="faq_5_a">
+          <div class="faq-col" id="faq" aria-labelledby="faq-h">
+            <h3 id="faq-h" class="faq-heading" data-i18n="faq_h3">Câu hỏi thường gặp</h3>
+            <div class="faq-list">
+              <details class="faq-item" open>
+                <summary class="faq-item__summary">
+                  <span data-i18n="faq_1_q">Có cần tạo tài khoản trước khi sử dụng Keyleaf không?</span>
+                  <span class="faq-item__icon" aria-hidden="true"></span>
+                </summary>
+                <p class="faq-item__answer" data-i18n="faq_1_a">
+                  Có. Bạn đăng ký tài khoản Keyleaf miễn phí bằng email mà không cần thẻ thanh toán để tự động lưu và đồng bộ mọi bài giảng trên máy chủ Keyleaf.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary class="faq-item__summary">
+                  <span data-i18n="faq_2_q">Khi mình sửa ghi chú giữa buổi, AI có ghi đè mất không?</span>
+                  <span class="faq-item__icon" aria-hidden="true"></span>
+                </summary>
+                <p class="faq-item__answer" data-i18n="faq_2_a">
+                  Không. Bất kỳ khối nào bạn chỉnh sửa đều được tự động khóa bảo vệ để các đoạn lời giảng mới xếp gọn xung quanh mà không làm thay đổi chữ của bạn.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary class="faq-item__summary">
+                  <span data-i18n="faq_3_q">Keyleaf có xử lý được lớp học xen kẽ tiếng Việt và tiếng Anh không?</span>
+                  <span class="faq-item__icon" aria-hidden="true"></span>
+                </summary>
+                <p class="faq-item__answer" data-i18n="faq_3_a">
+                  Có. Keyleaf giữ đúng thuật ngữ chuyên ngành, công thức toán và đoạn mã ngay cả khi giảng viên chuyển giữa tiếng Việt và tiếng Anh trong cùng một câu.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary class="faq-item__summary">
+                  <span data-i18n="faq_4_q">Đổi thiết bị hoặc dừng Cloud Pro thì dữ liệu đi đâu?</span>
+                  <span class="faq-item__icon" aria-hidden="true"></span>
+                </summary>
+                <p class="faq-item__answer" data-i18n="faq_4_a">
+                  Chỉ cần đăng nhập lại trên trình duyệt hoặc thiết bị mới để tải đủ toàn bộ môn học và ghi chú từ máy chủ. Nếu dừng Cloud Pro, tài khoản miễn phí vẫn đồng bộ và xuất tệp bình thường.
+                </p>
+              </details>
+
+              <details class="faq-item">
+                <summary class="faq-item__summary">
+                  <span data-i18n="faq_5_q">Có thể tải tệp ghi âm hoặc video bài giảng ghi sẵn lên không?</span>
+                  <span class="faq-item__icon" aria-hidden="true"></span>
+                </summary>
+                <p class="faq-item__answer" data-i18n="faq_5_a">
                   Có. Bạn có thể nhập tệp âm thanh, tài liệu hoặc video bài giảng có sẵn để Keyleaf tạo trang ghi chú cùng định dạng ngay trong môn học.
-                </dd>
-              </div>
-            </dl>
+                </p>
+              </details>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
-    <!-- Screen 8: Combined Architectural Dark Close + Footer -->
-    <footer class="closing footer--dark ground-inverse" id="contact" aria-labelledby="close-h">
-      <div class="wrap closing__wrap">
-        <div class="grid closing__top">
-          <div class="closing__cta span-6">
-            <h2 id="close-h" class="close-title" data-i18n="close_h2">Mở sổ tay Keyleaf cho buổi học tiếp theo</h2>
-            <p class="close-lead" data-i18n="close_lead">
-              Đăng ký miễn phí và chạy ngay trên trình duyệt. Ghi chú tự động lưu và đồng bộ trên máy chủ Keyleaf.
-            </p>
-            <div class="btn-row">
-              <a class="btn btn--primary" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
-            </div>
+    <!-- Chapter 7: Calm Canvas Closing Invitation + Light/Dark-Grouped Footer -->
+    <div id="contact">
+      <section class="band band--canvas closing-band" aria-labelledby="close-h">
+        <div class="wrap closing-inner">
+          <h2 id="close-h" class="closing-title" data-i18n="close_h2">Mở sổ tay Keyleaf cho buổi học tiếp theo.</h2>
+          <p class="closing-lead" data-i18n="close_lead">
+            Đăng ký miễn phí bằng email và bắt đầu ngay trên trình duyệt. Ghi chú tự động lưu và đồng bộ trên máy chủ Keyleaf.
+          </p>
+          <div class="btn-row btn-row--center">
+            <a class="btn btn--primary" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
           </div>
-
-          <ul class="rows closing__facts span-6 start-7">
-            <li>
-              <span class="rows__name" data-i18n="close_f1_k">Tài khoản miễn phí</span>
-              <span class="rows__value" data-i18n="close_f1_v">$0 lưu trên máy chủ</span>
-            </li>
-            <li>
-              <span class="rows__name" data-i18n="close_f2_k">Không cần cài đặt</span>
-              <span class="rows__value" data-i18n="close_f2_v">Đăng nhập ngay trên trình duyệt</span>
-            </li>
-            <li>
-              <span class="rows__name" data-i18n="close_f3_k">Dữ liệu thuộc về bạn</span>
-              <span class="rows__value" data-i18n="close_f3_v">Xuất bản in PDF mọi lúc</span>
-            </li>
-          </ul>
         </div>
+      </section>
 
-        <div class="closing__links">
-          <div class="grid footer__grid">
-            <div class="span-6 footer__brand">
+      <footer class="band band--grouped site-footer">
+        <div class="wrap">
+          <div class="footer-grid">
+            <div class="footer-brand">
               <a class="nav__logo" href="#top" aria-label="Keyleaf">
-                <svg class="brand-mark" viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
+                <svg class="brand-mark" viewBox="0 0 512 512" width="22" height="22" aria-hidden="true">
                   <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
                 </svg>
                 <span>Keyleaf</span>
               </a>
-              <p class="footer__lede" data-i18n="footer_lede">
+              <p class="footer-brand__lede" data-i18n="footer_lede">
                 Sổ tay ghi chú trực tiếp song ngữ cho bài giảng và cuộc họp.
               </p>
             </div>
 
-            <div class="span-3 start-7 footer__col">
+            <div class="footer-col">
               <h3 data-i18n="footer_product">Sản phẩm</h3>
               <ul>
                 <li><a href="#features" data-i18n="nav_features">Tính năng</a></li>
-                <li><a href="#capture" data-i18n="nav_capture">Thu âm &amp; Di động</a></li>
+                <li><a href="#capture" data-i18n="nav_capture">Thiết bị</a></li>
                 <li><a href="#pricing" data-i18n="nav_pricing">Bảng giá</a></li>
                 <li><a href="/app/" data-i18n="footer_webapp">Ứng dụng web</a></li>
               </ul>
             </div>
 
-            <div class="span-3 start-10 footer__col">
+            <div class="footer-col">
               <h3 data-i18n="footer_resources">Tài nguyên</h3>
               <ul>
                 <li><a href="#privacy" data-i18n="nav_privacy">Quyền riêng tư</a></li>
                 <li><a href="#about" data-i18n="nav_about">Giới thiệu</a></li>
-                <li><a href="#faq" data-i18n="nav_faq">Câu hỏi thường gặp</a></li>
+                <li><a href="#faq" data-i18n="nav_faq">Hỏi đáp</a></li>
                 <li><a href="https://github.com/Chouwzi/Keyleaf" target="_blank" rel="noopener noreferrer">GitHub</a></li>
               </ul>
             </div>
           </div>
 
-          <div class="footer__legal">
+          <div class="footer-legal">
             <span>&copy; 2026 Keyleaf</span>
-            <span data-i18n="footer_langs">Tiếng Việt · English</span>
+            <span data-i18n="footer_langs">Hỗ trợ tiếng Việt và tiếng Anh</span>
           </div>
         </div>
-      </div>
-    </footer>
+      </footer>
+    </div>
 
-    <script type="module" src="/assets/moments/moments.js"></script>
     <script src="/landing.js" defer></script>
   </body>
 </html>
