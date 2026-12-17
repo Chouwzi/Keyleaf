@@ -285,7 +285,7 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
     expect(statusOpt).toBeDefined();
     await clickEl(statusOpt!);
 
-    // Test Mindmap Studio (lazy-loaded) and upcoming Practice / Report tabs
+    // Test Mindmap Studio, Practice & Recall Studio, and Report Studio (all lazy-loaded)
     await clickEl(queryTestId('studio-tool-tab-mindmap')!);
     await vi.waitFor(
       () => {
@@ -296,11 +296,55 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
       { timeout: 5000 },
     );
 
+    // Practice & Recall Studio: Quiz + Flashcards + live due tab badge
     await clickEl(queryTestId('studio-tool-tab-practice')!);
-    expect(queryTestId('studio-upcoming-practice')).not.toBeNull();
+    await vi.waitFor(
+      () => {
+        expect(queryTestId('practice-studio-view')).not.toBeNull();
+        expect(queryTestId('quiz-mode-view')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+    expect(queryTestId('studio-upcoming-practice')).toBeNull();
+    expect(studioRoot!.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(studioRoot!.querySelector('select')).toBeNull();
 
+    await clickEl(queryTestId('quiz-generate-btn')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('quiz-question-card')).not.toBeNull();
+    });
+
+    await clickEl(queryTestId('practice-tab-flashcards')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('flashcard-deck-view')).not.toBeNull();
+    });
+    await clickEl(queryTestId('flashcards-generate-btn')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('flashcards-study-stage')).not.toBeNull();
+      const practiceTab = queryTestId('studio-tool-tab-practice');
+      expect(practiceTab?.textContent).toMatch(/\d+/);
+    });
+
+    // Report Studio: generate structured report from public notes
     await clickEl(queryTestId('studio-tool-tab-report')!);
-    expect(queryTestId('studio-upcoming-report')).not.toBeNull();
+    await vi.waitFor(
+      () => {
+        expect(queryTestId('report-studio-view')).not.toBeNull();
+        expect(queryTestId('report-empty-generate-btn')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+    expect(queryTestId('studio-upcoming-report')).toBeNull();
+    expect(studioRoot!.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(studioRoot!.querySelector('select')).toBeNull();
+
+    await clickEl(queryTestId('report-empty-generate-btn')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('report-title-input')).not.toBeNull();
+      expect(
+        studioRoot!.querySelectorAll('[data-testid^="report-section-card-"]').length,
+      ).toBeGreaterThan(0);
+    });
 
     // Jump back to Action Hub
     await clickEl(queryTestId('studio-tool-tab-tasks')!);
@@ -320,18 +364,74 @@ describe('PostSessionStudioView & ActionHubView DOM flows', () => {
     );
   });
 
-  it('launches Studio via DesktopStudioRail 2x2 Study Studio Popover and Tasks tab Open Action Hub link', async () => {
-    await mountWorkspace('?view=lecture&demo=1');
+  it('launches Studio via DesktopStudioRail 2x2 Study Studio Popover with live badges and Tasks tab Open Action Hub link', async () => {
+    const { link, lecture } = await mountWorkspace('?view=lecture&demo=1');
+    const scope = { scopeKind: 'lecture' as const, scopeId: lecture.id };
 
     const launcherBtn = queryTestId('studio-launcher-trigger');
     expect(launcherBtn).not.toBeNull();
     await clickEl(launcherBtn!);
 
-    expect(queryTestId('studio-launcher-popover')).not.toBeNull();
-    expect(queryTestId('studio-launcher-tile-mindmap')).not.toBeNull();
-    expect(queryTestId('studio-launcher-tile-tasks')).not.toBeNull();
-    expect(queryTestId('studio-launcher-tile-practice')).not.toBeNull();
-    expect(queryTestId('studio-launcher-tile-report')).not.toBeNull();
+    const popover = queryTestId('studio-launcher-popover');
+    expect(popover).not.toBeNull();
+    expect(popover!.textContent).not.toContain('Next up');
+    expect(queryTestId('studio-launcher-tile-mindmap')?.textContent).toContain('Create');
+    expect(queryTestId('studio-launcher-tile-tasks')?.textContent).toContain('Extract');
+    expect(queryTestId('studio-launcher-tile-practice')?.textContent).toContain('Create');
+    expect(queryTestId('studio-launcher-tile-report')?.textContent).toContain('Create');
+
+    // Select Practice tile -> opens lazy-loaded Practice Studio directly
+    await clickEl(queryTestId('studio-launcher-tile-practice')!);
+    await vi.waitFor(
+      () => {
+        expect(queryTestId('practice-studio-view')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+
+    // Seed quiz + report + mindmap artifacts, then return to Notes to verify live launcher badges
+    await link.studioArtifacts.generateQuiz(scope, { questionCount: 4 });
+    const generatedMap = await link.studioArtifacts.generateMindmap(scope);
+    if (generatedMap.doc) {
+      await link.studioArtifacts.saveMindmap(generatedMap.doc);
+    }
+    await link.studioArtifacts.generateReport(scope, {
+      templateId: 'executive_summary',
+      customization: {
+        tone: 'neutral',
+        depth: 'standard',
+        language: 'en',
+        includeTimestamps: true,
+        enabledSections: ['executive_overview', 'key_concepts'],
+        focusInstruction: '',
+      },
+    });
+
+    await clickEl(queryTestId('lecture-mode-notes')!);
+    await flushUi();
+    await clickEl(queryTestId('studio-launcher-trigger')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('studio-launcher-tile-mindmap')?.textContent).toContain('1 maps');
+      expect(queryTestId('studio-launcher-tile-practice')?.textContent).toContain('1 quiz');
+      expect(queryTestId('studio-launcher-tile-report')?.textContent).toContain('1 saved');
+    });
+
+    // Generate due flashcards -> Practice launcher badge prioritizes due count over quiz count
+    await link.studioArtifacts.generateFlashcards(scope);
+    await clickEl(queryTestId('studio-launcher-tile-report')!);
+    await vi.waitFor(
+      () => {
+        expect(queryTestId('report-studio-view')).not.toBeNull();
+      },
+      { timeout: 5000 },
+    );
+
+    await clickEl(queryTestId('lecture-mode-notes')!);
+    await flushUi();
+    await clickEl(queryTestId('studio-launcher-trigger')!);
+    await vi.waitFor(() => {
+      expect(queryTestId('studio-launcher-tile-practice')?.textContent).toMatch(/\d+ due/);
+    });
 
     // Select Action Hub tile -> enters Lecture Studio › Action Hub
     await clickEl(queryTestId('studio-launcher-tile-tasks')!);

@@ -560,6 +560,44 @@ export class StudioArtifactsStore {
     return this.deleteRecord('mindmaps', id, scope);
   }
 
+  // Convenience typed Practice & Recall helpers
+  listQuizzes(scope: StudioScopeRef): Promise<StudioQuizSet[]> {
+    return this.listByScope('quizzes', scope.scopeKind, scope.scopeId);
+  }
+
+  saveQuiz(quiz: StudioQuizSet): Promise<StudioQuizSet> {
+    return this.putRecord('quizzes', quiz);
+  }
+
+  deleteQuiz(id: string, scope?: StudioScopeRef): Promise<void> {
+    return this.deleteRecord('quizzes', id, scope);
+  }
+
+  listFlashcardDecks(scope: StudioScopeRef): Promise<StudioFlashcardDeck[]> {
+    return this.listByScope('flashcard_decks', scope.scopeKind, scope.scopeId);
+  }
+
+  saveFlashcardDeck(deck: StudioFlashcardDeck): Promise<StudioFlashcardDeck> {
+    return this.putRecord('flashcard_decks', deck);
+  }
+
+  deleteFlashcardDeck(id: string, scope?: StudioScopeRef): Promise<void> {
+    return this.deleteRecord('flashcard_decks', id, scope);
+  }
+
+  // Convenience typed Report Studio helpers
+  listReports(scope: StudioScopeRef): Promise<StudioReportDocument[]> {
+    return this.listByScope('reports', scope.scopeKind, scope.scopeId);
+  }
+
+  saveReport(doc: StudioReportDocument): Promise<StudioReportDocument> {
+    return this.putRecord('reports', doc);
+  }
+
+  deleteReport(id: string, scope?: StudioScopeRef): Promise<void> {
+    return this.deleteRecord('reports', id, scope);
+  }
+
   async getScopeCounts(
     scope: StudioScopeRef,
     nowMs: number = Date.now(),

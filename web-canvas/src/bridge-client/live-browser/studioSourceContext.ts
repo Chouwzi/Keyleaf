@@ -7,14 +7,23 @@ import {
 } from '../../shared/noteFormatting';
 import { filterPrivateNotesForExport, reviewNotePrivacy } from '../../shared/notePrivacy';
 import { formatScreenCaptureStub, isScreenCaptureBlock } from '../../shared/screenCapturePayload';
-import type { StudioScopeKind, StudioScopePrivacyInfo } from '../../shared/studioArtifactTypes';
-import type { Course, Lecture, NoteBlock } from '../types';
+import type {
+  StudioScopeKind,
+  StudioScopePrivacyInfo,
+  StudioScopeRef,
+  StudioScopeSummary,
+} from '../../shared/studioArtifactTypes';
+import type { StudioScopeNoteEntry } from '../studioArtifactBridge';
+import type { AppSettings, Course, Lecture, NoteBlock } from '../types';
+import type { HostedSynthesisBridge } from '../pwa/hostedSynthesisBridge';
+import type { PcAiClientLike } from './pcAiPipeline';
 import type {
   CourseQaStoreReader,
   IndexedCourseLecture,
   PublicBlocksFilter,
 } from './pcCourseQa';
-import { formatCitationTimestamp } from './pcTutorChat';
+import { formatCitationTimestamp, type TutorChatMessage } from './pcTutorChat';
+import type { StudioStoreScopeCounts } from './studioArtifactsStore';
 
 export const STUDIO_CONTEXT_CHAR_BUDGET = 48_000;
 const MAX_VISUAL_INLINE_CHARS = 450;
@@ -97,9 +106,9 @@ function computeSourceSignature(lectures: readonly IndexedCourseLecture[]): stri
   return `sig_${(hash >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-function sanitizeEntitySegment(raw: string): string {
+export function toStudioEntitySegment(raw: string, maxLen = 96): string {
   let out = '';
-  for (let i = 0; i < raw.length && out.length < 100; i += 1) {
+  for (let i = 0; i < raw.length && out.length < maxLen; i += 1) {
     const ch = raw[i]!;
     const code = ch.charCodeAt(0);
     const isValid =
@@ -113,6 +122,18 @@ function sanitizeEntitySegment(raw: string): string {
   return out || 'scope';
 }
 
+export function buildPrefixedStudioLectureId(prefix: string, rawSegment: string): string {
+  const candidate = `${prefix}${toStudioEntitySegment(rawSegment)}`.slice(0, 128);
+  return ENTITY_ID_REGEX.test(candidate) ? candidate : `${prefix}scope`;
+}
+
+export function hasUsableByokConfig(settings: AppSettings | undefined): boolean {
+  if (!settings) return false;
+  const hasUrl = settings.baseUrl.trim().length > 0;
+  const hasModel = (settings.consolidatorModel.trim() || settings.liveModel.trim()).length > 0;
+  return hasUrl && hasModel;
+}
+
 /**
  * Guardrail M5: produces a strictly `ENTITY_ID_REGEX`-valid lectureId when
  * routing Course-wide or Lecture-scoped Studio generation through HostedSynthesisBridge.
@@ -123,7 +144,7 @@ export function buildHostedStudioLectureId(scopeKind: StudioScopeKind, scopeId: 
     return trimmed;
   }
   const prefix = scopeKind === 'course' ? 'studio_course_' : 'studio_lec_';
-  const candidate = `${prefix}${sanitizeEntitySegment(trimmed)}`.slice(0, 128);
+  const candidate = `${prefix}${toStudioEntitySegment(trimmed, 100)}`.slice(0, 128);
   return ENTITY_ID_REGEX.test(candidate) ? candidate : `${prefix}scope`;
 }
 
@@ -323,6 +344,54 @@ export function extractPrivacyInfo(context: StudioSourceContext | null): StudioS
   };
 }
 
+export function readStudioScopePrivacyInfo(
+  store: CourseQaStoreReader,
+  scope: StudioScopeRef,
+): StudioScopePrivacyInfo {
+  return extractPrivacyInfo(
+    buildStudioSourceContext({
+      store,
+      scopeKind: scope.scopeKind,
+      scopeId: scope.scopeId,
+    }),
+  );
+}
+
+export async function readStudioScopeSummary(
+  store: CourseQaStoreReader,
+  getScopeCounts: (scope: StudioScopeRef, nowMs?: number) => Promise<StudioStoreScopeCounts>,
+  scope: StudioScopeRef,
+  nowMs: number,
+): Promise<StudioScopeSummary> {
+  const counts = await getScopeCounts(scope, nowMs);
+  const privacy = readStudioScopePrivacyInfo(store, scope);
+  return {
+    ...counts,
+    excludedPrivateCount: privacy.excludedPrivateCount,
+    publicBlockCount: privacy.publicBlockCount,
+    privacyUnavailable: privacy.privacyUnavailable,
+  };
+}
+
+export function readStudioScopeNoteBlocks(
+  store: CourseQaStoreReader,
+  scope: StudioScopeRef,
+): readonly StudioScopeNoteEntry[] {
+  const ctx = buildStudioSourceContext({
+    store,
+    scopeKind: scope.scopeKind,
+    scopeId: scope.scopeId,
+  });
+  if (!ctx) return [];
+  return ctx.lectures.map((entry) => ({
+    lectureId: entry.lecture.id,
+    lectureTitle: entry.lecture.title,
+    durationMs: entry.lecture.durationMs,
+    audioPath: entry.lecture.audioPath,
+    publicBlocks: entry.publicBlocks,
+  }));
+}
+
 export function detectStudioSessionMode(context: StudioSourceContext): StudioSessionContextMode {
   let meetingCount = 0;
   let studyCount = 0;
@@ -378,4 +447,70 @@ export function buildHostedStudioRequestPayload(
     syntheticBlocks,
     scopedQuestion,
   };
+}
+
+export interface StudioStructuredJsonRequestParams {
+  store: CourseQaStoreReader;
+  context: StudioSourceContext;
+  hostedLectureId: string;
+  messages: TutorChatMessage[];
+  aiClient?: PcAiClientLike;
+  hostedBridge?: HostedSynthesisBridge | null;
+  isHostedActive?: boolean;
+  onFallbackModel?: (slot: 'fast' | 'deep', model: string | null) => void;
+  temperature?: number;
+}
+
+/**
+ * Shared Hosted Cloud + BYOK structured-JSON transport for Post-Session Studio
+ * generators (Practice, Report, Mindmap). Always routes Hosted calls via
+ * `HostedSynthesisBridge` with an `ENTITY_ID_REGEX`-valid `hostedLectureId`
+ * and never sends `max_tokens` in BYOK mode (Guardrail G3).
+ */
+export async function requestStudioStructuredJson(
+  params: Readonly<StudioStructuredJsonRequestParams>,
+): Promise<{ raw: string | null; fallbackReason?: string }> {
+  const {
+    store,
+    context,
+    hostedLectureId,
+    messages,
+    aiClient,
+    hostedBridge = null,
+    isHostedActive = false,
+    onFallbackModel,
+    temperature = 0.3,
+  } = params;
+  try {
+    if (isHostedActive && hostedBridge) {
+      const instruction = `${messages[0]!.content.split('PUBLIC NOTES:')[0]}\n${messages[1]!.content}`;
+      const payload = buildHostedStudioRequestPayload(context, instruction);
+      const syntheticBlocks = payload.syntheticBlocks.map((b) => ({
+        ...b,
+        lectureId: hostedLectureId,
+      }));
+      const settings = store.getInternalSettings?.();
+      const res = await hostedBridge.askQuestion({
+        lectureId: hostedLectureId,
+        question: payload.scopedQuestion,
+        settings: { consolidatorModel: settings?.consolidatorModel ?? '' },
+        courseGlossary: context.glossaryHint,
+        recentTranscripts: [],
+        existingBlocks: syntheticBlocks,
+        nextRevision: 1,
+      });
+      onFallbackModel?.('deep', res.fallbackModelUsed);
+      return { raw: res.answerMd };
+    }
+    if (aiClient?.completeStructuredJson) {
+      const settings = store.getInternalSettings?.();
+      if (settings && hasUsableByokConfig(settings)) {
+        const res = await aiClient.completeStructuredJson(settings, messages, { temperature });
+        return { raw: res.rawContent };
+      }
+    }
+    return { raw: null, fallbackReason: 'not_configured' };
+  } catch (err) {
+    return { raw: null, fallbackReason: err instanceof Error ? err.message : 'offline' };
+  }
 }
