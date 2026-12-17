@@ -1,0 +1,481 @@
+/* Apple HIG Liquid Glass Onboarding Guide & Visual-Only Ghost Cursor Styles */
+/* Isolated module stylesheet: zero CSS gradients, semantic tokens only. */
+
+@keyframes kl-onboarding-card-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes kl-ghost-cursor-press {
+  0% {
+    transform: scale(1) rotate(0deg);
+  }
+  42% {
+    transform: scale(0.84) rotate(-3deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes kl-ghost-ripple-expand {
+  0% {
+    transform: scale(0.35);
+    opacity: 0.55;
+  }
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes kl-touch-cue-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  42% {
+    transform: scale(0.86);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* First-Run Liquid Glass Welcome Invite (z-index: 35, non-blocking shell)    */
+/* -------------------------------------------------------------------------- */
+
+.kl-onboarding-invite-shell {
+  position: fixed;
+  z-index: 35;
+  left: 12px;
+  right: 12px;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.kl-onboarding-invite-card {
+  pointer-events: auto;
+  width: 100%;
+  max-width: 440px;
+  box-sizing: border-box;
+  border-radius: 16px;
+  padding: 14px 16px;
+  color: var(--text-primary);
+  background-color: var(--glass-bg-regular);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
+  animation: kl-onboarding-card-in 240ms var(--ease-apple-spring) both;
+}
+
+@media (min-width: 960px) {
+  .kl-onboarding-invite-shell {
+    left: auto;
+    right: 20px;
+    bottom: 20px;
+    width: min(332px, calc(100vw - 24px));
+    display: block;
+  }
+
+  .kl-onboarding-invite-card {
+    max-width: none;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Active 4-Step Portal, SVG Cutout Scrim & Focus Halo (z-index: 45)          */
+/* -------------------------------------------------------------------------- */
+
+.kl-onboarding-portal {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  overflow: hidden;
+}
+
+.kl-onboarding-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.kl-onboarding-scrim-fill {
+  fill: rgba(15, 23, 42, 0.34);
+  transition: fill 200ms ease;
+}
+
+[data-theme="dark"] .kl-onboarding-scrim-fill,
+.kl-onboarding-scrim[data-theme="dark"] .kl-onboarding-scrim-fill {
+  fill: rgba(0, 0, 0, 0.56);
+}
+
+.kl-onboarding-scrim-cutout,
+.kl-onboarding-scrim mask rect[data-onboarding-cutout="true"] {
+  transition:
+    x 260ms var(--ease-apple-spring),
+    y 260ms var(--ease-apple-spring),
+    width 260ms var(--ease-apple-spring),
+    height 260ms var(--ease-apple-spring),
+    rx 260ms var(--ease-apple-spring),
+    ry 260ms var(--ease-apple-spring);
+}
+
+.kl-onboarding-halo {
+  position: fixed;
+  z-index: 3;
+  pointer-events: none;
+  box-sizing: border-box;
+  background-color: transparent;
+  border: 2px solid var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft-alpha);
+  transition:
+    transform 260ms var(--ease-apple-spring),
+    top 260ms var(--ease-apple-spring),
+    left 260ms var(--ease-apple-spring),
+    width 260ms var(--ease-apple-spring),
+    height 260ms var(--ease-apple-spring),
+    border-radius 260ms var(--ease-apple-spring),
+    opacity 180ms ease;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Adaptive Liquid Glass Coach Card, Beak & Pill Progress Dots                */
+/* -------------------------------------------------------------------------- */
+
+.kl-onboarding-card {
+  position: fixed;
+  z-index: 4;
+  left: 12px;
+  right: 12px;
+  max-width: 440px;
+  margin-inline: auto;
+  pointer-events: auto;
+  box-sizing: border-box;
+  border-radius: 18px;
+  padding: 14px 16px;
+  color: var(--text-primary);
+  background-color: var(--glass-bg-regular);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-glass);
+  animation: kl-onboarding-card-in 240ms var(--ease-apple-spring) both;
+  transition:
+    top 260ms var(--ease-apple-spring),
+    left 260ms var(--ease-apple-spring),
+    bottom 260ms var(--ease-apple-spring),
+    opacity 200ms ease,
+    transform 240ms var(--ease-apple-spring);
+}
+
+.kl-onboarding-card[data-mobile-dock="bottom"] {
+  top: auto;
+  bottom: max(14px, env(safe-area-inset-bottom));
+}
+
+.kl-onboarding-card[data-mobile-dock="top"] {
+  top: max(64px, calc(env(safe-area-inset-top) + 58px));
+  bottom: auto;
+}
+
+.kl-onboarding-card-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.kl-onboarding-card-body {
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.kl-onboarding-card-cue {
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.kl-onboarding-beak {
+  display: none;
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+  box-sizing: border-box;
+  background-color: var(--glass-bg-regular);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+
+@media (min-width: 960px) {
+  .kl-onboarding-card {
+    left: auto;
+    right: auto;
+    bottom: auto;
+    margin-inline: 0;
+    width: min(308px, calc(100vw - 24px));
+    max-width: none;
+    border-radius: 16px;
+  }
+
+  .kl-onboarding-beak {
+    display: block;
+  }
+
+  .kl-onboarding-card[data-placement="bottom"] .kl-onboarding-beak,
+  .kl-onboarding-beak[data-placement="bottom"] {
+    top: -5px;
+    left: var(--kl-beak-offset, 50%);
+    transform: translateX(-50%) rotate(45deg);
+    clip-path: polygon(0 0, 100% 0, 0 100%);
+    border-top: 1px solid var(--glass-border);
+    border-left: 1px solid var(--glass-border);
+  }
+
+  .kl-onboarding-card[data-placement="top"] .kl-onboarding-beak,
+  .kl-onboarding-beak[data-placement="top"] {
+    bottom: -5px;
+    left: var(--kl-beak-offset, 50%);
+    transform: translateX(-50%) rotate(45deg);
+    clip-path: polygon(100% 0, 100% 100%, 0 100%);
+    border-bottom: 1px solid var(--glass-border);
+    border-right: 1px solid var(--glass-border);
+  }
+
+  .kl-onboarding-card[data-placement="right"] .kl-onboarding-beak,
+  .kl-onboarding-beak[data-placement="right"] {
+    left: -5px;
+    top: var(--kl-beak-offset, 50%);
+    transform: translateY(-50%) rotate(45deg);
+    clip-path: polygon(0 0, 0 100%, 100% 100%);
+    border-bottom: 1px solid var(--glass-border);
+    border-left: 1px solid var(--glass-border);
+  }
+
+  .kl-onboarding-card[data-placement="left"] .kl-onboarding-beak,
+  .kl-onboarding-beak[data-placement="left"] {
+    right: -5px;
+    top: var(--kl-beak-offset, 50%);
+    transform: translateY(-50%) rotate(45deg);
+    clip-path: polygon(0 0, 100% 0, 100% 100%);
+    border-top: 1px solid var(--glass-border);
+    border-right: 1px solid var(--glass-border);
+  }
+}
+
+.kl-onboarding-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.kl-onboarding-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background-color: var(--border-strong);
+  opacity: 0.65;
+  transition:
+    width 240ms var(--ease-apple-spring),
+    background-color 200ms ease,
+    opacity 200ms ease;
+}
+
+.kl-onboarding-dot[data-completed="true"] {
+  background-color: var(--accent);
+  opacity: 0.45;
+}
+
+.kl-onboarding-dot[data-active="true"],
+.kl-onboarding-dot-active {
+  width: 18px;
+  background-color: var(--accent);
+  opacity: 1;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Visual-Only Animated Ghost Cursor & Coarse Touch Tap Cue                   */
+/* -------------------------------------------------------------------------- */
+
+.kl-ghost-cursor {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  will-change: transform, opacity;
+  opacity: 1;
+  transition: opacity 160ms ease;
+}
+
+.kl-ghost-cursor[data-gliding="true"] {
+  transition:
+    transform 680ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 160ms ease;
+}
+
+.kl-ghost-cursor[data-phase="breathe"] {
+  opacity: 0.78;
+}
+
+.kl-ghost-cursor[data-yielded="true"] {
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.kl-ghost-pointer {
+  position: relative;
+  display: block;
+  width: 22px;
+  height: 26px;
+  margin-left: -2px;
+  margin-top: -2px;
+  pointer-events: none;
+  transform-origin: 2px 2px;
+  will-change: transform;
+}
+
+.kl-ghost-pointer-pressing {
+  animation: kl-ghost-cursor-press 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.kl-ghost-pointer-svg {
+  display: block;
+  width: 22px;
+  height: 26px;
+  overflow: visible;
+  filter: drop-shadow(0 3px 6px rgba(15, 23, 42, 0.34));
+}
+
+[data-theme="dark"] .kl-ghost-pointer-svg {
+  filter: drop-shadow(0 4px 8px rgba(0, 0, 0, 0.58));
+}
+
+.kl-ghost-ripple {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 26px;
+  height: 26px;
+  margin-left: -13px;
+  margin-top: -13px;
+  border-radius: 9999px;
+  border: 2px solid var(--accent);
+  background-color: var(--accent-soft-alpha);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: kl-ghost-ripple-expand 520ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.kl-touch-cue {
+  position: relative;
+  display: block;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.kl-touch-cue-ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+  border-radius: 9999px;
+  box-sizing: border-box;
+  border: 2px solid var(--accent);
+  background-color: var(--accent-soft-alpha);
+  box-shadow: 0 0 0 3px var(--accent-soft-alpha);
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.kl-touch-cue-ring-pressing {
+  animation: kl-touch-cue-pulse 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.kl-touch-cue-ripple {
+  width: 28px;
+  height: 28px;
+  margin-left: -14px;
+  margin-top: -14px;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Accessibility Fallbacks: Reduced Transparency, High Contrast, Motion       */
+/* -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .kl-onboarding-invite-card,
+  .kl-onboarding-card {
+    background-color: var(--glass-bg-opaque);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border: 1.5px solid var(--border-strong);
+  }
+
+  .kl-onboarding-beak {
+    background-color: var(--glass-bg-opaque);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    border-color: var(--border-strong);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kl-onboarding-invite-shell,
+  .kl-onboarding-invite-card,
+  .kl-onboarding-portal,
+  .kl-onboarding-scrim,
+  .kl-onboarding-scrim-fill,
+  .kl-onboarding-scrim-cutout,
+  .kl-onboarding-scrim mask rect[data-onboarding-cutout="true"],
+  .kl-onboarding-halo,
+  .kl-onboarding-card,
+  .kl-onboarding-beak,
+  .kl-onboarding-dots,
+  .kl-onboarding-dot,
+  .kl-ghost-cursor,
+  .kl-ghost-pointer,
+  .kl-ghost-pointer-pressing,
+  .kl-ghost-ripple,
+  .kl-touch-cue,
+  .kl-touch-cue-ring,
+  .kl-touch-cue-ring-pressing,
+  .kl-touch-cue-ripple {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .kl-ghost-cursor,
+  .kl-touch-cue {
+    display: none !important;
+  }
+}
