@@ -3974,11 +3974,6 @@ function WorkspaceShellInner() {
                 }}
               />
 
-              <RefinementStatusBanner
-                status={displayRefinement}
-                activeLectureId={doc.state.activeLectureId}
-              />
-
               {isMeetingCaptureActive && (
                 <SmartCaptureToolbarButton
                   status={smartCaptureStatus}
@@ -3991,6 +3986,12 @@ function WorkspaceShellInner() {
                   }
                 />
               )}
+
+              <RefinementStatusBanner
+                status={displayRefinement}
+                activeLectureId={doc.state.activeLectureId}
+                stackedBelowCapture={isMeetingCaptureActive}
+              />
 
               {isCompact && canOpenLectureStudio ? (
                 <div

@@ -51,6 +51,7 @@ function mountShellWithRefinementHook(useLocalPersistence = true): {
   el: HTMLElement;
   runtime: HostRuntime;
   emitRefinement: (status: RefinementStatus) => void;
+  emitMeetingRecording: (lectureId: string) => void;
 } {
   const store = useLocalPersistence
     ? new NotebookStore({
@@ -96,6 +97,25 @@ function mountShellWithRefinementHook(useLocalPersistence = true): {
               ...status,
               progress: normalizedProgress,
             },
+          },
+        });
+      });
+    },
+    emitMeetingRecording: (lectureId: string) => {
+      act(() => {
+        link.pushFrame({
+          frame: 'state_patch',
+          kind: 'delta',
+          generation: runtime.read().generations.capture,
+          domain: 'capture',
+          patch: {
+            captureState: 'RECORDING',
+            lectureId,
+            activeSourceId: 'meeting-tab',
+            captureSources: [
+              { id: 'mic-default', label: 'Microphone', kind: 'mic' },
+              { id: 'meeting-tab', label: 'Meeting tab', kind: 'meeting' },
+            ],
           },
         });
       });
@@ -443,5 +463,42 @@ describe('Task 3: Note Style Selector, Natural-Language Instructions & Live Refi
       'custom',
       { customPrompt: 'Focus on proofs and Big-O' },
     );
+  });
+
+  it('keeps SmartCaptureToolbarButton above RefinementStatusBanner with identical canvas-aligned width', () => {
+    mockViewportWidth(1440);
+    const { el, runtime, emitRefinement, emitMeetingRecording } = mountShellWithRefinementHook();
+    const activeLectureId = runtime.read().document.activeLectureId!;
+
+    emitMeetingRecording(activeLectureId);
+    emitRefinement({
+      lectureId: activeLectureId,
+      phase: 'refining_window',
+      label: 'Organizing recent notes...',
+      progress: 0.45,
+    });
+
+    const captureToolbar = el.querySelector('[data-smart-capture-toolbar="true"]') as HTMLElement;
+    const bannerShell = el.querySelector(
+      '[data-testid="refinement-status-banner-shell"]',
+    ) as HTMLElement;
+    const bannerCard = el.querySelector('[data-testid="refinement-status-banner"]') as HTMLElement;
+
+    expect(captureToolbar).not.toBeNull();
+    expect(bannerShell).not.toBeNull();
+    expect(bannerCard).not.toBeNull();
+
+    // Screen capture toolbar stays anchored above the organizing/final banner (never pushed down)
+    expect(
+      captureToolbar.compareDocumentPosition(bannerShell) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Both share the exact same canonical canvas width & scrollbar-gutter alignment classes
+    expect(captureToolbar.className).toContain('[scrollbar-gutter:stable_both-edges]');
+    expect(bannerShell.className).toContain('[scrollbar-gutter:stable_both-edges]');
+    const captureInner = captureToolbar.firstElementChild as HTMLElement;
+    const bannerInner = bannerShell.firstElementChild as HTMLElement;
+    expect(captureInner.className).toBe(bannerInner.className);
+    expect(bannerCard.className).toContain('rounded-xl');
   });
 });
