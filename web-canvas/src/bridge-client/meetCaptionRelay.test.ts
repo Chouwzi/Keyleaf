@@ -8,6 +8,14 @@ import {
 } from './browserLiveHostLink';
 import { createHostRuntime } from './hostRuntime';
 import { subscribeToMeetingWorkspace } from './meetWorkspace';
+import {
+  isTrustedMeetWorkspacePayload,
+  MAX_STAGE_FRAME_BYTES,
+  parseMeetCallStatusMessage,
+  parseMeetStageFrameMessage,
+  parseMeetStageHeartbeatMessage,
+  parseMeetStagePurgeMessage,
+} from './meetStageRelay';
 import type { HostToWebFrame, TelemetryFrame } from './hostLink';
 import type { PcAiClientLike } from './live-browser/pcAiPipeline';
 import type {
@@ -730,6 +738,642 @@ describe('Pinned Chrome extension origin validation & MEET_CAPTION_LINE relay', 
     expect(runtime.read().capture.lectureId).toBeNull();
     expect(runtime.read().capture.permissions.microphoneGranted).toBe(true);
     expect(runtime.read().document.lectures).toHaveLength(0);
+
+    runtime.dispose();
+  });
+
+  it('whitelists and validates MEET_STAGE_FRAME, MEET_STAGE_HEARTBEAT, MEET_STAGE_PURGE, and extended YouTube/Meet MEET_CALL_STATUS while rejecting malformed or oversized payloads', async () => {
+    const allowed = new Set([PINNED_MEET_EXTENSION_ORIGIN]);
+    const validWebp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x20, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+      0x01, 0x02, 0x03, 0x04,
+    ]);
+    const validPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+
+    // 1. Extended MEET_CALL_STATUS (YouTube + google-meet alias)
+    const ytStatus = parseMeetCallStatusMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_CALL_STATUS',
+          callStatus: {
+            inCall: true,
+            provider: 'youtube',
+            callCode: 'ytVid_12345',
+            videoId: 'ytVid_12345',
+            callTitle: 'Linear Algebra Lecture 5',
+            presenting: true,
+            adPlaying: false,
+            stageSource: 'video',
+            stageDimensions: { width: 1280, height: 720 },
+          },
+        },
+      },
+      allowed,
+    );
+    expect(ytStatus).toEqual({
+      inCall: true,
+      provider: 'youtube',
+      callCode: 'ytVid_12345',
+      callTitle: 'Linear Algebra Lecture 5',
+      videoId: 'ytVid_12345',
+      presenting: true,
+      adPlaying: false,
+      stageSource: 'video',
+      stageDimensions: { width: 1280, height: 720 },
+    });
+
+    const aliasStatus = parseMeetCallStatusMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_CALL_STATUS',
+          callStatus: { inCall: true, provider: 'google-meet', presenting: false, stageSource: 'none' },
+        },
+      },
+      allowed,
+    );
+    expect(aliasStatus?.provider).toBe('meet');
+    expect(aliasStatus?.presenting).toBe(false);
+    expect(aliasStatus?.stageSource).toBe('none');
+
+    // Reject unknown provider & untrusted origin
+    expect(
+      parseMeetCallStatusMessage(
+        {
+          origin: 'https://evil.example',
+          data: { source: 'keyleaf-meet-extension', type: 'MEET_CALL_STATUS', callStatus: { inCall: true } },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+    expect(
+      parseMeetCallStatusMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_CALL_STATUS',
+            callStatus: { inCall: true, provider: 'unknown-app' },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // 2. MEET_STAGE_FRAME accepts Transferable ArrayBuffer & Uint8Array, rejects bad magic / >600 KiB / invalid dims
+    const frameBuf = validWebp.slice().buffer;
+    const parsedFrame = parseMeetStageFrameMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_STAGE_FRAME',
+          frame: {
+            frameId: 'ext_yt_1',
+            provider: 'youtube',
+            stageSource: 'video',
+            capturedAtMs: 50_000,
+            width: 1280,
+            height: 720,
+            sourceWidth: 1920,
+            sourceHeight: 1080,
+            mimeType: 'image/webp',
+            encodedBuffer: frameBuf,
+            byteLength: validWebp.byteLength,
+            dHash: '0123456789abcdef',
+            coreDHash: 'fedcba9876543210',
+            stageRectNorm: [100, 50, 820, 750],
+            stageRectReliable: true,
+            nonChatterMad: 0.4,
+            isSettled: true,
+            chatterTileRatio: 0.1,
+            captureEpoch: 2,
+            videoId: 'ytVid_12345',
+          },
+        },
+      },
+      allowed,
+    );
+    expect(parsedFrame).not.toBeNull();
+    expect(parsedFrame!.provider).toBe('youtube');
+    expect(parsedFrame!.encodedBytes.byteLength).toBe(validWebp.byteLength);
+    expect(parsedFrame!.stageRectNorm).toEqual([100, 50, 820, 750]);
+
+    // Reject PNG bytes masquerading as WebP
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'youtube',
+              stageSource: 'video',
+              width: 1280,
+              height: 720,
+              mimeType: 'image/webp',
+              encodedBuffer: validPng.buffer,
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // Reject oversized frame (> 600 KiB)
+    const oversized = new Uint8Array(MAX_STAGE_FRAME_BYTES + 1);
+    oversized.set(validWebp, 0);
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'meet',
+              stageSource: 'video',
+              width: 1280,
+              height: 720,
+              mimeType: 'image/webp',
+              encodedBuffer: oversized,
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // Reject out-of-range dimensions & invalid stageRectNorm
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'meet',
+              stageSource: 'video',
+              width: 32,
+              height: 720,
+              mimeType: 'image/webp',
+              encodedBuffer: validWebp,
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'meet',
+              stageSource: 'video',
+              width: 1280,
+              height: 720,
+              mimeType: 'image/webp',
+              encodedBuffer: validWebp,
+              stageRectNorm: [900, 100, 200, 800],
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // 3. MEET_STAGE_HEARTBEAT & MEET_STAGE_PURGE validation
+    const hb = parseMeetStageHeartbeatMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_STAGE_HEARTBEAT',
+          heartbeat: {
+            provider: 'youtube',
+            presenting: false,
+            adPlaying: true,
+            stageSource: 'none',
+            capturedAtMs: 55_000,
+            probeCoreDHash: '0123456789abcdef',
+            stageRectNorm: [80, 60, 840, 780],
+            stageRectReliable: true,
+            probeLowMotion: true,
+            nonChatterMad: 0.2,
+            captureEpoch: 3,
+            videoId: 'ytVid_12345',
+          },
+        },
+      },
+      allowed,
+    );
+    expect(hb).toMatchObject({
+      provider: 'youtube',
+      presenting: false,
+      adPlaying: true,
+      stageSource: 'none',
+      probeCoreDHash: '0123456789abcdef',
+    });
+
+    const purge = parseMeetStagePurgeMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_STAGE_PURGE',
+          purge: {
+            provider: 'youtube',
+            reason: 'video_switched',
+            windowMs: 90_000,
+            capturedAtMs: 60_000,
+            probeCoreDHash: null,
+            stageRectNorm: null,
+            stageRectReliable: false,
+            probeLowMotion: false,
+            captureEpoch: 4,
+            videoId: 'ytVid_next',
+          },
+        },
+      },
+      allowed,
+    );
+    expect(purge).toMatchObject({ provider: 'youtube', reason: 'video_switched', windowMs: 90_000 });
+
+    // Reject purge > 90_000ms or unknown reason
+    expect(
+      parseMeetStagePurgeMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_PURGE',
+            purge: { provider: 'youtube', reason: 'ad_started', windowMs: 90_001 },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+    expect(
+      parseMeetStagePurgeMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_PURGE',
+            purge: { provider: 'youtube', reason: 'drop_everything', windowMs: 4_000 },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // 4. meetWorkspace relay forwards MEET_STAGE_FRAME/HEARTBEAT/PURGE without retaining frames in latestStatus!
+    const parent = {} as Window;
+    const href = 'https://example.test/notes?live=1&meet=1';
+    const winListeners = new Set<(event: MessageEvent) => void>();
+    const relayWin = {
+      parent,
+      location: { href },
+      addEventListener: (_type: string, listener: (event: MessageEvent) => void) =>
+        winListeners.add(listener),
+      removeEventListener: (_type: string, listener: (event: MessageEvent) => void) =>
+        winListeners.delete(listener),
+    } as unknown as Window;
+
+    const received: unknown[] = [];
+    const detachPrimary = subscribeToMeetingWorkspace(
+      relayWin,
+      allowed,
+      (msg) => received.push(msg.data),
+      true,
+    );
+    const port = {
+      onmessage: null as null | ((event: { data: unknown }) => void),
+      postMessage: vi.fn(),
+      close: vi.fn(),
+    };
+    for (const listener of winListeners) {
+      listener({
+        source: parent,
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: { type: 'KEYLEAF_WORKSPACE_CONNECT', url: href },
+        ports: [port],
+      } as unknown as MessageEvent);
+    }
+    port.onmessage?.({
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_CALL_STATUS',
+        callStatus: { inCall: true, provider: 'youtube', presenting: true, stageSource: 'video' },
+      },
+    });
+    port.onmessage?.({
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_STAGE_FRAME',
+        frame: {
+          provider: 'youtube',
+          stageSource: 'video',
+          width: 1280,
+          height: 720,
+          mimeType: 'image/webp',
+          encodedBuffer: validWebp.slice().buffer,
+        },
+      },
+    });
+    // Invalid frame (bad magic) must be dropped at meetWorkspace boundary
+    port.onmessage?.({
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_STAGE_FRAME',
+        frame: {
+          provider: 'youtube',
+          stageSource: 'video',
+          width: 1280,
+          height: 720,
+          mimeType: 'image/webp',
+          encodedBuffer: validPng.buffer,
+        },
+      },
+    });
+    port.onmessage?.({
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_STAGE_HEARTBEAT',
+        heartbeat: { provider: 'youtube', presenting: true, adPlaying: false, stageSource: 'video' },
+      },
+    });
+    port.onmessage?.({
+      data: {
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_STAGE_PURGE',
+        purge: { provider: 'youtube', reason: 'ad_started', windowMs: 4_000 },
+      },
+    });
+    expect(received.map((m) => (m as { type: string }).type)).toEqual([
+      'MEET_CALL_STATUS',
+      'MEET_STAGE_FRAME',
+      'MEET_STAGE_HEARTBEAT',
+      'MEET_STAGE_PURGE',
+    ]);
+
+    // Late subscriber MUST receive ONLY the cached MEET_CALL_STATUS, never a retained stage frame!
+    const lateSeen: unknown[] = [];
+    const detachLate = subscribeToMeetingWorkspace(relayWin, allowed, (msg) =>
+      lateSeen.push(msg.data),
+    );
+    expect(lateSeen).toHaveLength(1);
+    expect((lateSeen[0] as { type: string }).type).toBe('MEET_CALL_STATUS');
+    detachLate();
+    detachPrimary();
+
+    // 5. BrowserLiveHostLink routes YouTube MEET_CALL_STATUS + MEET_CAPTION_LINE + MEET_STAGE_PURGE cleanly
+    const mockWin = createMockMessageWindow();
+    const audio = createFakeAudioSessionFactory();
+    const ai = createStubAiClient();
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'YouTube Study', colorHex: '#2563EB' });
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: audio.factory,
+      aiClient: ai.client,
+      targetWindow: mockWin as unknown as Window,
+      enableWebSpeechPreview: false,
+      supportsMeetingAudio: true,
+    });
+    const runtime = createHostRuntime(link);
+    const captions: TelemetryFrame[] = [];
+    runtime.observeTelemetry((frame) => {
+      if (frame.kind === 'caption') captions.push(frame);
+    });
+    runtime.start();
+
+    mockWin.dispatchMessage(PINNED_MEET_EXTENSION_ORIGIN, {
+      source: 'keyleaf-meet-extension',
+      type: 'MEET_CALL_STATUS',
+      callStatus: {
+        inCall: true,
+        provider: 'youtube',
+        callCode: 'ytLec01',
+        presenting: true,
+        adPlaying: false,
+        stageSource: 'video',
+      },
+    });
+    const started = await runtime.submit('capture.start', {
+      courseId: course.id,
+      sourceId: 'meeting_tab',
+    });
+    expect(started.ok).toBe(true);
+    // Audio-only session (no display video track) auto-activated SmartCaptureOrchestrator from YouTube status!
+    expect(link.getSmartCaptureStatus().available).toBe(true);
+    expect(link.getSmartCaptureStatus().mode).toBe('active');
+
+    // YouTube caption arrives & is emitted + attached
+    mockWin.dispatchMessage(PINNED_MEET_EXTENSION_ORIGIN, {
+      source: 'keyleaf-meet-extension',
+      type: 'MEET_CAPTION_LINE',
+      line: {
+        lineId: 'yt-ytLec01-1',
+        provider: 'youtube',
+        speaker: '3Blue1Brown',
+        text: 'Notice how the determinant scales area.',
+        timestampMs: 2_000,
+      },
+    });
+    expect(captions).toHaveLength(1);
+    expect(link.getMeetingCaptionHints(runtime.read().capture.lectureId!)).toContain(
+      '[3Blue1Brown]: Notice how the determinant scales area.',
+    );
+
+    // YouTube ad purge switches toolbar status to 'Paused during ad'
+    mockWin.dispatchMessage(PINNED_MEET_EXTENSION_ORIGIN, {
+      source: 'keyleaf-meet-extension',
+      type: 'MEET_STAGE_PURGE',
+      purge: {
+        provider: 'youtube',
+        reason: 'ad_started',
+        windowMs: 4_000,
+        capturedAtMs: 3_000,
+      },
+    });
+    expect(link.getSmartCaptureStatus()).toMatchObject({
+      available: true,
+      mode: 'paused',
+      paused: false,
+      statusMessage: 'Paused during ad',
+    });
+
+    // 6. 5K Retina stageDimensions & sourceWidth/sourceHeight up to 8192 are accepted while encoded width/height stays <= 4096
+    const retinaStatus = parseMeetCallStatusMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_CALL_STATUS',
+          callStatus: {
+            inCall: true,
+            provider: 'youtube',
+            callCode: 'yt5kRetina',
+            presenting: true,
+            adPlaying: false,
+            stageSource: 'video',
+            stageDimensions: { width: 5120, height: 2880 },
+          },
+        },
+      },
+      allowed,
+    );
+    expect(retinaStatus?.stageDimensions).toEqual({ width: 5120, height: 2880 });
+
+    const retinaFrame = parseMeetStageFrameMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_STAGE_FRAME',
+          frame: {
+            frameId: 'retina_5k_1',
+            provider: 'youtube',
+            stageSource: 'video',
+            capturedAtMs: 5_000,
+            width: 1920,
+            height: 1080,
+            sourceWidth: 5120,
+            sourceHeight: 2880,
+            mimeType: 'image/webp',
+            encodedBuffer: validWebp.slice().buffer,
+            byteLength: validWebp.byteLength,
+          },
+        },
+      },
+      allowed,
+    );
+    expect(retinaFrame).not.toBeNull();
+    expect(retinaFrame?.width).toBe(1920);
+    expect(retinaFrame?.height).toBe(1080);
+    expect(retinaFrame?.sourceWidth).toBe(5120);
+    expect(retinaFrame?.sourceHeight).toBe(2880);
+
+    // Encoded output dimensions > 4096 and raw source dimensions > 8192 are still rejected
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'youtube',
+              stageSource: 'video',
+              width: 5120,
+              height: 2880,
+              mimeType: 'image/webp',
+              encodedBuffer: validWebp.slice().buffer,
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+    expect(
+      parseMeetStageFrameMessage(
+        {
+          origin: PINNED_MEET_EXTENSION_ORIGIN,
+          data: {
+            source: 'keyleaf-meet-extension',
+            type: 'MEET_STAGE_FRAME',
+            frame: {
+              provider: 'youtube',
+              stageSource: 'video',
+              width: 1920,
+              height: 1080,
+              sourceWidth: 9000,
+              sourceHeight: 5000,
+              mimeType: 'image/webp',
+              encodedBuffer: validWebp.slice().buffer,
+            },
+          },
+        },
+        allowed,
+      ),
+    ).toBeNull();
+
+    // 7. M4: isTrustedMeetWorkspacePayload, tight-buffer cloning for sliced Uint8Array views,
+    // and decompression-bomb header dimension rejection (> 4096px)
+    const oversizedBacking = new ArrayBuffer(2 * 1024 * 1024);
+    const slicedView = new Uint8Array(oversizedBacking, 128, validWebp.byteLength);
+    slicedView.set(validWebp);
+    const parsedFromSlice = parseMeetStageFrameMessage(
+      {
+        origin: PINNED_MEET_EXTENSION_ORIGIN,
+        data: {
+          source: 'keyleaf-meet-extension',
+          type: 'MEET_STAGE_FRAME',
+          frame: {
+            provider: 'youtube',
+            stageSource: 'video',
+            width: 1280,
+            height: 720,
+            mimeType: 'image/webp',
+            encodedBuffer: slicedView,
+            byteLength: validWebp.byteLength,
+          },
+        },
+      },
+      allowed,
+    );
+    expect(parsedFromSlice).not.toBeNull();
+    expect(parsedFromSlice!.encodedBytes.byteLength).toBe(validWebp.byteLength);
+    expect(parsedFromSlice!.encodedBytes.buffer.byteLength).toBe(validWebp.byteLength);
+
+    // Crafted 16383x16383 VP8X WebP bomb claiming 1280x720 is rejected by BOTH isTrustedMeetWorkspacePayload & parseMeetStageFrameMessage
+    const webpBomb = new Uint8Array(30);
+    webpBomb.set([0x52, 0x49, 0x46, 0x46, 22, 0, 0, 0, 0x57, 0x45, 0x42, 0x50], 0);
+    webpBomb.set([0x56, 0x50, 0x38, 0x58, 10, 0, 0, 0], 12);
+    webpBomb.set([0xfe, 0x3f, 0x00, 0xfe, 0x3f, 0x00], 24); // 16383 x 16383
+    const bombPayload = {
+      source: 'keyleaf-meet-extension',
+      type: 'MEET_STAGE_FRAME',
+      frame: {
+        provider: 'meet',
+        stageSource: 'video',
+        width: 1280,
+        height: 720,
+        mimeType: 'image/webp',
+        encodedBuffer: webpBomb.buffer,
+        byteLength: webpBomb.byteLength,
+      },
+    };
+    expect(isTrustedMeetWorkspacePayload(bombPayload)).toBe(false);
+    expect(
+      parseMeetStageFrameMessage({ origin: PINNED_MEET_EXTENSION_ORIGIN, data: bombPayload }, allowed),
+    ).toBeNull();
+
+    // Valid trusted payload still passes isTrustedMeetWorkspacePayload
+    expect(
+      isTrustedMeetWorkspacePayload({
+        source: 'keyleaf-meet-extension',
+        type: 'MEET_CALL_STATUS',
+        callStatus: { inCall: true, provider: 'meet', stageSource: 'video' },
+      }),
+    ).toBe(true);
+    expect(
+      isTrustedMeetWorkspacePayload({
+        source: 'evil-extension',
+        type: 'MEET_CALL_STATUS',
+        callStatus: { inCall: true },
+      }),
+    ).toBe(false);
 
     runtime.dispose();
   });

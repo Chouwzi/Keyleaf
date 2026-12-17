@@ -1,3 +1,5 @@
+import { isTrustedMeetWorkspacePayload } from './meetStageRelay';
+
 export type MeetingWorkspaceMessage = Pick<MessageEvent, 'data' | 'origin' | 'source'>;
 
 interface MeetingSubscriber {
@@ -38,9 +40,7 @@ function createRelay(win: Window): MeetingWorkspaceRelay {
     currentPort = port;
     const { origin, source } = event;
     port.onmessage = ({ data }) => {
-      if (currentPort !== port || !acceptsOrigin(origin) ||
-          data?.source !== 'keyleaf-meet-extension' ||
-          (data.type !== 'MEET_CALL_STATUS' && data.type !== 'MEET_CAPTION_LINE')) return;
+      if (currentPort !== port || !acceptsOrigin(origin) || !isTrustedMeetWorkspacePayload(data)) return;
       const message = { data, origin, source };
       if (data.type === 'MEET_CALL_STATUS') relay.latestStatus = message;
       for (const subscriber of subscribers) {

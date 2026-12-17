@@ -101,9 +101,12 @@
     };
   }
 
-  function observeMeeting(doc, location, send, Observer) {
+  function observeMeeting(doc, location, send, Observer, options = {}) {
+    const stageController = options.stageController ?? null;
     const prefix = Math.random().toString(36).slice(2, 9);
     let previousStatus = '';
+    let previousInCall = false;
+    let lastStageSig = '';
     let counter = 0;
     let activeLines = new WeakMap();
     let timer;
@@ -122,10 +125,29 @@
     function scan() {
       const provider = identifyPlatform(location);
       const { lines, ...status } = readMeeting(doc, location, provider);
-      const nextStatus = JSON.stringify([provider, status]);
+      const wasInCall = previousInCall;
+      previousInCall = status.inCall;
+      if (stageController) {
+        if (wasInCall && !status.inCall) {
+          stageController.bumpEpochAndPurge('session_ended', 90_000, { includeProbe: false });
+        }
+        stageController.setInCall(status.inCall, { videoId: status.callCode });
+      }
+      const stageState = status.inCall && stageController
+        ? stageController.pollStatusNow()
+        : { presenting: false, adPlaying: false, stageSource: 'none', stageDimensions: null };
+      lastStageSig = JSON.stringify(stageState);
+      const fullStatus = {
+        ...status,
+        presenting: stageState.presenting,
+        adPlaying: false,
+        stageSource: stageState.stageSource,
+        stageDimensions: stageState.stageDimensions,
+      };
+      const nextStatus = JSON.stringify([provider, fullStatus]);
       if (previousStatus !== nextStatus) {
         previousStatus = nextStatus;
-        send({ type: 'MEET_CALL_STATUS', provider, ...status });
+        send({ type: 'MEET_CALL_STATUS', provider, ...fullStatus });
       }
       const nextLines = new WeakMap();
       for (const { element, speaker: currentSpeaker, text, inferred, overlay } of lines) {
@@ -146,9 +168,17 @@
     });
     observer.observe(doc.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden', 'aria-hidden'] });
     const routeTimer = setInterval(() => {
-      if (lastHref === location.href) return;
-      lastHref = location.href;
-      scan();
+      if (lastHref !== location.href) {
+        lastHref = location.href;
+        scan();
+        return;
+      }
+      if (previousInCall && stageController) {
+        const nextStageSig = JSON.stringify(stageController.pollStatusNow());
+        if (nextStageSig !== lastStageSig) {
+          scan();
+        }
+      }
     }, 1000);
     const refresh = () => {
       previousStatus = '';
@@ -162,6 +192,7 @@
       clearTimeout(timer);
       clearInterval(routeTimer);
       doc.removeEventListener?.('visibilitychange', onVisibility);
+      stageController?.destroy();
     };
     return { stop, refresh };
   }
@@ -171,11 +202,36 @@
       !globalThis.__KeyleafMeetingMounted && (identifyPlatform(location) ||
         (isZoomHost(location.hostname) && location.pathname.startsWith('/wc/')))) {
     globalThis.__KeyleafMeetingMounted = true;
+    const provider = identifyPlatform(location) || (isZoomHost(location.hostname) ? 'zoom' : 'teams');
+    let refreshRef = null;
+    const stageController = globalThis.__KeyleafStageCapture?.createStageCaptureController({
+      provider,
+      chromeApi: chrome,
+      doc: document,
+      win: window,
+      getCallCode: () => (provider === 'zoom' ? location.pathname.match(/\d{6,}/)?.[0] ?? '' : ''),
+      onStageStatusChange: () => refreshRef?.(),
+    }) ?? null;
     const { stop, refresh } = observeMeeting(document, location, (data) => {
-      try { chrome.runtime.sendMessage(data).catch(() => {}); } catch { /* Extension reloaded. */ }
-    }, MutationObserver);
+      try {
+        const pending = chrome.runtime.sendMessage(data);
+        if (pending && typeof pending.then === 'function') {
+          pending.then((res) => {
+            if (data?.type === 'MEET_CALL_STATUS' && typeof res?.stageCaptureEnabled === 'boolean') {
+              stageController?.setEnabled(res.stageCaptureEnabled);
+            }
+          }).catch(() => {});
+        }
+      } catch { /* Extension reloaded. */ }
+    }, MutationObserver, { stageController });
+    refreshRef = refresh;
     const onMeetingRefresh = (message, sender) => {
-      if (message?.type === 'REFRESH_MEET_CALL_STATUS' && sender.id === chrome.runtime.id && !sender.tab) refresh();
+      if (sender.id !== chrome.runtime.id || sender.tab) return;
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS') {
+        refresh();
+      } else if (message?.type === 'STAGE_CAPTURE_CONTROL') {
+        stageController?.setEnabled(message.enabled === true);
+      }
     };
     chrome.runtime.onMessage.addListener(onMeetingRefresh);
     window.addEventListener('pagehide', (event) => {

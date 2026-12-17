@@ -16,14 +16,14 @@ const MARKS: ReadonlyArray<{
   { kind: 'follow-up', labelKey: 'quickMark.followUp', shortcut: 4, icon: 'check' },
 ];
 
-export function quickMarkForShortcut(event: KeyboardEvent): QuickMarkKind | null {
+export function isAltOnlyGlobalShortcut(event: KeyboardEvent): boolean {
   const target = event.target;
   const isTextEntryTarget =
     target instanceof HTMLElement &&
     (target.isContentEditable ||
       ['INPUT', 'TEXTAREA'].includes(target.tagName) ||
       Boolean(target.closest('[contenteditable="true"]')));
-  if (
+  return !(
     event.defaultPrevented ||
     event.repeat ||
     event.isComposing ||
@@ -32,7 +32,11 @@ export function quickMarkForShortcut(event: KeyboardEvent): QuickMarkKind | null
     event.ctrlKey ||
     event.metaKey ||
     event.shiftKey
-  ) {
+  );
+}
+
+export function quickMarkForShortcut(event: KeyboardEvent): QuickMarkKind | null {
+  if (!isAltOnlyGlobalShortcut(event)) {
     return null;
   }
   const mark = MARKS.find(

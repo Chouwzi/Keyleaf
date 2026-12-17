@@ -13,10 +13,14 @@ import {
 } from './testHelpers';
 
 async function mountPortal(
-  mode: 'signed_out' | 'preview' = 'preview',
+  mode: 'signed_out' | 'live' = 'live',
   route: AdminRoutePath = '/',
 ): Promise<HTMLElement> {
-  return mountTestPortal({ initialMode: mode, initialRoute: route });
+  return mountTestPortal({
+    initialMode: mode,
+    initialRoute: route,
+    dataSourceOverride: mode === 'live' ? new SampleAdminDataStore() : undefined,
+  });
 }
 
 const flush = flushMicrotasks;
@@ -27,18 +31,16 @@ afterEach(() => {
 });
 
 describe('Keyleaf Admin Portal pages and CRUD flows', () => {
-  it('enters Preview Mode from Login screen and renders Overview with condensed admin copy and all 5 SVG charts', async () => {
-    const el = await mountPortal('signed_out');
-    expect(el.textContent).toContain('Sign in to Operations Studio');
-    expect(el.textContent).not.toContain('Evaluating locally without a live server');
+  it('omits Preview Mode on Login screen and renders authenticated Overview with condensed admin copy and all 5 SVG charts', async () => {
+    const loginEl = await mountPortal('signed_out');
+    expect(loginEl.textContent).toContain('Sign in to Operations Studio');
+    expect(loginEl.textContent).not.toContain('Evaluating locally without a live server');
+    expect(loginEl.textContent).not.toMatch(/Preview with Sample Data|Preview Mode/i);
+    unmountTestPortal();
 
-    const previewBtn = findButton(el, /Preview with Sample Data/i);
-    await act(async () => {
-      previewBtn.click();
-    });
-    await flush();
-
-    expect(el.textContent).toContain('Preview Mode');
+    const el = await mountPortal('live', '/');
+    expect(el.textContent).toContain('Server Online');
+    expect(el.textContent).not.toContain('Preview Mode');
     expect(el.textContent).toContain('Daily Active Usage & AI Requests');
     expect(el.textContent).not.toContain('Hover or use arrow keys to inspect daily volume');
     expect(el.textContent).toContain('Hosted vs Free Personal');
@@ -61,7 +63,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('supports AI Models Catalog CRUD, Test Model drawer, and protects active default from deletion', async () => {
-    const el = await mountPortal('preview', '/models');
+    const el = await mountPortal('live', '/models');
     expect(el.textContent).toContain('gemini-flash-lite-latest');
     expect(el.textContent).toContain('Default Fast');
 
@@ -97,7 +99,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('renders Users & Quotas page with inspector 30-day mini chart and quota reset', async () => {
-    const el = await mountPortal('preview', '/users');
+    const el = await mountPortal('live', '/users');
     expect(el.textContent).toContain('minh.nguyen@hcmut.edu.vn');
     expect(el.querySelectorAll('[role="progressbar"]').length).toBeGreaterThan(0);
 
@@ -111,7 +113,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('rebalances lectures and previews orphan audio cleanup on Content & Audio page', async () => {
-    const el = await mountPortal('preview', '/content');
+    const el = await mountPortal('live', '/content');
     expect(el.textContent).toContain('Needs rebalance');
 
     const rebalanceBtn = findButton(el, /Rebalance Order/i);
@@ -139,7 +141,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('validates System Settings, runs Provider Health Check, and displays Audit State Diff', async () => {
-    const el = await mountPortal('preview', '/system');
+    const el = await mountPortal('live', '/system');
     expect(el.textContent).toContain('Allowed Web Origins');
     expect(el.textContent).toContain('Free Personal Service Mode');
 
@@ -176,7 +178,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('supports CustomTooltip hover, focus, mobile tap toggle, outside click, and Escape dismiss', async () => {
-    const el = await mountPortal('preview', '/');
+    const el = await mountPortal('live', '/');
     const infoBtn = el.querySelector<HTMLButtonElement>('button[aria-label="About Error & Limit Rate"]');
     expect(infoBtn).toBeTruthy();
 
@@ -213,7 +215,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('opens and closes mobile navigation drawer with dialog semantics, Escape, and body scroll lock', async () => {
-    const el = await mountPortal('preview', '/');
+    const el = await mountPortal('live', '/');
     const menuBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Open navigation menu"]');
     expect(menuBtn).toBeTruthy();
 
@@ -236,7 +238,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('manages Gemini Key Pool rotation mode, health reset, env read-only guards, and Bulk Add Keys', async () => {
-    const el = await mountPortal('preview', '/system');
+    const el = await mountPortal('live', '/system');
     const keyPoolTab = findButton(el, /Key Pool/i);
     await act(async () => {
       keyPoolTab.click();
@@ -307,7 +309,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   });
 
   it('deep-links from Overview Readiness Strip into unified Keys & Providers with OAuth readiness and supports inline model defaults', async () => {
-    const el = await mountPortal('preview', '/');
+    const el = await mountPortal('live', '/');
     expect(el.textContent).toContain('AI Keys');
     expect(el.textContent).toContain('Sign-In Providers');
     expect(el.textContent).toContain('Email + Google');
@@ -338,7 +340,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   it('supports editing user accessMode, revoking all sessions, and inspecting/searching Error Feed', async () => {
     const store = new SampleAdminDataStore();
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/users',
       dataSourceOverride: store,
     });
@@ -373,7 +375,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
 
     // Deep-link directly to System Error Feed tab, search by requestId, and open Error Event Inspector
     const sysEl = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/system',
       initialTab: 'errors',
       dataSourceOverride: store,
@@ -440,7 +442,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
       }) as unknown as MediaQueryList) as typeof window.matchMedia;
 
     try {
-      const el = await mountPortal('preview', '/');
+      const el = await mountPortal('live', '/');
       const menuBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Open navigation menu"]');
       await act(async () => {
         menuBtn!.click();
@@ -486,7 +488,7 @@ describe('Keyleaf Admin Portal pages and CRUD flows', () => {
   it('renders Usage & Cache dashboard Summary, By User leaderboard + inspector, and Server Cache policy & purge flows', async () => {
     const store = new SampleAdminDataStore();
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/usage',
       dataSourceOverride: store,
     });

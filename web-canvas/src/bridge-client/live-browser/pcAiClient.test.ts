@@ -3181,4 +3181,358 @@ describe('PcAiClient thinking options sent from the settings draft', () => {
     const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
     expect(body).not.toHaveProperty('extra_body');
   });
+
+  it('explicitly excludes YouTube UI chrome and ads alongside Meet/Zoom/Teams chrome in Stage 3 vision triage and grounding prompts', async () => {
+    const observedSystemPrompts: string[] = [];
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        system_instruction?: { parts?: Array<{ text?: string }> };
+      };
+      observedSystemPrompts.push(parsed.system_instruction?.parts?.[0]?.text ?? '');
+      return jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    selected_frame_index: 0,
+                    is_capturable_artifact: true,
+                    visual_adds_value: true,
+                    artifact_type: 'question_exercise',
+                    entity_action: 'create_new',
+                    matched_entity_id: null,
+                    canonical_label: 'Question 1',
+                    content_state: 'prompt',
+                    stage_box_2d: [50, 50, 900, 900],
+                    target_box_2d: [100, 100, 600, 800],
+                    visible_items_count: 1,
+                    ocr_summary: 'Solve x + 2 = 5.',
+                    needs_zoom_refine: false,
+                    confidence: 0.92,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    ]);
+    const nativeSettings: AppSettings = {
+      ...thinkingSettings,
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      liveModel: 'gemini-2.5-flash',
+    };
+    const client = new PcAiClient({ fetchImpl });
+
+    await client.completeVisualGrounding(nativeSettings, {
+      lectureId: 'lec_yt_prompt',
+      mode: 'triage',
+      frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+    });
+    await client.completeVisualGrounding(nativeSettings, {
+      lectureId: 'lec_yt_prompt',
+      mode: 'ground',
+      frames: [{ mimeType: 'image/webp', capturedAtMs: 2_000, bytes: webp }],
+    });
+
+    expect(observedSystemPrompts).toHaveLength(2);
+    const [triagePrompt, groundPrompt] = observedSystemPrompts as [string, string];
+    expect(triagePrompt).toContain('YouTube');
+    expect(triagePrompt.toLowerCase()).toContain('ad');
+    expect(triagePrompt.toLowerCase()).toContain('comment');
+    expect(groundPrompt).toContain('YouTube');
+    expect(groundPrompt.toLowerCase()).toContain('sidebar');
+    expect(groundPrompt.toLowerCase()).toContain('comment');
+    expect(groundPrompt.toLowerCase()).toContain('scrubber');
+    expect(groundPrompt.toLowerCase()).toContain('caption');
+    expect(groundPrompt).toContain('Meet/Zoom/Teams');
+  });
+
+  it('hardens completeVisualGrounding against ReDoS (H3), CF Access leakage & proxy x-goog-api-key (H4), oversized base64 (M4), model injection (L1), and SSRF/HTTP credentials', async () => {
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    ]);
+
+    // 1. H4 + L1: Native Gemini strips optional `models/` prefix, sends x-goog-api-key, and NEVER leaks CF-Access headers to Google
+    const seenGeminiCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const geminiFetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      seenGeminiCalls.push({
+        url: String(url),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      return jsonResponse({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    selected_frame_index: 0,
+                    is_capturable_artifact: true,
+                    visual_adds_value: true,
+                    artifact_type: 'question_exercise',
+                    entity_action: 'create_new',
+                    canonical_label: 'Question 1',
+                    content_state: 'prompt',
+                    stage_box_2d: [0, 0, 1000, 1000],
+                    target_box_2d: [100, 100, 600, 800],
+                    visible_items_count: 1,
+                    ocr_summary: 'OK',
+                    needs_zoom_refine: false,
+                    confidence: 0.9,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({ fetchImpl: geminiFetch });
+    const nativeWithCf: AppSettings = {
+      ...thinkingSettings,
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'AIza-secret-test-key',
+      cfAccessClientId: 'cf-id-secret.access',
+      cfAccessClientSecret: 'cf-secret-token',
+      liveModel: 'models/gemini-2.5-flash',
+    };
+    await client.completeVisualGrounding(nativeWithCf, {
+      lectureId: 'lec_sec',
+      mode: 'ground',
+      frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+    });
+    expect(seenGeminiCalls).toHaveLength(1);
+    expect(seenGeminiCalls[0]!.url).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+    );
+    expect(seenGeminiCalls[0]!.headers['x-goog-api-key']).toBe('AIza-secret-test-key');
+    expect(seenGeminiCalls[0]!.headers['CF-Access-Client-Id']).toBeUndefined();
+    expect(seenGeminiCalls[0]!.headers['CF-Access-Client-Secret']).toBeUndefined();
+
+    // L1: Invalid model IDs with path traversal / query injection are rejected before fetch
+    await expect(
+      client.completeVisualGrounding(
+        { ...nativeWithCf, liveModel: '../v1/evil?key=x' },
+        {
+          lectureId: 'lec_sec',
+          mode: 'triage',
+          frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+        },
+      ),
+    ).rejects.toMatchObject({ kind: 'bad_request' });
+    expect(seenGeminiCalls).toHaveLength(1);
+
+    // 2. H4: Vite /__ai_proxy forwards x-goog-api-key over HTTPS and strips it over plaintext non-loopback HTTP
+    const seenProxyHeaders: Array<Headers> = [];
+    const proxyUpstream = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seenProxyHeaders.push(new Headers(init?.headers));
+      return new Response('{"candidates":[]}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const httpsPair = makeMockProxyPair();
+    handleAiProxyRequest(httpsPair.req, httpsPair.res, vi.fn(), proxyUpstream);
+    httpsPair.reqEmitter.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          targetUrl: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+          headers: { 'x-goog-api-key': 'AIza-https-key', 'Content-Type': 'application/json' },
+          body: '{}',
+        }),
+      ),
+    );
+    httpsPair.reqEmitter.emit('end');
+    await vi.waitFor(() => expect(httpsPair.state.resEnded).toBe(true));
+    expect(seenProxyHeaders[0]!.get('x-goog-api-key')).toBe('AIza-https-key');
+
+    const httpPair = makeMockProxyPair();
+    handleAiProxyRequest(httpPair.req, httpPair.res, vi.fn(), proxyUpstream);
+    httpPair.reqEmitter.emit(
+      'data',
+      Buffer.from(
+        JSON.stringify({
+          targetUrl: 'http://api.example.com/v1/chat/completions',
+          headers: { 'x-goog-api-key': 'AIza-must-strip', Authorization: 'Bearer strip-me' },
+          body: '{}',
+        }),
+      ),
+    );
+    httpPair.reqEmitter.emit('end');
+    await vi.waitFor(() => expect(httpPair.state.resEnded).toBe(true));
+    expect(seenProxyHeaders[1]!.get('x-goog-api-key')).toBeNull();
+    expect(seenProxyHeaders[1]!.get('authorization')).toBeNull();
+
+    // 3. H3: Adversarial 100k-char ReDoS payloads complete in linear time (< 50ms)
+    const adversarialWhitespace = `\`\`\`json\n${' '.repeat(100_000)}`;
+    const adversarialThink = `${'<think>'.repeat(20_000)}{"visual_adds_value":false}`;
+    let redosIdx = 0;
+    const redosFetch = vi.fn(async () => {
+      const payload = redosIdx++ === 0 ? adversarialWhitespace : adversarialThink;
+      return jsonResponse({ choices: [{ message: { content: payload } }] });
+    }) as unknown as typeof fetch;
+    const redosClient = new PcAiClient({ fetchImpl: redosFetch });
+    const openAiSettings: AppSettings = {
+      ...thinkingSettings,
+      baseUrl: 'https://api.openai.com/v1',
+      liveModel: 'gpt-4.1-mini',
+    };
+    const t0 = performance.now();
+    await redosClient.completeVisualGrounding(openAiSettings, {
+      lectureId: 'lec_redos',
+      mode: 'triage',
+      frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+    });
+    await redosClient.completeVisualGrounding(openAiSettings, {
+      lectureId: 'lec_redos',
+      mode: 'triage',
+      frames: [{ mimeType: 'image/webp', capturedAtMs: 2_000, bytes: webp }],
+    });
+    expect(performance.now() - t0).toBeLessThan(50);
+
+    // 4. M4: Oversized base64 string rejected BEFORE decoding or fetch
+    const neverFetch = vi.fn() as unknown as typeof fetch;
+    const capClient = new PcAiClient({ fetchImpl: neverFetch });
+    await expect(
+      capClient.completeVisualGrounding(openAiSettings, {
+        lectureId: 'lec_b64',
+        mode: 'triage',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, base64: 'A'.repeat(900_000) }],
+      }),
+    ).rejects.toMatchObject({ kind: 'bad_request' });
+    expect(neverFetch).not.toHaveBeenCalled();
+
+    // 5. SSRF metadata hosts blocked and plaintext non-loopback HTTP credentials stripped
+    for (const blockedUrl of ['http://169.254.169.254/v1', 'http://0.0.0.1/v1']) {
+      await expect(
+        capClient.completeVisualGrounding(
+          { ...openAiSettings, baseUrl: blockedUrl },
+          {
+            lectureId: 'lec_ssrf',
+            mode: 'triage',
+            frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+          },
+        ),
+      ).rejects.toMatchObject({ kind: 'config' });
+    }
+    expect(neverFetch).not.toHaveBeenCalled();
+
+    const seenHttpHeaders: Array<Record<string, string>> = [];
+    const plainHttpFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      seenHttpHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return jsonResponse({ choices: [{ message: { content: '{"visual_adds_value":false}' } }] });
+    }) as unknown as typeof fetch;
+    const httpClient = new PcAiClient({ fetchImpl: plainHttpFetch });
+    await httpClient.completeVisualGrounding(
+      {
+        ...openAiSettings,
+        baseUrl: 'http://api.example.com/v1',
+        apiKey: 'sk-do-not-leak-over-http',
+        cfAccessClientId: 'cf-id',
+        cfAccessClientSecret: 'cf-sec',
+      },
+      {
+        lectureId: 'lec_http',
+        mode: 'triage',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+      },
+    );
+    expect(seenHttpHeaders[0]!.Authorization).toBeUndefined();
+    expect(seenHttpHeaders[0]!['CF-Access-Client-Id']).toBeUndefined();
+    expect(seenHttpHeaders[0]!['CF-Access-Client-Secret']).toBeUndefined();
+  });
+
+  it('strips CF-Access headers in executeOpenAiVision for Google OpenAI-compat URLs while preserving them for custom CF-Access gateways', async () => {
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    ]);
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      return jsonResponse({
+        choices: [{ message: { content: '{"visual_adds_value":false}' } }],
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({ fetchImpl });
+
+    // 1. Google public OpenAI-compat endpoint MUST NOT receive CF-Access service token headers
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: 'AIza-google-openai-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gemini-2.5-flash',
+      },
+      {
+        lectureId: 'lec_cf_google',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+      },
+    );
+
+    // 2. Google Vertex Express OpenAI-compat endpoint MUST NOT receive CF-Access headers either
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://aiplatform.googleapis.com/v1beta1/openai',
+        apiKey: 'AQ.vertex-express-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gemini-3.1-flash-lite',
+      },
+      {
+        lectureId: 'lec_cf_vertex',
+        mode: 'triage',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_500, bytes: webp }],
+      },
+    );
+
+    // 3. Custom CF-Access-protected gateway MUST keep CF-Access headers
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://gateway.example.com/v1',
+        apiKey: 'sk-gateway-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gpt-4.1-mini',
+      },
+      {
+        lectureId: 'lec_cf_gateway',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 2_000, bytes: webp }],
+      },
+    );
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    expect(calls[0]!.headers.Authorization).toBe('Bearer AIza-google-openai-key');
+    expect(calls[0]!.headers['CF-Access-Client-Id']).toBeUndefined();
+    expect(calls[0]!.headers['CF-Access-Client-Secret']).toBeUndefined();
+
+    expect(calls[1]!.url).toBe('https://aiplatform.googleapis.com/v1beta1/openai/chat/completions');
+    expect(calls[1]!.headers.Authorization).toBe('Bearer AQ.vertex-express-key');
+    expect(calls[1]!.headers['CF-Access-Client-Id']).toBeUndefined();
+    expect(calls[1]!.headers['CF-Access-Client-Secret']).toBeUndefined();
+
+    expect(calls[2]!.url).toBe('https://gateway.example.com/v1/chat/completions');
+    expect(calls[2]!.headers.Authorization).toBe('Bearer sk-gateway-key');
+    expect(calls[2]!.headers['CF-Access-Client-Id']).toBe('cf-client-id.access');
+    expect(calls[2]!.headers['CF-Access-Client-Secret']).toBe('cf-client-secret');
+  });
 });

@@ -7,6 +7,7 @@ import {
   resolveOrderedListStart,
   type ParsedListTree,
 } from '../../shared/noteFormatting';
+import { SCREEN_CAPTURE_CODE_LANG } from '../../shared/screenCapturePayload';
 import { normalizeHighlightColor, type HighlightColor } from '../extensions/HighlightMark';
 import {
   normalizeDrawingData,
@@ -805,13 +806,22 @@ export function blockToTipTapNode(block: NoteBlock, orderedStart?: number): JSON
       };
     }
     case 'code': {
-      const visualKind = block.codeLang?.trim().toLowerCase();
-      if (visualKind === 'svg' || visualKind === 'chart') {
+      const normalizedLang = block.codeLang?.trim().toLowerCase();
+      if (normalizedLang === SCREEN_CAPTURE_CODE_LANG) {
+        return {
+          type: 'screenCaptureBlock',
+          attrs: {
+            ...metaAttrs,
+            contentMd: block.contentMd,
+          },
+        };
+      }
+      if (normalizedLang === 'svg' || normalizedLang === 'chart') {
         return {
           type: 'visualBlock',
           attrs: {
             ...metaAttrs,
-            kind: visualKind,
+            kind: normalizedLang,
             source: block.contentMd,
           },
         };
@@ -981,6 +991,13 @@ export function extractBlockContentMd(node: ProseMirrorNode): {
         type: 'code',
         contentMd: String(node.attrs.source ?? ''),
         codeLang: kind,
+      };
+    }
+    case 'screenCaptureBlock': {
+      return {
+        type: 'code',
+        contentMd: String(node.attrs.contentMd ?? ''),
+        codeLang: SCREEN_CAPTURE_CODE_LANG,
       };
     }
     default:

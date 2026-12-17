@@ -640,6 +640,9 @@ describe('CloudSyncCoordinator', () => {
               needsRebalance: false,
             };
           }
+          if (op.opKind === 'delete_block') {
+            serverBlocks.delete(op.entityId);
+          }
           appliedOps.push({ opKind: op.opKind, entityId: op.entityId });
           return {
             clientOpId: op.clientOpId,
@@ -720,6 +723,61 @@ describe('CloudSyncCoordinator', () => {
         (op) => op.opKind === 'insert_block' && op.contentMd === 'Promoted after BLOCK_NOT_FOUND.',
       ),
     ).toBe(true);
+
+    // 4. dismissScreenCapture enqueues a Cloud Sync delete_block op so Undo never resurrects across devices
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_create_cap',
+      domain: 'notebook',
+      op: 'notebook.createBlock',
+      payload: {
+        lectureId: lectureId!,
+        afterBlockId: initialBlock.id,
+        type: 'code',
+        codeLang: 'screen_capture',
+        contentMd: JSON.stringify({
+          schemaVersion: 1,
+          entityId: 'ent_sync_undo',
+          artifactType: 'question_exercise',
+          title: 'Undo Sync Capture',
+          ocrSummary: 'Verify delete_block sync',
+          anchorBlockId: initialBlock.id,
+          utteranceTimestampMs: 5_000,
+          revisions: [
+            {
+              revId: 'rev_1',
+              state: 'prompt',
+              capturedAtMs: 5_000,
+              cropAssetRef: 'cap_sync_1',
+              stageBox2d: [0, 0, 1000, 1000],
+              targetBox2d: [100, 100, 600, 800],
+              dHash: '0123456789abcdef',
+              clarityScore: 0.9,
+              confidence: 0.9,
+            },
+          ],
+        }),
+      },
+    });
+    const capBlock = store
+      .getBlocks(lectureId!)
+      .find((b) => b.type === 'code' && b.codeLang === 'screen_capture')!;
+    expect(capBlock).toBeDefined();
+    await hostLink.triggerCloudSync();
+    expect(serverBlocks.has(capBlock.id)).toBe(true);
+
+    await hostLink.dismissScreenCapture(
+      lectureId!,
+      capBlock.id,
+      '0123456789abcdef',
+      'ent_sync_undo',
+    );
+    await hostLink.triggerCloudSync();
+    expect(
+      appliedOps.some((op) => op.opKind === 'delete_block' && op.entityId === capBlock.id),
+    ).toBe(true);
+    expect(serverBlocks.has(capBlock.id)).toBe(false);
+    expect(store.getActiveBlocks(lectureId!).some((b) => b.id === capBlock.id)).toBe(false);
 
     hostLink.dispose();
   });

@@ -1,3 +1,4 @@
+import { isScreenCaptureBlock } from '../../shared/screenCapturePayload';
 import type { NoteBlock, NoteSummaryStyle } from '../types';
 import {
   buildScopedLectureDbName,
@@ -132,7 +133,7 @@ export function reconcileUserEditsAcrossStyleSwitch(
     const origin = userEditOriginMap[cur.id];
     const isCreatedByUser = origin === 'created_by_user';
     const isLocked = cur.status === 'user_locked';
-    const isProtected = protectedBlockIds?.has(cur.id) === true;
+    const isProtected = protectedBlockIds?.has(cur.id) === true || isScreenCaptureBlock(cur);
     if (!isCreatedByUser && !isLocked && !isProtected) continue;
 
     const existingIdx = targetById.get(cur.id);

@@ -155,26 +155,51 @@ describe('Auth lifecycle, customApiBase validation, and LoginPage controls', () 
     expect(window.sessionStorage.getItem(STORAGE_CREDENTIAL_KEY)).toBeNull();
     unmountTestPortal();
 
-    // 2. Hydration race cancellation: entering Preview Mode cancels in-flight getMe()
+    // 2. Hydration race cancellation: a fresh live sign-in cancels stale in-flight getMe()
     window.sessionStorage.setItem(STORAGE_CREDENTIAL_KEY, 'stale_cred');
+    const raceStore = new SampleAdminDataStore();
     const hydrationDeferred: { reject?: () => void } = {};
-    const hangingFetch = vi.fn(
-      () =>
-        new Promise<Response>((_resolve, reject) => {
+    const racingFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      const auth = headers.get('Authorization') ?? '';
+      if (url.endsWith('/v1/admin/me') && auth === 'Bearer stale_cred') {
+        return new Promise<Response>((_resolve, reject) => {
           hydrationDeferred.reject = () => reject(new Error('network abort'));
-        }),
-    ) as unknown as typeof fetch;
+        });
+      }
+      if (url.endsWith('/v1/auth/login')) {
+        return jsonRes({ accessToken: 'tok_fresh_admin', refreshToken: 'ref_fresh_admin' });
+      }
+      if (url.endsWith('/v1/admin/me')) {
+        return jsonRes(await raceStore.getMe());
+      }
+      if (url.includes('/v1/admin/overview')) {
+        return jsonRes(await raceStore.getOverview('30d'));
+      }
+      if (url.endsWith('/v1/admin/system/config')) {
+        return jsonRes(await raceStore.getSystemConfig());
+      }
+      if (url.endsWith('/v1/admin/providers')) {
+        return jsonRes(await raceStore.getProviders());
+      }
+      return jsonRes({ ok: true });
+    }) as unknown as typeof fetch;
 
-    const el2 = await mountTestPortal({ initialMode: 'signed_out', fetchImpl: hangingFetch });
+    const el2 = await mountTestPortal({ initialMode: 'signed_out', fetchImpl: racingFetch });
+    expect(el2.textContent).not.toMatch(/Preview with Sample Data|Preview Mode/i);
+    await setFieldValue(el2.querySelector<HTMLInputElement>('#login-email')!, 'admin@keyleaf.dev');
+    await setFieldValue(el2.querySelector<HTMLInputElement>('#login-password')!, 'ValidPass123!');
     await act(async () => {
-      findButtonByText(el2, /Preview with Sample Data/i).click();
+      findButtonByText(el2, /^Sign in$/i).click();
     });
     await flushMicrotasks();
-    expect(el2.textContent).toContain('Preview Mode');
+    expect(el2.textContent).toContain('Server Online');
     hydrationDeferred.reject?.();
     await flushMicrotasks();
-    // Still in Preview Mode (not clobbered back to signed_out)
-    expect(el2.textContent).toContain('Preview Mode');
+    // Still signed in with fresh credential (not clobbered back to signed_out)
+    expect(el2.textContent).toContain('Server Online');
+    expect(window.sessionStorage.getItem(STORAGE_CREDENTIAL_KEY)).toBe('tok_fresh_admin');
     unmountTestPortal();
 
     // 3. Live session sign-in, 401 refresh failure -> automatic sign-out + apiBase cleared
@@ -271,7 +296,7 @@ describe('UsersPage password onboarding, quota validation, and self-edit guard',
     const store = new SampleAdminDataStore();
     const createUserSpy = vi.spyOn(store, 'createUser');
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/users',
       dataSourceOverride: store,
     });
@@ -356,7 +381,7 @@ describe('SystemPage validation, unsaved-config preservation, confirmations, and
     });
 
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/system',
       dataSourceOverride: store,
     });
@@ -469,7 +494,7 @@ describe('ModelsPage switch lock & bounds, ContentPage search isolation & pagina
     );
 
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/models',
       dataSourceOverride: store,
     });
@@ -534,7 +559,7 @@ describe('ModelsPage switch lock & bounds, ContentPage search isolation & pagina
     const listAudioSpy = vi.spyOn(store, 'listAudio');
 
     const el = await mountTestPortal({
-      initialMode: 'preview',
+      initialMode: 'live',
       initialRoute: '/content',
       dataSourceOverride: store as unknown as AdminDataSource,
     });

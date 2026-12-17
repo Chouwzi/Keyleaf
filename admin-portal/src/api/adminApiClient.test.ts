@@ -800,7 +800,10 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
           series: {
             timeline: [{ bucket: '2026-12-10', inputTokens: 1000, outputTokens: 300, cachedInputTokens: 400 }],
             byModel: [{ modelId: 'gemini-flash-lite-latest', displayName: 'Gemini Flash Lite', provider: 'gemini', requests: 800, inputTokens: 1_000_000, outputTokens: 250_000, cachedInputTokens: 420_000 }],
-            byAction: [{ action: 'chunk_synthesis', requests: 500, inputTokens: 700_000, outputTokens: 150_000 }],
+            byAction: [
+              { action: 'chunk_synthesis', requests: 500, inputTokens: 700_000, outputTokens: 150_000 },
+              { action: 'visual_grounding', requests: 25, inputTokens: 80_000, outputTokens: 12_000 },
+            ],
           },
           cache: {
             enabled: true,
@@ -847,6 +850,10 @@ describe('AdminApiClient locked /v1/admin/* contract & live-wire parity', () => 
     const summary = await client.getUsageSummary('30d');
     expect(summary.totals.cachedInputTokens).toBe(420_000);
     expect(summary.cache.runtime.systemConfigCache.hits).toBe(1200);
+    expect(summary.series.byAction.map((row) => row.action)).toContain('visual_grounding');
+    expect(
+      summary.series.byAction.find((row) => row.action === 'visual_grounding')?.requests,
+    ).toBe(25);
 
     const list = await client.listUsageUsers({
       range: '30d',

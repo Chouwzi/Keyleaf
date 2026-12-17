@@ -11,6 +11,11 @@ import type {
 import type { QaCitation } from '../transport';
 import { DEFAULT_AI_MODEL, type AppSettings, type NoteBlock } from '../types';
 import {
+  formatScreenCaptureStub,
+  isScreenCaptureBlock,
+  type VisualCue,
+} from '../../shared/screenCapturePayload';
+import {
   CLOUD_SYNC_USER_MESSAGES,
   CloudSyncClient,
   CloudSyncError,
@@ -20,7 +25,22 @@ import {
   type CloudSynthesisContextBlock,
   type CloudSynthesisRequest,
   type CloudSynthesisResult,
+  type CloudVisualGroundingActiveEntityInput,
+  type CloudVisualGroundingCueInput,
+  type CloudVisualGroundingFrameInput,
+  type CloudVisualGroundingMode,
+  type CloudVisualGroundingRequest,
+  type CloudVisualGroundingResult,
 } from './cloudSyncClient';
+
+export type {
+  CloudVisualGroundingActiveEntityInput,
+  CloudVisualGroundingCueInput,
+  CloudVisualGroundingFrameInput,
+  CloudVisualGroundingMode,
+  CloudVisualGroundingRequest,
+  CloudVisualGroundingResult,
+};
 
 export interface HostedSynthesisBridgeOptions {
   client: CloudSyncClient;
@@ -39,6 +59,8 @@ export interface HostedChunkSynthesisInput {
   existingBlocks: readonly NoteBlock[];
   protectedBlockIds?: ReadonlySet<string>;
   nextRevision: number;
+  enableVisualCues?: boolean;
+  stream?: boolean;
   signal?: AbortSignal;
 }
 
@@ -48,6 +70,11 @@ export interface HostedChunkSynthesisOutput {
   model: string;
   skippedLockedBlockIds: string[];
   fallbackModelUsed: string | null;
+  visualCues: VisualCue[];
+}
+
+export interface HostedVisualGroundingInput extends CloudVisualGroundingRequest {
+  signal?: AbortSignal;
 }
 
 export interface HostedPolishInput {
@@ -103,7 +130,7 @@ export function convertBlocksToCloudContext(
       id: b.id,
       sortKey: b.sortKey,
       type: b.type,
-      contentMd: b.contentMd,
+      contentMd: isScreenCaptureBlock(b) ? formatScreenCaptureStub(b) : b.contentMd,
       status: b.status,
       codeLang: b.codeLang,
       calloutKind: b.calloutKind,
@@ -150,12 +177,12 @@ function materializeNoteBlock(
   if (typeof payload.type !== 'string' || !VALID_BLOCK_TYPES.has(payload.type)) return null;
   if (typeof payload.contentMd !== 'string') return null;
 
-  const safeStatus: NoteBlock['status'] =
-    payload.status === 'draft' || payload.status === 'stable'
-      ? payload.status
-      : existing?.status === 'stable'
-        ? 'stable'
-        : 'draft';
+  let safeStatus: NoteBlock['status'] = 'draft';
+  if (payload.status === 'draft' || payload.status === 'stable') {
+    safeStatus = payload.status;
+  } else if (existing?.status === 'stable') {
+    safeStatus = 'stable';
+  }
 
   const modelTimestampUnset =
     !existing &&
@@ -232,7 +259,7 @@ export function convertCloudMutationsToBlockDeltas(
   const blockedIds = new Set<string>(options.protectedBlockIds ?? []);
   for (const block of options.existingBlocks) {
     existingById.set(block.id, block);
-    if (block.status === 'user_locked') {
+    if (block.status === 'user_locked' || isScreenCaptureBlock(block)) {
       blockedIds.add(block.id);
     }
   }
@@ -283,7 +310,14 @@ export function convertCloudMutationsToBlockDeltas(
     if (!mutation || typeof mutation !== 'object') continue;
     switch (mutation.type) {
       case 'insert': {
-        if (!mutation.block || !mutation.block.id || blockedIds.has(mutation.block.id)) break;
+        if (
+          !mutation.block ||
+          !mutation.block.id ||
+          blockedIds.has(mutation.block.id) ||
+          isScreenCaptureBlock(mutation.block)
+        ) {
+          break;
+        }
         const block = materializeNoteBlock(lectureId, mutation.block, undefined, defaults);
         if (!block) break;
         const expanded = expandNormalized(block);
@@ -297,7 +331,14 @@ export function convertCloudMutationsToBlockDeltas(
         break;
       }
       case 'update': {
-        if (!mutation.block || !mutation.block.id || blockedIds.has(mutation.block.id)) break;
+        if (
+          !mutation.block ||
+          !mutation.block.id ||
+          blockedIds.has(mutation.block.id) ||
+          isScreenCaptureBlock(mutation.block)
+        ) {
+          break;
+        }
         const existing = existingById.get(mutation.block.id);
         if (!existing || existing.status === 'retracted') break;
         const block = materializeNoteBlock(lectureId, mutation.block, existing, defaults);
@@ -326,7 +367,8 @@ export function convertCloudMutationsToBlockDeltas(
           !mutation.replacement ||
           !mutation.replacement.id ||
           blockedIds.has(mutation.retractedBlockId) ||
-          blockedIds.has(mutation.replacement.id)
+          blockedIds.has(mutation.replacement.id) ||
+          isScreenCaptureBlock(mutation.replacement)
         ) {
           break;
         }
@@ -440,6 +482,8 @@ export class HostedSynthesisBridge {
         courseGlossary: input.courseGlossary,
         preferences: input.preferences,
         existingBlocks: convertBlocksToCloudContext(input.existingBlocks, input.protectedBlockIds),
+        ...(input.enableVisualCues === true ? { enableVisualCues: true } : {}),
+        ...(input.stream === true ? { stream: true } : {}),
       },
       input.signal,
     );
@@ -463,7 +507,16 @@ export class HostedSynthesisBridge {
         ? result.skippedLockedBlockIds
         : [],
       fallbackModelUsed,
+      visualCues: Array.isArray(result.visualCues) ? result.visualCues : [],
     };
+  }
+
+  visualGrounding(
+    input: HostedVisualGroundingInput,
+    signal?: AbortSignal,
+  ): Promise<CloudVisualGroundingResult> {
+    const { signal: inputSignal, ...request } = input;
+    return this.client.requestVisualGrounding(request, signal ?? inputSignal);
   }
 
   polishLecture(input: HostedPolishInput): Promise<HostedPolishOutput> {

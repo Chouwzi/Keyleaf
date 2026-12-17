@@ -68,6 +68,7 @@ import {
 } from './opLogSync';
 import { needsMonthlyQuotaRollover } from './rateLimit';
 import {
+  AI_USAGE_ACTIONS,
   CloudApiError,
   isPrivateOrBlockedHost,
   isUniqueConstraintError,
@@ -254,7 +255,11 @@ function mapProviderKeyRow(r: Record<string, unknown>): StoredProviderKeyRecord 
   };
 }
 
-const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours
+const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours for short-window buckets
+const VISION_30D_BUCKET_RETENTION_MS = 31 * 86_400_000; // 31 days for 30-day vision cap buckets
+const VISION_30D_BUCKET_EXTRA_RETENTION_MS =
+  VISION_30D_BUCKET_RETENTION_MS - RATE_BUCKET_RETENTION_MS;
+const VISION_30D_BUCKET_LIKE = 'rl:vis:30d:%';
 const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
 const SYNTHESIS_CACHE_PRUNE_INTERVAL_OPS = 100;
 const SYSTEM_CONFIG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, invalidated on writes
@@ -2774,7 +2779,7 @@ export class D1AdminStore implements ControlPlaneStore {
 
     const windowStart = nowMs - windowMs;
     const prevWindowStart = windowStart - windowMs;
-    const aiActionList = `('chunk_synthesis', 'ask', 'polish', 'rebuild')`;
+    const aiActionList = `(${AI_USAGE_ACTIONS.map((action) => `'${action}'`).join(', ')})`;
 
     const [
       models,
@@ -3687,9 +3692,14 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {
+    const longBucketCutoffMs = cutoffMs - VISION_30D_BUCKET_EXTRA_RETENTION_MS;
     const res = await this.db
-      .prepare(`DELETE FROM rate_limit_buckets WHERE updated_at < ?`)
-      .bind(cutoffMs)
+      .prepare(
+        `DELETE FROM rate_limit_buckets
+         WHERE (bucket_key NOT LIKE ? AND updated_at < ?)
+            OR (bucket_key LIKE ? AND updated_at < ?)`,
+      )
+      .bind(VISION_30D_BUCKET_LIKE, cutoffMs, VISION_30D_BUCKET_LIKE, longBucketCutoffMs)
       .run();
     return asInt(res.meta?.changes, 0);
   }

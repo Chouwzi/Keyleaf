@@ -30,7 +30,7 @@ import {
   type UserStatus,
 } from './types';
 
-const AI_ACTIONS_SQL = `('chunk_synthesis', 'ask', 'polish', 'rebuild')`;
+const AI_ACTIONS_SQL = `('chunk_synthesis', 'ask', 'polish', 'rebuild', 'visual_grounding')`;
 const AI_USAGE_METRICS_SQL = `
   COUNT(*) AS reqs,
   COALESCE(SUM(input_tokens), 0) AS input_tokens,

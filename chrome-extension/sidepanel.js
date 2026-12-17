@@ -8,6 +8,69 @@
   const THEME_STORAGE_KEY = 'keyleaf_sidepanel_theme_v1';
   const LEGACY_THEME_STORAGE_KEY = 'voicenote_sidepanel_theme_v1';
   const POLL_INTERVAL_MS = 4000;
+  const MAX_STAGE_BASE64_LENGTH = 560_000;
+  const MAX_STAGE_DECODED_BYTES = 420 * 1024;
+  const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+  function decodeBase64WithAtob(base64) {
+    const binary = globalThis.atob(base64);
+    const len = binary.length;
+    if (len === 0 || len > MAX_STAGE_DECODED_BYTES) return null;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes.buffer;
+  }
+
+  function countBase64Padding(clean) {
+    if (clean.endsWith('==')) return 2;
+    if (clean.endsWith('=')) return 1;
+    return 0;
+  }
+
+  function decodeBase64Quartet(clean, offset) {
+    const c0 = BASE64_ALPHABET.indexOf(clean[offset]);
+    const c1 = BASE64_ALPHABET.indexOf(clean[offset + 1]);
+    const c2 = clean[offset + 2] === '=' ? 0 : BASE64_ALPHABET.indexOf(clean[offset + 2]);
+    const c3 = clean[offset + 3] === '=' ? 0 : BASE64_ALPHABET.indexOf(clean[offset + 3]);
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) return -1;
+    return (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+  }
+
+  function decodeBase64Fallback(base64) {
+    const clean = base64.replace(/\s+/g, '');
+    if (clean.length === 0 || clean.length % 4 !== 0 || !STRICT_BASE64_RE.test(clean)) {
+      return null;
+    }
+    const outLen = (clean.length / 4) * 3 - countBase64Padding(clean);
+    if (outLen <= 0 || outLen > MAX_STAGE_DECODED_BYTES) return null;
+    const bytes = new Uint8Array(outLen);
+    let outIdx = 0;
+    for (let i = 0; i < clean.length; i += 4) {
+      const triple = decodeBase64Quartet(clean, i);
+      if (triple < 0) return null;
+      if (outIdx < outLen) bytes[outIdx++] = (triple >> 16) & 0xff;
+      if (outIdx < outLen) bytes[outIdx++] = (triple >> 8) & 0xff;
+      if (outIdx < outLen) bytes[outIdx++] = triple & 0xff;
+    }
+    return bytes.buffer;
+  }
+
+  function decodeBase64ToArrayBuffer(base64) {
+    if (typeof base64 !== 'string' || base64.length === 0 || base64.length > MAX_STAGE_BASE64_LENGTH) {
+      return null;
+    }
+    try {
+      if (typeof globalThis.atob === 'function') {
+        return decodeBase64WithAtob(base64);
+      }
+      return decodeBase64Fallback(base64);
+    } catch {
+      return null;
+    }
+  }
 
   async function readThemeWithLegacyFallback(storageArea) {
     if (!storageArea || typeof storageArea.get !== 'function') {
@@ -40,7 +103,12 @@
 
   function workspaceCallStatus(status) {
     const { inCall, captionsEnabled, callCode, callTitle, provider } = status;
-    return { inCall, captionsEnabled, callCode, callTitle, provider };
+    const result = { inCall, captionsEnabled, callCode, callTitle, provider };
+    if (typeof status.presenting === 'boolean') result.presenting = status.presenting;
+    if (typeof status.adPlaying === 'boolean') result.adPlaying = status.adPlaying;
+    if (typeof status.stageSource === 'string') result.stageSource = status.stageSource;
+    if (status.stageDimensions !== undefined) result.stageDimensions = status.stageDimensions;
+    return result;
   }
 
   async function probeWorkspaceReachable(fetchImpl, workspaceUrl) {
@@ -125,6 +193,7 @@
     let savingPreferences = false;
     let callStatus = null;
     let captionGeneration;
+    let lastStageSubscriptionSent = false;
     const panelWindow = Promise.resolve(chromeApi?.windows?.getCurrent()).then((current) => current?.id ?? null).catch(() => null);
     let drawerOpen = false;
     let autoOpenedOnFirstCaption = false;
@@ -182,7 +251,26 @@
 
     function updateCallBadge(callStatus) {
       if (!callBadgeEl || !callStatus) return;
-      const provider = { meet: 'Google Meet', zoom: 'Zoom Web', teams: 'Microsoft Teams' }[callStatus.provider] ?? 'Google Meet';
+      const provider = {
+        meet: 'Google Meet',
+        zoom: 'Zoom Web',
+        teams: 'Microsoft Teams',
+        youtube: 'YouTube',
+      }[callStatus.provider] ?? 'Google Meet';
+      if (callStatus.provider === 'youtube') {
+        if (callStatus.inCall && callStatus.adPlaying) {
+          callBadgeEl.textContent = 'YouTube · Ad paused';
+        } else if (callStatus.inCall && callStatus.callTitle) {
+          callBadgeEl.textContent = `YouTube · ${callStatus.callTitle}`;
+        } else if (callStatus.inCall && callStatus.callCode) {
+          callBadgeEl.textContent = `YouTube · ${callStatus.callCode}`;
+        } else if (callStatus.inCall) {
+          callBadgeEl.textContent = 'YouTube video';
+        } else {
+          callBadgeEl.textContent = 'Meeting companion';
+        }
+        return;
+      }
       if (callStatus.inCall && callStatus.callCode) {
         callBadgeEl.textContent = `${provider} · ${callStatus.callCode}`;
       } else if (callStatus.inCall) {
@@ -192,9 +280,34 @@
       }
     }
 
-    function postToWorkspace(type, payload) {
-      if (!handshakeReady || !isTrustedWorkspace(target, approvedAddress) || captionsOnly) return;
-      workspaceChannel.postMessage({ source: 'keyleaf-meet-extension', type, ...payload });
+    function canRelayToWorkspace() {
+      return Boolean(handshakeReady && workspaceChannel && isTrustedWorkspace(target, approvedAddress) && !captionsOnly);
+    }
+
+    function syncStageSubscription(forceSend = false) {
+      const desired = canRelayToWorkspace();
+      if (!forceSend && desired === lastStageSubscriptionSent) return;
+      lastStageSubscriptionSent = desired;
+      if (!chromeApi?.runtime || typeof chromeApi.runtime.sendMessage !== 'function') return;
+      void panelWindow.then((windowId) => {
+        if (!Number.isInteger(windowId) || windowId < 0) return;
+        const pending = chromeApi.runtime.sendMessage({
+          type: 'STAGE_CAPTURE_SUBSCRIBE',
+          windowId,
+          enabled: desired,
+        });
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      }).catch(() => {});
+    }
+
+    function postToWorkspace(type, payload, transferables) {
+      if (!canRelayToWorkspace()) return;
+      const envelope = { source: 'keyleaf-meet-extension', type, ...payload };
+      if (Array.isArray(transferables) && transferables.length > 0) {
+        workspaceChannel.postMessage(envelope, transferables);
+      } else {
+        workspaceChannel.postMessage(envelope);
+      }
     }
 
     function sendWorkspaceStatus() {
@@ -345,6 +458,7 @@
       workspaceChannel?.close();
       workspaceChannel = undefined;
       handshakeReady = false;
+      syncStageSubscription();
     }
 
     function resetConnection() {
@@ -500,6 +614,7 @@
         clearTimeout(handshakeTimer);
         handshakeReady = true;
         if (connectionNotice) connectionNotice.hidden = true;
+        syncStageSubscription(true);
         sendWorkspaceStatus();
         for (const line of pendingWorkspaceCaptions.values()) sendWorkspaceCaption(line);
         pendingWorkspaceCaptions.clear();
@@ -580,15 +695,34 @@
       sendWorkspaceStatus();
     }
 
+    function handleLiveCaptionMessage(message) {
+      if (!message.line) return;
+      if (message.callStatus.inCall && !callStatus?.inCall) updateStatus(message.callStatus);
+      callStatus = message.callStatus;
+      updateCallBadge(callStatus);
+      renderOrUpdateCaptionLine(message.line, true);
+      sendWorkspaceCaption(message.line);
+    }
+
+    function forwardStageFrameToWorkspace(frame) {
+      if (!canRelayToWorkspace() || !frame) return;
+      const encodedBuffer = decodeBase64ToArrayBuffer(frame.webpBase64);
+      if (!encodedBuffer) return;
+      const meta = {};
+      for (const [key, value] of Object.entries(frame)) {
+        if (key !== 'webpBase64') meta[key] = value;
+      }
+      postToWorkspace(
+        'MEET_STAGE_FRAME',
+        { frame: { ...meta, encodedBuffer, byteLength: encodedBuffer.byteLength } },
+        [encodedBuffer],
+      );
+    }
+
     function applyLiveMessage(message) {
       switch (message.type) {
         case 'MEET_CAPTION_LINE':
-          if (!message.line) return;
-          if (message.callStatus.inCall && !callStatus?.inCall) updateStatus(message.callStatus);
-          callStatus = message.callStatus;
-          updateCallBadge(callStatus);
-          renderOrUpdateCaptionLine(message.line, true);
-          sendWorkspaceCaption(message.line);
+          handleLiveCaptionMessage(message);
           break;
         case 'MEET_STATUS_SYNC':
           updateStatus(message.callStatus);
@@ -597,6 +731,19 @@
           captionGeneration = message.captionGeneration;
           pendingWorkspaceCaptions.clear();
           clearRenderedCaptions();
+          break;
+        case 'MEET_STAGE_FRAME':
+          forwardStageFrameToWorkspace(message.frame);
+          break;
+        case 'MEET_STAGE_HEARTBEAT':
+          if (canRelayToWorkspace() && message.heartbeat) {
+            postToWorkspace('MEET_STAGE_HEARTBEAT', { heartbeat: message.heartbeat });
+          }
+          break;
+        case 'MEET_STAGE_PURGE':
+          if (canRelayToWorkspace() && message.purge) {
+            postToWorkspace('MEET_STAGE_PURGE', { purge: message.purge });
+          }
           break;
       }
     }
@@ -621,6 +768,7 @@
           }
           if (captionsListEl) captionsListEl.scrollTop = captionsListEl.scrollHeight;
           updateStatus(message.callStatus);
+          if (canRelayToWorkspace()) syncStageSubscription(true);
           return;
         }
         applyLiveMessage(message);
@@ -634,7 +782,7 @@
 
     void panelWindow.then((windowId) => {
       if (Number.isInteger(windowId) && windowId >= 0 && chromeApi?.runtime) subscribeToMeeting(windowId);
-    });
+    }).catch(() => {});
     void refreshWorkspaceSettings();
     setInterval(() => {
       if (!workspaceConnected) {
@@ -649,6 +797,7 @@
       readWorkspaceTarget,
       isTrustedWorkspace,
       workspaceCallStatus,
+      decodeBase64ToArrayBuffer,
       THEME_STORAGE_KEY,
       LEGACY_THEME_STORAGE_KEY,
       probeWorkspaceReachable,

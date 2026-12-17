@@ -11,9 +11,10 @@ import {
   type HighlightColor,
   type PresetHighlightColor,
 } from './colorUtils';
-import { decodeMarkdownText, stripEditorOnlyTags } from './markdownText';
+import { decodeMarkdownText, escapeMarkdownText, stripEditorOnlyTags } from './markdownText';
 import { normalizeNoteLanguage, type NoteLanguage } from './noteLanguage';
 import { filterPrivateNotesForExport } from './notePrivacy';
+import { getScreenCaptureExportSummary, isScreenCaptureBlock } from './screenCapturePayload';
 
 // ---------------------------------------------------------------------------
 // 1. Semantic Highlight Vocabulary
@@ -1581,6 +1582,44 @@ function serializeListTreeHtml(tree: ParsedListTree, startNumber: number): strin
   return `<${tag}${startAttr}>${itemsHtml}</${tag}>`;
 }
 
+const SCREEN_CAPTURE_BLURRED_NOTICE = 'Selected area blurred for privacy.';
+
+function resolveScreenCaptureExportParts(
+  block: Pick<NoteBlock, 'type' | 'codeLang' | 'contentMd'>,
+): { title: string; detail: string } {
+  const summary = getScreenCaptureExportSummary(block);
+  let detail = '';
+  if (summary.summary) {
+    detail = summary.summary;
+  } else if (summary.redacted) {
+    detail = SCREEN_CAPTURE_BLURRED_NOTICE;
+  }
+  return { title: summary.title, detail };
+}
+
+function formatScreenCaptureMarkdownLines(
+  block: Pick<NoteBlock, 'type' | 'codeLang' | 'contentMd'>,
+  tsChip = '',
+  boldTitle = false,
+): string[] {
+  const { title, detail } = resolveScreenCaptureExportParts(block);
+  const safeTitle = escapeMarkdownText(title);
+  let header: string;
+  if (boldTitle) {
+    header = `> **Captured screen: ${safeTitle}**`;
+  } else if (tsChip) {
+    header = `> **Captured screen** ${tsChip}: ${safeTitle}`;
+  } else {
+    header = `> **Captured screen:** ${safeTitle}`;
+  }
+  const result = [header];
+  if (detail) {
+    result.push(`> ${escapeMarkdownText(detail)}`);
+  }
+  result.push('');
+  return result;
+}
+
 export function formatLectureMarkdown(
   lecture: Lecture | undefined,
   blocks: readonly NoteBlock[],
@@ -1599,6 +1638,10 @@ export function formatLectureMarkdown(
       runningNumber = 1;
     }
     if (b.type === 'code') {
+      if (isScreenCaptureBlock(b)) {
+        lines.push(...formatScreenCaptureMarkdownLines(b, '', true));
+        continue;
+      }
       lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
       continue;
     }
@@ -1775,6 +1818,10 @@ export function formatLectureExport(
     const tsChip = opts.includeTimestamps ? `[${formatExportTimestampMs(b.audioStartMs)}]` : '';
 
     if (b.type === 'code') {
+      if (isScreenCaptureBlock(b)) {
+        lines.push(...formatScreenCaptureMarkdownLines(b, tsChip));
+        continue;
+      }
       if (tsChip) lines.push(tsChip);
       lines.push(`\`\`\`${b.codeLang ?? ''}`, b.contentMd, '```', '');
       continue;
@@ -1882,6 +1929,15 @@ export function formatLecturePlainText(
       continue;
     }
     if (b.type === 'code') {
+      if (isScreenCaptureBlock(b)) {
+        const { title: captureTitle, detail } = resolveScreenCaptureExportParts(b);
+        lines.push(`${tsPrefix}Captured screen: ${captureTitle}`);
+        if (detail) {
+          lines.push(detail);
+        }
+        lines.push('');
+        continue;
+      }
       if (tsPrefix) lines.push(tsPrefix.trim());
       lines.push(b.contentMd, '');
       continue;
@@ -1964,10 +2020,20 @@ export function formatLecturePrintableHtml(
     if (b.type === 'divider') {
       bodyParts.push('<hr />');
     } else if (b.type === 'code') {
-      const langLabel = b.codeLang ? `<div class="code-lang">${escapeHtml(b.codeLang)}</div>` : '';
-      bodyParts.push(
-        `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
-      );
+      if (isScreenCaptureBlock(b)) {
+        const { title: captureTitle, detail } = resolveScreenCaptureExportParts(b);
+        const bodyText = detail
+          ? `${escapeHtml(captureTitle)}<br />${escapeHtml(detail)}`
+          : escapeHtml(captureTitle);
+        bodyParts.push(
+          `<aside class="callout"><div class="callout-head"><strong>Captured screen</strong> ${tsHtml}</div><p>${bodyText}</p></aside>`,
+        );
+      } else {
+        const langLabel = b.codeLang ? `<div class="code-lang">${escapeHtml(b.codeLang)}</div>` : '';
+        bodyParts.push(
+          `<div class="block">${tsHtml}<div class="code-box">${langLabel}<pre><code>${escapeHtml(b.contentMd)}</code></pre></div></div>`,
+        );
+      }
     } else if (b.type === 'math') {
       const inner = stripDisplayMath(b.contentMd);
       bodyParts.push(
@@ -2171,6 +2237,15 @@ export function formatLectureDocx(
         break;
       }
       case 'code': {
+        if (isScreenCaptureBlock(block)) {
+          const { title: captureTitle, detail } = resolveScreenCaptureExportParts(block);
+          const header = [timestamp, `Captured screen: ${captureTitle}`].filter(Boolean).join('  ');
+          sections.push({ kind: 'paragraph', text: header });
+          if (detail) {
+            sections.push({ kind: 'paragraph', text: detail });
+          }
+          break;
+        }
         if (timestamp) sections.push({ kind: 'paragraph', text: timestamp });
         const visual = getVisualBlockKind(block);
         if (visual) {
@@ -2441,10 +2516,10 @@ export function buildMeetingDigest(
       continue;
     }
 
-    // Marks, dividers, code and math are not digest prose. This check must
-    // happen before table parsing so SVG/chart/code payloads cannot become
-    // discussion rows.
-    if (!DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
+    // Screen captures, marks, dividers, code and math are not digest prose.
+    // This check must happen before table parsing so capture or visual data
+    // cannot become discussion rows.
+    if (isScreenCaptureBlock(block) || !DIGEST_TEXT_BLOCK_TYPES.has(block.type)) continue;
 
     // Parse once instead of calling isMarkdownTable() and parseMarkdownTable() back
     // to back, which ran the same scan over every text block.
@@ -2755,6 +2830,7 @@ export function parseStudyRecapFromBlocks(blocks: readonly NoteBlock[]): StudyRe
     }
 
     if (!insideRecap || currentPart === null) continue;
+    if (isScreenCaptureBlock(block)) continue;
     for (const line of stripInlineFormatting(block.contentMd).split('\n')) {
       if (!line.trim()) continue;
       const parsed = splitRecapLine(line);
