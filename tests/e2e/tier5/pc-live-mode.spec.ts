@@ -146,8 +146,9 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await page.getByRole('button', { name: 'Create Course' }).click();
     await expect(page.getByRole('heading', { name: 'No lectures yet' })).toBeVisible();
 
-    // 4. Start real PC lecture -> WebAudio captures 5.25s speech + pause -> flushes 16kHz RIFF WAVE -> renders blocks
+    // 4. Start real PC lecture -> setup dialog -> Microphone -> WebAudio captures 5.25s speech + pause -> flushes 16kHz RIFF WAVE -> renders blocks
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    await page.getByTestId('new-lecture-mode-mic').click();
     await expect(
       page.locator('.ProseMirror').getByText('Định lý Cơ bản của Giải tích'),
     ).toBeVisible({ timeout: 15_000 });
@@ -413,8 +414,9 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
       audioSourceGroup.getByRole('radio', { name: 'Online meeting' }),
     ).toHaveAttribute('aria-checked', 'true');
 
-    // Start Online meeting session -> mixes getDisplayMedia + getUserMedia & shows "Listening to meeting"
+    // Start Online meeting session -> setup dialog -> Online meeting -> mixes getDisplayMedia + getUserMedia & shows "Listening to meeting"
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    await page.getByTestId('new-lecture-mode-meeting').click();
 
     const overviewRail = page.locator('aside[aria-label="Lecture overview"]');
     await expect(overviewRail).toBeVisible();

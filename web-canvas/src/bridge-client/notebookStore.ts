@@ -1509,16 +1509,21 @@ export class NotebookStore {
     return true;
   }
 
-  applyRemoteSyncOps(ops: readonly CloudSyncOpRecord[]): {
+  applyRemoteSyncOps(
+    ops: readonly CloudSyncOpRecord[],
+    options?: { activeRecordingLectureId?: string | null },
+  ): {
     changed: boolean;
     preferencesChanged: boolean;
   } {
     if (ops.length === 0) {
       return { changed: false, preferencesChanged: false };
     }
+    const activeRecordingLectureId = options?.activeRecordingLectureId ?? null;
     let changed = false;
     let preferencesChanged = false;
     const touchedLectures = new Set<string>();
+    const demotedRemoteRecordingOps = new Map<string, number>();
 
     const getMutableBlocks = (lectureId: string): NoteBlock[] => {
       let existing = this.state.blocksByLecture[lectureId];
@@ -1576,6 +1581,7 @@ export class NotebookStore {
             delete this.state.blocksByLecture[lecId];
             delete this.state.qaByLecture[lecId];
             touchedLectures.delete(lecId);
+            demotedRemoteRecordingOps.delete(lecId);
           }
           this.state.lectures = this.state.lectures.filter((l) => l.courseId !== op.entityId);
           this.state.courses = this.state.courses.filter((c) => c.id !== op.entityId);
@@ -1609,6 +1615,52 @@ export class NotebookStore {
               },
             ];
           }
+          const startedAt =
+            typeof p.startedAt === 'number' && Number.isFinite(p.startedAt)
+              ? p.startedAt
+              : prev?.startedAt ?? op.createdAt;
+          let endedAt: number | null =
+            p.endedAt === null
+              ? null
+              : typeof p.endedAt === 'number' && Number.isFinite(p.endedAt)
+                ? p.endedAt
+                : prev?.endedAt ?? null;
+          let status: Lecture['status'] = isLectureStatus(p.status)
+            ? p.status
+            : prev?.status ?? 'COMPLETED';
+
+          const hasFinitePayloadEndedAt =
+            typeof p.endedAt === 'number' && Number.isFinite(p.endedAt);
+
+          if (status === 'RECORDING' && lecId !== activeRecordingLectureId) {
+            if (hasFinitePayloadEndedAt) {
+              status = 'COMPLETED';
+              const payloadEndedAt = p.endedAt as number;
+              endedAt =
+                prev?.status === 'COMPLETED' && prev.endedAt !== null
+                  ? Math.max(prev.endedAt, payloadEndedAt)
+                  : payloadEndedAt;
+              demotedRemoteRecordingOps.delete(lecId);
+            } else if (
+              prev?.status === 'COMPLETED' &&
+              prev.endedAt !== null &&
+              prev.endedAt >= startedAt
+            ) {
+              status = 'COMPLETED';
+              endedAt = prev.endedAt;
+              demotedRemoteRecordingOps.delete(lecId);
+            } else if (activeRecordingLectureId !== null) {
+              status = 'COMPLETED';
+              endedAt = prev?.endedAt ?? op.createdAt;
+              demotedRemoteRecordingOps.delete(lecId);
+            } else {
+              status = 'PAUSED';
+              demotedRemoteRecordingOps.set(lecId, op.createdAt);
+            }
+          } else if (status !== 'RECORDING') {
+            demotedRemoteRecordingOps.delete(lecId);
+          }
+
           const nextLecture: Lecture = {
             id: lecId,
             courseId,
@@ -1616,16 +1668,8 @@ export class NotebookStore {
               typeof p.title === 'string' && p.title.trim().length > 0
                 ? p.title.trim()
                 : prev?.title ?? 'Untitled Session',
-            startedAt:
-              typeof p.startedAt === 'number' && Number.isFinite(p.startedAt)
-                ? p.startedAt
-                : prev?.startedAt ?? op.createdAt,
-            endedAt:
-              p.endedAt === null
-                ? null
-                : typeof p.endedAt === 'number' && Number.isFinite(p.endedAt)
-                  ? p.endedAt
-                  : prev?.endedAt ?? null,
+            startedAt,
+            endedAt,
             durationMs:
               typeof p.durationMs === 'number' && Number.isFinite(p.durationMs) && p.durationMs >= 0
                 ? p.durationMs
@@ -1634,7 +1678,7 @@ export class NotebookStore {
               typeof p.audioPath === 'string' && p.audioPath.length > 0
                 ? p.audioPath
                 : prev?.audioPath ?? '',
-            status: isLectureStatus(p.status) ? p.status : prev?.status ?? 'COMPLETED',
+            status,
           };
           if (idx >= 0) {
             this.state.lectures = this.state.lectures.map((l, i) => (i === idx ? nextLecture : l));
@@ -1670,6 +1714,7 @@ export class NotebookStore {
           delete this.state.blocksByLecture[lecId];
           delete this.state.qaByLecture[lecId];
           touchedLectures.delete(lecId);
+          demotedRemoteRecordingOps.delete(lecId);
           if (this.state.activeLectureId === lecId) {
             const fallback = this.state.lectures.find((l) => l.courseId === this.state.activeCourseId);
             this.state.activeLectureId = fallback?.id ?? null;
@@ -1890,6 +1935,34 @@ export class NotebookStore {
           break;
         }
       }
+    }
+
+    if (demotedRemoteRecordingOps.size > 0) {
+      const currentLectures = this.state.lectures;
+      this.state.lectures = currentLectures.map((lec, lecIdx) => {
+        const fallbackEndedAt = demotedRemoteRecordingOps.get(lec.id);
+        if (fallbackEndedAt === undefined || lec.status !== 'PAUSED') return lec;
+        const hasNewerLecture = currentLectures.some(
+          (other, otherIdx) =>
+            other.id !== lec.id &&
+            (other.startedAt > lec.startedAt ||
+              (other.startedAt === lec.startedAt && otherIdx < lecIdx)),
+        );
+        if (!hasNewerLecture) return lec;
+        changed = true;
+        const computedEnd = lec.startedAt + lec.durationMs;
+        const safeComputedEnd = Number.isFinite(computedEnd) ? computedEnd : fallbackEndedAt;
+        const resolvedEndedAt =
+          lec.endedAt ??
+          (Number.isFinite(fallbackEndedAt)
+            ? Math.max(fallbackEndedAt, safeComputedEnd)
+            : safeComputedEnd);
+        return {
+          ...lec,
+          status: 'COMPLETED',
+          endedAt: resolvedEndedAt,
+        };
+      });
     }
 
     for (const lecId of touchedLectures) {

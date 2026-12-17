@@ -113,7 +113,7 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
           disabled={isDisabled}
           aria-busy={loading ? 'true' : undefined}
           className={cn(
-            'group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none',
+            'kl-hit-target-btn group inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center justify-center border-0 bg-transparent p-0 select-none',
             'disabled:opacity-45 disabled:cursor-not-allowed',
             className,
           )}
@@ -121,7 +121,7 @@ export const CustomButton = forwardRef<HTMLButtonElement, CustomButtonProps>(
         >
           <span
             className={cn(
-              'inline-flex items-center justify-center font-medium whitespace-nowrap transition-[background-color,color,opacity,transform] duration-150 ease-out group-active:scale-[0.98] group-disabled:active:scale-100',
+              'kl-hit-target-pill inline-flex items-center justify-center font-medium whitespace-nowrap transition-[background-color,color,opacity,transform] duration-150 ease-out group-active:scale-[0.98] group-disabled:active:scale-100',
               isIcon ? VISUAL_ICON_SIZE_CLASS[visualSize] : VISUAL_SIZE_CLASS[visualSize],
               className?.includes('w-full') && 'w-full',
               GROUP_HOVER_CLASS[variant],

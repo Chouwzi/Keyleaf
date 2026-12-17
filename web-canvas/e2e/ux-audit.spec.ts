@@ -258,8 +258,12 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
       }
     }
 
-    // Start Lecture & verify Pause / End spacing >= 12px and End confirmation dialog
+    // Start Lecture -> audit setup dialog -> start Microphone & verify Pause / End spacing >= 12px
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    const micModeBtn = page.getByTestId('new-lecture-mode-mic');
+    await expect(micModeBtn).toBeVisible();
+    await auditCurrentSurface(page, true);
+    await micModeBtn.click();
     const pauseBtn = page.getByRole('button', { name: 'Pause' });
     const endBtn = page.getByRole('button', { name: 'End' });
     await expect(pauseBtn).toBeVisible();

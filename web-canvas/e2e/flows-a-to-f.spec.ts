@@ -27,6 +27,7 @@ test.describe('Flows A–F and UX-7, UX-8, UX-9 verification', () => {
 
     await expect(page.getByRole('heading', { name: 'No lectures yet' })).toBeVisible();
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    await page.getByTestId('new-lecture-mode-mic').click();
     await expect(page.getByText('Listening quietly...')).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Binary Search & Complexity' })).toBeVisible({
       timeout: 5000,

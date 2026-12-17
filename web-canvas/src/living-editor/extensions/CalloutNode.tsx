@@ -1,4 +1,5 @@
 import { mergeAttributes, Node } from '@tiptap/core';
+import { Selection } from '@tiptap/pm/state';
 import {
   NodeViewContent,
   NodeViewWrapper,
@@ -111,6 +112,58 @@ export const CalloutNode = Node.create<CalloutNodeOptions>({
 
   renderHTML({ HTMLAttributes }) {
     return ['div', mergeAttributes(HTMLAttributes, { 'data-callout': 'true' }), 0];
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      Backspace: () => {
+        if (!this.editor.isEditable) return false;
+        const { state, view } = this.editor;
+        const { selection, doc, schema } = state;
+        if (!selection.empty) return false;
+        const { $from } = selection;
+        if (
+          $from.depth !== 1 ||
+          $from.parent.type.name !== this.name ||
+          $from.parentOffset !== 0 ||
+          $from.parent.content.size !== 0
+        ) {
+          return false;
+        }
+
+        const pos = $from.before(1);
+        const end = $from.after(1);
+
+        if (doc.childCount === 1) {
+          const paragraphType = schema.nodes.paragraph;
+          if (!paragraphType) return false;
+          const calloutAttrs = $from.parent.attrs;
+          const preservedAttrs = {
+            blockId: calloutAttrs.blockId ?? null,
+            sortKey: calloutAttrs.sortKey ?? '',
+            audioStartMs: calloutAttrs.audioStartMs ?? 0,
+            audioEndMs: calloutAttrs.audioEndMs ?? 0,
+            status: 'user_locked',
+            revision: calloutAttrs.revision ?? 1,
+          };
+          const tr = state.tr.replaceWith(pos, end, paragraphType.create(preservedAttrs));
+          const $target = tr.doc.resolve(Math.min(1, tr.doc.content.size));
+          tr.setSelection(Selection.near($target, 1)).scrollIntoView();
+          view.dispatch(tr);
+          return true;
+        }
+
+        const tr = state.tr.delete(pos, end);
+        const $pos = tr.doc.resolve(Math.min(pos, tr.doc.content.size));
+        const nextSelection =
+          pos > 0
+            ? (Selection.findFrom($pos, -1, true) ?? Selection.near($pos, -1))
+            : (Selection.findFrom($pos, 1, true) ?? Selection.near($pos, 1));
+        tr.setSelection(nextSelection).scrollIntoView();
+        view.dispatch(tr);
+        return true;
+      },
+    };
   },
 
   addNodeView() {

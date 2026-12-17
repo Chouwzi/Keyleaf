@@ -70,6 +70,10 @@ import {
 import type { AudioRecoveryStore } from './live-browser/audioRecoveryStore';
 import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
 import {
+  hasH1BlockDelta,
+  hasNewOrChangedH1Block,
+} from './live-browser/lectureAutoTitle';
+import {
   type CaptureActionResult,
   LiveSessionController,
 } from './live-browser/liveSessionController';
@@ -626,6 +630,12 @@ export class BrowserLiveHostLink implements HostLink {
         onLectureListChanged: () => {
           this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
         },
+        onLectureLifecycleChanged: (lectureId, immediate = true) => {
+          const changed = this.store.getLectures().find((l) => l.id === lectureId);
+          if (changed) {
+            this.enqueueLectureUpsert(changed, immediate);
+          }
+        },
         onLiveCaption: (lectureId, text, timestampMs) => {
           this.emit({
             frame: 'telemetry',
@@ -671,6 +681,9 @@ export class BrowserLiveHostLink implements HostLink {
   start(): void {
     this.disposed = false;
     this.sessionController.markStarted();
+    if (this.sessionController.getCaptureState() === 'IDLE') {
+      this.sessionController.reconcileStaleRecordingLectures(null);
+    }
     void this.ensureSecretsHydrated();
     void this.sessionController.hydrateAudioRecovery();
     void this.historyStore.hydrateAllForCurrentScope().catch(() => undefined);
@@ -972,10 +985,20 @@ export class BrowserLiveHostLink implements HostLink {
           return undefined;
         })
         .catch(() => undefined);
+      this.sessionController.reconcileStaleRecordingLectures(null, {
+        emitListDelta: false,
+        syncImmediate: false,
+      });
       this.emitNotebookReset();
       this.emitPlaybackReset();
     } else {
       this.sessionController.resetPipelineRecoveryState(true);
+      if (this.sessionController.getCaptureState() === 'IDLE') {
+        this.sessionController.reconcileStaleRecordingLectures(null, {
+          emitListDelta: true,
+          syncImmediate: false,
+        });
+      }
     }
 
     this.emitVaultReset();
@@ -1192,6 +1215,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.sessionController.markLectureUserRenamed(frame.payload.lectureId);
         this.enqueueLectureUpsert(updatedLecture);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -1224,7 +1248,7 @@ export class BrowserLiveHostLink implements HostLink {
           );
         }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
-        this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        this.finishUserBlockMutation(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
@@ -1260,7 +1284,7 @@ export class BrowserLiveHostLink implements HostLink {
           }
         }
         this.enqueueBlockDeltasForSync(frame.payload.lectureId, mutations, 'user');
-        this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
+        this.finishUserBlockMutation(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
 
@@ -1345,8 +1369,6 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'capture.pause': {
         this.sessionController.pauseCapture(frame.payload.lectureId);
-        const paused = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
-        if (paused) this.enqueueLectureUpsert(paused);
         this.replyOk(frame.intentId);
         return;
       }
@@ -1660,6 +1682,20 @@ export class BrowserLiveHostLink implements HostLink {
     });
   }
 
+  private finishUserBlockMutation(
+    intentId: string,
+    lectureId: string,
+    mutations: ReturnType<NotebookStore['applyUserEditBlock']>,
+  ): void {
+    if (hasH1BlockDelta(mutations)) {
+      this.sessionController.maybeAutoTitleLecture(lectureId, {
+        allowBodyFallback: false,
+        onlyFromH1: true,
+      });
+    }
+    this.emitBlockMutationResult(intentId, lectureId, mutations);
+  }
+
   private emitBlockMutationResult(
     intentId: string,
     lectureId: string,
@@ -1927,8 +1963,6 @@ export class BrowserLiveHostLink implements HostLink {
             this.sessionSummaryStyleOverride,
           );
         }
-        const started = this.store.getLectures().find((l) => l.id === res.lectureId);
-        if (started) this.enqueueLectureUpsert(started);
       } else {
         this.sessionSummaryStyleOverride = null;
       }
@@ -2336,6 +2370,13 @@ export class BrowserLiveHostLink implements HostLink {
                   this.store.getBlocks(p.lectureId),
                   'user',
                 );
+                if (hasH1BlockDelta(appliedDeltas)) {
+                  this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                    allowBodyFallback: false,
+                    onlyFromH1: true,
+                    emitListDelta: false,
+                  });
+                }
               }
             }
 
@@ -2405,6 +2446,13 @@ export class BrowserLiveHostLink implements HostLink {
               qaActionId: lastAppliedEdit?.actionId ?? null,
             });
             this.syncBlockSnapshotDiff(p.lectureId, beforeAskBlocks, afterAskBlocks, 'user');
+            if (hasNewOrChangedH1Block(beforeAskBlocks, afterAskBlocks)) {
+              this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                allowBodyFallback: false,
+                onlyFromH1: true,
+                emitListDelta: false,
+              });
+            }
             this.emitNotebookReset();
           } else {
             this.emitNotebookDelta({ qaTurns: turns });
@@ -2569,7 +2617,13 @@ export class BrowserLiveHostLink implements HostLink {
           }
         },
         storeBridge: {
-          applyRemoteSyncOps: (ops) => this.store.applyRemoteSyncOps(ops),
+          applyRemoteSyncOps: (ops) =>
+            this.store.applyRemoteSyncOps(ops, {
+              activeRecordingLectureId:
+                this.sessionController.getCaptureState() === 'RECORDING'
+                  ? this.sessionController.getRecordingLectureId()
+                  : null,
+            }),
           applyRebalanceKeyMap: (lectureId, keyMap) =>
             this.store.applyRebalanceKeyMap(lectureId, keyMap),
           exportBootstrapSyncOps: () => this.store.exportBootstrapSyncOps(),

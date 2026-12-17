@@ -1,6 +1,11 @@
 import { hasAndroidHostLink } from './androidHostLink';
 import { validateImportedAudioFile } from './audioImportValidation';
 import {
+  parsePrivateNoteSettings,
+  privateBlockIds,
+  readPrivateNoteSnapshot,
+} from '../shared/notePrivacy';
+import {
   type AbnormalTerminationInfo,
   type CaptureProjection,
   type CaptureSourceOption,
@@ -22,6 +27,12 @@ import type { AiChatBridge } from './aiChatTypes';
 import { LIBRARY_QA_SCOPE_ID, type CourseQaBridge, type CourseQaTurn } from './courseQaTypes';
 import type { DocumentHistoryBridge } from './documentHistoryTypes';
 import { DocumentHistoryStore } from './live-browser/documentHistoryStore';
+import {
+  applyLectureAutoTitleUpdate,
+  hasH1BlockDelta,
+  hasNewOrChangedH1Block,
+  type AutoTitleRecord,
+} from './live-browser/lectureAutoTitle';
 import { PcAiChatEngine } from './live-browser/pcAiChatEngine';
 import type { StudioArtifactsBridge } from './studioArtifactBridge';
 import { runMockCourseQaTurn } from './live-browser/pcCourseQa';
@@ -125,6 +136,8 @@ export class InMemoryHostLink implements HostLink {
   private readonly qaUndoSnapshots = new Map<string, NoteBlock[]>();
   private readonly importedAudioBlobs = new Map<string, Blob>();
   private readonly courseQaTurns = new Map<string, CourseQaTurn[]>();
+  private readonly userRenamedLectureIds = new Set<string>();
+  private readonly autoAppliedTitleByLecture = new Map<string, AutoTitleRecord>();
   readonly courseQa: CourseQaBridge;
   private readonly aiChatEngine: PcAiChatEngine;
   readonly aiChat: AiChatBridge;
@@ -386,6 +399,8 @@ export class InMemoryHostLink implements HostLink {
     this.stopPlaybackTimer();
     this.importedAudioBlobs.clear();
     this.courseQaTurns.clear();
+    this.userRenamedLectureIds.clear();
+    this.autoAppliedTitleByLecture.clear();
     this.aiChatEngine.abortAll();
     this.listeners.clear();
   }
@@ -493,6 +508,8 @@ export class InMemoryHostLink implements HostLink {
         ]);
         for (const id of removed) {
           this.importedAudioBlobs.delete(id);
+          this.userRenamedLectureIds.delete(id);
+          this.autoAppliedTitleByLecture.delete(id);
         }
         if (this.captureLectureId && removed.includes(this.captureLectureId)) {
           this.stopLiveSimulation();
@@ -544,6 +561,8 @@ export class InMemoryHostLink implements HostLink {
           this.emitPlaybackReset();
         }
         this.importedAudioBlobs.delete(lecId);
+        this.userRenamedLectureIds.delete(lecId);
+        this.autoAppliedTitleByLecture.delete(lecId);
         this.store.deleteLecture(lecId);
         void this.aiChatEngine.handleLectureDeleted(lecId);
         void this.studioStore.deleteScope('lecture', lecId);
@@ -563,6 +582,8 @@ export class InMemoryHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.userRenamedLectureIds.add(frame.payload.lectureId);
+        this.autoAppliedTitleByLecture.delete(frame.payload.lectureId);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
         return;
@@ -571,22 +592,11 @@ export class InMemoryHostLink implements HostLink {
       case 'notebook.editBlock': {
         const beforeBlocks = this.store.getBlocks(frame.payload.lectureId).map((b) => ({ ...b }));
         const mutations = this.store.applyUserEditBlock(frame.payload);
-        if (mutations.length > 0) {
-          this.historyStore.recordMutation({
-            lectureId: frame.payload.lectureId,
-            source: 'manual_edit',
-            label: 'Edited section',
-            beforeBlocks,
-            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
-            coalesceBlockId: frame.payload.blockId,
-          });
-          this.emitNotebookDelta({
-            lectureId: frame.payload.lectureId,
-            revision: this.store.getRevision(),
-            mutations,
-          });
-        }
-        this.replyOk(frame.intentId, { revision: this.store.getRevision() });
+        this.commitUserBlockMutation(frame.intentId, frame.payload.lectureId, beforeBlocks, mutations, {
+          source: 'manual_edit',
+          label: 'Edited section',
+          coalesceBlockId: frame.payload.blockId,
+        });
         return;
       }
 
@@ -597,21 +607,10 @@ export class InMemoryHostLink implements HostLink {
           audioStartMs: this.elapsedMs,
           audioEndMs: this.elapsedMs + 2000,
         });
-        if (mutations.length > 0) {
-          this.historyStore.recordMutation({
-            lectureId: frame.payload.lectureId,
-            source: 'manual_create',
-            label: 'Added section',
-            beforeBlocks,
-            afterBlocks: this.store.getBlocks(frame.payload.lectureId),
-          });
-          this.emitNotebookDelta({
-            lectureId: frame.payload.lectureId,
-            revision: this.store.getRevision(),
-            mutations,
-          });
-        }
-        this.replyOk(frame.intentId, { revision: this.store.getRevision() });
+        this.commitUserBlockMutation(frame.intentId, frame.payload.lectureId, beforeBlocks, mutations, {
+          source: 'manual_create',
+          label: 'Added section',
+        });
         return;
       }
 
@@ -685,6 +684,17 @@ export class InMemoryHostLink implements HostLink {
         ) {
           this.activeSourceId = frame.payload.sourceId;
         }
+        this.stopLiveSimulation();
+        if (this.captureLectureId) {
+          const prevLec = this.store.getLectures().find((l) => l.id === this.captureLectureId);
+          if (prevLec && prevLec.status !== 'COMPLETED') {
+            this.store.updateLecture(prevLec.id, {
+              status: 'COMPLETED',
+              endedAt: this.clock(),
+              durationMs: Math.max(prevLec.durationMs, this.elapsedMs),
+            });
+          }
+        }
         this.stopPlaybackTimer();
         this.playbackLectureId = null;
         this.playbackPositionMs = 0;
@@ -695,6 +705,7 @@ export class InMemoryHostLink implements HostLink {
           defaultTitlePrefix: 'Lecture',
           audioPathPrefix: 'lecture_',
         });
+        this.reconcileStaleRecordingLectures(lecture.id);
         this.captureLectureId = lecture.id;
         this.captureState = 'RECORDING';
         this.elapsedMs = 0;
@@ -911,6 +922,7 @@ export class InMemoryHostLink implements HostLink {
     const { lectureId } = frame.payload;
     if (this.captureState === 'PAUSED' && this.captureLectureId === lectureId) {
       this.store.updateLecture(lectureId, { status: 'RECORDING', endedAt: null });
+      this.reconcileStaleRecordingLectures(lectureId);
       this.captureState = 'RECORDING';
       this.rmsDb = -20;
       this.isSilenced = false;
@@ -951,6 +963,7 @@ export class InMemoryHostLink implements HostLink {
       endedAt: null,
       audioPath: lecture.audioPath || `lecture_${lecture.id}.ogg`,
     });
+    this.reconcileStaleRecordingLectures(lecture.id);
     this.captureLectureId = lecture.id;
     this.captureState = 'RECORDING';
     this.elapsedMs = lecture.durationMs;
@@ -1003,6 +1016,7 @@ export class InMemoryHostLink implements HostLink {
         endedAt: now,
         durationMs,
       });
+      this.maybeAutoTitleLecture(lec.id, { allowBodyFallback: true, emitDelta: false });
     }
     this.captureLectureId = null;
     this.captureState = 'IDLE';
@@ -1050,15 +1064,23 @@ export class InMemoryHostLink implements HostLink {
         );
         this.store.setQaTurns(p.lectureId, nextTurns);
         if (blocksMutated) {
+          const afterBlocks = this.store.getBlocks(p.lectureId);
           const appliedEdit = nextTurns.at(-1)?.appliedEdit;
           this.historyStore.recordMutation({
             lectureId: p.lectureId,
             source: appliedEdit?.summary.startsWith('Deleted') ? 'ai_delete' : 'ai_edit',
             label: appliedEdit?.summary ?? 'AI edit',
             beforeBlocks,
-            afterBlocks: this.store.getBlocks(p.lectureId),
+            afterBlocks,
             qaActionId: appliedEdit?.actionId ?? null,
           });
+          if (hasNewOrChangedH1Block(beforeBlocks, afterBlocks)) {
+            this.maybeAutoTitleLecture(p.lectureId, {
+              allowBodyFallback: false,
+              onlyFromH1: true,
+              emitDelta: false,
+            });
+          }
           this.emitNotebookReset();
         } else {
           this.emitNotebookDelta({ qaTurns: nextTurns });
@@ -1307,6 +1329,7 @@ export class InMemoryHostLink implements HostLink {
             revision: this.store.getRevision(),
             mutations: applied,
           });
+          this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: false });
         }
       } else if (this.liveStep === 2) {
         this.emit({
@@ -1341,6 +1364,7 @@ export class InMemoryHostLink implements HostLink {
             revision: this.store.getRevision(),
             mutations: applied,
           });
+          this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: false });
         }
       }
     }, 1000);
@@ -1349,6 +1373,89 @@ export class InMemoryHostLink implements HostLink {
   private stopLiveSimulation(): void {
     if (this.liveTimer) clearInterval(this.liveTimer);
     this.liveTimer = null;
+  }
+
+  private getProtectedBlockIds(
+    lectureId: string,
+    blocks: readonly NoteBlock[],
+  ): ReadonlySet<string> {
+    if (typeof window === 'undefined') return new Set();
+    const host = window as Window & { __KEYLEAF_NOTE_PRIVACY__?: unknown };
+    if (!host.__KEYLEAF_NOTE_PRIVACY__ && !window.localStorage) {
+      return new Set();
+    }
+    try {
+      const snapshot = readPrivateNoteSnapshot(lectureId);
+      const { marked, publicIds } = parsePrivateNoteSettings(snapshot);
+      return privateBlockIds(blocks, marked, publicIds);
+    } catch {
+      return new Set(blocks.map((b) => b.id));
+    }
+  }
+
+  private commitUserBlockMutation(
+    intentId: string,
+    lectureId: string,
+    beforeBlocks: NoteBlock[],
+    mutations: ReturnType<NotebookStore['applyUserEditBlock']>,
+    meta: { source: 'manual_edit' | 'manual_create'; label: string; coalesceBlockId?: string },
+  ): void {
+    if (mutations.length > 0) {
+      this.historyStore.recordMutation({
+        lectureId,
+        source: meta.source,
+        label: meta.label,
+        beforeBlocks,
+        afterBlocks: this.store.getBlocks(lectureId),
+        ...(meta.coalesceBlockId ? { coalesceBlockId: meta.coalesceBlockId } : {}),
+      });
+      this.emitNotebookDelta({
+        lectureId,
+        revision: this.store.getRevision(),
+        mutations,
+      });
+      if (hasH1BlockDelta(mutations)) {
+        this.maybeAutoTitleLecture(lectureId, {
+          allowBodyFallback: false,
+          onlyFromH1: true,
+        });
+      }
+    }
+    this.replyOk(intentId, { revision: this.store.getRevision() });
+  }
+
+  private maybeAutoTitleLecture(
+    lectureId: string,
+    options: { allowBodyFallback?: boolean; onlyFromH1?: boolean; emitDelta?: boolean } = {},
+  ): boolean {
+    if (this.disposed || !lectureId) return false;
+    const blocks = this.store.getBlocks(lectureId);
+    const changed = applyLectureAutoTitleUpdate({
+      store: this.store,
+      lectureId,
+      privateBlockIds: this.getProtectedBlockIds(lectureId, blocks),
+      userRenamedLectureIds: this.userRenamedLectureIds,
+      autoAppliedTitleByLecture: this.autoAppliedTitleByLecture,
+      allowBodyFallback: options.allowBodyFallback,
+      onlyFromH1: options.onlyFromH1,
+    });
+    if (!changed) return false;
+    if (options.emitDelta !== false) {
+      this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
+    }
+    return true;
+  }
+
+  private reconcileStaleRecordingLectures(activeLectureId: string): void {
+    const now = this.clock();
+    for (const lec of this.store.getLectures()) {
+      if (lec.id !== activeLectureId && lec.status === 'RECORDING') {
+        this.store.updateLecture(lec.id, {
+          status: 'COMPLETED',
+          endedAt: lec.endedAt ?? now,
+        });
+      }
+    }
   }
 
   private startPlaybackTimer(): void {
@@ -1528,6 +1635,8 @@ export class InMemoryHostLink implements HostLink {
       resetEmptyState: () => {
         this.stopLiveSimulation();
         this.stopPlaybackTimer();
+        this.userRenamedLectureIds.clear();
+        this.autoAppliedTitleByLecture.clear();
         this.store.resetEmptyState();
         this.captureLectureId = null;
         this.captureState = 'IDLE';
@@ -1544,6 +1653,8 @@ export class InMemoryHostLink implements HostLink {
       seedDemoWorkspace: () => {
         this.stopLiveSimulation();
         this.stopPlaybackTimer();
+        this.userRenamedLectureIds.clear();
+        this.autoAppliedTitleByLecture.clear();
         this.store.seedDemoWorkspace();
         this.captureLectureId = null;
         this.captureState = 'IDLE';

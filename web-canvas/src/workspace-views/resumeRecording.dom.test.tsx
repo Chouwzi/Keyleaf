@@ -1285,9 +1285,17 @@ describe('Resumable & interrupted-recovery recording UI', () => {
       const startBtn = findButtonByText(recordingCard, 'Start Lecture');
       expect(startBtn).toBeDefined();
 
-      // 1. Start Lecture
+      // 1. Start Lecture -> confirm Microphone in NewLectureModeDialog
       await act(async () => {
         startBtn!.click();
+        await Promise.resolve();
+      });
+      const micChoice = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="new-lecture-mode-mic"]',
+      );
+      expect(micChoice).not.toBeNull();
+      await act(async () => {
+        micChoice!.click();
         await Promise.resolve();
       });
 

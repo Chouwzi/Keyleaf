@@ -230,9 +230,11 @@ test('pins slide changes and captures a screen image while recording, then creat
   const startLecture = await page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first().elementHandle();
   await page.getByRole('button', { name: /deck\.pdf.*Slide 1/ }).click();
   const deck = page.getByRole('dialog', { name: 'deck.pdf' });
+  await expect(deck).toBeVisible();
   await expect(deck.getByRole('button', { name: 'Extract Formula' })).toHaveCount(0);
   // Start through the workspace action while the PDF dialog is already open.
   await startLecture!.evaluate((button: HTMLElement) => button.click());
+  await page.getByTestId('new-lecture-mode-mic').click();
   await expect(page.getByText('Recording started', { exact: true })).toBeVisible();
   await expect(page.getByText('Next recording', { exact: true })).toHaveCount(0);
   await expect(deck.getByRole('button', { name: 'Extract Formula' })).toBeVisible();

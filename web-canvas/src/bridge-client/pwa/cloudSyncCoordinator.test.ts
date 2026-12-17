@@ -781,4 +781,123 @@ describe('CloudSyncCoordinator', () => {
 
     hostLink.dispose();
   });
+
+  it('never coalesces or drops a COMPLETED/title upsert enqueued while an earlier RECORDING pushOps batch is in flight (even after a failed keepalive)', async () => {
+    const store = new NotebookStore({ seedDemo: false });
+    const pushedBatches: Array<Array<{ clientOpId: string; status: unknown; title: unknown }>> = [];
+    let releaseFirstPush!: () => void;
+    let firstPushStarted!: () => void;
+    const firstPushReady = new Promise<void>((resolve) => {
+      firstPushStarted = resolve;
+    });
+    let nextSeq = 1;
+    let pushCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/v1/sync/ops') && method === 'GET') {
+        return jsonResponse({ ops: [], latestSeq: nextSeq - 1, hasMore: false });
+      }
+      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+        if (init?.keepalive) {
+          throw new TypeError('Keepalive body exceeded 64KB cap');
+        }
+        const body = JSON.parse(String(init?.body)) as {
+          ops: Array<{ clientOpId: string; payload: Record<string, unknown> }>;
+        };
+        pushCalls += 1;
+        if (pushCalls === 1) {
+          firstPushStarted();
+          await new Promise<void>((resolve) => {
+            releaseFirstPush = resolve;
+          });
+        }
+        pushedBatches.push(
+          body.ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            status: op.payload['status'],
+            title: op.payload['title'],
+          })),
+        );
+        return jsonResponse({
+          results: body.ops.map((op) => ({
+            clientOpId: op.clientOpId,
+            outcome: 'APPLIED',
+            serverSeq: nextSeq++,
+            revision: null,
+            conflictReason: null,
+            needsRebalance: false,
+          })),
+          shouldRebalanceLectureIds: [],
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const coordinator = new CloudSyncCoordinator({
+      client: new CloudSyncClient({
+        baseUrl: 'https://api.keyleaf.dev',
+        getAuthToken: () => 'tok_inflight',
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+      storage: makeMemoryStorage(),
+      debounceMs: 5000,
+      getUserScopeKey: () => 'u_inflight',
+      storeBridge: {
+        applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
+        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
+        exportBootstrapSyncOps: () => [],
+        onRemoteStateApplied: () => undefined,
+      },
+    });
+
+    coordinator.enqueueOp(
+      {
+        clientOpId: 'lec_start_op',
+        lectureId: 'lec_race',
+        entityId: 'lec_race',
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        payload: { courseId: 'c_1', title: 'Session 4', status: 'RECORDING', endedAt: null },
+      },
+      false,
+    );
+
+    const syncPromise = coordinator.syncNow();
+    await firstPushReady;
+
+    // While RECORDING pushOps is in flight, enqueue COMPLETED + auto-title and fail keepalive flush
+    coordinator.enqueueOp(
+      {
+        clientOpId: 'lec_stop_op',
+        lectureId: 'lec_race',
+        entityId: 'lec_race',
+        opKind: 'upsert_lecture',
+        actor: 'user',
+        payload: {
+          courseId: 'c_1',
+          title: 'Distributed Consensus',
+          status: 'COMPLETED',
+          endedAt: 5_000,
+        },
+      },
+      false,
+    );
+    coordinator.flushKeepalive();
+
+    releaseFirstPush();
+    await syncPromise;
+
+    expect(pushedBatches).toHaveLength(2);
+    expect(pushedBatches[0]).toEqual([
+      { clientOpId: 'lec_start_op', status: 'RECORDING', title: 'Session 4' },
+    ]);
+    expect(pushedBatches[1]).toEqual([
+      { clientOpId: 'lec_stop_op', status: 'COMPLETED', title: 'Distributed Consensus' },
+    ]);
+    expect(coordinator.getStatusSnapshot().pendingCount).toBe(0);
+
+    coordinator.dispose();
+  });
 });
