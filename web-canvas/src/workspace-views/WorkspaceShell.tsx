@@ -121,6 +121,7 @@ import { StudioRailDock, useStudioRailOpen } from './StudioRailDock';
 import { MobileStudioControlsSheet } from './MobileStudioControlsSheet';
 import { MobileStudioRailSheet } from './MobileStudioRailSheet';
 import { NewLectureModeDialog, type NewLectureStartOptions } from './NewLectureModeDialog';
+import { PwaInstallBanner, usePwaWorkspaceEffects } from './PwaInstallControl';
 import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
@@ -2872,6 +2873,20 @@ function WorkspaceShellInner() {
   );
   const captureBusy =
     pendingCaptureOp !== null || capture.state.captureState === 'FINALIZING';
+  usePwaWorkspaceEffects({
+    isRecording: capture.state.captureState === 'RECORDING',
+    isCaptureBusy: isCapturing || pendingCaptureOp !== null,
+    isNativeHost,
+    hydrated: doc.hydrated,
+    authBlocked: cloudSession.authBootstrapping || cloudSession.requiresAuthGate,
+    defaultCourseId: activeCourse?.id ?? doc.state.courses[0]?.id ?? null,
+    onOpenLibrary: openHomeView,
+    onOpenNewLecture: (courseId) => setNewLecturePrompt({ courseId, allowCourseChange: true }),
+    onCreateCourse: () => {
+      setEditingCourse(null);
+      setCourseDialogOpen(true);
+    },
+  });
   const editorHasVisualBlocks =
     editorBlocksState.lectureId === doc.state.activeLectureId && editorBlocksState.hasBlocks;
   const isActiveLectureCapturing =
@@ -4664,6 +4679,10 @@ function WorkspaceShellInner() {
         </>
       )}
       </div>
+      {!isCapturing &&
+      (activeView === 'home' || (activeView === 'lecture' && doc.state.courses.length === 0)) ? (
+        <PwaInstallBanner />
+      ) : null}
 
       {isCompact && viewedCourse && runtime.courseQa ? (
         <CourseAskSheet
