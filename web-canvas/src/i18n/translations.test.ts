@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_LANGUAGE,
@@ -10,6 +13,16 @@ import {
   writeStoredLanguage,
 } from './translations';
 
+interface UxRulesSpec {
+  bannedJargon: ReadonlyArray<{ term: string; source: string; flags: string }>;
+  bannedEmoji: { source: string; flags: string };
+}
+
+const UX_RULES_PATH = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '../../../contracts/lexicon/ux-rules.json',
+);
+
 function memoryStorage(initial: Record<string, string> = {}) {
   const data = new Map(Object.entries(initial));
   return {
@@ -19,17 +32,28 @@ function memoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('i18n translations', () => {
-  it('detects Vietnamese or English from browser navigator preferences and falls back to English', () => {
+  it('detects Vietnamese or English from browser navigator preferences and handles edge cases safely', () => {
     expect(DEFAULT_LANGUAGE).toBe('en');
     expect(detectBrowserLanguage({ languages: ['vi-VN', 'en-US'], language: 'en-US' })).toBe('vi');
     expect(detectBrowserLanguage({ languages: ['en-US', 'vi-VN'], language: 'vi-VN' })).toBe('en');
     expect(detectBrowserLanguage({ languages: ['ja-JP', 'vi'], language: 'ja-JP' })).toBe('vi');
     expect(detectBrowserLanguage({ languages: ['fr-FR'], language: 'fr-FR' })).toBe('en');
     expect(detectBrowserLanguage({ language: 'vi_VN' })).toBe('vi');
+    expect(detectBrowserLanguage({ languages: [], language: 'vi-VN' })).toBe('vi');
+    // Lookalike prefixes must never false-match, and malformed entries must be ignored
+    expect(
+      detectBrowserLanguage({
+        languages: ['', '  ', 'vie', 'english', ' VI-vn '] as unknown as readonly string[],
+        language: 'en-US',
+      }),
+    ).toBe('vi');
+    expect(detectBrowserLanguage({ languages: ['vie', 'fr-FR'], language: 'vie' })).toBe('en');
+    // Without window (Node SSR), detectBrowserLanguage() returns DEFAULT_LANGUAGE rather than host OS locale
+    expect(detectBrowserLanguage()).toBe('en');
     expect(detectBrowserLanguage(null)).toBe('en');
   });
 
-  it('prefers stored app language, then shared landing language, then browser language', () => {
+  it('prefers stored app language, then shared landing language, then browser language, and survives storage errors', () => {
     const viNav = { languages: ['vi-VN'], language: 'vi-VN' };
     const enNav = { languages: ['en-US'], language: 'en-US' };
 
@@ -37,6 +61,9 @@ describe('i18n translations', () => {
     expect(readStoredLanguage(memoryStorage(), enNav)).toBe('en');
     expect(
       readStoredLanguage(memoryStorage({ [LANDING_LANGUAGE_STORAGE_KEY]: 'vi' }), enNav),
+    ).toBe('vi');
+    expect(
+      readStoredLanguage(memoryStorage({ [LANDING_LANGUAGE_STORAGE_KEY]: 'de' }), viNav),
     ).toBe('vi');
     expect(
       readStoredLanguage(
@@ -47,13 +74,46 @@ describe('i18n translations', () => {
         viNav,
       ),
     ).toBe('en');
+
+    const throwingStorage = {
+      getItem: () => {
+        throw new Error('SecurityError');
+      },
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    };
+    expect(readStoredLanguage(throwingStorage, viNav)).toBe('vi');
+    expect(() => writeStoredLanguage('vi', throwingStorage)).not.toThrow();
   });
 
-  it('keeps the same keys in Vietnamese and English with no empty values', () => {
+  it('keeps the same keys in Vietnamese and English with no empty values and zero UX lexicon violations', () => {
     expect(Object.keys(TRANSLATIONS.vi).sort()).toEqual(Object.keys(TRANSLATIONS.en).sort());
+
+    const uxRules = JSON.parse(fs.readFileSync(UX_RULES_PATH, 'utf8')) as UxRulesSpec;
+    const emojiRe = new RegExp(
+      uxRules.bannedEmoji.source,
+      uxRules.bannedEmoji.flags.replace(/g/g, ''),
+    );
+    const jargonMatchers = uxRules.bannedJargon.map((rule) => ({
+      term: rule.term,
+      regex: new RegExp(rule.source, rule.flags.replace(/g/g, '')),
+    }));
+
     for (const language of ['vi', 'en'] as const) {
-      for (const value of Object.values(TRANSLATIONS[language])) {
-        expect(value.trim().length).toBeGreaterThan(0);
+      for (const [key, value] of Object.entries(TRANSLATIONS[language])) {
+        expect(value.trim().length, `${language}.${key} must be non-empty`).toBeGreaterThan(0);
+        expect(emojiRe.test(value), `${language}.${key} must not contain emojis`).toBe(false);
+        expect(value, `${language}.${key} must not contain em-dash`).not.toContain('—');
+        expect(value, `${language}.${key} must not contain legacy brand name`).not.toMatch(
+          /\bVoiceNote\b/i,
+        );
+        for (const matcher of jargonMatchers) {
+          expect(
+            matcher.regex.test(value),
+            `${language}.${key} contains banned jargon "${matcher.term}"`,
+          ).toBe(false);
+        }
       }
     }
   });

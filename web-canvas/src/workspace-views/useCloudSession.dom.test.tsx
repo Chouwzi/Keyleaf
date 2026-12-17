@@ -28,7 +28,7 @@ import { WelcomeSignInView } from './WelcomeSignInView';
 let container: HTMLDivElement | null = null;
 let root: Root | null = null;
 
-afterEach(() => {
+function unmountCurrent() {
   if (root) {
     act(() => {
       root!.unmount();
@@ -39,9 +39,14 @@ afterEach(() => {
     container.remove();
     container = null;
   }
+}
+
+afterEach(() => {
+  unmountCurrent();
 });
 
 function mount(node: React.ReactNode) {
+  unmountCurrent();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -117,7 +122,7 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
     expect(el.querySelector('button[aria-label="Back to workspace"]')).toBeNull();
   });
 
-  it('auto-detects browser language on WelcomeSignInView and lets visitors switch language via the header menu', () => {
+  it('auto-detects browser language, supports AuthLanguageMenu keyboard/pointer flows, re-translates active errors, and syncs cross-tab storage', () => {
     window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
     window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
     const origLanguages = Object.getOwnPropertyDescriptor(window.navigator, 'languages');
@@ -132,6 +137,28 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
     });
 
     try {
+      // 1. CloudAuthGate bootstrapping state renders localized Vietnamese copy
+      const bootCloud = makeMockCloudSession({
+        authBootstrapping: true,
+        requiresAuthGate: true,
+      });
+      const bootEl = mount(
+        <I18nProvider>
+          <CloudSessionContext.Provider value={bootCloud}>
+            <CloudAuthGate
+              isCompact={false}
+              theme="light"
+              onCompleteAuth={vi.fn()}
+              onToggleTheme={vi.fn()}
+            >
+              <div>Hidden</div>
+            </CloudAuthGate>
+          </CloudSessionContext.Provider>
+        </I18nProvider>,
+      );
+      expect(bootEl.textContent).toContain('Đang kết nối với Keyleaf...');
+
+      // 2. WelcomeSignInView renders in Vietnamese, re-translates an active inline error, and supports WAI-ARIA keyboard menu controls
       const cloud = makeMockCloudSession();
       const el = mount(
         <I18nProvider>
@@ -150,27 +177,105 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
       expect(el.textContent).toContain('Chào mừng trở lại');
       expect(el.textContent).toContain('Đăng nhập Keyleaf');
 
-      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-trigger"]');
-      expect(trigger).not.toBeNull();
+      // Trigger invalid email validation error in Vietnamese
+      const form = el.querySelector('form') as HTMLFormElement;
       act(() => {
-        trigger!.click();
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       });
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('email hợp lệ');
 
-      const enOption = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-option-en"]');
-      expect(enOption).not.toBeNull();
+      // Open via ArrowDown, cycle with ArrowDown to EN, close with Escape and confirm focus returns to trigger
+      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-trigger"]')!;
       act(() => {
-        enOption!.click();
+        trigger.focus();
+        trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
       });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).not.toBeNull();
+      const menu = el.querySelector<HTMLDivElement>('[data-testid="auth-language-popover"]')!;
+      act(() => {
+        menu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      });
+      expect(document.activeElement).toBe(
+        el.querySelector('[data-testid="auth-language-option-en"]'),
+      );
+      act(() => {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
 
+      // Open via click, dismiss via Tab
+      act(() => {
+        trigger.click();
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).not.toBeNull();
+      act(() => {
+        el.querySelector('[data-testid="auth-language-popover"]')!.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }),
+        );
+      });
+      expect(el.querySelector('[data-testid="auth-language-popover"]')).toBeNull();
+
+      // Open via click, select English -> copy AND active validation alert re-translate immediately
+      act(() => {
+        trigger.click();
+      });
+      act(() => {
+        el.querySelector<HTMLButtonElement>('[data-testid="auth-language-option-en"]')!.click();
+      });
       expect(el.textContent).toContain('Welcome back');
       expect(el.textContent).toContain('Sign in to Keyleaf');
+      expect(el.querySelector('[role="alert"]')?.textContent).toContain('valid email');
       expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe('en');
       expect(window.localStorage.getItem(LANDING_LANGUAGE_STORAGE_KEY)).toBe('en');
+
+      // Cross-tab storage sync ignores invalid values and wrong storageArea, accepts valid landing key
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'fr',
+            storageArea: window.localStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Welcome back');
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'vi',
+            storageArea: window.sessionStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Welcome back');
+
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', {
+            key: LANDING_LANGUAGE_STORAGE_KEY,
+            newValue: 'vi',
+            storageArea: window.localStorage,
+          }),
+        );
+      });
+      expect(el.textContent).toContain('Chào mừng trở lại');
+      expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe('vi');
     } finally {
       window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
       window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
-      if (origLanguages) Object.defineProperty(window.navigator, 'languages', origLanguages);
-      if (origLanguage) Object.defineProperty(window.navigator, 'language', origLanguage);
+      if (origLanguages) {
+        Object.defineProperty(window.navigator, 'languages', origLanguages);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).languages;
+      }
+      if (origLanguage) {
+        Object.defineProperty(window.navigator, 'language', origLanguage);
+      } else {
+        delete (window.navigator as unknown as Record<string, unknown>).language;
+      }
     }
   });
 

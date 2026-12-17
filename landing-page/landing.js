@@ -238,24 +238,80 @@
     ['footer_resources', 'Tài nguyên', 'Resources'],
     ['footer_webapp', 'Ứng dụng web', 'Web App'],
     ['footer_langs', 'Hỗ trợ tiếng Việt và tiếng Anh', 'Vietnamese and English'],
-
-    /* 404 Not Found Page */
-    ['not_found_page_title', 'Keyleaf: Không tìm thấy trang', 'Keyleaf: Page not found'],
-    ['not_found_title', 'Không tìm thấy trang này.', 'This page could not be found.'],
-    [
-      'not_found_body',
-      'Đường dẫn có thể đã thay đổi hoặc không còn tồn tại. Bạn có thể quay về trang chủ hoặc mở thẳng ứng dụng ghi chú Keyleaf.',
-      'This link may have moved or no longer exists. Return to the Keyleaf home page or open the web app directly.',
-    ],
-    ['not_found_home', 'Về trang chủ', 'Back to home'],
   ];
+
+  const NOT_FOUND_COPY = {
+    not_found_page_title: { vi: 'Keyleaf: Không tìm thấy trang', en: 'Keyleaf: Page not found' },
+    not_found_title: { vi: 'Không tìm thấy trang này.', en: 'This page could not be found.' },
+    not_found_body: {
+      vi: 'Đường dẫn có thể đã thay đổi hoặc không còn tồn tại. Bạn có thể quay về trang chủ hoặc mở thẳng ứng dụng ghi chú Keyleaf.',
+      en: 'This link may have moved or no longer exists. Return to the Keyleaf home page or open the web app directly.',
+    },
+    not_found_home: { vi: 'Về trang chủ', en: 'Back to home' },
+  };
 
   const LOOKUP = new Map(COPY.map(([key, vi, en]) => [key, { vi, en }]));
   let currentLang = 'en';
 
   function getText(key) {
-    const entry = LOOKUP.get(key);
+    const entry = LOOKUP.get(key) || (Object.hasOwn(NOT_FOUND_COPY, key) ? NOT_FOUND_COPY[key] : null);
     return entry ? entry[currentLang] : '';
+  }
+
+  function hydrateLangSwitches() {
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const globePaths = ['M3 12h18', 'M12 3a14.5 14.5 0 0 0 0 18', 'M12 3a14.5 14.5 0 0 1 0 18'];
+    const langChoices = [
+      { code: 'vi', label: 'Tiếng Việt', text: 'VI' },
+      { code: 'en', label: 'English', text: 'EN' },
+    ];
+
+    document.querySelectorAll('[data-lang-switch]').forEach((container) => {
+      if (container.childElementCount > 0) {
+        container.hidden = false;
+        return;
+      }
+      container.setAttribute('role', 'group');
+      container.setAttribute('data-i18n-aria', 'lang_aria');
+      container.setAttribute('aria-label', getText('lang_aria') || 'Select display language');
+
+      const svg = document.createElementNS(svgNs, 'svg');
+      svg.setAttribute('class', 'lang-switch__icon');
+      svg.setAttribute('width', '14');
+      svg.setAttribute('height', '14');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '1.6');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      svg.setAttribute('aria-hidden', 'true');
+
+      const circle = document.createElementNS(svgNs, 'circle');
+      circle.setAttribute('cx', '12');
+      circle.setAttribute('cy', '12');
+      circle.setAttribute('r', '9');
+      svg.appendChild(circle);
+
+      for (const d of globePaths) {
+        const path = document.createElementNS(svgNs, 'path');
+        path.setAttribute('d', d);
+        svg.appendChild(path);
+      }
+      container.appendChild(svg);
+
+      for (const choice of langChoices) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'lang-pill';
+        btn.dataset.langBtn = choice.code;
+        btn.setAttribute('aria-pressed', 'false');
+        btn.setAttribute('aria-label', choice.label);
+        btn.textContent = choice.text;
+        container.appendChild(btn);
+      }
+      container.hidden = false;
+    });
   }
 
   function detectBrowserLang() {
@@ -334,6 +390,7 @@
   }
 
   function initLanguage() {
+    hydrateLangSwitches();
     const initial = readStoredLang() || detectBrowserLang();
 
     document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
@@ -346,8 +403,11 @@
     });
 
     window.addEventListener('storage', (ev) => {
+      if (ev.storageArea && ev.storageArea !== window.localStorage) {
+        return;
+      }
       if (ev.key === APP_STORAGE_KEY || ev.key === STORAGE_KEY) {
-        if (ev.newValue === 'vi' || ev.newValue === 'en') {
+        if ((ev.newValue === 'vi' || ev.newValue === 'en') && ev.newValue !== currentLang) {
           applyLang(ev.newValue, false);
         }
       }

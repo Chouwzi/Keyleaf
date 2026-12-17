@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import type { AppTheme, OAuthProviderId } from '../bridge-client';
-import { useI18n } from '../i18n';
+import { useI18n, type TranslationKey } from '../i18n';
 import {
   CustomButton,
   FluidDropletOrb,
@@ -31,6 +31,10 @@ export type WelcomeSignInViewProps = Readonly<{
 }>;
 
 type AuthMode = 'signin' | 'signup';
+type AuthErrorState =
+  | Readonly<{ key: TranslationKey; params?: Readonly<Record<string, string | number>> }>
+  | Readonly<{ raw: string }>
+  | null;
 
 const MAX_NAME_LENGTH = 80;
 const MAX_PASSWORD_LENGTH = 128;
@@ -132,7 +136,7 @@ export function WelcomeSignInView({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<AuthErrorState>(null);
   const [errorField, setErrorField] = useState<'name' | 'email' | 'password' | null>(null);
 
   useEffect(() => {
@@ -141,7 +145,14 @@ export function WelcomeSignInView({
     }
   }, [mode, registrationAllowed]);
 
-  const activeErrorMessage = errorMessage ?? (isCloudMode ? effectiveCloud?.oauthError ?? null : null);
+  const localErrorMessage =
+    errorState === null
+      ? null
+      : 'key' in errorState
+        ? t(errorState.key, errorState.params)
+        : errorState.raw;
+  const activeErrorMessage =
+    localErrorMessage ?? (isCloudMode ? effectiveCloud?.oauthError ?? null : null);
   const isBusy = submitting || Boolean(isCloudMode && effectiveCloud?.authLoading);
 
   const authBaseId = useId();
@@ -171,14 +182,14 @@ export function WelcomeSignInView({
   const handleModeChange = (nextMode: AuthMode) => {
     if (nextMode === 'signup' && !registrationAllowed) return;
     setMode(nextMode);
-    setErrorMessage(null);
+    setErrorState(null);
     setErrorField(null);
     effectiveCloud?.clearOAuthError();
   };
 
   const handleProviderSignIn = (provider: Exclude<ProfileProvider, 'guest' | 'email'>) => {
     if (isCloudMode && effectiveCloud) {
-      setErrorMessage(null);
+      setErrorState(null);
       effectiveCloud.clearOAuthError();
       effectiveCloud.startOAuthSignIn(provider as OAuthProviderId);
       return;
@@ -252,26 +263,26 @@ export function WelcomeSignInView({
     const trimmedName = fullName.trim();
 
     if (isSignUp && trimmedName.length > 0 && trimmedName.length < 2) {
-      setErrorMessage(t('auth.errNameShort'));
+      setErrorState({ key: 'auth.errNameShort' });
       setErrorField('name');
       nameInputRef.current?.focus();
       return;
     }
     if (!isValidEmailAddress(trimmedEmail)) {
-      setErrorMessage(t('auth.errInvalidEmail'));
+      setErrorState({ key: 'auth.errInvalidEmail' });
       setErrorField('email');
       emailInputRef.current?.focus();
       return;
     }
     const minPasswordLength = isCloudMode && isSignUp ? 8 : 6;
     if (password.length < minPasswordLength) {
-      setErrorMessage(t('auth.errShortPassword', { min: minPasswordLength }));
+      setErrorState({ key: 'auth.errShortPassword', params: { min: minPasswordLength } });
       setErrorField('password');
       passwordInputRef.current?.focus();
       return;
     }
 
-    setErrorMessage(null);
+    setErrorState(null);
     setErrorField(null);
     effectiveCloud?.clearOAuthError();
 
@@ -294,12 +305,12 @@ export function WelcomeSignInView({
         onCompleteAuth(nextProfile);
       } catch (err: unknown) {
         const rawMsg = err instanceof Error ? err.message : '';
-        setErrorMessage(
-          sanitizePlainError(
-            rawMsg,
-            isSignUp ? t('auth.errCreateFailed') : t('auth.errSignInFailed'),
-          ),
-        );
+        const fallbackKey: TranslationKey = isSignUp
+          ? 'auth.errCreateFailed'
+          : 'auth.errSignInFailed';
+        const fallbackText = t(fallbackKey);
+        const sanitized = sanitizePlainError(rawMsg, fallbackText);
+        setErrorState(sanitized === fallbackText ? { key: fallbackKey } : { raw: sanitized });
       } finally {
         setSubmitting(false);
       }
@@ -500,7 +511,7 @@ export function WelcomeSignInView({
                   onChange={(event) => {
                     setFullName(event.target.value);
                     if (errorField === 'name') {
-                      setErrorMessage(null);
+                      setErrorState(null);
                       setErrorField(null);
                     }
                   }}
@@ -540,8 +551,8 @@ export function WelcomeSignInView({
                 aria-describedby={errorField === 'email' ? errorMessageId : undefined}
                 onChange={(event) => {
                   setEmail(event.target.value);
-                  if (errorMessage) {
-                    setErrorMessage(null);
+                  if (errorState) {
+                    setErrorState(null);
                     setErrorField(null);
                   }
                 }}
@@ -594,8 +605,8 @@ export function WelcomeSignInView({
                 aria-describedby={errorField === 'password' ? errorMessageId : undefined}
                 onChange={(event) => {
                   setPassword(event.target.value);
-                  if (errorMessage) {
-                    setErrorMessage(null);
+                  if (errorState) {
+                    setErrorState(null);
                     setErrorField(null);
                   }
                 }}
@@ -700,8 +711,8 @@ export function WelcomeSignInView({
           color: 'var(--text-primary)',
         }}
       >
-        <header className="flex h-[54px] items-center justify-between gap-2">
-          <div className="flex min-w-[44px] items-center gap-1.5">
+        <header className="grid h-[54px] grid-cols-[1fr_auto_1fr] items-center gap-2">
+          <div className="flex min-w-[44px] items-center gap-1.5 justify-self-start">
             {!isMandatoryAuth ? (
               <CustomButton
                 variant="ghost"
@@ -714,8 +725,10 @@ export function WelcomeSignInView({
               </CustomButton>
             ) : null}
           </div>
-          <KeyleafLogo size={18} />
-          <div className="flex items-center gap-1">
+          <div className="justify-self-center">
+            <KeyleafLogo size={18} />
+          </div>
+          <div className="flex items-center gap-1 justify-self-end">
             <AuthLanguageMenu compact />
             <CustomButton
               variant="icon"
@@ -764,16 +777,16 @@ export function WelcomeSignInView({
         color: 'var(--text-primary)',
       }}
     >
-      {/* Left Brand Hero Pane — centered optically with top bar aligned to right utilities */}
+      {/* Left Brand Hero Pane — 3-row in-flow symmetry prevents top-bar collisions on short viewports */}
       <section
         aria-label={t('auth.overviewAria')}
-        className="relative flex flex-col justify-center px-10 py-16 lg:px-14"
+        className="flex min-h-full flex-col"
         style={{
           backgroundColor: 'var(--bg-rail)',
           borderRight: '1px solid var(--border-hairline)',
         }}
       >
-        <div className="absolute left-7 top-6 flex min-h-[44px] items-center gap-3">
+        <div className="flex shrink-0 items-center gap-3 px-7 pt-6 min-h-[68px]">
           <KeyleafLogo size={22} />
           {!isMandatoryAuth ? (
             <CustomButton
@@ -788,52 +801,56 @@ export function WelcomeSignInView({
           ) : null}
         </div>
 
-        <div className="mx-auto w-full max-w-[420px]">
-          <div className="mb-6">
-            <FluidDropletOrb size="lg" theme={theme} interactive />
-          </div>
+        <div className="flex flex-1 flex-col justify-center px-8 py-6 lg:px-14">
+          <div className="mx-auto w-full max-w-[420px]">
+            <div className="mb-6">
+              <FluidDropletOrb size="lg" theme={theme} interactive />
+            </div>
 
-          <h1
-            className="m-0 mb-3 text-[32px] font-semibold leading-[1.2] tracking-[-0.025em]"
-            style={{ color: 'var(--text-primary)' }}
-          >
-            {t('auth.heroTitle')}
-          </h1>
+            <h1
+              className="m-0 mb-3 text-[32px] font-semibold leading-[1.2] tracking-[-0.025em]"
+              style={{ color: 'var(--text-primary)' }}
+            >
+              {t('auth.heroTitle')}
+            </h1>
 
-          <p
-            className="m-0 mb-7 text-[15px] leading-[1.65]"
-            style={{ color: 'var(--text-secondary)' }}
-          >
-            {t('auth.heroSubtitle')}
-          </p>
+            <p
+              className="m-0 mb-7 text-[15px] leading-[1.65]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              {t('auth.heroSubtitle')}
+            </p>
 
-          <ul className="m-0 flex list-none flex-col gap-3 p-0">
-            {FEATURE_HIGHLIGHT_KEYS.map((key) => (
-              <li
-                key={key}
-                className="flex items-center gap-2.5 text-[13.5px]"
-                style={{ color: 'var(--text-secondary)' }}
-              >
-                <span
-                  aria-hidden="true"
-                  className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full"
-                  style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    color: 'var(--accent-text)',
-                  }}
+            <ul className="m-0 flex list-none flex-col gap-3 p-0">
+              {FEATURE_HIGHLIGHT_KEYS.map((key) => (
+                <li
+                  key={key}
+                  className="flex items-center gap-2.5 text-[13.5px]"
+                  style={{ color: 'var(--text-secondary)' }}
                 >
-                  <Icon name="check" size={12} />
-                </span>
-                <span>{t(key)}</span>
-              </li>
-            ))}
-          </ul>
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex size-[22px] shrink-0 items-center justify-center rounded-full"
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent-text)',
+                    }}
+                  >
+                    <Icon name="check" size={12} />
+                  </span>
+                  <span>{t(key)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
         </div>
+
+        <div aria-hidden="true" className="h-[68px] shrink-0" />
       </section>
 
       {/* Right Interactive Auth Form Pane */}
-      <main className="relative flex flex-col items-center justify-center px-8 py-16 lg:px-14">
-        <div className="absolute right-7 top-6 flex min-h-[44px] items-center gap-2">
+      <main className="flex min-h-full flex-col">
+        <div className="flex shrink-0 items-center justify-end gap-2 px-7 pt-6 min-h-[68px]">
           <AuthLanguageMenu />
           <CustomButton
             variant="secondary"
@@ -847,7 +864,11 @@ export function WelcomeSignInView({
           </CustomButton>
         </div>
 
-        <div className="w-full max-w-[396px]">{authCardContent}</div>
+        <div className="flex flex-1 flex-col items-center justify-center px-8 py-6 lg:px-14">
+          <div className="w-full max-w-[396px]">{authCardContent}</div>
+        </div>
+
+        <div aria-hidden="true" className="h-[68px] shrink-0" />
       </main>
     </div>
   );

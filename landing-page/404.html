@@ -26,43 +26,18 @@
             <span>Keyleaf</span>
           </a>
 
-          <div
-            class="lang-switch"
-            role="group"
-            aria-label="Chọn ngôn ngữ giao diện"
-            data-i18n-aria="lang_aria"
-          >
-            <svg class="lang-switch__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M3 12h18" />
-              <path d="M12 3a14.5 14.5 0 0 0 0 18" />
-              <path d="M12 3a14.5 14.5 0 0 1 0 18" />
-            </svg>
-            <button
-              type="button"
-              class="lang-pill"
-              data-lang-btn="vi"
-              aria-pressed="true"
-              aria-label="Tiếng Việt"
-            >
-              VI
-            </button>
-            <button
-              type="button"
-              class="lang-pill"
-              data-lang-btn="en"
-              aria-pressed="false"
-              aria-label="English"
-            >
-              EN
-            </button>
-          </div>
+          <div class="lang-switch" data-lang-switch hidden></div>
         </div>
         <p class="eyebrow mono-num">404</p>
         <h1 class="not-found-title" data-i18n="not_found_title">Không tìm thấy trang này.</h1>
         <p class="not-found-body" data-i18n="not_found_body">
           Đường dẫn có thể đã thay đổi hoặc không còn tồn tại. Bạn có thể quay về trang chủ hoặc mở thẳng ứng dụng ghi chú Keyleaf.
         </p>
+        <noscript>
+          <p class="not-found-body" lang="en">
+            This page could not be found. Return to the Keyleaf home page or open the web app directly.
+          </p>
+        </noscript>
         <div class="btn-row">
           <a class="btn btn--prominent" href="/" data-i18n="not_found_home">Về trang chủ</a>
           <a class="btn btn--tinted" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
