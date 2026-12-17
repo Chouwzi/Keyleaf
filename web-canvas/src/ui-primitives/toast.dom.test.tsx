@@ -318,6 +318,54 @@ describe('Additive Stitch Icons & FluidDropletOrb', () => {
     expect(spline.endsWith(' Z')).toBe(true);
     expect(spline).toContain(' C ');
   });
+
+  it('guards FluidDropletOrb SVG gradients against dark-mode inversion with non-#ffffff ice-blue stops and forcedColorAdjust none', () => {
+    const el = mount(
+      <div>
+        <div data-testid="orb-light-host">
+          <FluidDropletOrb size="lg" theme="light" />
+        </div>
+        <div data-testid="orb-dark-host">
+          <FluidDropletOrb size="lg" theme="dark" />
+        </div>
+      </div>,
+    );
+
+    const lightSvg = el.querySelector('[data-testid="orb-light-host"] svg') as SVGSVGElement;
+    const darkSvg = el.querySelector('[data-testid="orb-dark-host"] svg') as SVGSVGElement;
+    expect(lightSvg).not.toBeNull();
+    expect(darkSvg).not.toBeNull();
+
+    for (const svg of [lightSvg, darkSvg]) {
+      const styleAttr = svg.getAttribute('style') ?? '';
+      expect(styleAttr.toLowerCase()).toContain('forced-color-adjust: none');
+      expect(styleAttr.toLowerCase()).toContain('color-scheme: light');
+
+      const stopColors = Array.from(svg.querySelectorAll('stop')).map((stop) =>
+        (stop.getAttribute('stop-color') ?? '').trim().toLowerCase(),
+      );
+      expect(stopColors.length).toBeGreaterThanOrEqual(8);
+      expect(stopColors).not.toContain('#ffffff');
+      expect(stopColors).not.toContain('#fff');
+      expect(stopColors).not.toContain('white');
+    }
+
+    const lightStopColors = Array.from(lightSvg.querySelectorAll('stop')).map((stop) =>
+      (stop.getAttribute('stop-color') ?? '').trim().toLowerCase(),
+    );
+    expect(lightStopColors).toContain('#eff6ff');
+    expect(lightStopColors).toContain('#e0f2fe');
+
+    const darkStopColors = Array.from(darkSvg.querySelectorAll('stop')).map((stop) =>
+      (stop.getAttribute('stop-color') ?? '').trim().toLowerCase(),
+    );
+    expect(darkStopColors).toContain('#dbeafe');
+    expect(darkStopColors).toContain('#bae6fd');
+
+    // Dark-mode pedestal keeps subtle blue sheen and dark surface
+    const darkPedestal = darkSvg.parentElement as HTMLElement;
+    expect(darkPedestal.style.boxShadow).toContain('rgba(147, 197, 253, 0.16)');
+  });
 });
 
 describe('noteFormatting export helpers and useWorkspaceStorage hooks', () => {
