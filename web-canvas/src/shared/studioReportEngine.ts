@@ -1527,10 +1527,11 @@ export function extractBalancedJsonObject(raw: string): string | null {
   if (start < 0) return null;
 
   let depth = 0;
-  for (let i = start; i < cleaned.length; i += 1) {
+  let i = start;
+  while (i < cleaned.length) {
     const ch = cleaned[i]!;
     if (ch === '"') {
-      i = advanceJsonStringEnd(cleaned, i);
+      i = advanceJsonStringEnd(cleaned, i) + 1;
       continue;
     }
     if (ch === '{') {
@@ -1539,6 +1540,7 @@ export function extractBalancedJsonObject(raw: string): string | null {
       depth -= 1;
       if (depth === 0) return cleaned.slice(start, i + 1);
     }
+    i += 1;
   }
   return null;
 }
