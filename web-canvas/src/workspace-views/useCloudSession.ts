@@ -168,6 +168,7 @@ export function useCloudSession(runtime: HostRuntime): CloudSessionController {
   useEffect(() => {
     const manager = managerRef.current;
     if (!manager) return;
+    manager.attach();
     const unsub = manager.subscribe(() => {
       const snapshot = manager.getSnapshot();
       const authed = snapshot.authenticated && Boolean(snapshot.user);

@@ -2,10 +2,12 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { CloudAuthProvidersResponse } from '../bridge-client';
 import type { Course, Lecture } from '../bridge-client/types';
 import { ToastProvider, ToastViewport } from '../ui-primitives';
 import { CourseDetailView } from './CourseDetailView';
 import { HomeView } from './HomeView';
+import type { CloudSessionController } from './useCloudSession';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 import { WelcomeSignInView } from './WelcomeSignInView';
 
@@ -769,14 +771,117 @@ describe('WelcomeSignInView (PC Split-Screen & Mobile Vertical)', () => {
     expect(el.querySelector('h1')?.textContent).toContain('Welcome back to Keyleaf');
     expect(el.textContent).toContain('Active profile:');
     expect(el.textContent).toContain('Minh Tran');
+    expect(el.textContent).not.toContain('Academic');
+
+    const landingLink = el.querySelector('a[data-testid="welcome-landing-link"]') as HTMLAnchorElement;
+    expect(landingLink).not.toBeNull();
+    expect(landingLink.getAttribute('href')).toBe('/');
+    expect(landingLink.getAttribute('aria-label')).toBe('Back to Keyleaf home');
+    expect(landingLink.getAttribute('title')).toBeNull();
+    expect(landingLink.className).toContain('min-h-[44px]');
+    expect(landingLink.querySelector('[data-brand-logo="keyleaf"]')).not.toBeNull();
 
     const emailInput = el.querySelector('#welcome-email-input') as HTMLInputElement;
     expect(emailInput.className).toContain('text-[16px]');
     expect(emailInput.className).toContain('min-h-[44px]');
 
+    // Switching to Create account on mobile uses "Create Account" without "Academic"
+    const tabs = Array.from(el.querySelectorAll('[role="tab"]')) as HTMLButtonElement[];
+    act(() => {
+      tabs[1]!.click();
+    });
+    const submitBtn = el.querySelector('button[type="submit"]') as HTMLButtonElement;
+    expect(submitBtn.textContent).toContain('Create Account');
+    expect(submitBtn.textContent).not.toContain('Academic');
+
     act(() => {
       (el.querySelector('button[aria-label="Switch to light mode"]') as HTMLButtonElement).click();
     });
     expect(onToggleTheme).toHaveBeenCalledTimes(1);
+  });
+
+  it('links Keyleaf logo to landing page on desktop, omits Academic badge, and hides Active profile banner when unauthenticated in cloud mode while pre-filling email', () => {
+    const defaultProviders: CloudAuthProvidersResponse = {
+      emailPassword: true,
+      registrationEnabled: true,
+      providers: {
+        google: { enabled: false, displayName: 'Google' },
+        facebook: { enabled: false, displayName: 'Facebook' },
+        github: { enabled: false, displayName: 'GitHub' },
+      },
+    };
+    const makeCloud = (isAuthenticated: boolean): CloudSessionController => ({
+      profile: SIGNED_IN_PROFILE,
+      saveProfile: vi.fn(),
+      signOutToGuest: vi.fn(),
+      isCloudConfigured: true,
+      cloudBaseUrl: 'https://api.keyleaf.dev',
+      isAuthenticated,
+      authBootstrapping: false,
+      requiresAuthGate: !isAuthenticated,
+      authLoading: false,
+      providers: defaultProviders,
+      providersLoading: false,
+      syncStatus: { status: 'local', pendingCount: 0, lastSyncedAt: null, lastError: null },
+      oauthError: null,
+      clearOAuthError: vi.fn(),
+      signInWithPassword: vi.fn(),
+      registerWithPassword: vi.fn(),
+      startOAuthSignIn: vi.fn(),
+      signOut: vi.fn(async () => undefined),
+      setCloudBaseUrl: vi.fn(),
+      syncNow: vi.fn(async () => undefined),
+      refreshProviders: vi.fn(async () => undefined),
+    });
+
+    // Unauthenticated cloud gate: no misleading Active profile banner, no Academic tag, email still pre-filled, clickable logo link
+    const elUnauth = mount(
+      <WelcomeSignInView
+        isCompact={false}
+        theme="dark"
+        currentProfile={SIGNED_IN_PROFILE}
+        cloudAuth={makeCloud(false)}
+        onCompleteAuth={vi.fn()}
+        onContinueGuest={vi.fn()}
+        onToggleTheme={vi.fn()}
+      />,
+    );
+
+    const desktopLandingLink = elUnauth.querySelector(
+      'a[data-testid="welcome-landing-link"]',
+    ) as HTMLAnchorElement;
+    expect(desktopLandingLink).not.toBeNull();
+    expect(desktopLandingLink.getAttribute('href')).toBe('/');
+    expect(desktopLandingLink.getAttribute('aria-label')).toBe('Back to Keyleaf home');
+    expect(desktopLandingLink.getAttribute('title')).toBeNull();
+    expect(desktopLandingLink.className).toContain('min-h-[44px]');
+    expect(desktopLandingLink.querySelector('[data-brand-logo="keyleaf"]')).not.toBeNull();
+
+    expect(elUnauth.textContent).not.toContain('Active profile:');
+    expect(elUnauth.textContent).not.toContain('Academic');
+    const prefilledEmail = elUnauth.querySelector('#welcome-email-input') as HTMLInputElement;
+    expect(prefilledEmail.value).toBe('minh.tran@university.edu');
+
+    // Authenticated cloud session: shows Active profile banner WITHOUT Academic pill
+    act(() => {
+      root!.render(
+        <ToastProvider>
+          <WelcomeSignInView
+            isCompact={false}
+            theme="dark"
+            currentProfile={SIGNED_IN_PROFILE}
+            cloudAuth={makeCloud(true)}
+            onCompleteAuth={vi.fn()}
+            onContinueGuest={vi.fn()}
+            onToggleTheme={vi.fn()}
+          />
+          <ToastViewport isCompact={false} />
+        </ToastProvider>,
+      );
+    });
+
+    expect(elUnauth.textContent).toContain('Active profile:');
+    expect(elUnauth.textContent).toContain('Minh Tran');
+    expect(elUnauth.textContent).not.toContain('Academic');
   });
 });

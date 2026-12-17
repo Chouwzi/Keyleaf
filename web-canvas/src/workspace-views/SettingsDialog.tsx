@@ -593,15 +593,17 @@ export function SettingsDialog({
                     >
                       {userProfile.name}
                     </span>
-                    <span
-                      className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold"
-                      style={{
-                        backgroundColor: 'var(--accent-soft)',
-                        color: 'var(--accent-text)',
-                      }}
-                    >
-                      {isGuestProfile ? t('common.guest') : userProfile.plan}
-                    </span>
+                    {isGuestProfile ? (
+                      <span
+                        className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold"
+                        style={{
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-text)',
+                        }}
+                      >
+                        {t('common.guest')}
+                      </span>
+                    ) : null}
                   </div>
                   <div
                     className="truncate text-[12px]"

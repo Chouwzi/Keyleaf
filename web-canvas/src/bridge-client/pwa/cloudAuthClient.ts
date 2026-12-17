@@ -637,7 +637,19 @@ interface StoredCloudSessionRecord {
   provider: 'email' | OAuthProviderId;
 }
 
-function getDefaultSessionStorage(): Storage | null {
+interface ParsedStoredCloudSession {
+  baseUrl: string;
+  refreshToken: string;
+  expiresAt: number | null;
+  user: CloudAuthUser;
+  provider: 'email' | OAuthProviderId;
+}
+
+type StoredSessionReadResult =
+  | { ok: true; record: ParsedStoredCloudSession | null }
+  | { ok: false };
+
+function getLegacySessionStorage(): Storage | null {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       return window.sessionStorage;
@@ -648,8 +660,114 @@ function getDefaultSessionStorage(): Storage | null {
   return null;
 }
 
+function getDefaultPersistentStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Restricted localStorage (private mode / sandbox) -> fall back to sessionStorage
+  }
+  return getLegacySessionStorage();
+}
+
+function resolveSessionStorage(options: CloudSessionManagerOptions): {
+  storage: Storage | null;
+  usesDefaultStorage: boolean;
+} {
+  if (options.storage !== undefined) {
+    return { storage: options.storage, usesDefaultStorage: false };
+  }
+  if (options.sessionStorage !== undefined) {
+    return { storage: options.sessionStorage, usesDefaultStorage: false };
+  }
+  return { storage: getDefaultPersistentStorage(), usesDefaultStorage: true };
+}
+
+function parseStoredProvider(raw: unknown): 'email' | OAuthProviderId {
+  if (raw === 'email') return 'email';
+  if (typeof raw === 'string' && isValidOAuthProvider(raw)) return raw;
+  return 'email';
+}
+
+function parseStoredSessionRecord(
+  raw: string | null,
+  expectedBaseUrl: string,
+): ParsedStoredCloudSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredCloudSessionRecord>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.baseUrl !== expectedBaseUrl ||
+      typeof parsed.refreshToken !== 'string' ||
+      parsed.refreshToken.trim().length === 0
+    ) {
+      return null;
+    }
+    const user = parseAuthUser(parsed.user);
+    if (!user) return null;
+    const expiresAt =
+      typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
+        ? parsed.expiresAt
+        : null;
+    return {
+      baseUrl: expectedBaseUrl,
+      refreshToken: parsed.refreshToken.trim(),
+      expiresAt,
+      user,
+      provider: parseStoredProvider(parsed.provider),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function safeRemoveStorageItem(storage: Storage | null, key: string): void {
+  if (!storage) return;
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
+function readStoredSessionFromStorage(
+  storage: Storage | null,
+  expectedBaseUrl: string | null,
+): StoredSessionReadResult {
+  if (!storage || !expectedBaseUrl) return { ok: false };
+  try {
+    const raw = storage.getItem(CLOUD_SESSION_STORAGE_KEY);
+    return { ok: true, record: parseStoredSessionRecord(raw, expectedBaseUrl) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function withCrossTabRefreshLock<T>(
+  baseUrl: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  if (typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function') {
+    let entered = false;
+    try {
+      return await navigator.locks.request(`keyleaf:cloud_auth_refresh:${baseUrl}`, async () => {
+        entered = true;
+        return task();
+      });
+    } catch (err) {
+      if (entered) throw err;
+      // Fall back to in-tab single-flight when Web Locks are blocked in restricted origins
+    }
+  }
+  return task();
+}
+
 export interface CloudSessionManagerOptions {
   baseUrl: string | null;
+  storage?: Storage | null;
   sessionStorage?: Storage | null;
   fetchFn?: typeof fetch;
   clock?: () => number;
@@ -660,9 +778,10 @@ export interface CloudSessionManagerOptions {
 /**
  * Manages the active browser Keyleaf Server auth session:
  * - Holds `accessToken` strictly in RAM (never written to browser storage)
- * - Persists `refreshToken` + non-secret `{ user, expiresAt, provider, baseUrl }` in `sessionStorage`
+ * - Persists `refreshToken` + non-secret `{ user, expiresAt, provider, baseUrl }` in `localStorage`
+ *   (falling back to `sessionStorage` when `localStorage` is restricted, with automatic legacy migration)
+ * - Serializes cross-tab single-use refresh token rotation via `navigator.locks` and syncs via `storage` events
  * - Wires `setCloudAuthTokenProvider(...)` automatically so Hosted NoteSynthesis & Op-Log Sync work seamlessly
- * - Deduplicates concurrent refresh calls and proactively rotates before expiry
  * - Wipes active tokens whenever `baseUrl` changes to prevent cross-server credential leakage
  */
 export class CloudSessionManager {
@@ -676,8 +795,12 @@ export class CloudSessionManager {
   private refreshInFlight: Promise<string | null> | null = null;
   private refreshTimer: ReturnType<typeof setTimeout> | null = null;
   private sessionEpoch = 0;
+  private hasPersistedSession = false;
+  private storageListenerAttached = false;
+  private disposed = false;
 
   private readonly storage: Storage | null;
+  private readonly usesDefaultStorage: boolean;
   private readonly fetchFn?: typeof fetch;
   private readonly clock: () => number;
   private readonly registerGlobalTokenProvider: boolean;
@@ -685,14 +808,16 @@ export class CloudSessionManager {
   private readonly listeners = new Set<() => void>();
 
   constructor(options: CloudSessionManagerOptions) {
-    this.storage =
-      options.sessionStorage === undefined ? getDefaultSessionStorage() : options.sessionStorage;
+    const resolved = resolveSessionStorage(options);
+    this.storage = resolved.storage;
+    this.usesDefaultStorage = resolved.usesDefaultStorage;
     this.fetchFn = options.fetchFn;
     this.clock = options.clock ?? (() => Date.now());
     this.registerGlobalTokenProvider = options.registerGlobalTokenProvider ?? true;
     this.onSessionExpired = options.onSessionExpired;
     this.applyBaseUrl(options.baseUrl, false);
     this.loadStoredSessionMetadata();
+    this.attachStorageListener();
   }
 
   getSnapshot(): CloudAuthStateSnapshot {
@@ -721,7 +846,7 @@ export class CloudSessionManager {
     if (normalized === this.baseUrl) return;
     // Security invariant: changing away from an already-bound server immediately wipes
     // persisted tokens; binding initially from null -> detected origin preserves same-origin
-    // sessionStorage so loadStoredSessionMetadata() can restore only matching-origin sessions.
+    // storage so loadStoredSessionMetadata() can restore only matching-origin sessions.
     const clearStorage = this.baseUrl !== null;
     this.clearLocalState(clearStorage);
     this.applyBaseUrl(normalized, true);
@@ -813,7 +938,7 @@ export class CloudSessionManager {
   }
 
   /**
-   * Restores an active RAM `accessToken` from a stored `sessionStorage` `refreshToken` on boot.
+   * Restores an active RAM `accessToken` from a persisted `refreshToken` on boot.
    * Returns `true` if a live session is active after hydration.
    */
   async restoreSession(signal?: AbortSignal): Promise<boolean> {
@@ -864,12 +989,88 @@ export class CloudSessionManager {
     }
   }
 
+  /**
+   * Re-attaches browser `storage` sync, global bearer token provider, and proactive refresh
+   * scheduling after a simulated or transient `dispose()` (such as React `<StrictMode>` remount).
+   */
+  attach(): void {
+    this.disposed = false;
+    this.attachStorageListener();
+    this.syncGlobalTokenProvider();
+    if (this.accessToken && this.refreshToken && this.refreshTimer === null) {
+      this.scheduleProactiveRefresh();
+    }
+  }
+
   dispose(): void {
+    this.disposed = true;
+    this.detachStorageListener();
     this.clearRefreshTimer();
     this.listeners.clear();
     if (this.registerGlobalTokenProvider) {
       setCloudAuthTokenProvider(null);
     }
+  }
+
+  private isBackedByWindowLocalStorage(): boolean {
+    if (!this.storage || typeof window === 'undefined') return false;
+    try {
+      return this.storage === window.localStorage;
+    } catch {
+      return false;
+    }
+  }
+
+  private attachStorageListener(): void {
+    if (this.storageListenerAttached) return;
+    if (!this.isBackedByWindowLocalStorage()) return;
+    if (typeof window.addEventListener !== 'function') return;
+    window.addEventListener('storage', this.handleWindowStorage);
+    this.storageListenerAttached = true;
+  }
+
+  private detachStorageListener(): void {
+    if (!this.storageListenerAttached) return;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('storage', this.handleWindowStorage);
+    }
+    this.storageListenerAttached = false;
+  }
+
+  private readonly handleWindowStorage = (event: StorageEvent): void => {
+    if (!this.storage || event.storageArea !== this.storage) return;
+    if (event.key === null) {
+      if (this.hasActiveSessionState()) {
+        this.clearLocalState(false);
+        this.emitChange();
+      }
+      return;
+    }
+    if (event.key !== CLOUD_SESSION_STORAGE_KEY) return;
+    if (event.newValue === null) {
+      this.clearLocalState(false);
+      this.emitChange();
+      return;
+    }
+    this.syncFromExternalStorageValue(event.newValue);
+  };
+
+  private hasActiveSessionState(): boolean {
+    return Boolean(this.user || this.refreshToken || this.accessToken);
+  }
+
+  private syncFromExternalStorageValue(rawValue: string): void {
+    if (!this.baseUrl) return;
+    const parsed = parseStoredSessionRecord(rawValue, this.baseUrl);
+    if (!parsed) return;
+    if (this.user !== null && this.user.id !== parsed.user.id) {
+      this.sessionEpoch += 1;
+      this.clearRefreshTimer();
+      this.accessToken = null;
+    }
+    this.hasPersistedSession = true;
+    this.applyStoredRecord(parsed);
+    this.emitChange();
   }
 
   private normalizeBaseUrl(raw: string | null): string | null {
@@ -918,57 +1119,135 @@ export class CloudSessionManager {
     this.emitChange();
   }
 
+  private adoptRotatedStoredRecord(record: ParsedStoredCloudSession): void {
+    if (this.user !== null && this.user.id !== record.user.id) {
+      this.accessToken = null;
+    }
+    this.applyStoredRecord(record);
+  }
+
+  private reconcileStoredSessionBeforeRefresh(): {
+    refreshToken: string;
+    provider: 'email' | OAuthProviderId;
+  } | null {
+    if (this.storage && this.hasPersistedSession) {
+      const latest = readStoredSessionFromStorage(this.storage, this.baseUrl);
+      if (latest.ok && !latest.record) {
+        this.clearLocalState(false);
+        this.emitChange();
+        return null;
+      }
+      if (latest.ok && latest.record && latest.record.refreshToken !== this.refreshToken) {
+        this.adoptRotatedStoredRecord(latest.record);
+      }
+    }
+    if (!this.refreshToken) return null;
+    return {
+      refreshToken: this.refreshToken,
+      provider: this.provider ?? 'email',
+    };
+  }
+
+  private reconcilePostRefreshExternalChange(expectedRefreshToken: string): boolean {
+    if (!this.storage || !this.hasPersistedSession) return false;
+    const latest = readStoredSessionFromStorage(this.storage, this.baseUrl);
+    if (!latest.ok) return false;
+    if (!latest.record) {
+      this.clearLocalState(false);
+      this.emitChange();
+      return true;
+    }
+    if (latest.record.refreshToken !== expectedRefreshToken) {
+      this.adoptRotatedStoredRecord(latest.record);
+      this.emitChange();
+      return true;
+    }
+    return false;
+  }
+
+  private applyRotatedSession(
+    rotated: CloudAuthSessionResponse,
+    provider: 'email' | OAuthProviderId,
+  ): string | null {
+    if (this.disposed) return null;
+    this.accessToken = rotated.accessToken;
+    this.refreshToken = rotated.refreshToken;
+    this.expiresAt = rotated.expiresAt;
+    this.user = rotated.user;
+    this.provider = provider;
+    this.persistSessionMetadata();
+    this.syncGlobalTokenProvider();
+    this.scheduleProactiveRefresh();
+    this.emitChange();
+    return rotated.accessToken;
+  }
+
+  private handleRefreshFailure(err: unknown, epoch: number): void {
+    if (this.disposed || epoch !== this.sessionEpoch) return;
+    if (
+      err instanceof CloudAuthError &&
+      (err.status === 401 || err.code === 'AUTH_REQUIRED' || err.code === 'USER_SUSPENDED')
+    ) {
+      this.clearLocalState(true);
+      this.emitChange();
+      this.onSessionExpired?.(err.userMessage);
+    }
+  }
+
+  private async executeLockedRefresh(
+    client: CloudAuthClient,
+    baseUrl: string,
+    epoch: number,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    return withCrossTabRefreshLock(baseUrl, async () => {
+      if (this.disposed || epoch !== this.sessionEpoch) return null;
+      const prepared = this.reconcileStoredSessionBeforeRefresh();
+      if (!prepared) return null;
+      const rotated = await client.refresh(prepared.refreshToken, signal);
+      if (this.disposed || epoch !== this.sessionEpoch) return null;
+      if (this.reconcilePostRefreshExternalChange(prepared.refreshToken)) {
+        return null;
+      }
+      return this.applyRotatedSession(rotated, prepared.provider);
+    });
+  }
+
+  private async runRefreshTask(
+    client: CloudAuthClient,
+    baseUrl: string,
+    epoch: number,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    try {
+      return await this.executeLockedRefresh(client, baseUrl, epoch, signal);
+    } catch (err) {
+      this.handleRefreshFailure(err, epoch);
+      return null;
+    }
+  }
+
   private async refreshAccessToken(signal?: AbortSignal): Promise<string | null> {
     if (this.refreshInFlight) {
       return this.refreshInFlight;
     }
     const client = this.client;
-    const currentRefresh = this.refreshToken;
-    if (!client || !currentRefresh) {
+    const baseUrl = this.baseUrl;
+    if (this.disposed || !client || !baseUrl || !this.refreshToken) {
       return null;
     }
     const epoch = this.sessionEpoch;
-    const currentProvider = this.provider ?? 'email';
-
-    let pending: Promise<string | null> | null = null;
-    pending = (async (): Promise<string | null> => {
-      try {
-        const rotated = await client.refresh(currentRefresh, signal);
-        if (epoch !== this.sessionEpoch) return null;
-        this.accessToken = rotated.accessToken;
-        this.refreshToken = rotated.refreshToken;
-        this.expiresAt = rotated.expiresAt;
-        this.user = rotated.user;
-        this.provider = currentProvider;
-        this.persistSessionMetadata();
-        this.syncGlobalTokenProvider();
-        this.scheduleProactiveRefresh();
-        this.emitChange();
-        return rotated.accessToken;
-      } catch (err) {
-        if (epoch !== this.sessionEpoch) return null;
-        if (
-          err instanceof CloudAuthError &&
-          (err.status === 401 || err.code === 'AUTH_REQUIRED' || err.code === 'USER_SUSPENDED')
-        ) {
-          this.clearLocalState(true);
-          this.emitChange();
-          this.onSessionExpired?.(err.userMessage);
-        }
-        return null;
-      } finally {
-        if (this.refreshInFlight === pending) {
-          this.refreshInFlight = null;
-        }
+    const pending = this.runRefreshTask(client, baseUrl, epoch, signal).finally(() => {
+      if (this.refreshInFlight === pending) {
+        this.refreshInFlight = null;
       }
-    })();
-
+    });
     this.refreshInFlight = pending;
     return pending;
   }
 
   private syncGlobalTokenProvider(): void {
-    if (!this.registerGlobalTokenProvider) return;
+    if (!this.registerGlobalTokenProvider || this.disposed) return;
     if (this.user && (this.accessToken || this.refreshToken)) {
       setCloudAuthTokenProvider(() => this.getValidAccessToken());
     } else {
@@ -978,7 +1257,7 @@ export class CloudSessionManager {
 
   private scheduleProactiveRefresh(): void {
     this.clearRefreshTimer();
-    if (!this.expiresAt || !this.refreshToken) return;
+    if (this.disposed || !this.expiresAt || !this.refreshToken) return;
     const delayMs = this.expiresAt - this.clock() - PROACTIVE_REFRESH_LEAD_MS;
     if (delayMs <= 0 || delayMs > 24 * 3_600_000) return;
     this.refreshTimer = setTimeout(() => {
@@ -993,8 +1272,24 @@ export class CloudSessionManager {
     }
   }
 
-  private persistSessionMetadata(): void {
-    if (!this.storage || !this.baseUrl || !this.refreshToken || !this.user) return;
+  private applyStoredRecord(record: ParsedStoredCloudSession): void {
+    this.refreshToken = record.refreshToken;
+    this.user = record.user;
+    this.expiresAt = record.expiresAt;
+    this.provider = record.provider;
+    this.syncGlobalTokenProvider();
+  }
+
+  private clearLegacySessionStorage(): void {
+    if (!this.usesDefaultStorage) return;
+    const legacyStorage = getLegacySessionStorage();
+    if (legacyStorage && legacyStorage !== this.storage) {
+      safeRemoveStorageItem(legacyStorage, CLOUD_SESSION_STORAGE_KEY);
+    }
+  }
+
+  private persistSessionMetadata(): boolean {
+    if (!this.storage || !this.baseUrl || !this.refreshToken || !this.user) return false;
     const record: StoredCloudSessionRecord = {
       baseUrl: this.baseUrl,
       refreshToken: this.refreshToken,
@@ -1004,46 +1299,33 @@ export class CloudSessionManager {
     };
     try {
       this.storage.setItem(CLOUD_SESSION_STORAGE_KEY, JSON.stringify(record));
+      this.hasPersistedSession = true;
+      this.clearLegacySessionStorage();
+      return true;
     } catch {
-      // Ignore restricted storage
+      return false;
     }
   }
 
   private loadStoredSessionMetadata(): void {
     if (!this.storage || !this.baseUrl) return;
-    try {
-      const raw = this.storage.getItem(CLOUD_SESSION_STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as Partial<StoredCloudSessionRecord>;
-      if (
-        !parsed ||
-        typeof parsed !== 'object' ||
-        parsed.baseUrl !== this.baseUrl ||
-        typeof parsed.refreshToken !== 'string' ||
-        parsed.refreshToken.trim().length === 0
-      ) {
-        return;
-      }
-      const user = parseAuthUser(parsed.user);
-      if (!user) return;
-      this.refreshToken = parsed.refreshToken.trim();
-      this.user = user;
-      this.expiresAt =
-        typeof parsed.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
-          ? parsed.expiresAt
-          : null;
-      const rawProvider = parsed.provider;
-      this.provider =
-        rawProvider === 'email' ||
-        rawProvider === 'google' ||
-        rawProvider === 'facebook' ||
-        rawProvider === 'github'
-          ? rawProvider
-          : 'email';
-      this.syncGlobalTokenProvider();
-    } catch {
-      // Ignore malformed stored session
+    const primary = readStoredSessionFromStorage(this.storage, this.baseUrl);
+    if (primary.ok && primary.record) {
+      this.hasPersistedSession = true;
+      this.applyStoredRecord(primary.record);
+      return;
     }
+    this.migrateLegacySessionMetadata();
+  }
+
+  private migrateLegacySessionMetadata(): void {
+    if (!this.usesDefaultStorage || !this.baseUrl) return;
+    const legacyStorage = getLegacySessionStorage();
+    if (!legacyStorage || legacyStorage === this.storage) return;
+    const legacy = readStoredSessionFromStorage(legacyStorage, this.baseUrl);
+    if (!legacy.ok || !legacy.record) return;
+    this.applyStoredRecord(legacy.record);
+    this.persistSessionMetadata();
   }
 
   private clearLocalState(clearStorage: boolean): void {
@@ -1055,12 +1337,10 @@ export class CloudSessionManager {
     this.expiresAt = null;
     this.user = null;
     this.provider = null;
-    if (clearStorage && this.storage) {
-      try {
-        this.storage.removeItem(CLOUD_SESSION_STORAGE_KEY);
-      } catch {
-        // Ignore restricted storage
-      }
+    this.hasPersistedSession = false;
+    if (clearStorage) {
+      safeRemoveStorageItem(this.storage, CLOUD_SESSION_STORAGE_KEY);
+      this.clearLegacySessionStorage();
     }
     if (this.registerGlobalTokenProvider) {
       setCloudAuthTokenProvider(null);

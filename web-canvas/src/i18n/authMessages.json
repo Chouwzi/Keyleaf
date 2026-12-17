@@ -1,6 +1,7 @@
 {
   "en": {
     "auth.connecting": "Connecting to Keyleaf...",
+    "auth.backToLanding": "Back to Keyleaf home",
     "auth.backToWorkspace": "Back to workspace",
     "auth.back": "Back",
     "auth.switchToDark": "Switch to dark mode",
@@ -45,7 +46,7 @@
     "auth.submitBusySignUp": "Creating account...",
     "auth.submitBusySignIn": "Signing in...",
     "auth.submitSignUpDesktop": "Create Keyleaf account",
-    "auth.submitSignUpCompact": "Create Academic Account",
+    "auth.submitSignUpCompact": "Create Account",
     "auth.submitSignInDesktop": "Sign in to Keyleaf",
     "auth.submitSignInCompact": "Continue to Keyleaf",
     "auth.continueGuest": "Continue without an account",
@@ -69,6 +70,7 @@
   },
   "vi": {
     "auth.connecting": "Đang kết nối với Keyleaf...",
+    "auth.backToLanding": "Quay về trang chủ Keyleaf",
     "auth.backToWorkspace": "Quay lại không gian làm việc",
     "auth.back": "Quay lại",
     "auth.switchToDark": "Chuyển sang giao diện tối",
@@ -113,7 +115,7 @@
     "auth.submitBusySignUp": "Đang tạo tài khoản...",
     "auth.submitBusySignIn": "Đang đăng nhập...",
     "auth.submitSignUpDesktop": "Tạo tài khoản Keyleaf",
-    "auth.submitSignUpCompact": "Tạo tài khoản học tập",
+    "auth.submitSignUpCompact": "Tạo tài khoản",
     "auth.submitSignInDesktop": "Đăng nhập Keyleaf",
     "auth.submitSignInCompact": "Tiếp tục vào Keyleaf",
     "auth.continueGuest": "Tiếp tục không cần tài khoản",

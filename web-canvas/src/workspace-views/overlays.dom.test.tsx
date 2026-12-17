@@ -706,7 +706,7 @@ describe('SettingsDialog (Stitch redesign + contract preservation)', () => {
     expect(document.body.textContent).toContain('Settings saved');
   });
 
-  it('renders signed-in Academic profile with Manage and Sign out actions', () => {
+  it('renders signed-in profile with Manage and Sign out actions without Academic badge', () => {
     const onOpenAccount = vi.fn();
     const onSignOut = vi.fn();
     const signedInProfile: UserProfile = {
@@ -746,7 +746,8 @@ describe('SettingsDialog (Stitch redesign + contract preservation)', () => {
     expect(accountCard).not.toBeNull();
     expect(accountCard.textContent).toContain('AN');
     expect(accountCard.textContent).toContain('Alex Nguyen');
-    expect(accountCard.textContent).toContain('Academic');
+    expect(accountCard.textContent).not.toContain('Academic');
+    expect(accountCard.textContent).not.toContain('Guest');
     expect(accountCard.textContent).toContain('alex.nguyen@edu.vn');
 
     const manageBtn = Array.from(accountCard.querySelectorAll<HTMLButtonElement>('button')).find(
