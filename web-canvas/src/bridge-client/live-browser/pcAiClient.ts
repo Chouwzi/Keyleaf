@@ -130,7 +130,7 @@ export interface VisualGroundingResponse extends VisualGroundingResultBase {
 }
 
 const REASONING_REJECT_RE =
-  /reasoning_effort|thinking_(?:level|budget|config)|extra_body|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
+  /reasoning_effort|thinking_(?:level|budget|config)|thinking(?:Level|Budget|Config)|\bbudget\s+0\b|extra_body|(?:does not support|not supported|not enabled|unsupported|invalid)[^.\n]{0,40}\b(?:reasoning|thinking)\b|\b(?:reasoning|thinking)\b[^.\n]{0,40}(?:not supported|not enabled|unsupported|disabled|invalid)/i;
 
 const INVALID_API_KEY_400_RE =
   /\bapi[\s_-]?key\b[^.\n]{0,40}\b(?:not valid|invalid|expired|missing|required)\b|\b(?:pass|provide|enter|invalid|missing)[^.\n]{0,25}\b(?:valid\s+)?api[\s_-]?key\b|\bapi_key_invalid\b/i;
@@ -2189,6 +2189,7 @@ export class PcAiClient implements PcAiClientLike {
   private async executeNativeGeminiVision(params: {
     nativeGeminiUrl: string;
     settings: AppSettings;
+    model: string;
     mode: VisualGroundingMode;
     systemText: string;
     contextJson: string;
@@ -2199,6 +2200,7 @@ export class PcAiClient implements PcAiClientLike {
     const {
       nativeGeminiUrl,
       settings,
+      model,
       mode,
       systemText,
       contextJson,
@@ -2225,8 +2227,9 @@ export class PcAiClient implements PcAiClientLike {
 
     const responseSchema =
       mode === 'triage' ? BYOK_VISION_TRIAGE_SCHEMA : BYOK_VISION_GROUNDING_SCHEMA;
+    const thinkingConfig = resolveNativeGeminiVisionThinkingConfig(model);
     const buildGeminiPayload = (
-      includeThinkingZero: boolean,
+      includeThinkingConfig: boolean,
       includeSchema: boolean,
     ): Record<string, unknown> => ({
       system_instruction: { parts: [{ text: systemText }] },
@@ -2235,31 +2238,31 @@ export class PcAiClient implements PcAiClientLike {
         temperature: 0.1,
         responseMimeType: 'application/json',
         ...(includeSchema ? { responseSchema } : {}),
-        ...(includeThinkingZero ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+        ...(includeThinkingConfig && thinkingConfig ? { thinkingConfig } : {}),
       },
     });
 
-    let includeThinkingZero = true;
+    let includeThinkingConfig = thinkingConfig !== null;
     let includeSchema = true;
     let res = await this.sendRawVisionWithTimeout(
       nativeGeminiUrl,
       headers,
-      buildGeminiPayload(includeThinkingZero, includeSchema),
+      buildGeminiPayload(includeThinkingConfig, includeSchema),
       controller,
       deadlineAt,
     );
     let bodyText = await this.readBodyTextWithTimeout(res, controller, deadlineAt);
 
     for (let attempt = 0; attempt < 2 && (res.status === 400 || res.status === 422); attempt += 1) {
-      const rejectThinking = includeThinkingZero && REASONING_REJECT_RE.test(bodyText);
+      const rejectThinking = includeThinkingConfig && REASONING_REJECT_RE.test(bodyText);
       const rejectSchema = includeSchema && /responseSchema|response_schema/i.test(bodyText);
       if (!rejectThinking && !rejectSchema) break;
-      if (rejectThinking) includeThinkingZero = false;
+      if (rejectThinking) includeThinkingConfig = false;
       if (rejectSchema) includeSchema = false;
       res = await this.sendRawVisionWithTimeout(
         nativeGeminiUrl,
         headers,
-        buildGeminiPayload(includeThinkingZero, includeSchema),
+        buildGeminiPayload(includeThinkingConfig, includeSchema),
         controller,
         deadlineAt,
       );
@@ -2308,18 +2311,20 @@ export class PcAiClient implements PcAiClientLike {
       });
     }
 
-    const supportsGoogleThinkingExtra =
-      isGoogleOpenAiUrl(targetUrl) || /^gemini-/i.test(model);
+    const googleThinkingExtra =
+      isGoogleOpenAiUrl(targetUrl) || /^gemini-/i.test(model)
+        ? resolveOpenAiGeminiVisionThinkingExtra(model)
+        : null;
 
     const buildOpenAiPayload = (
       includeFormat: boolean,
-      includeGoogleThinkingZero: boolean,
+      includeGoogleThinking: boolean,
     ): Record<string, unknown> => ({
       model,
       temperature: 0.1,
       ...(includeFormat ? { response_format: { type: 'json_object' } } : {}),
-      ...(includeGoogleThinkingZero
-        ? { extra_body: { google: { thinking_config: { thinking_budget: 0 } } } }
+      ...(includeGoogleThinking && googleThinkingExtra
+        ? { extra_body: { google: { thinking_config: googleThinkingExtra } } }
         : {}),
       messages: [
         { role: 'system', content: systemText },
@@ -2328,11 +2333,11 @@ export class PcAiClient implements PcAiClientLike {
     });
 
     let includeFormat = true;
-    let includeGoogleThinkingZero = supportsGoogleThinkingExtra;
+    let includeGoogleThinking = googleThinkingExtra !== null;
     let res = await this.sendRawVisionWithTimeout(
       targetUrl,
       headers,
-      buildOpenAiPayload(includeFormat, includeGoogleThinkingZero),
+      buildOpenAiPayload(includeFormat, includeGoogleThinking),
       controller,
       deadlineAt,
     );
@@ -2341,15 +2346,15 @@ export class PcAiClient implements PcAiClientLike {
     for (let attempt = 0; attempt < 2 && (res.status === 400 || res.status === 422); attempt += 1) {
       const rejectFormat = includeFormat && /response_format/i.test(bodyText);
       const rejectThinking =
-        includeGoogleThinkingZero &&
+        includeGoogleThinking &&
         (res.status === 422 || REASONING_REJECT_RE.test(bodyText));
       if (!rejectFormat && !rejectThinking) break;
       if (rejectFormat) includeFormat = false;
-      if (rejectThinking) includeGoogleThinkingZero = false;
+      if (rejectThinking) includeGoogleThinking = false;
       res = await this.sendRawVisionWithTimeout(
         targetUrl,
         headers,
-        buildOpenAiPayload(includeFormat, includeGoogleThinkingZero),
+        buildOpenAiPayload(includeFormat, includeGoogleThinking),
         controller,
         deadlineAt,
       );
@@ -2427,6 +2432,7 @@ export class PcAiClient implements PcAiClientLike {
         ? await this.executeNativeGeminiVision({
             nativeGeminiUrl,
             settings,
+            model,
             mode: request.mode,
             systemText,
             contextJson,
@@ -2634,6 +2640,32 @@ const BYOK_VISION_GROUNDING_SCHEMA: Record<string, unknown> = {
   ],
 };
 
+function resolveNativeGeminiVisionThinkingConfig(
+  model: string,
+): Record<string, unknown> | null {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  if (/^gemini-3(?:[.-]|$)/.test(normalized)) {
+    return { thinkingLevel: 'minimal' };
+  }
+  if (/^gemini-2\.5(?:[.-]|$)/.test(normalized)) {
+    return { thinkingBudget: 0 };
+  }
+  return null;
+}
+
+function resolveOpenAiGeminiVisionThinkingExtra(
+  model: string,
+): Record<string, unknown> | null {
+  const normalized = model.trim().toLowerCase().replace(/^models\//, '');
+  if (/^gemini-3(?:[.-]|$)/.test(normalized)) {
+    return { thinking_level: 'minimal' };
+  }
+  if (/^gemini-2\.5(?:[.-]|$)/.test(normalized)) {
+    return { thinking_budget: 0 };
+  }
+  return null;
+}
+
 function resolveNativeGeminiVisionUrl(rawBaseUrl: string, model: string): string | null {
   const trimmed = rawBaseUrl.trim();
   if (!trimmed) return null;
@@ -2645,16 +2677,36 @@ function resolveNativeGeminiVisionUrl(rawBaseUrl: string, model: string): string
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return null;
   const host = stripTrailingChar(parsed.hostname.toLowerCase(), 0x2e);
-  if (host !== 'generativelanguage.googleapis.com') return null;
   const cleanPath = stripTrailingChar(parsed.pathname, 0x2f);
   if (cleanPath.includes('/openai')) return null;
-  if (cleanPath !== '' && !/^\/v\d+(?:beta\d*|alpha\d*)?$/i.test(cleanPath)) return null;
+
   const normalizedModel = model.trim().replace(/^models\//i, '');
-  if (!NATIVE_GEMINI_MODEL_ID_RE.test(normalizedModel)) {
-    throw new PcAiError('bad_request', 'Enter a valid note mode name.', { retryable: false });
+  if (host === 'generativelanguage.googleapis.com') {
+    if (cleanPath !== '' && !/^\/v\d+(?:beta\d*|alpha\d*)?$/i.test(cleanPath)) return null;
+    if (!NATIVE_GEMINI_MODEL_ID_RE.test(normalizedModel)) {
+      throw new PcAiError('bad_request', 'Enter a valid note mode name.', { retryable: false });
+    }
+    const versionPrefix = cleanPath || '/v1beta';
+    return `https://generativelanguage.googleapis.com${versionPrefix}/models/${encodeURIComponent(normalizedModel)}:generateContent`;
   }
-  const versionPrefix = cleanPath || '/v1beta';
-  return `https://generativelanguage.googleapis.com${versionPrefix}/models/${encodeURIComponent(normalizedModel)}:generateContent`;
+
+  if (host === 'aiplatform.googleapis.com') {
+    if (
+      cleanPath !== '' &&
+      !/^\/v\d+(?:beta\d*)?(?:\/publishers\/google)?$/i.test(cleanPath)
+    ) {
+      return null;
+    }
+    if (!NATIVE_GEMINI_MODEL_ID_RE.test(normalizedModel)) {
+      throw new PcAiError('bad_request', 'Enter a valid note mode name.', { retryable: false });
+    }
+    const basePath = cleanPath.toLowerCase().endsWith('/publishers/google')
+      ? cleanPath
+      : `${cleanPath || '/v1'}/publishers/google`;
+    return `https://aiplatform.googleapis.com${basePath}/models/${encodeURIComponent(normalizedModel)}:generateContent`;
+  }
+
+  return null;
 }
 
 function prepareVisionFrames(
