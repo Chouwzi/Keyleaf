@@ -1836,8 +1836,10 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     expect(l2Frames[0]).toEqual({ mimeType: 'image/jpeg', byte0: 0xff });
   });
 
-  it('bootstraps static track_processor streams via ImageCapture.grabFrame(), supports captureFrameNow(), and degrades to video_canvas_fallback if processor fails', async () => {
-    let nowMs = 1_000;
+  function stubStaticDisplayTrackEnv(): {
+    trackState: MediaStreamTrack;
+    SilentProcessor: TrackProcessorCtor;
+  } {
     const trackState = {
       readyState: 'live' as const,
       muted: false,
@@ -1845,24 +1847,8 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
       getSettings: () => ({ displaySurface: 'window' as const }),
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
-    };
-
-    const closedBitmaps: number[] = [];
-    let grabSeq = 0;
-    class FakeImageCapture {
-      constructor(public readonly track: MediaStreamTrack) {}
-      async grabFrame() {
-        const id = ++grabSeq;
-        return {
-          width: 1280,
-          height: 720,
-          close: () => {
-            closedBitmaps.push(id);
-          },
-        };
-      }
-    }
-    class SimpleOffscreenCanvas {
+    } as unknown as MediaStreamTrack;
+    class MockWebpOffscreenCanvas {
       width: number;
       height: number;
       constructor(w: number, h: number) {
@@ -1886,21 +1872,40 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
         return { type: 'image/webp', arrayBuffer: async () => webp.buffer };
       }
     }
-    vi.stubGlobal('ImageCapture', FakeImageCapture);
-    vi.stubGlobal('OffscreenCanvas', SimpleOffscreenCanvas);
-
-    // 1. Static MediaStreamTrackProcessor emits 0 VideoFrames -> first clock tick bootstraps frame #1 via ImageCapture
+    vi.stubGlobal('OffscreenCanvas', MockWebpOffscreenCanvas);
     const SilentProcessor: TrackProcessorCtor = class {
       readonly readable = new ReadableStream<VideoFrameLike>({
         start() {
-          // Never enqueues a frame (simulates static WGC window after late attachment)
+          // Simulates static WGC track emitting 0 VideoFrames
         },
       });
     };
+    return { trackState, SilentProcessor };
+  }
+
+  it('bootstraps static track_processor streams via ImageCapture.grabFrame(), supports captureFrameNow(), and degrades to video_canvas_fallback if processor fails', async () => {
+    let nowMs = 1_000;
+    const { trackState, SilentProcessor } = stubStaticDisplayTrackEnv();
+    const closedBitmaps: number[] = [];
+    let grabSeq = 0;
+    class FakeImageCapture {
+      constructor(public readonly track: MediaStreamTrack) {}
+      async grabFrame() {
+        const id = ++grabSeq;
+        return {
+          width: 1280,
+          height: 720,
+          close: () => {
+            closedBitmaps.push(id);
+          },
+        };
+      }
+    }
+    vi.stubGlobal('ImageCapture', FakeImageCapture);
 
     const frames: Array<{ width: number; height: number; displaySurface: string }> = [];
     const sampler = new BrowserVideoFrameSampler({
-      track: trackState as unknown as MediaStreamTrack,
+      track: trackState,
       clock: () => nowMs,
       trackProcessorCtor: SilentProcessor,
       onFrame: (f) => {
@@ -1939,7 +1944,7 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     };
     const fallbackFrames: number[] = [];
     const recoveringSampler = new BrowserVideoFrameSampler({
-      track: trackState as unknown as MediaStreamTrack,
+      track: trackState,
       clock: () => nowMs,
       trackProcessorCtor: FailingProcessor,
       fallbackCaptureFrame: async (_track, ts) => ({
@@ -1958,5 +1963,53 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     await recoveringSampler.triggerClockTick();
     expect(fallbackFrames).toEqual([nowMs]);
     await recoveringSampler.stop();
+  });
+
+  it('never hangs when ImageCapture.grabFrame() stalls indefinitely: prefers warm <video>, bounds grabFrame timeout, and closes late bitmaps', async () => {
+    const nowMs = 2_000;
+    const { trackState, SilentProcessor } = stubStaticDisplayTrackEnv();
+
+    let resolveHangingGrab!: (bitmap: { width: number; height: number; close: () => void }) => void;
+    let lateBitmapClosed = false;
+    class HangingImageCapture {
+      constructor(public readonly track: MediaStreamTrack) {}
+      grabFrame() {
+        return new Promise<{ width: number; height: number; close: () => void }>((resolve) => {
+          resolveHangingGrab = resolve;
+        });
+      }
+    }
+    vi.stubGlobal('ImageCapture', HangingImageCapture);
+
+    // 1. Even with a hanging ImageCapture.grabFrame() and unready <video>, captureFrameNow resolves cleanly within grabFrameTimeoutMs!
+    const sampler = new BrowserVideoFrameSampler({
+      track: trackState,
+      clock: () => nowMs,
+      trackProcessorCtor: SilentProcessor,
+      grabFrameTimeoutMs: 40,
+      videoReadyTimeoutMs: 40,
+    });
+    sampler.start();
+
+    const startedAt = Date.now();
+    const res = await Promise.race([
+      sampler.captureFrameNow(),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 350)),
+    ]);
+    expect(res).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(320);
+
+    // Late-resolving grabFrame bitmap MUST be closed immediately so zero GPU memory leaks!
+    resolveHangingGrab({
+      width: 1280,
+      height: 720,
+      close: () => {
+        lateBitmapClosed = true;
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateBitmapClosed).toBe(true);
+    await sampler.stop();
   });
 });

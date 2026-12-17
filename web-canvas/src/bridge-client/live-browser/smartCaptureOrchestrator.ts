@@ -287,6 +287,16 @@ export interface SmartCaptureOrchestratorOptions {
   readonly samplerFactory?: (options: BrowserVideoFrameSamplerOptions) => BrowserVideoFrameSamplerLike;
   readonly onStatusChange?: (status: SmartCaptureStatusSnapshot) => void;
   readonly onDiagnosticEvent?: (event: SmartCaptureDiagnosticEvent) => void;
+  /** Hard timeout for on-demand static frame grab during manual Snap Now (default 1500ms). */
+  readonly manualFrameGrabTimeoutMs?: number;
+  /** Hard timeout for VLM grounding during manual Snap Now before full-frame fallback (default 6000ms). */
+  readonly manualVisionTimeoutMs?: number;
+  /** Hard timeout for automatic Stage 1B triage VLM calls (default 8000ms). */
+  readonly triageVisionTimeoutMs?: number;
+  /** Hard timeout for automatic Stage 3 grounding VLM calls (default 15000ms). */
+  readonly autoVisionTimeoutMs?: number;
+  /** Hard timeout for IndexedDB capture asset writes (default 5000ms). */
+  readonly storageWriteTimeoutMs?: number;
 }
 
 export interface SmartCaptureOrchestratorMetrics {
@@ -939,6 +949,11 @@ export class SmartCaptureOrchestrator {
   ) => BrowserVideoFrameSamplerLike;
   private readonly onStatusChange?: (status: SmartCaptureStatusSnapshot) => void;
   private readonly onDiagnosticEvent?: (event: SmartCaptureDiagnosticEvent) => void;
+  private readonly manualFrameGrabTimeoutMs: number;
+  private readonly manualVisionTimeoutMs: number;
+  private readonly triageVisionTimeoutMs: number;
+  private readonly autoVisionTimeoutMs: number;
+  private readonly storageWriteTimeoutMs: number;
 
   private sessionGeneration = 0;
   private sessionWallOriginMs = 0;
@@ -1014,7 +1029,30 @@ export class SmartCaptureOrchestrator {
       options.samplerFactory ?? ((opts) => new BrowserVideoFrameSampler(opts));
     this.onStatusChange = options.onStatusChange;
     this.onDiagnosticEvent = options.onDiagnosticEvent;
+    this.manualFrameGrabTimeoutMs = Math.max(20, options.manualFrameGrabTimeoutMs ?? 1_500);
+    this.manualVisionTimeoutMs = Math.max(20, options.manualVisionTimeoutMs ?? 6_000);
+    this.triageVisionTimeoutMs = Math.max(20, options.triageVisionTimeoutMs ?? 8_000);
+    this.autoVisionTimeoutMs = Math.max(20, options.autoVisionTimeoutMs ?? 15_000);
+    this.storageWriteTimeoutMs = Math.max(20, options.storageWriteTimeoutMs ?? 5_000);
     this.lastTokenRefillAtMs = this.clock();
+  }
+
+  private runWithDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    return Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error('capture_operation_timeout');
+          err.name = 'TimeoutError';
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+    });
   }
 
   private nowTimelineMs(): number {
@@ -1843,7 +1881,10 @@ export class SmartCaptureOrchestrator {
       const gen = this.sessionGeneration;
       let snapped: SampledVideoFrame | null = null;
       try {
-        snapped = await this.sampler.captureFrameNow();
+        snapped = await this.runWithDeadline(
+          this.sampler.captureFrameNow(),
+          this.manualFrameGrabTimeoutMs,
+        );
       } catch {
         snapped = null;
       }
@@ -2793,6 +2834,14 @@ export class SmartCaptureOrchestrator {
       }
     }
 
+    if (
+      ticket.origin === 'manual' &&
+      this.activeTicket !== null &&
+      this.activeTicket.origin !== 'manual'
+    ) {
+      this.activeTicket.controller.abort(new Error('preempted_by_manual'));
+    }
+
     // Insert sorted descending by priority (FIFO within same priority)
     let insertAt = this.pendingQueue.length;
     for (let i = 0; i < this.pendingQueue.length; i += 1) {
@@ -3222,17 +3271,23 @@ export class SmartCaptureOrchestrator {
     });
 
     try {
-      await this.storage.putScreenCaptureAsset(buildMeta(cropAssetId, 'crop', cropEncoded), cropEncoded.bytes);
+      await this.runWithDeadline(
+        this.storage.putScreenCaptureAsset(buildMeta(cropAssetId, 'crop', cropEncoded), cropEncoded.bytes),
+        this.storageWriteTimeoutMs,
+      );
       if (this.isTicketStale(ticket)) {
         await this.rollbackStagedAssets(stagedAssetIds);
         return false;
       }
-      await this.storage.putScreenCaptureAsset(
-        buildMeta(fullStageAssetId, 'full_stage', fullStageEncoded),
-        fullStageEncoded.bytes,
+      await this.runWithDeadline(
+        this.storage.putScreenCaptureAsset(
+          buildMeta(fullStageAssetId, 'full_stage', fullStageEncoded),
+          fullStageEncoded.bytes,
+        ),
+        this.storageWriteTimeoutMs,
       );
     } catch {
-      await this.rollbackStagedAssets(stagedAssetIds);
+      void this.rollbackStagedAssets(stagedAssetIds);
       return false;
     }
 
@@ -3423,7 +3478,9 @@ export class SmartCaptureOrchestrator {
     const { groundRes, targetBox } = refined;
 
     const now = this.clock();
-    let matchedEntity = this.resolveMatchedEntity(ticket, groundRes, chosenFrame);
+    let matchedEntity = needsManualFallback
+      ? null
+      : this.resolveMatchedEntity(ticket, groundRes, chosenFrame);
     if (!this.passesAntiSpamGates({ ticket, matchedEntity, groundRes, chosenFrame, targetBox, now })) {
       return false;
     }
@@ -4073,8 +4130,50 @@ export class SmartCaptureOrchestrator {
     request: SmartCaptureGroundingRequest,
     ticket: CaptureTicket,
   ): Promise<SmartCaptureGroundingResult | null> {
+    let timeoutMs = this.autoVisionTimeoutMs;
+    if (ticket.origin === 'manual') {
+      timeoutMs = this.manualVisionTimeoutMs;
+    } else if (request.mode === 'triage') {
+      timeoutMs = this.triageVisionTimeoutMs;
+    }
+
+    const callController = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onTicketAbort = () => {
+      callController.abort(ticket.controller.signal.reason);
+    };
+    if (ticket.controller.signal.aborted) {
+      callController.abort(ticket.controller.signal.reason);
+    } else {
+      ticket.controller.signal.addEventListener('abort', onTicketAbort, { once: true });
+    }
+
+    let onCallAbort: (() => void) | null = null;
     try {
-      const res = await this.groundVisual(request, ticket.controller.signal);
+      const abortOrTimeoutPromise = new Promise<never>((_resolve, reject) => {
+        const failWithAbort = () => {
+          const err = new Error(timedOut ? 'vision_grounding_timeout' : 'vision_grounding_aborted');
+          err.name = timedOut ? 'TimeoutError' : 'AbortError';
+          reject(err);
+        };
+        onCallAbort = failWithAbort;
+        if (callController.signal.aborted) {
+          failWithAbort();
+          return;
+        }
+        callController.signal.addEventListener('abort', failWithAbort, { once: true });
+        timer = setTimeout(() => {
+          timedOut = true;
+          const err = new Error('vision_grounding_timeout');
+          err.name = 'TimeoutError';
+          callController.abort(err);
+        }, timeoutMs);
+      });
+      const groundPromise = Promise.resolve(this.groundVisual(request, callController.signal));
+      // Prevent unhandled rejection if groundVisual rejects after abort/timeout wins the race.
+      void groundPromise.catch(() => undefined);
+      const res = await Promise.race([groundPromise, abortOrTimeoutPromise]);
       if (!this.isTicketStale(ticket)) {
         this.consecutiveVisionErrors = 0;
         if (this.circuitOpenUntilMs > 0) {
@@ -4084,11 +4183,19 @@ export class SmartCaptureOrchestrator {
       }
       return res;
     } catch (err) {
-      if (ticket.controller.signal.aborted || isAbortError(err)) {
+      if (!timedOut && (ticket.controller.signal.aborted || isAbortError(err))) {
         return null;
       }
       this.recordVisionError();
       return null;
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      if (onCallAbort) {
+        callController.signal.removeEventListener('abort', onCallAbort);
+      }
+      ticket.controller.signal.removeEventListener('abort', onTicketAbort);
     }
   }
 

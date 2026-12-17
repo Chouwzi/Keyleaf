@@ -601,6 +601,28 @@ test('upgrades real IDB v1 to v2, preserves v1 attachments, renders [Problem | S
   expect(pageErrors).toEqual([]);
 });
 
+async function startLiveMeetingCapture(page: Page): Promise<void> {
+  await page.goto('/?live=1');
+  const meetingRadio = page.getByRole('radio', { name: 'Online meeting' }).filter({ visible: true }).first();
+  if (await meetingRadio.isVisible().catch(() => false)) {
+    await meetingRadio.click();
+    await expect(meetingRadio).toHaveAttribute('aria-checked', 'true');
+  }
+  const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
+  await startBtn.click();
+
+  const modeDialog = page.getByRole('dialog');
+  if (await modeDialog.isVisible().catch(() => false)) {
+    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
+    if (await meetingOption.count()) {
+      await meetingOption.click();
+    } else {
+      await modeDialog.getByText(/Online meeting/i).first().click();
+    }
+    await modeDialog.getByRole('button', { name: /Start/i }).click();
+  }
+}
+
 test('drives real canvas.captureStream(5) + AudioContext through getDisplayMedia, validates Snap Now a11y/reduced-motion, and intercepts outbound WebP vision calls', async ({
   page,
   browserName,
@@ -828,30 +850,7 @@ test('drives real canvas.captureStream(5) + AudioContext through getDisplayMedia
     { notebookKey: NOTEBOOK_KEY, secretsKey: SECRETS_KEY, serviceModeKey: SERVICE_MODE_KEY },
   );
 
-  await page.goto('/?live=1');
-
-  // Select Online meeting source in Studio Rail before clicking Start Lecture
-  const meetingRadio = page.getByRole('radio', { name: 'Online meeting' }).filter({ visible: true }).first();
-  if (await meetingRadio.isVisible().catch(() => false)) {
-    await meetingRadio.click();
-    await expect(meetingRadio).toHaveAttribute('aria-checked', 'true');
-  }
-
-  // Start Meeting Mode capture
-  const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
-  await startBtn.click();
-
-  // If the New Lecture capture mode dialog appears, select Online meeting and confirm
-  const modeDialog = page.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
-    if (await meetingOption.count()) {
-      await meetingOption.click();
-    } else {
-      await modeDialog.getByText(/Online meeting/i).first().click();
-    }
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  await startLiveMeetingCapture(page);
 
   // Verify SmartCaptureToolbarButton ("Snap Now") renders cleanly in Meeting Mode
   const toolbar = page.locator('[data-smart-capture-toolbar="true"]');
@@ -2540,4 +2539,190 @@ test('executes real stage-capture.js, youtube-content.js, and sidepanel.js in Ch
 
   expect(consoleErrors).toEqual([]);
   expect(pageErrors).toEqual([]);
+});
+
+test('never hangs in Capturing screen / Snapping on a static display track with hanging ImageCapture.grabFrame() and 502 or stalled VLM, and visibly renders captured screen cards', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName === 'webkit', 'getDisplayMedia static-track recovery runs on Chromium.');
+
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text());
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+
+  // First manual Snap Now hits HTTP 502 from VLM; second manual Snap Now hits a permanently stalled VLM fetch.
+  // Neither may leave the UI stuck in "Capturing screen..." / "Snapping..."!
+  let visionCallIndex = 0;
+  const stallRef: { resolve: (() => void) | null } = { resolve: null };
+  const handleAiRoute = async (route: Route) => {
+    const bodyText = route.request().postData() ?? '';
+    const images = extractBase64ImagesFromRequestBody(bodyText);
+    if (images.length > 0 || route.request().url().includes('visual_grounding')) {
+      visionCallIndex += 1;
+      if (visionCallIndex === 1) {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: { code: 'SYNTHESIS_UNAVAILABLE' } }),
+        });
+        return;
+      }
+      // Permanently hang until client aborts or test tears down
+      await new Promise<void>((resolve) => {
+        stallRef.resolve = resolve;
+      });
+      await route.abort('timedout').catch(() => undefined);
+      return;
+    }
+    await route.fulfill({
+      json: {
+        candidates: [
+          {
+            content: {
+              parts: [{ text: JSON.stringify({ verbatim_heard: 'Checking question on screen.', ops: [] }) }],
+            },
+          },
+        ],
+      },
+    });
+  };
+  await page.route('**/v1beta/models/**', handleAiRoute);
+  await page.route('**/chat/completions', handleAiRoute);
+
+  await seedCleanExtTestEnv(page, { courseTitle: 'Physics 101' });
+  await page.addInitScript(() => {
+    // Reproduce exact Windows Chrome static WGC track trap:
+    // 1) MediaStreamTrackProcessor emits 0 VideoFrames
+    // 2) ImageCapture.grabFrame() hangs forever
+    // Only the warm hidden <video> element pipeline can yield the static frame!
+    (window as unknown as { MediaStreamTrackProcessor?: unknown }).MediaStreamTrackProcessor = class {
+      readonly readable = new ReadableStream({
+        start() {
+          // Never enqueues a VideoFrame
+        },
+      });
+    };
+    (window as unknown as { ImageCapture?: unknown }).ImageCapture = class {
+      grabFrame() {
+        return new Promise(() => undefined); // Never resolves!
+      }
+    };
+
+    const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getDisplayMedia = async () => {
+      const audioStream = await origGetUserMedia({ audio: true });
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d')!;
+      const drawStaticSlide = (heading: string, formula: string, bg: string, barColor: string) => {
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, 1280, 720);
+        ctx.fillStyle = bg === '#0f172a' ? '#f8fafc' : '#0f172a';
+        ctx.font = 'bold 44px sans-serif';
+        ctx.fillText(heading, 90, 160);
+        ctx.font = '32px monospace';
+        ctx.fillText(formula, 90, 260);
+        ctx.fillStyle = barColor;
+        ctx.fillRect(90, 340, 720, 14);
+      };
+      const videoStream = canvas.captureStream(0);
+      const videoTrack = videoStream.getVideoTracks()[0]! as MediaStreamTrack & {
+        requestFrame?: () => void;
+      };
+      const pushStaticFrame = () => {
+        videoTrack.requestFrame?.();
+      };
+      drawStaticSlide(
+        'Question 4: Static Phone Screen Capture',
+        'F = m * a   |   v(t) = v0 + a*t',
+        '#0f172a',
+        '#38bdf8',
+      );
+      pushStaticFrame();
+      (window as unknown as { __drawSecondStaticSlide?: () => void }).__drawSecondStaticSlide = () => {
+        drawStaticSlide(
+          'Question 5: Energy Conservation',
+          'E = 1/2 m*v^2 + m*g*h',
+          '#ffffff',
+          '#dc2626',
+        );
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(90, 420, 520, 180);
+        pushStaticFrame();
+      };
+      const origGetSettings = videoTrack.getSettings.bind(videoTrack);
+      videoTrack.getSettings = () =>
+        ({
+          ...origGetSettings(),
+          width: 1280,
+          height: 720,
+          displaySurface: 'window',
+        }) as MediaTrackSettings;
+      Object.defineProperty(videoTrack, 'label', { value: 'Phone screen', configurable: true });
+      return new MediaStream([videoTrack, ...audioStream.getAudioTracks()]);
+    };
+  });
+
+  try {
+    await startLiveMeetingCapture(page);
+
+    const toolbar = page.locator('[data-smart-capture-toolbar="true"]');
+    await expect(toolbar).toBeVisible({ timeout: 8_000 });
+    const snapBtn = toolbar.getByRole('button', { name: 'Snap Now' });
+    await expect(snapBtn).toBeVisible();
+
+    // 1. Click Snap Now with static track + hanging ImageCapture.grabFrame() + 502 VLM
+    await snapBtn.click();
+
+    // Button MUST return to enabled "Snap Now" and badge MUST show "1 captured" (NEVER stuck in Capturing screen / Snapping!)
+    await expect(toolbar).toContainText('1 captured', { timeout: 6_000 });
+    await expect(snapBtn).toBeEnabled({ timeout: 6_000 });
+    await expect(snapBtn).toContainText('Snap Now');
+    await expect(page.getByText('No screen image ready to capture')).toHaveCount(0);
+
+    // Visibly rendered card + real non-empty decoded image MUST appear inside LivingEditor!
+    const cards = page.locator('[data-screen-capture-card="true"]');
+    await expect(cards).toHaveCount(1, { timeout: 6_000 });
+    const firstImg = cards.first().locator('.vn-sc-image');
+    await expect(firstImg).toBeVisible();
+    await expect
+      .poll(() => firstImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0))
+      .toBe(true);
+
+    // 2. Switch to a distinct 2nd static slide and click Snap Now while VLM stalls forever -> hard 6s manual timeout MUST unblock and commit card #2!
+    await page.evaluate(() =>
+      (window as unknown as { __drawSecondStaticSlide?: () => void }).__drawSecondStaticSlide?.(),
+    );
+    await page.waitForTimeout(250);
+    await snapBtn.click();
+    await expect(toolbar).toContainText('2 captured', { timeout: 10_000 });
+    await expect(snapBtn).toBeEnabled({ timeout: 2_000 });
+    await expect(snapBtn).toContainText('Snap Now');
+    await expect(cards).toHaveCount(2, { timeout: 4_000 });
+    const secondImg = cards.nth(1).locator('.vn-sc-image');
+    await expect(secondImg).toBeVisible();
+    await expect
+      .poll(() => secondImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0))
+      .toBe(true);
+
+    const screenshotPath = process.env.KEYLEAF_E2E_UI_SCREENSHOT_PATH;
+    if (screenshotPath) {
+      await page.screenshot({ path: screenshotPath, fullPage: false });
+    }
+
+    // Ignore expected 502 network console errors from intentional VLM 502 mock
+    const unexpectedConsoleErrors = consoleErrors.filter((line) => !line.includes('502'));
+    expect(unexpectedConsoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    stallRef.resolve?.();
+  }
 });
