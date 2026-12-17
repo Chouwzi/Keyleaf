@@ -630,13 +630,15 @@ export function LivingEditor({
   const resetLivePipelineState = (clearPendingEdits = false) => {
     diffEngineRef.current?.dispose();
     editSync.clearRetracting();
-    if (clearPendingEdits) editSync.clearPendingEdits();
+    if (clearPendingEdits) {
+      editSync.clearPendingEdits();
+      explicitlyDeletedBlockIdsRef.current.clear();
+    }
     pendingReplacementsRef.current.clear();
     retractedSlotRef.current.clear();
     pendingDeferredInsertsRef.current.clear();
     replacedDeferredRef.current.clear();
     clearDeferredCompositionPatches();
-    explicitlyDeletedBlockIdsRef.current.clear();
     appliedPatchRevisionsRef.current.clear();
   };
 
@@ -647,6 +649,7 @@ export function LivingEditor({
     return composingBlockIdRef.current ?? resolveSelectionBlockId(ed);
   };
 
+  const requestDeleteBlockRef = useRef<(targetLectureId: string, blockId: string) => void>(() => {});
   const editSync = useBlockEditSync({
     getLectureId: () => lectureIdRef.current,
     getHydratedLectureId: () => hydratedLectureRef.current,
@@ -655,7 +658,22 @@ export function LivingEditor({
       blocksRef.current.find((block) => block.id === blockId)?.revision,
     getOnEditBlock: () => onEditRef.current,
     getOnLockBlock: () => onLockRef.current,
+    getOnDeleteBlock: () => requestDeleteBlockRef.current,
   });
+  requestDeleteBlockRef.current = (targetLectureId, blockId) => {
+    explicitlyDeletedBlockIdsRef.current.add(blockId);
+    editSync.cancelPendingForBlock(blockId);
+    try {
+      const result: unknown = onDeleteRef.current?.(targetLectureId, blockId);
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        void Promise.resolve(result).catch(() => {
+          explicitlyDeletedBlockIdsRef.current.delete(blockId);
+        });
+      }
+    } catch {
+      explicitlyDeletedBlockIdsRef.current.delete(blockId);
+    }
+  };
   editSync.reconcileHostBlocks(blocks);
 
   const syncVisualBlocks = (ed: Editor | null) => {
@@ -753,18 +771,7 @@ export function LivingEditor({
       onDeleteBlock: (blockId) => {
         const activeLectureId = lectureIdRef.current;
         if (!activeLectureId) return;
-        explicitlyDeletedBlockIdsRef.current.add(blockId);
-        editSync.cancelPendingForBlock(blockId);
-        try {
-          const result: unknown = onDeleteRef.current?.(activeLectureId, blockId);
-          if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-            void Promise.resolve(result).catch(() => {
-              explicitlyDeletedBlockIdsRef.current.delete(blockId);
-            });
-          }
-        } catch {
-          explicitlyDeletedBlockIdsRef.current.delete(blockId);
-        }
+        requestDeleteBlockRef.current(activeLectureId, blockId);
       },
       onDismissCapture: (input) => {
         const activeLectureId = lectureIdRef.current;
@@ -875,9 +882,19 @@ export function LivingEditor({
     }
     editSync.flushAll(targetEditor, ignoreStaleComposition);
     const pendingLocalEditIds = editSync.pendingLocalEditIds();
+    const hostBlockIds = new Set(blocksRef.current.map((block) => block.id));
+    for (const deletedId of Array.from(explicitlyDeletedBlockIdsRef.current)) {
+      if (!hostBlockIds.has(deletedId)) {
+        explicitlyDeletedBlockIdsRef.current.delete(deletedId);
+      }
+    }
+    const incomingBlocks =
+      explicitlyDeletedBlockIdsRef.current.size > 0
+        ? blocksRef.current.filter((block) => !explicitlyDeletedBlockIdsRef.current.has(block.id))
+        : blocksRef.current;
     const merged = mergeBlocksPreservingLocked(
       targetEditor.state.doc,
-      blocksRef.current,
+      incomingBlocks,
       pendingLocalEditIds,
     );
     pendingHydrateSyncRef.current = false;

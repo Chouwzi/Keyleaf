@@ -226,6 +226,14 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
       startBtn.click();
       await Promise.resolve();
     });
+    const meetingChoice = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-mode-meeting"]',
+    );
+    expect(meetingChoice).not.toBeNull();
+    await act(async () => {
+      meetingChoice!.click();
+      await Promise.resolve();
+    });
 
     // Must NOT look like it is recording before screen is selected
     expect(runtime.read().capture.captureState).toBe('IDLE');
@@ -297,6 +305,14 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
     await act(async () => {
       startBtn.click();
       await Promise.resolve();
+    });
+    const meetingChoice = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-mode-meeting"]',
+    );
+    expect(meetingChoice).not.toBeNull();
+    await act(async () => {
+      meetingChoice!.click();
+      await Promise.resolve();
       await Promise.resolve();
     });
 
@@ -338,6 +354,11 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
 
       const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
       await clickAndFlush(findButton(rail, 'Start Lecture')!);
+      const meetingChoice = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="new-lecture-mode-meeting"]',
+      );
+      expect(meetingChoice).not.toBeNull();
+      await clickAndFlush(meetingChoice!);
 
       const notice = el.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
       expect(notice).not.toBeNull();
@@ -368,22 +389,24 @@ describe('Meeting capture screen-selection flow in WorkspaceShell', () => {
       ).toContain('Firefox does not support sharing browser tab audio');
 
       // Even if Start Lecture is triggered from the empty canvas in Meeting mode,
-      // Firefox does NOT trap the user in a "Choose Screen" loop!
+      // Firefox opens NewLectureModeDialog with non-trapping guidance and 1-click Mic fallback!
       const mainStartBtn = findButton(el, 'Start Lecture', { selector: 'main button' })!;
       expect(mainStartBtn).toBeDefined();
       await clickAndFlush(mainStartBtn);
 
-      const notice = el.querySelector('[data-testid="meeting-capture-notice"]') as HTMLElement;
-      expect(notice).not.toBeNull();
-      expect(notice.textContent).toContain('Meeting tab audio is not supported in Firefox');
-      expect(notice.textContent).toContain('Firefox cannot share browser tab audio');
-      expect(notice.textContent).not.toContain('Choose Screen');
+      const unsupportedCard = document.body.querySelector(
+        '[data-testid="new-lecture-mode-meeting-unsupported"]',
+      ) as HTMLElement;
+      expect(unsupportedCard).not.toBeNull();
+      expect(unsupportedCard.textContent).toContain('Unavailable in Firefox');
+      expect(unsupportedCard.textContent).toContain('Firefox cannot share browser tab audio');
+      expect(unsupportedCard.textContent).not.toContain('Choose Screen');
 
-      const recordMicBtn = findButton(notice, 'Record with Microphone');
+      const recordMicBtn = findButton(unsupportedCard, 'Record Meeting with Microphone');
       expect(recordMicBtn).toBeDefined();
       await clickAndFlush(recordMicBtn!);
 
-      expect(seenModes).toEqual(['meeting', 'mic']);
+      expect(seenModes).toEqual(['mic']);
       expect(runtime.read().capture.captureState).toBe('RECORDING');
       expect(runtime.read().capture.activeSourceId).toBe('mic_default');
       expect(el.querySelector('[data-testid="meeting-capture-notice"]')).toBeNull();
@@ -982,5 +1005,75 @@ describe('+ New Lecture capture mode selection flow', () => {
       sessionStyleOverride: null,
     });
     window.localStorage.removeItem(NOTE_LANGUAGE_STORAGE_KEY);
+  });
+
+  it('opens NewLectureModeDialog from SessionSidebar Start recording, DesktopStudioRail Start Lecture, and EmptyWorkspaceState Start Lecture instead of jumping straight into microphone capture', async () => {
+    await withUserAgent(CHROME_UA, async () => {
+      const seenModes: string[] = [];
+      const { el, runtime } = mountShell(createModeTrackingFactory(seenModes), {
+        search: '?live=1',
+      });
+
+      // 1. SessionSidebar "+" -> "Start recording" opens NewLectureModeDialog (does NOT jump straight to mic)
+      const sidebarPlusBtn = el.querySelector<HTMLButtonElement>('[data-testid="sidebar-new-session"]');
+      expect(sidebarPlusBtn).not.toBeNull();
+      act(() => {
+        sidebarPlusBtn!.click();
+      });
+      const sidebarRecordBtn = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="sidebar-new-record-session"]',
+      );
+      expect(sidebarRecordBtn).not.toBeNull();
+      act(() => {
+        sidebarRecordBtn!.click();
+      });
+
+      expect(seenModes).toHaveLength(0);
+      expect(runtime.read().capture.captureState).toBe('IDLE');
+      expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).not.toBeNull();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).toBeNull();
+
+      // 2. EmptyWorkspaceState "Start Lecture" opens NewLectureModeDialog (does NOT jump straight to mic)
+      const mainStartBtn = findButton(el, 'Start Lecture', { selector: 'main button' });
+      expect(mainStartBtn).toBeDefined();
+      act(() => {
+        mainStartBtn!.click();
+      });
+      expect(seenModes).toHaveLength(0);
+      expect(runtime.read().capture.captureState).toBe('IDLE');
+      expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).not.toBeNull();
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).toBeNull();
+
+      // 3. DesktopStudioRail "Start Lecture" opens NewLectureModeDialog and starts Meeting ONLY when selected
+      const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
+      const railStartBtn = findButton(rail, 'Start Lecture');
+      expect(railStartBtn).toBeDefined();
+      act(() => {
+        railStartBtn!.click();
+      });
+      expect(seenModes).toHaveLength(0);
+      expect(runtime.read().capture.captureState).toBe('IDLE');
+      const dialog = document.querySelector('[data-testid="new-lecture-mode-dialog"]') as HTMLElement;
+      expect(dialog).not.toBeNull();
+
+      const meetingChoice = dialog.querySelector<HTMLButtonElement>(
+        '[data-testid="new-lecture-mode-meeting"]',
+      );
+      expect(meetingChoice).not.toBeNull();
+      await clickAndFlush(meetingChoice!);
+
+      expect(seenModes).toEqual(['meeting']);
+      expect(runtime.read().capture.captureState).toBe('RECORDING');
+      expect(runtime.read().capture.activeSourceId).toBe('meeting_tab');
+      expect(document.querySelector('[data-testid="new-lecture-mode-dialog"]')).toBeNull();
+    });
   });
 });

@@ -9,10 +9,16 @@ import {
   BrowserLiveHostLink,
   createHostRuntime,
   HostRuntimeProvider,
+  INITIAL_CAPTURE_PROJECTION,
+  INITIAL_DOCUMENT_PROJECTION,
+  INITIAL_VAULT_PROJECTION,
   InMemoryHostLink,
   InMemoryNotebookPersistence,
   NotebookStore,
+  type HostLink,
   type HostRuntime,
+  type HostToWebFrame,
+  type Lecture,
 } from '../bridge-client';
 import { I18nProvider, LANGUAGE_STORAGE_KEY } from '../i18n';
 import {
@@ -40,6 +46,7 @@ import {
 } from '../shared/lectureVisuals';
 import { formatLecturePrintableHtml } from '../shared/noteFormatting';
 import {
+  CustomButton,
   CustomSelect,
   ToastProvider,
   ToastViewport,
@@ -61,10 +68,11 @@ import {
 } from './usePaneShiftGlide';
 import { CourseDetailView } from './CourseDetailView';
 import { HomeView } from './HomeView';
+import { QuickMarkBar } from './QuickMarkBar';
 import { matchBlocksByQuery, normalizeFindText } from './SessionFindBar';
 import { TopCourseStrip } from './TopCourseStrip';
 import { TranscriptStrip } from './TranscriptStrip';
-import { WorkspaceShell } from './WorkspaceShell';
+import { reconcileLecturesForDisplay, WorkspaceShell } from './WorkspaceShell';
 import {
   ASK_SIDEBAR_WIDTH_STORAGE_KEY,
   CourseAskSheet,
@@ -2478,5 +2486,341 @@ describe('Apple HIG Studio Redesign — Group 13: Sticky Rail Edit/Scrollspy (#1
 
     window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
     window.localStorage.removeItem('keyleaf:private-notes:v1:lec-vi-export');
+  });
+});
+
+describe('UI Focus Ring Polish & Stale Duplicate Recording Badge Defense', () => {
+  it('scopes .kl-focus-ring:focus-within away from buttons and defines concentric keyboard focus rules for hit-target pills in tokens.css', () => {
+    const tokensCss = readFileSync(resolve(__dirname, '../styles/tokens.css'), 'utf8');
+
+    // Never match bare .kl-focus-ring:focus-within on clicked buttons
+    expect(tokensCss).not.toMatch(/^\.kl-focus-ring:focus-within\s*\{/m);
+    expect(tokensCss).toContain('.kl-focus-ring:not(button):not([role="button"]):focus-within');
+    expect(tokensCss).toContain('button.kl-focus-ring:focus-visible');
+    expect(tokensCss).toContain('[role="button"].kl-focus-ring:focus-visible');
+
+    // Concentric WCAG AA keyboard focus ring on inner rounded pill & inset pill buttons
+    expect(tokensCss).toMatch(
+      /\.kl-hit-target-btn:focus-visible\s+\.kl-hit-target-pill\s*\{[\s\S]*outline:\s*2px\s+solid\s+var\(--accent-text\);[\s\S]*outline-offset:\s*2px;/,
+    );
+    expect(tokensCss).toMatch(
+      /\.kl-hit-target-btn\.kl-focus-inset:focus-visible\s*\{[\s\S]*box-shadow:\s*inset\s+0\s+0\s+0\s+2px\s+var\(--accent-text\);/,
+    );
+  });
+
+  it('applies kl-hit-target-btn + kl-hit-target-pill to CustomButton(visualSize), QuickMarkBar, and DesktopStudioRail jump-top, and only restores QuickMarkBar focus on keyboard activation', async () => {
+    // 1. CustomButton with visualSize wraps a transparent 44px kl-hit-target-btn around a kl-hit-target-pill span
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const onMark = vi.fn();
+
+    act(() => {
+      root!.render(
+        <I18nProvider>
+          <div>
+            <CustomButton data-testid="visual-pill-btn" visualSize="sm" variant="secondary">
+              Mark
+            </CustomButton>
+            <CustomButton
+              data-testid="visual-icon-btn"
+              visualSize="sm"
+              variant="icon"
+              aria-label="Close panel"
+            >
+              X
+            </CustomButton>
+            <div data-testid="qm-inline">
+              <QuickMarkBar onMark={onMark} floating={false} />
+            </div>
+            <div data-testid="qm-floating">
+              <QuickMarkBar onMark={onMark} floating={true} />
+            </div>
+          </div>
+        </I18nProvider>,
+      );
+    });
+
+    const visualPillBtn = container.querySelector<HTMLButtonElement>('[data-testid="visual-pill-btn"]')!;
+    expect(visualPillBtn.className).toContain('kl-hit-target-btn');
+    expect(visualPillBtn.className).not.toContain('kl-focus-ring');
+    expect(visualPillBtn.querySelector('span')?.className).toContain('kl-hit-target-pill');
+
+    const visualIconBtn = container.querySelector<HTMLButtonElement>('[data-testid="visual-icon-btn"]')!;
+    expect(visualIconBtn.className).toContain('kl-hit-target-btn');
+    expect(visualIconBtn.querySelector('span')?.className).toContain('kl-hit-target-pill');
+
+    // 2. QuickMarkBar floating=false uses kl-hit-target-btn + kl-hit-target-pill (no kl-focus-ring)
+    const inlineWrap = container.querySelector<HTMLElement>('[data-testid="qm-inline"]')!;
+    const inlinePrimary = inlineWrap.querySelector<HTMLButtonElement>('[data-testid="quick-mark-primary"]')!;
+    const inlineMenuBtn = inlineWrap.querySelector<HTMLButtonElement>('[data-testid="quick-mark-tag-menu"]')!;
+    expect(inlinePrimary.className).toContain('kl-hit-target-btn');
+    expect(inlinePrimary.className).not.toContain('kl-focus-ring');
+    expect(inlinePrimary.querySelector('span')?.className).toContain('kl-hit-target-pill');
+    expect(inlineMenuBtn.className).toContain('kl-hit-target-btn');
+    expect(inlineMenuBtn.className).not.toContain('kl-focus-ring');
+    expect(inlineMenuBtn.querySelector('span')?.className).toContain('kl-hit-target-pill');
+
+    // Selecting a tag via MOUSE click (detail=1) does NOT restore focus onto quick-mark-tag-menu
+    act(() => {
+      inlineMenuBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    const popoverId = inlineMenuBtn.getAttribute('aria-controls');
+    expect(popoverId).toBeTruthy();
+    const popoverDialog = document.getElementById(popoverId!)!;
+    expect(popoverDialog).not.toBeNull();
+    const firstTagBtn = popoverDialog.querySelector<HTMLButtonElement>('button')!;
+    act(() => {
+      firstTagBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+    expect(onMark).toHaveBeenCalledWith('key-point');
+    expect(document.activeElement).not.toBe(inlineMenuBtn);
+
+    // Selecting a tag via KEYBOARD activation (detail=0) DOES restore focus onto quick-mark-tag-menu
+    act(() => {
+      inlineMenuBtn.click();
+    });
+    const reopenedId = inlineMenuBtn.getAttribute('aria-controls');
+    expect(reopenedId).toBeTruthy();
+    const reopenedDialog = document.getElementById(reopenedId!)!;
+    expect(reopenedDialog).not.toBeNull();
+    const secondTagBtn = reopenedDialog.querySelectorAll<HTMLButtonElement>('button')[1]!;
+    act(() => {
+      secondTagBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    });
+    expect(onMark).toHaveBeenCalledWith('need-review');
+    expect(document.activeElement).toBe(inlineMenuBtn);
+
+    // 3. QuickMarkBar floating=true drops kl-focus-ring in favor of rounded inset focus-visible
+    const floatingWrap = container.querySelector<HTMLElement>('[data-testid="qm-floating"]')!;
+    const floatingPrimary = floatingWrap.querySelector<HTMLButtonElement>('[data-testid="quick-mark-primary"]')!;
+    const floatingMenuBtn = floatingWrap.querySelector<HTMLButtonElement>('[data-testid="quick-mark-tag-menu"]')!;
+    expect(floatingPrimary.className).not.toContain('kl-focus-ring');
+    expect(floatingPrimary.className).toContain('kl-hit-target-btn');
+    expect(floatingPrimary.className).toContain('kl-focus-inset');
+    expect(floatingPrimary.className).toContain('rounded-l-full');
+    expect(floatingMenuBtn.className).not.toContain('kl-focus-ring');
+    expect(floatingMenuBtn.className).toContain('kl-hit-target-btn');
+    expect(floatingMenuBtn.className).toContain('kl-focus-inset');
+    expect(floatingMenuBtn.className).toContain('rounded-r-full');
+
+    unmountAll();
+
+    // 4. DesktopStudioRail studio-outline-jump-top uses kl-hit-target-btn + kl-hit-target-pill
+    const { el } = mountShell({ widthPx: 1440, reducedMotion: true });
+    const scroller = el.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+    Object.defineProperty(scroller, 'scrollTop', { value: 260, writable: true, configurable: true });
+    vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0,
+      bottom: 800,
+      left: 0,
+      right: 760,
+      width: 760,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const headingNodes = Array.from(scroller.querySelectorAll<HTMLElement>('.vn-block[data-block-id]'));
+    headingNodes.forEach((node, idx) => {
+      vi.spyOn(node, 'getBoundingClientRect').mockReturnValue({
+        top: idx === 0 ? -120 : 20,
+        bottom: idx === 0 ? -80 : 60,
+        left: 0,
+        right: 700,
+        width: 700,
+        height: 40,
+        x: 0,
+        y: idx === 0 ? -120 : 20,
+        toJSON: () => ({}),
+      });
+    });
+
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+      await new Promise((r) => setTimeout(r, 25));
+    });
+
+    const jumpTopBtn = el.querySelector<HTMLButtonElement>('[data-testid="studio-outline-jump-top"]')!;
+    expect(jumpTopBtn).not.toBeNull();
+    expect(jumpTopBtn.className).toContain('kl-hit-target-btn');
+    expect(jumpTopBtn.className).not.toContain('kl-focus-ring');
+    expect(jumpTopBtn.querySelector('span')?.className).toContain('kl-hit-target-pill');
+  });
+
+  it('reconciles stale duplicate RECORDING lectures in WorkspaceShell so at most one Recording badge ever renders', () => {
+    const makeLecture = (overrides: Partial<Lecture> & Pick<Lecture, 'id'>): Lecture => ({
+      courseId: 'c1',
+      title: `Lecture ${overrides.id}`,
+      startedAt: 1000,
+      endedAt: null,
+      durationMs: 0,
+      audioPath: '',
+      status: 'RECORDING',
+      ...overrides,
+    });
+
+    // Unit (a): active recording lectureId suppresses every other RECORDING lecture (PAUSED if endedAt===null, COMPLETED if endedAt!==null)
+    const activeInput: Lecture[] = [
+      makeLecture({ id: 'lec_ended', startedAt: 500, endedAt: 900, status: 'RECORDING' }),
+      makeLecture({ id: 'lec_stale', startedAt: 1000, endedAt: null, status: 'RECORDING' }),
+      makeLecture({ id: 'lec_live', startedAt: 2000, endedAt: null, status: 'RECORDING' }),
+    ];
+    const activeResult = reconcileLecturesForDisplay(activeInput, {
+      captureState: 'RECORDING',
+      lectureId: 'lec_live',
+    });
+    expect(activeResult.map((l) => [l.id, l.status])).toEqual([
+      ['lec_ended', 'COMPLETED'],
+      ['lec_stale', 'PAUSED'],
+      ['lec_live', 'RECORDING'],
+    ]);
+
+    // Unit (compat): single RECORDING lecture while IDLE stays untouched (reference preserved)
+    const singleIdleInput: Lecture[] = [
+      makeLecture({ id: 'lec_only', startedAt: 1000, status: 'RECORDING' }),
+      makeLecture({ id: 'lec_done', startedAt: 500, endedAt: 800, status: 'COMPLETED' }),
+    ];
+    const singleIdleResult = reconcileLecturesForDisplay(singleIdleInput, {
+      captureState: 'IDLE',
+      lectureId: null,
+    });
+    expect(singleIdleResult).toBe(singleIdleInput);
+
+    // Unit (b): 2+ stale RECORDING lectures while IDLE keep only the most recently started one (or matching audioStatus.lectureId)
+    const multiIdleInput: Lecture[] = [
+      makeLecture({ id: 'lec_old', startedAt: 1000, endedAt: null, status: 'RECORDING' }),
+      makeLecture({ id: 'lec_newer', startedAt: 3000, endedAt: null, status: 'RECORDING' }),
+      makeLecture({ id: 'lec_ended_stale', startedAt: 2000, endedAt: 2500, status: 'RECORDING' }),
+    ];
+    const multiIdleResult = reconcileLecturesForDisplay(multiIdleInput, {
+      captureState: 'IDLE',
+      lectureId: null,
+    });
+    expect(multiIdleResult.map((l) => [l.id, l.status])).toEqual([
+      ['lec_old', 'PAUSED'],
+      ['lec_newer', 'RECORDING'],
+      ['lec_ended_stale', 'COMPLETED'],
+    ]);
+
+    const multiPausedMatch = reconcileLecturesForDisplay(multiIdleInput, {
+      captureState: 'PAUSED',
+      lectureId: 'lec_old',
+    });
+    expect(multiPausedMatch.map((l) => [l.id, l.status])).toEqual([
+      ['lec_old', 'RECORDING'],
+      ['lec_newer', 'PAUSED'],
+      ['lec_ended_stale', 'COMPLETED'],
+    ]);
+
+    // DOM integration: mount WorkspaceShell against a HostLink emitting 2 simultaneous RECORDING lectures
+    // directly (bypassing BrowserLiveHostLink's own startup healing) to verify UI defense-in-depth
+    let emitFrame: ((frame: HostToWebFrame) => void) | null = null;
+    const duplicateHostLink: HostLink = {
+      send: () => {},
+      subscribe: (listener) => {
+        emitFrame = listener;
+        return () => {
+          emitFrame = null;
+        };
+      },
+    };
+    const runtime = createHostRuntime(duplicateHostLink);
+    const { el } = mountShell({ widthPx: 1440, runtime });
+
+    act(() => {
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: 1,
+        domain: 'vault',
+        patch: { ...INITIAL_VAULT_PROJECTION },
+      });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: 1,
+        domain: 'capture',
+        patch: {
+          ...INITIAL_CAPTURE_PROJECTION,
+          captureState: 'RECORDING',
+          lectureId: 'lec_current',
+        },
+      });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: 1,
+        domain: 'notebook',
+        revision: 1,
+        patch: {
+          ...INITIAL_DOCUMENT_PROJECTION,
+          courses: [
+            {
+              id: 'c_dist',
+              title: 'Distributed Systems',
+              colorHex: '#2563EB',
+              glossaryHint: '',
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          activeCourseId: 'c_dist',
+          lectures: [
+            makeLecture({
+              id: 'lec_stale',
+              courseId: 'c_dist',
+              title: 'Stale Session',
+              startedAt: 1_000,
+              endedAt: null,
+              status: 'RECORDING',
+            }),
+            makeLecture({
+              id: 'lec_current',
+              courseId: 'c_dist',
+              title: 'Current Session',
+              startedAt: 2_000,
+              endedAt: null,
+              status: 'RECORDING',
+            }),
+          ],
+          activeLectureId: 'lec_current',
+          blocks: [],
+          revision: 1,
+        },
+      });
+    });
+
+    const sidebar = el.querySelector<HTMLElement>('[data-testid="session-sidebar"]')!;
+    expect(sidebar).not.toBeNull();
+    const recordingBadges = Array.from(sidebar.querySelectorAll('span')).filter(
+      (span) => span.children.length === 0 && span.textContent?.trim() === 'Recording',
+    );
+    expect(recordingBadges).toHaveLength(1);
+    const pausedBadges = Array.from(sidebar.querySelectorAll('span')).filter(
+      (span) => span.children.length === 0 && span.textContent?.trim() === 'Paused',
+    );
+    expect(pausedBadges).toHaveLength(1);
+    const staleRow = Array.from(sidebar.querySelectorAll('li')).find((li) =>
+      li.textContent?.includes('Stale Session'),
+    )!;
+    const currentRow = Array.from(sidebar.querySelectorAll('li')).find((li) =>
+      li.textContent?.includes('Current Session'),
+    )!;
+    expect(staleRow.textContent).toContain('Paused');
+    expect(staleRow.textContent).not.toContain('Recording');
+    expect(currentRow.textContent).toContain('Recording');
+
+    // Also verify navigating to Course Detail renders at most 1 Recording badge across the course session list
+    const courseLink = sidebar.querySelector<HTMLButtonElement>('[data-testid="sidebar-course-link"]')!;
+    act(() => {
+      courseLink.click();
+    });
+    const courseView = el.querySelector<HTMLElement>('[data-view="course"]')!;
+    expect(courseView).not.toBeNull();
+    const courseRecordingBadges = Array.from(courseView.querySelectorAll('span')).filter(
+      (span) => span.children.length === 0 && span.textContent?.trim() === 'Recording',
+    );
+    expect(courseRecordingBadges).toHaveLength(1);
   });
 });

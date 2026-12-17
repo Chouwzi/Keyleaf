@@ -611,16 +611,9 @@ async function startLiveMeetingCapture(page: Page): Promise<void> {
   const startBtn = page.getByRole('button', { name: 'Start Lecture', exact: true }).filter({ visible: true }).first();
   await startBtn.click();
 
-  const modeDialog = page.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
-    if (await meetingOption.count()) {
-      await meetingOption.click();
-    } else {
-      await modeDialog.getByText(/Online meeting/i).first().click();
-    }
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  const meetingChoice = page.getByTestId('new-lecture-mode-meeting');
+  await expect(meetingChoice).toBeVisible();
+  await meetingChoice.click();
 }
 
 test('drives real canvas.captureStream(5) + AudioContext through getDisplayMedia, validates Snap Now a11y/reduced-motion, and intercepts outbound WebP vision calls', async ({
@@ -1284,14 +1277,9 @@ test('connects real extension MessageChannel for YouTube, transfers zero-copy We
 
   // 3. Start Lecture in audio-only Microphone mode (resolvedTrack === null) -> SmartCaptureToolbarButton activates!
   await startBtn.click();
-  const modeDialog = frame.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const micOption = modeDialog.getByRole('radio', { name: /Microphone/i });
-    if (await micOption.count()) {
-      await micOption.click();
-    }
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  const micChoice = frame.getByTestId('new-lecture-mode-mic');
+  await expect(micChoice).toBeVisible();
+  await micChoice.click();
 
   const toolbar = frame.locator('[data-smart-capture-toolbar="true"]');
   await expect(toolbar).toBeVisible({ timeout: 8_000 });
@@ -1471,12 +1459,9 @@ test('suppresses YouTube ads with Paused during ad + hidden Resume toggle, then 
   });
 
   await startBtn.click();
-  const modeDialog = frame.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const micOption = modeDialog.getByRole('radio', { name: /Microphone/i });
-    if (await micOption.count()) await micOption.click();
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  const micChoice = frame.getByTestId('new-lecture-mode-mic');
+  await expect(micChoice).toBeVisible();
+  await micChoice.click();
 
   const toolbar = frame.locator('[data-smart-capture-toolbar="true"]');
   await expect(toolbar).toBeVisible({ timeout: 8_000 });
@@ -1741,12 +1726,9 @@ test('protects a separate display_media PDF tab from hijacking, suppression, and
 
   // Start Meeting Mode capture on the separate PDF tab
   await startBtn.click();
-  const modeDialog = frame.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const meetingOption = modeDialog.getByRole('radio', { name: /Online meeting/i });
-    if (await meetingOption.count()) await meetingOption.click();
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  const meetingChoice = frame.getByTestId('new-lecture-mode-meeting');
+  await expect(meetingChoice).toBeVisible();
+  await meetingChoice.click();
 
   const toolbar = frame.locator('[data-smart-capture-toolbar="true"]');
   await expect(toolbar).toBeVisible({ timeout: 8_000 });
@@ -2353,12 +2335,9 @@ test('executes real stage-capture.js, youtube-content.js, and sidepanel.js in Ch
 
   // 2. Start Lecture in audio-only Microphone mode -> SmartCapture activates via real YouTube status!
   await startBtn.click();
-  const modeDialog = frame.getByRole('dialog');
-  if (await modeDialog.isVisible().catch(() => false)) {
-    const micOption = modeDialog.getByRole('radio', { name: /Microphone/i });
-    if (await micOption.count()) await micOption.click();
-    await modeDialog.getByRole('button', { name: /Start/i }).click();
-  }
+  const micChoice = frame.getByTestId('new-lecture-mode-mic');
+  await expect(micChoice).toBeVisible();
+  await micChoice.click();
   const toolbar = frame.locator('[data-smart-capture-toolbar="true"]');
   await expect(toolbar).toBeVisible({ timeout: 8_000 });
   await expect(toolbar).toHaveAttribute('data-smart-capture-mode', 'active');

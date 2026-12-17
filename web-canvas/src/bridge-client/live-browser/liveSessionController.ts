@@ -1,6 +1,6 @@
 import { clearAskSuggestions, setAskSuggestions } from '../../shared/askSuggestionsStore';
 import type { AudioRecoveryBridge } from '../../shared/audioRecoveryTypes';
-import { stripHeadingMarkdown, type NoteCapturePreferences } from '../../shared/noteFormatting';
+import type { NoteCapturePreferences } from '../../shared/noteFormatting';
 import {
   getScreenCaptureSearchText,
   isScreenCaptureBlock,
@@ -51,12 +51,16 @@ import {
   reconcileUserEditsAcrossStyleSwitch,
   type UserEditOrigin,
 } from './canonicalSnapshotStore';
+import {
+  deriveAutoLectureTitleFromBlocks,
+  resolveAutoTitleUpdate,
+  type AutoTitleRecord,
+} from './lectureAutoTitle';
 import { auditDocumentRedundancy } from './liveDedupEngine';
 import type { ConsolidateStreamEvent } from './pcAiClient';
 import {
   applySanitizedOpsToBlocks,
   filterPublicTranscriptSegments,
-  inferHeadingTitleCandidate,
   LiveNoteSynthesisEngine,
   mergeRebuildRollbackBlocks,
   passesMonotonicGate,
@@ -241,7 +245,8 @@ export interface LiveSessionHostDelegate {
   onNotebookReset(requestId?: string | null): void;
   onPlaybackReset(): void;
   onBlockDeltas(lectureId: string, revision: number, mutations: BlockDelta[]): void;
-  onLectureListChanged(): void;
+  onLectureListChanged(changedLectureId?: string): void;
+  onLectureLifecycleChanged?(lectureId: string, immediate?: boolean): void;
   onLiveCaption(lectureId: string, text: string, timestampMs: number): void;
   onRefinementStatus(status: RefinementStatus): void;
   onAudioUpdated?(lectureId: string): void;
@@ -333,6 +338,8 @@ export class LiveSessionController {
   private readonly sessionCustomPromptByLecture = new Map<string, string>();
   private readonly liveSwitchPendingByLecture = new Map<string, boolean>();
   private readonly canonicalDirtyLectures = new Set<string>();
+  private readonly userRenamedLectureIds = new Set<string>();
+  private readonly autoAppliedTitleByLecture = new Map<string, AutoTitleRecord>();
   private readonly styleStateListeners = new Set<() => void>();
   private userScopeEpoch = 0;
   private readonly enableWebSpeechPreview: boolean;
@@ -838,6 +845,8 @@ export class LiveSessionController {
     this.sessionCustomPromptByLecture.clear();
     this.liveSwitchPendingByLecture.clear();
     this.canonicalDirtyLectures.clear();
+    this.userRenamedLectureIds.clear();
+    this.autoAppliedTitleByLecture.clear();
     this.transcriptStore.setUserScope(options.nextUserId);
     this.snapshotStore.setUserScope(options.nextUserId);
     this.synthesis = new LiveNoteSynthesisEngine({ aiClient: this.synthesisAiClient });
@@ -1076,12 +1085,122 @@ export class LiveSessionController {
     return appliedCount;
   }
 
-  commitHostedBlockDeltas(lectureId: string, deltas: readonly BlockDelta[]): number {
+  commitHostedBlockDeltas(
+    lectureId: string,
+    deltas: readonly BlockDelta[],
+    options: { renameSession?: boolean } = {},
+  ): number {
     if (deltas.length === 0) return 0;
     const applied = this.store.applyBlockDeltas(lectureId, deltas);
     if (applied.length === 0) return 0;
     this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), applied);
+    if (options.renameSession !== false) {
+      this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: false });
+    }
     return applied.length;
+  }
+
+  markLectureUserRenamed(lectureId: string): void {
+    if (!lectureId) return;
+    this.userRenamedLectureIds.add(lectureId);
+    this.autoAppliedTitleByLecture.delete(lectureId);
+  }
+
+  maybeAutoTitleLecture(
+    lectureId: string,
+    options: {
+      allowBodyFallback?: boolean;
+      onlyFromH1?: boolean;
+      emitListDelta?: boolean;
+      syncLifecycle?: boolean;
+      syncImmediate?: boolean;
+    } = {},
+  ): boolean {
+    if (this.disposed || !lectureId) return false;
+    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
+    if (!lecture) return false;
+
+    const blocks = this.store.getBlocks(lectureId);
+    const privateIds = this.getProtectedBlockIds(lectureId, blocks);
+    const candidate = deriveAutoLectureTitleFromBlocks(blocks, {
+      privateBlockIds: privateIds,
+      allowBodyFallback: options.allowBodyFallback === true,
+      onlyFromH1: options.onlyFromH1 === true,
+    });
+    const next = resolveAutoTitleUpdate({
+      currentTitle: lecture.title,
+      candidate,
+      userRenamed: this.userRenamedLectureIds.has(lectureId),
+      lastAutoTitle: this.autoAppliedTitleByLecture.get(lectureId) ?? null,
+    });
+    if (!next) return false;
+
+    const updated = this.store.updateLecture(lectureId, { title: next.title });
+    if (!updated) return false;
+    this.autoAppliedTitleByLecture.set(lectureId, next);
+    if (!this.disposed) {
+      if (options.emitListDelta !== false) {
+        this.delegate.onLectureListChanged(lectureId);
+      }
+      if (options.syncLifecycle !== false) {
+        this.delegate.onLectureLifecycleChanged?.(lectureId, options.syncImmediate ?? false);
+      }
+    }
+    return true;
+  }
+
+  reconcileStaleRecordingLectures(
+    activeLectureId: string | null,
+    options: { emitListDelta?: boolean; syncImmediate?: boolean } = {},
+  ): string[] {
+    const lectures = this.store.getLectures();
+    const staleIndices: number[] = [];
+    for (let i = 0; i < lectures.length; i += 1) {
+      const lec = lectures[i]!;
+      if (lec.status === 'RECORDING' && lec.id !== activeLectureId) {
+        staleIndices.push(i);
+      }
+    }
+    if (staleIndices.length === 0) return [];
+
+    const now = this.clock();
+    const changedIds: string[] = [];
+    for (const lecIdx of staleIndices) {
+      const lec = lectures[lecIdx]!;
+      if (activeLectureId !== null) {
+        this.store.updateLecture(lec.id, {
+          status: 'COMPLETED',
+          endedAt: lec.endedAt ?? now,
+        });
+      } else {
+        const hasNewerLecture = lectures.some(
+          (other, otherIdx) =>
+            other.id !== lec.id &&
+            (other.startedAt > lec.startedAt ||
+              (other.startedAt === lec.startedAt && otherIdx < lecIdx)),
+        );
+        if (hasNewerLecture) {
+          this.store.updateLecture(lec.id, {
+            status: 'COMPLETED',
+            endedAt: lec.endedAt ?? Math.max(now, lec.startedAt + lec.durationMs),
+          });
+        } else {
+          this.store.updateLecture(lec.id, { status: 'PAUSED' });
+        }
+      }
+      changedIds.push(lec.id);
+    }
+
+    if (changedIds.length > 0 && !this.disposed) {
+      if (options.emitListDelta !== false) {
+        this.delegate.onLectureListChanged();
+      }
+      const syncImmediate = options.syncImmediate ?? true;
+      for (const id of changedIds) {
+        this.delegate.onLectureLifecycleChanged?.(id, syncImmediate);
+      }
+    }
+    return changedIds;
   }
 
   getMeetingCaptionHints(lectureId: string): readonly string[] {
@@ -1634,6 +1753,8 @@ export class LiveSessionController {
     this.sessionCustomPromptByLecture.delete(lectureId);
     this.liveSwitchPendingByLecture.delete(lectureId);
     this.canonicalDirtyLectures.delete(lectureId);
+    this.userRenamedLectureIds.delete(lectureId);
+    this.autoAppliedTitleByLecture.delete(lectureId);
     this.clearCommittedChunkWindows(lectureId);
     clearAskSuggestions(lectureId);
     void this.audioRecoveryScheduler.cancelAndPurgeLectures([lectureId]);
@@ -1823,6 +1944,7 @@ export class LiveSessionController {
     });
     this.captureState = 'PAUSED';
     this.rmsDb = -60;
+    this.delegate.onLectureLifecycleChanged?.(lectureId, true);
     this.delegate.onCaptureStateChanged();
     this.delegate.onNotebookReset(null);
   }
@@ -2031,9 +2153,6 @@ export class LiveSessionController {
     if (ops.length === 0) return 0;
     if (!this.store.getLectures().some((l) => l.id === lectureId)) return 0;
     const existing = this.store.getBlocks(lectureId);
-    if (renameSession) {
-      this.maybeRenameUntitledSession(lectureId, existing, ops);
-    }
     const { blocks, mutations } = applySanitizedOpsToBlocks(
       lectureId,
       existing,
@@ -2044,6 +2163,9 @@ export class LiveSessionController {
     if (mutations.length === 0) return 0;
     this.store.setBlocks(lectureId, blocks);
     this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), mutations);
+    if (renameSession) {
+      this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: false });
+    }
     return mutations.length;
   }
 
@@ -2057,7 +2179,6 @@ export class LiveSessionController {
       return { count: 0, createdBlockIds: [] };
     }
     const existing = this.store.getBlocks(lectureId);
-    this.maybeRenameUntitledSession(lectureId, existing, ops);
     const { blocks, mutations } = applySanitizedOpsToBlocks(
       lectureId,
       existing,
@@ -2068,6 +2189,7 @@ export class LiveSessionController {
     if (mutations.length === 0) return { count: 0, createdBlockIds: [] };
     this.store.setBlocks(lectureId, blocks);
     this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), mutations);
+    this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: false });
     const createdBlockIds: string[] = [];
     for (const m of mutations) {
       if (m.type === 'insert') createdBlockIds.push(m.block.id);
@@ -2206,8 +2328,10 @@ export class LiveSessionController {
     }
 
     this.store.updateLecture(lectureId, { status: 'RECORDING', endedAt: null });
+    this.reconcileStaleRecordingLectures(lectureId);
     this.captureState = 'RECORDING';
     this.silenced = false;
+    this.delegate.onLectureLifecycleChanged?.(lectureId, true);
     this.delegate.onCaptureStateChanged();
     this.delegate.onNotebookReset(null);
     return { ok: true, lectureId };
@@ -2265,7 +2389,7 @@ export class LiveSessionController {
     const baseOffsetMs = Math.max(currentLecture.durationMs, existingSegmentsDurationMs);
     const rollback: CaptureRollbackTarget = {
       mode: 'restore',
-      prevStatus: currentLecture.status,
+      prevStatus: currentLecture.status === 'RECORDING' ? 'PAUSED' : currentLecture.status,
       prevEndedAt: currentLecture.endedAt,
       prevDurationMs: currentLecture.durationMs,
       prevAudioPath: currentLecture.audioPath,
@@ -2345,11 +2469,14 @@ export class LiveSessionController {
     if (!this.store.getLectures().some((l) => l.id === lectureId)) return;
     if (rollback.mode === 'restore') {
       this.store.updateLecture(lectureId, {
-        status: rollback.prevStatus,
+        status: rollback.prevStatus === 'RECORDING' ? 'PAUSED' : rollback.prevStatus,
         endedAt: rollback.prevEndedAt,
         durationMs: rollback.prevDurationMs,
         audioPath: rollback.prevAudioPath,
       });
+      if (!this.disposed) {
+        this.delegate.onLectureLifecycleChanged?.(lectureId, true);
+      }
       return;
     }
     if (deleteIfNeverStarted) {
@@ -2357,6 +2484,9 @@ export class LiveSessionController {
       return;
     }
     this.store.updateLecture(lectureId, { status: 'COMPLETED', endedAt: this.clock() });
+    if (!this.disposed) {
+      this.delegate.onLectureLifecycleChanged?.(lectureId, true);
+    }
   }
 
   private clearLiveCaptureFields(): void {
@@ -2599,6 +2729,7 @@ export class LiveSessionController {
       }
 
       const activeLectureId = sessionLectureId!;
+      this.reconcileStaleRecordingLectures(activeLectureId);
       if (baseOffsetMs === 0) {
         this.clearCommittedChunkWindows(activeLectureId);
       }
@@ -2638,6 +2769,7 @@ export class LiveSessionController {
         this.ensureExtensionSmartCaptureSession();
       }
 
+      this.delegate.onLectureLifecycleChanged?.(activeLectureId, true);
       this.delegate.onNotebookReset(target.kind === 'new' ? target.requestId : null);
       this.delegate.onCaptureStateChanged();
       return { ok: true, lectureId: activeLectureId };
@@ -2677,6 +2809,7 @@ export class LiveSessionController {
     this.silenced = false;
     const launchEpoch = this.captureStateEpoch;
 
+    this.reconcileStaleRecordingLectures(lectureId);
     this.delegate.onNotebookReset(requestId);
     this.delegate.onCaptureStateChanged();
 
@@ -2746,11 +2879,14 @@ export class LiveSessionController {
         session.pause();
         this.rmsDb = -60;
         this.delegate.onCaptureStateChanged();
-      } else if (
-        this.lastExtensionStatus?.inCall &&
-        this.lastExtensionStatus.stageSource !== 'none'
-      ) {
-        this.ensureExtensionSmartCaptureSession();
+      } else {
+        if (
+          this.lastExtensionStatus?.inCall &&
+          this.lastExtensionStatus.stageSource !== 'none'
+        ) {
+          this.ensureExtensionSmartCaptureSession();
+        }
+        this.delegate.onLectureLifecycleChanged?.(lectureId, true);
       }
       return { ok: true, lectureId };
     } catch {
@@ -2796,6 +2932,7 @@ export class LiveSessionController {
       endedAt: this.clock(),
     });
     if (!this.disposed) {
+      this.delegate.onLectureLifecycleChanged?.(lectureId, true);
       this.delegate.onCaptureStateChanged();
       this.delegate.onNotebookReset(null);
       this.delegate.onPlaybackReset();
@@ -2844,7 +2981,13 @@ export class LiveSessionController {
       endedAt: this.clock(),
       durationMs,
     });
+    this.maybeAutoTitleLecture(lectureId, {
+      allowBodyFallback: true,
+      emitListDelta: false,
+      syncLifecycle: false,
+    });
     if (!this.disposed) {
+      this.delegate.onLectureLifecycleChanged?.(lectureId, true);
       this.delegate.onCaptureStateChanged();
       this.delegate.onNotebookReset(null);
       this.delegate.onPlaybackReset();
@@ -2996,6 +3139,7 @@ export class LiveSessionController {
 
     const initialProtectedIds = this.getProtectedBlockIds(lectureId);
     if (!hasMutableLectureBlocks(this.store.getBlocks(lectureId), initialProtectedIds)) {
+      this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: true });
       if (emitToastResult) this.delegate.onToast?.(true, 'Notes are already clean.');
       this.setRefinementStatus(null, 'idle', '', 0);
       return false;
@@ -3232,6 +3376,7 @@ export class LiveSessionController {
     isCancelled: () => boolean,
   ): boolean {
     if (isCancelled()) return false;
+    this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: true });
     this.setRefinementStatus(lectureId, 'completed', 'Full session reviewed', 100);
     if (emitToastResult) {
       this.delegate.onToast?.(true, updated > 0 ? 'Notes polished.' : 'Notes are already clean.');
@@ -3418,6 +3563,7 @@ export class LiveSessionController {
         };
       }
 
+      this.maybeAutoTitleLecture(lectureId, { allowBodyFallback: true });
       return {
         ok: true,
         message: reviewFailed
@@ -3640,6 +3786,7 @@ export class LiveSessionController {
             const applied = this.store.applyBlockDeltas(chunk.lectureId, hostedResult.deltas);
             if (applied.length > 0) {
               this.delegate.onBlockDeltas(chunk.lectureId, this.store.getRevision(), applied);
+              this.maybeAutoTitleLecture(chunk.lectureId, { allowBodyFallback: false });
               for (const m of applied) {
                 if (m.type === 'insert') createdBlockIds.push(m.block.id);
                 else if (m.type === 'replace') createdBlockIds.push(m.replacement.id);
@@ -4152,21 +4299,6 @@ export class LiveSessionController {
     }
     if (!this.disposed) {
       this.delegate.onRefinementStatus(status);
-    }
-  }
-
-  private maybeRenameUntitledSession(
-    lectureId: string,
-    existing: NoteBlock[],
-    ops: SanitizedPcOp[],
-  ): void {
-    const lecture = this.store.getLectures().find((l) => l.id === lectureId);
-    if (!lecture || !/^Session \d+$/i.test(lecture.title.trim())) return;
-    const headingMd = inferHeadingTitleCandidate(existing, ops);
-    const cleanTitle = headingMd ? stripHeadingMarkdown(headingMd).slice(0, 72).trim() : '';
-    if (cleanTitle.length >= 3) {
-      this.store.updateLecture(lectureId, { title: cleanTitle });
-      this.delegate.onLectureListChanged();
     }
   }
 

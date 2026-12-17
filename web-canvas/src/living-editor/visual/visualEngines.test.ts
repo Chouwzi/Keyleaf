@@ -259,6 +259,242 @@ describe('svgSanitizer', () => {
       expect(lightExport).toMatch(/<svg[^>]*\scolor="#0f172a"/);
     }
   });
+
+  it('keeps unthemed text, arrowheads, dark-slate inks, and light node cards readable in dark mode while preserving light mode palette', () => {
+    const diagram = `
+      <svg viewBox="0 0 560 180">
+        <defs>
+          <marker id="arrowDefault" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" />
+          </marker>
+          <marker id="arrowDark" markerWidth="10" markerHeight="10" refX="8" refY="3.5" orient="auto">
+            <path d="M0,0 L10,3.5 L0,7 Z" fill="#333333" />
+          </marker>
+        </defs>
+        <rect x="20" y="30" width="90" height="50" fill="#dbeafe" stroke="#1e3a8a" />
+        <rect x="140" y="30" width="90" height="50" fill="#f1f5f9" stroke="#334155" />
+        <rect x="260" y="30" width="90" height="50" fill="#2563eb" />
+        <rect x="380" y="30" width="90" height="50" fill="#1e293b" stroke="#64748b" />
+        <line x1="110" y1="55" x2="140" y2="55" stroke="#1e293b" marker-end="url(#arrowDefault)" />
+        <line x1="230" y1="55" x2="260" y2="55" stroke="#475569" marker-end="url(#arrowDark)" />
+        <text x="65" y="60">V1</text>
+        <text x="185" y="60" fill="#1e293b">V2</text>
+        <text x="305" y="60" fill="#ffffff">V3</text>
+        <text x="425" y="60" style="fill:#333;font-size:14px">V4</text>
+        <g fill="#0f172a">
+          <text x="65" y="140">V5</text>
+        </g>
+        <text x="185" y="140" fill="#1e3a8a">V6</text>
+        <text x="305" y="140" fill="rgb(51, 65, 85)">V7</text>
+      </svg>
+    `;
+
+    const darkRes = sanitizeSvg(diagram, 'dk_contrast', 'dark');
+    expect(darkRes.ok).toBe(true);
+    if (!darkRes.ok) return;
+
+    const darkDoc = new DOMParser().parseFromString(darkRes.svgHtml, 'image/svg+xml');
+    expect(darkDoc.getElementsByTagName('parsererror').length).toBe(0);
+
+    // Unthemed <text> and unthemed/dark <marker> shapes get theme foreground fill
+    const texts = Array.from(darkDoc.querySelectorAll('text'));
+    expect(texts.find((t) => t.textContent === 'V1')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    expect(texts.find((t) => t.textContent === 'V2')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    // Intentional white text on vibrant blue accent card stays white
+    expect(texts.find((t) => t.textContent === 'V3')?.getAttribute('fill')).toBe('#ffffff');
+    // Inline style dark fill lifts to theme foreground
+    expect(texts.find((t) => t.textContent === 'V4')?.getAttribute('style')).toContain(
+      'fill:var(--text-primary)',
+    );
+    // Group dark neutral fill lifts so inherited V5 text is bright
+    expect(darkDoc.querySelector('g')?.getAttribute('fill')).toBe('var(--text-primary)');
+    // Dark chromatic text (#1e3a8a) lifts to a lighter chromatic hex (not raw #1e3a8a)
+    const v6Fill = texts.find((t) => t.textContent === 'V6')?.getAttribute('fill') ?? '';
+    expect(v6Fill).not.toBe('#1e3a8a');
+    expect(v6Fill).toMatch(/^#[0-9a-f]{6}$/i);
+    // rgb(51, 65, 85) dark slate text lifts
+    expect(texts.find((t) => t.textContent === 'V7')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+
+    // Marker arrowheads are legible in dark mode
+    const markerPoly = darkDoc.querySelector('marker polygon');
+    const markerPath = darkDoc.querySelector('marker path');
+    expect(markerPoly?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(markerPath?.getAttribute('fill')).toBe('var(--text-primary)');
+
+    // Light container fills darken in dark mode while accent & dark card fills stay intact
+    const rects = Array.from(darkDoc.querySelectorAll('rect'));
+    const pastelRectFill = rects[0]?.getAttribute('fill') ?? '';
+    expect(pastelRectFill).not.toBe('#dbeafe');
+    expect(pastelRectFill).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(rects[1]?.getAttribute('fill')).toBe('var(--bg-subtle)');
+    expect(rects[2]?.getAttribute('fill')).toBe('#2563eb');
+    expect(rects[3]?.getAttribute('fill')).toBe('#1e293b');
+
+    // Dark connector lines lift to readable foreground tokens
+    const lines = Array.from(darkDoc.querySelectorAll('line'));
+    expect(lines[0]?.getAttribute('stroke')).toBe('var(--text-primary)');
+    expect(lines[1]?.getAttribute('stroke')).toBe('var(--text-secondary)');
+
+    // Standalone dark export resolves all CSS variables with zero dark text left
+    const exportedDark = buildStandaloneSvgExport(darkRes.svgHtml, 'dark');
+    expect(exportedDark).not.toContain('var(--');
+    expect(exportedDark).toContain('#f1f5f9');
+
+    // Light mode preserves intentional light-theme pastels and dark slate inks
+    const lightRes = sanitizeSvg(diagram, 'lt_contrast', 'light');
+    expect(lightRes.ok).toBe(true);
+    if (!lightRes.ok) return;
+    const lightDoc = new DOMParser().parseFromString(lightRes.svgHtml, 'image/svg+xml');
+    const lightRects = Array.from(lightDoc.querySelectorAll('rect'));
+    const lightTexts = Array.from(lightDoc.querySelectorAll('text'));
+    expect(lightRects[0]?.getAttribute('fill')).toBe('#dbeafe');
+    expect(lightRects[1]?.getAttribute('fill')).toBe('#f1f5f9');
+    expect(lightTexts.find((t) => t.textContent === 'V1')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    expect(lightTexts.find((t) => t.textContent === 'V2')?.getAttribute('fill')).toBe('#1e293b');
+    expect(lightTexts.find((t) => t.textContent === 'V6')?.getAttribute('fill')).toBe('#1e3a8a');
+  });
+
+  it('handles CSS hex/rgb/hsl/named colors, tspan/marker edge cases, inline styles, and adversarial inputs linearly in dark mode', () => {
+    const richSvg = `
+      <svg viewBox="0 0 600 220" color="#334155">
+        <defs>
+          <marker id="openChevron" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+            <path d="M0,1 L8,5 L0,9" stroke="#1e293b" />
+          </marker>
+          <marker id="dotMarker" markerWidth="8" markerHeight="8" refX="4" refY="4">
+            <circle cx="4" cy="4" r="3" />
+          </marker>
+          <marker id="chromaticArrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+            <path d="M0,0 L10,5 L0,10 Z" fill="#1e3a8a" />
+          </marker>
+          <marker id="groupArrow" fill="#333" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+            <polygon points="0 0, 10 5, 0 10" />
+          </marker>
+        </defs>
+        <rect x="10" y="10" width="80" height="40" fill="#dcfce7" stroke="#065f46" />
+        <rect x="100" y="10" width="80" height="40" fill="#fef3c7" stroke="#92400e" />
+        <rect x="190" y="10" width="80" height="40" style="fill:#f8fafc;stroke:#991b1b" />
+        <rect x="280" y="10" width="80" height="40" fill="whitesmoke" />
+        <rect x="370" y="10" width="80" height="40" fill="aliceblue" />
+        <rect x="460" y="10" width="80" height="40" fill="rgba(255, 255, 255, 0.15)" />
+        <text x="20" y="90" fill="hsl(210 25% 18% / 90%)">HslSpace</text>
+        <text x="120" y="90" fill="rgb(51 65 85 / 0.9)">RgbSpace</text>
+        <text x="220" y="90" fill="navy">Navy</text>
+        <text x="290" y="90" fill="darkslategray">DarkSlate</text>
+        <text x="390" y="90" fill="dimgray">DimGray</text>
+        <text x="470" y="90" fill="rgba(0, 0, 0, 0.02)">Invisible</text>
+        <text x="20" y="140" fill="#065f46">Emerald<tspan fill="#92400e">Amber</tspan><tspan fill="#333f">ShortHex</tspan></text>
+        <text x="220" y="140" fill="#991b1b">Crimson</text>
+        <text x="320" y="140" fill="hsl(0.6turn, 70%, 22%)">TurnHue</text>
+        <text x="430" y="140" fill="#1e293bff">Hex8</text>
+        <text x="500" y="140" fill="transparent">Ghost</text>
+        <g style="fill:#1e293b">
+          <text x="20" y="185">InlineGroupText</text>
+        </g>
+        <text x="200" y="185" fill="none" stroke="#1e293b">Hollow</text>
+      </svg>
+    `;
+
+    const darkRes = sanitizeSvg(richSvg, 'dk_rich', 'dark');
+    expect(darkRes.ok).toBe(true);
+    if (!darkRes.ok) return;
+
+    const doc = new DOMParser().parseFromString(darkRes.svgHtml, 'image/svg+xml');
+    expect(doc.getElementsByTagName('parsererror').length).toBe(0);
+
+    // Root color lifts in dark mode
+    expect(doc.documentElement.getAttribute('color')).toBe('var(--text-primary)');
+
+    // Markers: stroked-only open chevron keeps no injected fill, dot marker gets fill, chromatic lifts, groupArrow lifts on marker
+    const openChevronPath = doc.querySelector('marker[id$="openChevron"] path');
+    expect(openChevronPath?.getAttribute('fill')).toBeNull();
+    expect(openChevronPath?.getAttribute('stroke')).toBe('var(--text-primary)');
+    expect(doc.querySelector('marker[id$="dotMarker"] circle')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    const chromArrowFill =
+      doc.querySelector('marker[id$="chromaticArrow"] path')?.getAttribute('fill') ?? '';
+    expect(chromArrowFill).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(chromArrowFill).not.toBe('#1e3a8a');
+    expect(doc.querySelector('marker[id$="groupArrow"]')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    expect(doc.querySelector('marker[id$="groupArrow"] polygon')?.getAttribute('fill')).toBeNull();
+
+    // Pastel & neutral light cards darken while translucent glass card stays intact
+    const rects = Array.from(doc.querySelectorAll('rect'));
+    expect(rects[0]?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(rects[0]?.getAttribute('fill')).not.toBe('#dcfce7');
+    expect(rects[0]?.getAttribute('stroke')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(rects[0]?.getAttribute('stroke')).not.toBe('#065f46');
+    expect(rects[1]?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(rects[1]?.getAttribute('fill')).not.toBe('#fef3c7');
+    expect(rects[2]?.getAttribute('style')).toContain('fill:var(--bg-subtle)');
+    expect(rects[2]?.getAttribute('style')).not.toContain('#991b1b');
+    expect(rects[3]?.getAttribute('fill')).toBe('var(--bg-subtle)');
+    expect(rects[4]?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(rects[5]?.getAttribute('fill')).toBe('rgba(255, 255, 255, 0.15)');
+
+    // Text formats: space rgb/hsl, named colors, 4/8-digit hex, alpha < 0.05, transparent, tspan, inline group
+    const texts = Array.from(doc.querySelectorAll('text'));
+    const byPrefix = (label: string) =>
+      texts.find((t) => (t.textContent ?? '').startsWith(label));
+
+    expect(byPrefix('HslSpace')?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(byPrefix('RgbSpace')?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(byPrefix('Navy')?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(byPrefix('DarkSlate')?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(byPrefix('DimGray')?.getAttribute('fill')).toBe('var(--text-secondary)');
+    expect(byPrefix('Invisible')?.getAttribute('fill')).toBe('rgba(0, 0, 0, 0.02)');
+    expect(byPrefix('Emerald')?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(byPrefix('Emerald')?.getAttribute('fill')).not.toBe('#065f46');
+    const tspans = Array.from(doc.querySelectorAll('tspan'));
+    expect(tspans[0]?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(tspans[0]?.getAttribute('fill')).not.toBe('#92400e');
+    expect(tspans[1]?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(byPrefix('Crimson')?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(byPrefix('Crimson')?.getAttribute('fill')).not.toBe('#991b1b');
+    expect(byPrefix('TurnHue')?.getAttribute('fill')).toMatch(/^#[0-9a-f]{6}$/i);
+    expect(byPrefix('Hex8')?.getAttribute('fill')).toBe('var(--text-primary)');
+    expect(byPrefix('Ghost')?.getAttribute('fill')).toBe('transparent');
+    expect(doc.querySelector('g')?.getAttribute('style')).toContain('fill:var(--text-primary)');
+    expect(byPrefix('InlineGroupText')?.getAttribute('fill')).toBeNull();
+    expect(byPrefix('Hollow')?.getAttribute('fill')).toBe('none');
+    expect(byPrefix('Hollow')?.getAttribute('stroke')).toBe('var(--text-primary)');
+
+    // Light mode leaves non-black inks & pastels untouched while still binding unthemed marker dot
+    const lightRes = sanitizeSvg(richSvg, 'lt_rich', 'light');
+    expect(lightRes.ok).toBe(true);
+    if (!lightRes.ok) return;
+    const ltDoc = new DOMParser().parseFromString(lightRes.svgHtml, 'image/svg+xml');
+    expect(ltDoc.querySelector('marker[id$="dotMarker"] circle')?.getAttribute('fill')).toBe(
+      'var(--text-primary)',
+    );
+    expect(ltDoc.querySelectorAll('rect')[0]?.getAttribute('fill')).toBe('#dcfce7');
+    expect(ltDoc.querySelectorAll('rect')[3]?.getAttribute('fill')).toBe('whitesmoke');
+    expect(
+      Array.from(ltDoc.querySelectorAll('text'))
+        .find((t) => t.textContent === 'Navy')
+        ?.getAttribute('fill'),
+    ).toBe('navy');
+
+    // Adversarial long malformed color strings & Object.prototype keys stay safe and linear-time (< 20ms)
+    const hugeColor = `rgb(${'1 '.repeat(10_000)})`;
+    const adversarialSvg = `<svg viewBox="0 0 100 100"><text x="10" y="30" fill="${hugeColor}">Fast</text><text x="10" y="60" fill="constructor" stroke="toString">Proto</text></svg>`;
+    const start = performance.now();
+    const advRes = sanitizeSvg(adversarialSvg, 'adv_color', 'dark');
+    const elapsed = performance.now() - start;
+    expect(advRes.ok).toBe(true);
+    expect(elapsed).toBeLessThan(20);
+  });
 });
 
 describe('chartRenderer', () => {

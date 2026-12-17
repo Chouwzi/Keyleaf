@@ -15,6 +15,7 @@ import {
 import { createLivingEditor } from './createLivingEditor';
 import { BlockEditSyncController } from './sync/useBlockEditSync';
 import { insertBlockIntoEditor } from './sync/blockMapper';
+import { convertTopLevelBlockType } from './sync/blockTypeConvert';
 import {
   deleteBlockFromEditor,
   extractBlockContentMd,
@@ -7075,5 +7076,483 @@ describe('LivingEditor diff preservation, replace positioning, composing guard, 
       mutations: [{ type: 'update', block: b1LiveNext }],
     }, 'live');
     expect(container.querySelector('[data-block-id="b1"]')?.textContent).toContain('Subsequent live stream');
+  });
+
+  it('deletes an empty Note callout via Backspace without locking the preceding bulletList or resurrecting on Finish', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const bList = makeBlock({
+      id: 'b_list',
+      lectureId: 'lec_callout_del',
+      sortKey: 'a0',
+      type: 'bullet',
+      contentMd: '- First item\n- Second item',
+      status: 'stable',
+    });
+    const bNote = makeBlock({
+      id: 'b_note',
+      lectureId: 'lec_callout_del',
+      sortKey: 'a1',
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd: 'Temporary note',
+      status: 'stable',
+    });
+
+    let currentBlocks: NoteBlock[] = [bList, bNote];
+    let currentHydrateGen = 1;
+    let currentMode: EditorMode = 'edit';
+    const onEditBlock = vi.fn((payload: {
+      lectureId: string;
+      blockId: string;
+      type?: NoteBlock['type'] | null;
+      contentMd: string;
+      codeLang?: string | null;
+    }) => {
+      currentBlocks = currentBlocks.map((b) =>
+        b.id === payload.blockId
+          ? {
+              ...b,
+              type: payload.type ?? b.type,
+              contentMd: payload.contentMd,
+              codeLang: payload.codeLang !== undefined ? payload.codeLang : b.codeLang,
+              status: 'user_locked',
+              revision: b.revision + 1,
+            }
+          : b,
+      );
+    });
+    const onLockBlock = vi.fn();
+    const onDeleteBlock = vi.fn((_lectureId: string, blockId: string) => {
+      currentBlocks = currentBlocks.filter((b) => b.id !== blockId);
+      currentHydrateGen += 1;
+    });
+
+    const renderCurrent = async () => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_callout_del"
+            revision={currentHydrateGen}
+            hydrateGeneration={currentHydrateGen}
+            blocks={currentBlocks}
+            pendingPatch={null}
+            mode={currentMode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onDeleteBlock={onDeleteBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderCurrent();
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+
+    // 1. Clear all text inside b_note (leaves an empty callout with a pending debounced onEditBlock)
+    const calloutStart = editor.state.doc.child(0).nodeSize + 1;
+    const calloutEnd = calloutStart + editor.state.doc.child(1).content.size;
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.delete(calloutStart, calloutEnd));
+    });
+    expect(editor.state.doc.child(1).type.name).toBe('callout');
+    expect(editor.state.doc.child(1).content.size).toBe(0);
+
+    // 2. Before 280ms debounce fires, press Backspace at offset 0 of the empty Note callout
+    await act(async () => {
+      editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1);
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }),
+      );
+    });
+
+    // Empty callout was deleted, cursor moved to end of previous bulletList item, and onDeleteBlock fired
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('b_list');
+    expect(editor.state.selection.$from.parent.textContent).toBe('Second item');
+    expect(editor.state.selection.$from.parentOffset).toBe('Second item'.length);
+    expect(onDeleteBlock).toHaveBeenCalledTimes(1);
+    expect(onDeleteBlock).toHaveBeenCalledWith('lec_callout_del', 'b_note');
+
+    // Advance past debounce window: cancelled edit for b_note never fires, and untouched b_list is never locked or edited
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(onEditBlock).not.toHaveBeenCalled();
+    expect(onLockBlock).not.toHaveBeenCalledWith('lec_callout_del', 'b_list');
+    expect(editor.state.doc.child(0).attrs.status).toBe('stable');
+    expect(container.querySelector('[data-block-id="b_list"]')?.getAttribute('data-block-status')).toBe('stable');
+
+    // 3. Click Finish (mode: edit -> live): deleted callout MUST NOT resurrect and b_list stays stable
+    currentMode = 'live';
+    await renderCurrent();
+    expect(container.querySelector('[data-block-id="b_note"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_list"]')?.getAttribute('data-block-status')).toBe('stable');
+  });
+
+  it('ignores untouched neighbor blocks on joinBackward delete and does not resurrect on Finish before async delete settles', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const bList = makeBlock({
+      id: 'b_list_jb',
+      lectureId: 'lec_jb',
+      sortKey: 'a0',
+      type: 'bullet',
+      contentMd: '- Alpha\n- Beta',
+      status: 'stable',
+    });
+    const bNote = makeBlock({
+      id: 'b_note_jb',
+      lectureId: 'lec_jb',
+      sortKey: 'a1',
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd: 'Clear then joinBackward',
+      status: 'stable',
+    });
+
+    let currentBlocks: NoteBlock[] = [bList, bNote];
+    let currentHydrateGen = 1;
+    let currentMode: EditorMode = 'edit';
+    const onEditBlock = vi.fn((payload: { lectureId: string; blockId: string; contentMd: string }) => {
+      currentBlocks = currentBlocks.map((b) =>
+        b.id === payload.blockId
+          ? { ...b, contentMd: payload.contentMd, status: 'user_locked', revision: b.revision + 1 }
+          : b,
+      );
+      currentHydrateGen += 1;
+    });
+    const onLockBlock = vi.fn();
+    // Simulate an in-flight async delete that has NOT removed b_note_jb from props yet when Finish runs
+    const onDeleteBlock = vi.fn();
+
+    const renderCurrent = async () => {
+      await act(async () => {
+        root!.render(
+          <LivingEditor
+            lectureId="lec_jb"
+            revision={currentHydrateGen}
+            hydrateGeneration={currentHydrateGen}
+            blocks={currentBlocks}
+            pendingPatch={null}
+            mode={currentMode}
+            theme="light"
+            activePlaybackMs={null}
+            highlightedBlockId={null}
+            onSeekAudio={vi.fn()}
+            onEditBlock={onEditBlock}
+            onLockBlock={onLockBlock}
+            onDeleteBlock={onDeleteBlock}
+          />,
+        );
+        await Promise.resolve();
+      });
+    };
+
+    await renderCurrent();
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+
+    // 1. Clear text in b_note_jb and let the 280ms debounce flush so host store now holds empty user_locked b_note_jb
+    const calloutStart = editor.state.doc.child(0).nodeSize + 1;
+    const calloutEnd = calloutStart + editor.state.doc.child(1).content.size;
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.delete(calloutStart, calloutEnd));
+      vi.advanceTimersByTime(320);
+    });
+    expect(onEditBlock).toHaveBeenCalledWith(
+      expect.objectContaining({ blockId: 'b_note_jb', contentMd: '' }),
+    );
+    await renderCurrent();
+    onEditBlock.mockClear();
+    onLockBlock.mockClear();
+
+    // 2. Run ProseMirror's native joinBackward directly (whose ReplaceStep spans into b_list_jb!)
+    await act(async () => {
+      editor.commands.setTextSelection(editor.state.doc.child(0).nodeSize + 1);
+      editor.commands.joinBackward();
+      vi.advanceTimersByTime(320);
+    });
+
+    expect(onDeleteBlock).toHaveBeenCalledWith('lec_jb', 'b_note_jb');
+    expect(onLockBlock).not.toHaveBeenCalledWith('lec_jb', 'b_list_jb');
+    expect(onEditBlock).not.toHaveBeenCalledWith(expect.objectContaining({ blockId: 'b_list_jb' }));
+    expect(editor.state.doc.child(0).attrs.status).toBe('stable');
+
+    // 3. Switch mode edit -> live BEFORE host updates blocks prop (in-flight delete): b_note_jb still must not resurrect!
+    currentMode = 'live';
+    await renderCurrent();
+    expect(container.querySelector('[data-block-id="b_note_jb"]')).toBeNull();
+    expect(container.querySelector('[data-block-id="b_list_jb"]')?.getAttribute('data-block-status')).toBe('stable');
+  });
+
+  it('cleanly deletes empty callout via Backspace after atom blocks and converts a sole empty callout to a paragraph', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const bAbove = makeBlock({
+      id: 'b_above',
+      lectureId: 'lec_atom_callout',
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: 'Above divider',
+      status: 'stable',
+    });
+    const bDivider = makeBlock({
+      id: 'b_div',
+      lectureId: 'lec_atom_callout',
+      sortKey: 'a1',
+      type: 'divider',
+      contentMd: '',
+      status: 'stable',
+    });
+    const bNote = makeBlock({
+      id: 'b_note_after_div',
+      lectureId: 'lec_atom_callout',
+      sortKey: 'a2',
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd: '',
+      status: 'stable',
+    });
+
+    const onDeleteBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const onEditBlock = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_atom_callout"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bAbove, bDivider, bNote]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+          onDeleteBlock={onDeleteBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+    const calloutInnerPos = editor.state.doc.child(0).nodeSize + editor.state.doc.child(1).nodeSize + 1;
+
+    await act(async () => {
+      editor.commands.setTextSelection(calloutInnerPos);
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }),
+      );
+      vi.advanceTimersByTime(320);
+    });
+
+    expect(editor.state.doc.childCount).toBe(2);
+    expect(editor.state.selection.$from.parent.textContent).toBe('Above divider');
+    expect(editor.state.selection.$from.parentOffset).toBe('Above divider'.length);
+    expect(onDeleteBlock).toHaveBeenCalledWith('lec_atom_callout', 'b_note_after_div');
+    expect(onLockBlock).not.toHaveBeenCalled();
+    expect(onEditBlock).not.toHaveBeenCalled();
+
+    // Sole empty callout converts to an empty paragraph and triggers onDeleteBlock
+    onDeleteBlock.mockClear();
+    const bSole = makeBlock({
+      id: 'b_sole_callout',
+      lectureId: 'lec_sole_callout',
+      sortKey: 'a0',
+      type: 'callout',
+      calloutKind: 'note',
+      contentMd: '',
+      status: 'stable',
+    });
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_sole_callout"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bSole]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+          onDeleteBlock={onDeleteBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      editor.commands.setTextSelection(1);
+      editor.view.dom.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }),
+      );
+    });
+
+    expect(editor.state.doc.childCount).toBe(1);
+    expect(editor.state.doc.child(0).type.name).toBe('paragraph');
+    expect(editor.state.doc.child(0).content.size).toBe(0);
+    expect(onDeleteBlock).toHaveBeenCalledWith('lec_sole_callout', 'b_sole_callout');
+  });
+
+  it('continues to lock and sync real text edits, mark toggles, block type conversions, and undo/redo without firing onDeleteBlock', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const bPara = makeBlock({
+      id: 'b_edit_real',
+      lectureId: 'lec_real_edit',
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: 'Original text',
+      status: 'stable',
+    });
+    const onEditBlock = vi.fn();
+    const onLockBlock = vi.fn();
+    const onDeleteBlock = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_real_edit"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[bPara]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onLockBlock={onLockBlock}
+          onDeleteBlock={onDeleteBlock}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
+    const editor = body.editor;
+
+    // 1. Text edit
+    await act(async () => {
+      editor.view.dispatch(editor.state.tr.insertText(' updated', editor.state.doc.child(0).nodeSize - 1));
+      vi.advanceTimersByTime(320);
+    });
+    expect(onLockBlock).toHaveBeenCalledWith('lec_real_edit', 'b_edit_real');
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        lectureId: 'lec_real_edit',
+        blockId: 'b_edit_real',
+        type: 'paragraph',
+        contentMd: 'Original text updated',
+      }),
+    );
+    expect(editor.state.doc.child(0).attrs.status).toBe('user_locked');
+    expect(onDeleteBlock).not.toHaveBeenCalled();
+
+    // 2. Inline mark edit (bold on "Original")
+    onEditBlock.mockClear();
+    await act(async () => {
+      editor.commands.setTextSelection({ from: 1, to: 9 });
+      editor.commands.toggleBold();
+      vi.advanceTimersByTime(320);
+    });
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        blockId: 'b_edit_real',
+        type: 'paragraph',
+        contentMd: '**Original** text updated',
+      }),
+    );
+    expect(onDeleteBlock).not.toHaveBeenCalled();
+
+    // 3. Toolbar block type conversion (convertTopLevelBlockType) + atomic undo/redo
+    onEditBlock.mockClear();
+    await act(async () => {
+      editor.commands.setTextSelection(2);
+      expect(convertTopLevelBlockType(editor, 'h2')).toBe(true);
+      vi.advanceTimersByTime(320);
+    });
+    expect(editor.state.doc.child(0).type.name).toBe('heading');
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('b_edit_real');
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        blockId: 'b_edit_real',
+        type: 'h2',
+        contentMd: '**Original** text updated',
+      }),
+    );
+    expect(onDeleteBlock).not.toHaveBeenCalled();
+
+    // 4. Undo & redo both sync cleanly without deleting the block
+    onEditBlock.mockClear();
+    await act(async () => {
+      expect(editor.commands.undo()).toBe(true);
+      vi.advanceTimersByTime(320);
+    });
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        blockId: 'b_edit_real',
+        type: 'paragraph',
+        contentMd: '**Original** text updated',
+      }),
+    );
+    expect(onDeleteBlock).not.toHaveBeenCalled();
+
+    onEditBlock.mockClear();
+    await act(async () => {
+      expect(editor.commands.redo()).toBe(true);
+      vi.advanceTimersByTime(320);
+    });
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        blockId: 'b_edit_real',
+        type: 'h2',
+        contentMd: '**Original** text updated',
+      }),
+    );
+    expect(onDeleteBlock).not.toHaveBeenCalled();
+
+    // 5. StarterKit toggleBulletList (relies on blockIdPreservation appendTransaction) keeps blockId and never fires onDeleteBlock
+    onEditBlock.mockClear();
+    await act(async () => {
+      editor.commands.setTextSelection(2);
+      editor.commands.toggleBulletList();
+      vi.advanceTimersByTime(320);
+    });
+    expect(editor.state.doc.child(0).type.name).toBe('bulletList');
+    expect(editor.state.doc.child(0).attrs.blockId).toBe('b_edit_real');
+    expect(onEditBlock).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        blockId: 'b_edit_real',
+        type: 'bullet',
+        contentMd: '- **Original** text updated',
+      }),
+    );
+    expect(onDeleteBlock).not.toHaveBeenCalled();
   });
 });

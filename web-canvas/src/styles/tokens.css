@@ -204,7 +204,9 @@ body,
   box-shadow: none;
 }
 
-.kl-focus-ring:focus-within {
+.kl-focus-ring:not(button):not([role="button"]):focus-within,
+button.kl-focus-ring:focus-visible,
+[role="button"].kl-focus-ring:focus-visible {
   border-color: var(--accent-text) !important;
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -578,6 +580,15 @@ button,
 }
 
 .kl-segment-btn:focus-visible .kl-segment-label {
+  box-shadow: inset 0 0 0 2px var(--accent-text);
+}
+
+.kl-hit-target-btn:focus-visible .kl-hit-target-pill {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+.kl-hit-target-btn.kl-focus-inset:focus-visible {
   box-shadow: inset 0 0 0 2px var(--accent-text);
 }
 

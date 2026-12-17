@@ -1251,10 +1251,10 @@ function renderOutlineTabPanel(
             data-testid="studio-outline-jump-top"
             aria-label={jumpToTop.ariaLabel}
             onClick={jumpToTop.onClick}
-            className="kl-focus-ring -my-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
+            className="kl-hit-target-btn -my-2 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-center border-0 bg-transparent p-0"
           >
             <span
-              className="inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
+              className="kl-hit-target-pill inline-flex h-[26px] items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-colors duration-150 hover:bg-[var(--bg-hover)]"
               style={{
                 backgroundColor: 'var(--bg-subtle)',
                 color: 'var(--text-secondary)',

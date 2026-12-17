@@ -194,13 +194,20 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(el.textContent).toContain('No lectures yet');
 
-    // Tap 1: Start Lecture
+    // Tap 1: Start Lecture -> opens setup dialog -> Tap 2: Microphone starts recording
     const startBtn = Array.from(el.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Start Lecture'),
     );
     expect(startBtn).toBeDefined();
     act(() => {
       startBtn!.click();
+    });
+    const micChoice = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-mode-mic"]',
+    );
+    expect(micChoice).not.toBeNull();
+    act(() => {
+      micChoice!.click();
     });
 
     expect(el.textContent).toContain('Listening quietly...');
@@ -216,6 +223,11 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     );
     act(() => {
       startBtn!.click();
+    });
+    act(() => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
     });
 
     const hook = (
@@ -1885,6 +1897,11 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     act(() => {
       startBtn.click();
     });
+    act(() => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
+    });
 
     expect(rt.read().capture.captureState).toBe('RECORDING');
     expect(rt.read().playback.lectureId).toBeNull();
@@ -1904,6 +1921,12 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     ) as HTMLButtonElement;
     await act(async () => {
       startButton.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
       await Promise.resolve();
     });
     const recordingLectureId = rt.read().capture.lectureId!;

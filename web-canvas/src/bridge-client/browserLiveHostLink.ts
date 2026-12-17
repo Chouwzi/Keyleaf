@@ -325,6 +325,7 @@ export class BrowserLiveHostLink implements HostLink {
   private cloudSyncActive = false;
   private activeCloudUserId: string | null = null;
   private syncOpSeq = 0;
+  private readonly deferredLectureUpserts = new Map<string, boolean>();
   private capabilities: HostCapabilities = { ...BROWSER_LIVE_CAPABILITIES };
   private readonly serviceModeStorage: Storage | null | undefined;
   private readonly allowedMeetOrigins: ReadonlySet<string>;
@@ -626,6 +627,12 @@ export class BrowserLiveHostLink implements HostLink {
         onLectureListChanged: () => {
           this.emitNotebookDelta({ lectures: [...this.store.getLectures()] });
         },
+        onLectureLifecycleChanged: (lectureId, immediate = true) => {
+          const changed = this.store.getLectures().find((l) => l.id === lectureId);
+          if (changed) {
+            this.enqueueLectureUpsert(changed, immediate);
+          }
+        },
         onLiveCaption: (lectureId, text, timestampMs) => {
           this.emit({
             frame: 'telemetry',
@@ -671,6 +678,9 @@ export class BrowserLiveHostLink implements HostLink {
   start(): void {
     this.disposed = false;
     this.sessionController.markStarted();
+    if (this.sessionController.getCaptureState() === 'IDLE') {
+      this.sessionController.reconcileStaleRecordingLectures(null);
+    }
     void this.ensureSecretsHydrated();
     void this.sessionController.hydrateAudioRecovery();
     void this.historyStore.hydrateAllForCurrentScope().catch(() => undefined);
@@ -737,6 +747,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.syncCoordinator = null;
     this.syncStatusListeners.clear();
     this.authUnauthorizedListeners.clear();
+    this.deferredLectureUpserts.clear();
     this.aiChatEngine.abortAll();
     this.studioStore.close();
     this.historyStore.close();
@@ -884,6 +895,7 @@ export class BrowserLiveHostLink implements HostLink {
       const prevKeepLocalAudio = this.store.getPreferences().saveLocalAudioBackup;
       this.cloudSyncActive = false;
       this.activeCloudUserId = null;
+      this.deferredLectureUpserts.clear();
       this.aiChatEngine.abortAll();
       if (hadCloudUser) {
         this.player.reset();
@@ -939,6 +951,7 @@ export class BrowserLiveHostLink implements HostLink {
     this.activeCloudUserId = nextUserId;
 
     if (userChanged) {
+      this.deferredLectureUpserts.clear();
       this.player.reset();
       setStarredLecturesUserScope(nextUserId);
       setPrivateNotesUserScope(nextUserId);
@@ -972,10 +985,20 @@ export class BrowserLiveHostLink implements HostLink {
           return undefined;
         })
         .catch(() => undefined);
+      this.sessionController.reconcileStaleRecordingLectures(null, {
+        emitListDelta: false,
+        syncImmediate: false,
+      });
       this.emitNotebookReset();
       this.emitPlaybackReset();
     } else {
       this.sessionController.resetPipelineRecoveryState(true);
+      if (this.sessionController.getCaptureState() === 'IDLE') {
+        this.sessionController.reconcileStaleRecordingLectures(null, {
+          emitListDelta: true,
+          syncImmediate: false,
+        });
+      }
     }
 
     this.emitVaultReset();
@@ -988,6 +1011,10 @@ export class BrowserLiveHostLink implements HostLink {
     if (this.disposed || !this.syncCoordinator || !this.hasCloudAuth()) return;
     this.cloudSyncActive = true;
     await this.syncCoordinator.syncNow();
+    if (!this.disposed && this.deferredLectureUpserts.size > 0) {
+      this.flushDeferredLectureUpserts(true);
+      await this.syncCoordinator.syncNow();
+    }
   }
 
   getCloudSyncStatus(): CloudSyncStatusSnapshot {
@@ -1150,6 +1177,7 @@ export class BrowserLiveHostLink implements HostLink {
         this.removeLectureAttachments(['next:' + courseId, ...deletedLectureIds]);
         this.sessionController.cleanupDeletedLectures(deletedLectureIds);
         for (const deletedId of deletedLectureIds) {
+          this.deferredLectureUpserts.delete(deletedId);
           void this.historyStore.deleteLecture(deletedId).catch(() => undefined);
         }
         this.enqueueCourseDelete(courseId, deletedLectureIds);
@@ -1170,6 +1198,7 @@ export class BrowserLiveHostLink implements HostLink {
         return;
 
       case 'notebook.deleteLecture':
+        this.deferredLectureUpserts.delete(frame.payload.lectureId);
         this.store.deleteLecture(frame.payload.lectureId);
         void this.aiChatEngine.handleLectureDeleted(frame.payload.lectureId);
         void this.studioStore.deleteScope('lecture', frame.payload.lectureId);
@@ -1192,6 +1221,7 @@ export class BrowserLiveHostLink implements HostLink {
           this.replyError(frame.intentId, 'NOT_FOUND', 'Session could not be found.');
           return;
         }
+        this.sessionController.markLectureUserRenamed(frame.payload.lectureId);
         this.enqueueLectureUpsert(updatedLecture);
         this.emitNotebookReset();
         this.replyOk(frame.intentId);
@@ -1224,6 +1254,12 @@ export class BrowserLiveHostLink implements HostLink {
           );
         }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
+        if (mutations.some((m) => m.type === 'update' && m.block.type === 'h1')) {
+          this.sessionController.maybeAutoTitleLecture(frame.payload.lectureId, {
+            allowBodyFallback: false,
+            onlyFromH1: true,
+          });
+        }
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
@@ -1260,6 +1296,12 @@ export class BrowserLiveHostLink implements HostLink {
           }
         }
         this.enqueueBlockDeltasForSync(frame.payload.lectureId, mutations, 'user');
+        if (mutations.some((m) => m.type === 'insert' && m.block.type === 'h1')) {
+          this.sessionController.maybeAutoTitleLecture(frame.payload.lectureId, {
+            allowBodyFallback: false,
+            onlyFromH1: true,
+          });
+        }
         this.emitBlockMutationResult(frame.intentId, frame.payload.lectureId, mutations);
         return;
       }
@@ -1345,8 +1387,6 @@ export class BrowserLiveHostLink implements HostLink {
 
       case 'capture.pause': {
         this.sessionController.pauseCapture(frame.payload.lectureId);
-        const paused = this.store.getLectures().find((l) => l.id === frame.payload.lectureId);
-        if (paused) this.enqueueLectureUpsert(paused);
         this.replyOk(frame.intentId);
         return;
       }
@@ -1927,8 +1967,6 @@ export class BrowserLiveHostLink implements HostLink {
             this.sessionSummaryStyleOverride,
           );
         }
-        const started = this.store.getLectures().find((l) => l.id === res.lectureId);
-        if (started) this.enqueueLectureUpsert(started);
       } else {
         this.sessionSummaryStyleOverride = null;
       }
@@ -1963,6 +2001,7 @@ export class BrowserLiveHostLink implements HostLink {
   private readonly handleWindowPageHide = (): void => {
     this.sessionController.handlePageHide();
     if (!this.disposed && this.cloudSyncActive && this.syncCoordinator) {
+      this.flushDeferredLectureUpserts(false);
       this.syncCoordinator.flushKeepalive();
     }
   };
@@ -1985,6 +2024,7 @@ export class BrowserLiveHostLink implements HostLink {
     if (state === 'visible') {
       void this.syncCoordinator.syncNow();
     } else if (state === 'hidden') {
+      this.flushDeferredLectureUpserts(false);
       this.syncCoordinator.flushKeepalive();
     }
   };
@@ -2336,6 +2376,19 @@ export class BrowserLiveHostLink implements HostLink {
                   this.store.getBlocks(p.lectureId),
                   'user',
                 );
+                const mutatedH1 = appliedDeltas.some(
+                  (d) =>
+                    (d.type === 'insert' && d.block.type === 'h1') ||
+                    (d.type === 'update' && d.block.type === 'h1') ||
+                    (d.type === 'replace' && d.replacement.type === 'h1'),
+                );
+                if (mutatedH1) {
+                  this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                    allowBodyFallback: false,
+                    onlyFromH1: true,
+                    emitListDelta: false,
+                  });
+                }
               }
             }
 
@@ -2405,6 +2458,19 @@ export class BrowserLiveHostLink implements HostLink {
               qaActionId: lastAppliedEdit?.actionId ?? null,
             });
             this.syncBlockSnapshotDiff(p.lectureId, beforeAskBlocks, afterAskBlocks, 'user');
+            const beforeById = new Map(beforeAskBlocks.map((b) => [b.id, b]));
+            const mutatedH1 = afterAskBlocks.some((b) => {
+              if (b.type !== 'h1' || b.status === 'retracted') return false;
+              const prev = beforeById.get(b.id);
+              return !prev || prev.type !== 'h1' || prev.contentMd !== b.contentMd;
+            });
+            if (mutatedH1) {
+              this.sessionController.maybeAutoTitleLecture(p.lectureId, {
+                allowBodyFallback: false,
+                onlyFromH1: true,
+                emitListDelta: false,
+              });
+            }
             this.emitNotebookReset();
           } else {
             this.emitNotebookDelta({ qaTurns: turns });
@@ -2569,7 +2635,13 @@ export class BrowserLiveHostLink implements HostLink {
           }
         },
         storeBridge: {
-          applyRemoteSyncOps: (ops) => this.store.applyRemoteSyncOps(ops),
+          applyRemoteSyncOps: (ops) =>
+            this.store.applyRemoteSyncOps(ops, {
+              activeRecordingLectureId:
+                this.sessionController.getCaptureState() === 'RECORDING'
+                  ? this.sessionController.getRecordingLectureId()
+                  : null,
+            }),
           applyRebalanceKeyMap: (lectureId, keyMap) =>
             this.store.applyRebalanceKeyMap(lectureId, keyMap),
           exportBootstrapSyncOps: () => this.store.exportBootstrapSyncOps(),
@@ -2586,6 +2658,12 @@ export class BrowserLiveHostLink implements HostLink {
         },
       });
       this.syncStatusUnsub = this.syncCoordinator.subscribe(() => {
+        if (!this.disposed && this.deferredLectureUpserts.size > 0) {
+          const status = this.syncCoordinator?.getStatusSnapshot().status;
+          if (status && status !== 'syncing') {
+            this.flushDeferredLectureUpserts(status === 'synced');
+          }
+        }
         this.notifySyncStatusListeners();
       });
     }
@@ -2646,32 +2724,60 @@ export class BrowserLiveHostLink implements HostLink {
     }
   }
 
-  private enqueueLectureUpsert(lecture: Lecture, immediate = true): void {
-    if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
+  private buildLectureUpsertOp(lecture: Lecture): CloudSyncOpInput {
     const starred = readStarredLectureIds().includes(lecture.id);
     const privacy = readPrivateNoteArrays(lecture.id);
-    this.syncCoordinator.enqueueOp(
-      {
-        clientOpId: this.nextClientOpId('lecture_upsert'),
-        lectureId: lecture.id,
-        entityId: lecture.id,
-        opKind: 'upsert_lecture',
-        actor: 'user',
-        payload: {
-          courseId: lecture.courseId,
-          title: lecture.title,
-          startedAt: lecture.startedAt,
-          endedAt: lecture.endedAt,
-          durationMs: lecture.durationMs,
-          audioPath: lecture.audioPath,
-          status: lecture.status,
-          starred,
-          privateNoteBlockIds: privacy.marked,
-          publicNoteBlockIds: privacy.publicIds,
-        },
+    return {
+      clientOpId: this.nextClientOpId('lecture_upsert'),
+      lectureId: lecture.id,
+      entityId: lecture.id,
+      opKind: 'upsert_lecture',
+      actor: 'user',
+      payload: {
+        courseId: lecture.courseId,
+        title: lecture.title,
+        startedAt: lecture.startedAt,
+        endedAt: lecture.endedAt,
+        durationMs: lecture.durationMs,
+        audioPath: lecture.audioPath,
+        status: lecture.status,
+        starred,
+        privateNoteBlockIds: privacy.marked,
+        publicNoteBlockIds: privacy.publicIds,
       },
-      immediate,
-    );
+    };
+  }
+
+  private flushDeferredLectureUpserts(allowImmediateSync: boolean): void {
+    if (!this.canEnqueueCloudSync() || !this.syncCoordinator || this.deferredLectureUpserts.size === 0) {
+      return;
+    }
+    const entries = [...this.deferredLectureUpserts.entries()];
+    this.deferredLectureUpserts.clear();
+    const ops: CloudSyncOpInput[] = [];
+    let anyImmediate = false;
+    for (const [lectureId, wantImmediate] of entries) {
+      const latest = this.store.getLectures().find((l) => l.id === lectureId);
+      if (!latest) continue;
+      ops.push(this.buildLectureUpsertOp(latest));
+      if (wantImmediate) anyImmediate = true;
+    }
+    if (ops.length > 0) {
+      this.syncCoordinator.enqueueOps(ops, allowImmediateSync && anyImmediate);
+    }
+  }
+
+  private enqueueLectureUpsert(lecture: Lecture, immediate = true): void {
+    if (!this.canEnqueueCloudSync() || !this.syncCoordinator) return;
+    // Avoid coalescing into an in-flight pushOps batch slot where CloudSyncCoordinator
+    // slices pendingOps by batch.length once pushOps settles.
+    if (this.syncCoordinator.getStatusSnapshot().status === 'syncing') {
+      const prevImmediate = this.deferredLectureUpserts.get(lecture.id) ?? false;
+      this.deferredLectureUpserts.set(lecture.id, prevImmediate || immediate);
+      return;
+    }
+    this.deferredLectureUpserts.delete(lecture.id);
+    this.syncCoordinator.enqueueOp(this.buildLectureUpsertOp(lecture), immediate);
   }
 
   private enqueueLectureDelete(lectureId: string): void {

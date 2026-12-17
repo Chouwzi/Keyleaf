@@ -240,6 +240,61 @@ function findLatestLectureForCourse(
   return latest;
 }
 
+export function reconcileLecturesForDisplay(
+  lectures: readonly Lecture[],
+  audioStatus: Readonly<{
+    captureState: AudioStatusPayload['captureState'] | 'FINALIZING';
+    lectureId: string | null;
+  }>,
+): readonly Lecture[] {
+  const isActivelyRecording =
+    audioStatus.captureState === 'RECORDING' && Boolean(audioStatus.lectureId);
+
+  if (isActivelyRecording) {
+    let changed = false;
+    const next = lectures.map((lecture) => {
+      if (lecture.status === 'RECORDING' && lecture.id !== audioStatus.lectureId) {
+        changed = true;
+        return {
+          ...lecture,
+          status: lecture.endedAt !== null ? ('COMPLETED' as const) : ('PAUSED' as const),
+        };
+      }
+      return lecture;
+    });
+    return changed ? next : lectures;
+  }
+
+  let recordingCount = 0;
+  let matchingActiveId: string | null = null;
+  let latestRecording: Lecture | null = null;
+  for (const lecture of lectures) {
+    if (lecture.status !== 'RECORDING') continue;
+    recordingCount += 1;
+    if (audioStatus.lectureId && lecture.id === audioStatus.lectureId) {
+      matchingActiveId = lecture.id;
+    }
+    if (!latestRecording || lecture.startedAt > latestRecording.startedAt) {
+      latestRecording = lecture;
+    }
+  }
+
+  if (recordingCount <= 1) {
+    return lectures;
+  }
+
+  const keepId = matchingActiveId ?? latestRecording?.id ?? null;
+  return lectures.map((lecture) => {
+    if (lecture.status === 'RECORDING' && lecture.id !== keepId) {
+      return {
+        ...lecture,
+        status: lecture.endedAt !== null ? ('COMPLETED' as const) : ('PAUSED' as const),
+      };
+    }
+    return lecture;
+  });
+}
+
 function isTestConnectionResultData(data: unknown): data is TestConnectionResultPayload {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   const record = data as Record<string, unknown>;
@@ -900,14 +955,23 @@ function WorkspaceShellInner() {
     onOpenSettings: () => setSettingsOpen(true),
   });
 
+  const reconciledLectures = useMemo(
+    () =>
+      reconcileLecturesForDisplay(doc.state.lectures, {
+        captureState: capture.state.captureState,
+        lectureId: capture.state.lectureId,
+      }),
+    [doc.state.lectures, capture.state.captureState, capture.state.lectureId],
+  );
+
   const activeCourse = useMemo(
     () => doc.state.courses.find((c) => c.id === doc.state.activeCourseId) ?? null,
     [doc.state.courses, doc.state.activeCourseId],
   );
 
   const activeLecture = useMemo(
-    () => doc.state.lectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
-    [doc.state.lectures, doc.state.activeLectureId],
+    () => reconciledLectures.find((l) => l.id === doc.state.activeLectureId) ?? null,
+    [reconciledLectures, doc.state.activeLectureId],
   );
 
   const interruptedLecture = useMemo(() => {
@@ -1271,8 +1335,8 @@ function WorkspaceShellInner() {
   }, [activeView, isCompact, sidebarOpen]);
 
   const courseLectures = useMemo(
-    () => doc.state.lectures.filter((l) => l.courseId === doc.state.activeCourseId),
-    [doc.state.lectures, doc.state.activeCourseId],
+    () => reconciledLectures.filter((l) => l.courseId === doc.state.activeCourseId),
+    [reconciledLectures, doc.state.activeCourseId],
   );
 
   const redactedSettings = useMemo(
@@ -1827,6 +1891,13 @@ function WorkspaceShellInner() {
       handleStartLecture(courseId);
     },
     [handleStartLecture, runtime],
+  );
+
+  const handleRequestLectureForCourse = useCallback(
+    (courseId: string) => {
+      handleRequestNewLecture(courseId, false);
+    },
+    [handleRequestNewLecture],
   );
 
   const handleConfirmNewLectureMode = useCallback(
@@ -3352,7 +3423,7 @@ function WorkspaceShellInner() {
       isMeetingSource={activeCaptureSource?.kind === 'meeting'}
       meetingTabAudioFallback={meetingTabAudioFallback}
       pendingCaptureSourceKind={pendingCaptureSourceKind}
-      onStartLecture={handleStartLecture}
+      onStartLecture={handleRequestLectureForCourse}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
       onResumeLecture={handleResumeLecture}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
@@ -3440,7 +3511,7 @@ function WorkspaceShellInner() {
       onToggleTheme={() =>
         void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
       }
-      onStartLecture={handleStartLecture}
+      onStartLecture={handleRequestLectureForCourse}
       onPauseLecture={(lectureId) => void capture.pause(lectureId)}
       onResumeLecture={handleResumeLecture}
       onRequestStopLecture={(lectureId, requiresConfirm) => {
@@ -3740,7 +3811,7 @@ function WorkspaceShellInner() {
           isCompact={isCompact}
           theme={vault.state.theme}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           activeCourseId={doc.state.activeCourseId}
           initialLibraryTab={homeLibraryTab}
           starredLectureIds={starredIds}
@@ -3749,7 +3820,7 @@ function WorkspaceShellInner() {
             supportsLectureQa && runtime.courseQa ? (
               <HomeAskPill
                 courses={doc.state.courses}
-                lectures={doc.state.lectures}
+                lectures={reconciledLectures}
                 selectedScopeId={homeAskScopeId}
                 onChangeScopeId={setHomeAskScopeId}
                 inspectorOpen={homeAskOpen}
@@ -3808,7 +3879,7 @@ function WorkspaceShellInner() {
           isCompact={isCompact}
           theme={vault.state.theme}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           starredLectureIds={starredIds}
           userProfile={userProfile}
           aiChat={runtime.aiChat}
@@ -3836,7 +3907,7 @@ function WorkspaceShellInner() {
           theme={vault.state.theme}
           course={viewedCourse}
           courses={doc.state.courses}
-          lectures={doc.state.lectures}
+          lectures={reconciledLectures}
           starredLectureIds={starredIds}
           supportsLectureQa={supportsLectureQa}
           askInspectorOpen={courseAskCourseId === viewedCourse.id}
@@ -3858,7 +3929,7 @@ function WorkspaceShellInner() {
               studioArtifacts={runtime.studioArtifacts}
               activeLectureId={doc.state.activeLectureId}
               activeLectureBlocks={doc.state.blocks}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               userName={userProfile.name}
               accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
               noteLanguage={noteLanguage}
@@ -3929,7 +4000,7 @@ function WorkspaceShellInner() {
             <TopCourseStrip
               courses={doc.state.courses}
               activeCourseId={doc.state.activeCourseId}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               activeLectureId={doc.state.activeLectureId}
               theme={vault.state.theme}
               searchQuery={doc.state.searchQuery ?? ''}
@@ -3983,7 +4054,7 @@ function WorkspaceShellInner() {
               isCompact={true}
               courses={doc.state.courses}
               activeCourseId={doc.state.activeCourseId}
-              lectures={doc.state.lectures}
+              lectures={reconciledLectures}
               activeLectureId={doc.state.activeLectureId}
               blocks={doc.state.blocks}
               theme={vault.state.theme}
@@ -4037,7 +4108,7 @@ function WorkspaceShellInner() {
                 open={sessionSidebarOpen}
                 course={activeCourse}
                 courses={doc.state.courses}
-                lectures={doc.state.lectures}
+                lectures={reconciledLectures}
                 activeLectureId={doc.state.activeLectureId}
                 starredLectureIds={starredIds}
                 onToggle={handleToggleSessionSidebar}
@@ -4045,7 +4116,7 @@ function WorkspaceShellInner() {
                 onOpenCourseDetail={openCourseDetail}
                 onSelectCourse={(courseId) => void doc.selectCourse(courseId)}
                 onSelectLecture={handleSelectLecture}
-                onStartLecture={handleStartLecture}
+                onStartLecture={handleRequestLectureForCourse}
                 onNewBlankNote={handleCreateBlankNote}
                 onImportAudioFile={(courseId, file) => void handleImportAudioFile(courseId, file)}
                 isCapturing={isCapturing}
@@ -4099,7 +4170,7 @@ function WorkspaceShellInner() {
                   onToggleTheme={() =>
                     void vault.setTheme(vault.state.theme === 'light' ? 'dark' : 'light')
                   }
-                  onStartLecture={handleStartLecture}
+                  onStartLecture={handleRequestLectureForCourse}
                   onPauseLecture={(lectureId) => void capture.pause(lectureId)}
                   onResumeLecture={handleResumeLecture}
                   onRequestStopLecture={(lectureId, requiresConfirm) => {
@@ -4294,7 +4365,7 @@ function WorkspaceShellInner() {
                     isCompact={isCompact}
                     pendingCaptureSourceKind={pendingCaptureSourceKind}
                     onStartLecture={
-                      activeCourse ? () => handleStartLecture(activeCourse.id) : undefined
+                      activeCourse ? () => handleRequestLectureForCourse(activeCourse.id) : undefined
                     }
                     onNewBlankNote={
                       activeCourse ? () => handleCreateBlankNote(activeCourse.id) : undefined
@@ -4321,7 +4392,7 @@ function WorkspaceShellInner() {
                     studioArtifacts={runtime.studioArtifacts}
                     activeLectureId={doc.state.activeLectureId}
                     activeLectureBlocks={doc.state.blocks}
-                    lectures={doc.state.lectures}
+                    lectures={reconciledLectures}
                     userName={userProfile.name}
                     accountScopeKey={`${userProfile.provider}:${userProfile.email}`}
                     noteLanguage={noteLanguage}
@@ -4540,7 +4611,7 @@ function WorkspaceShellInner() {
                     canEdit: canEditActiveLectureNotes,
                     isEditing: editorMode === 'edit',
                     canAskAi: Boolean(activeLecture && supportsLectureQa),
-                    onStart: handleStartLecture,
+                    onStart: handleRequestLectureForCourse,
                     onPause: (lectureId) => void capture.pause(lectureId),
                     onResume: handleResumeLecture,
                     onRequestStop: (lectureId, requiresConfirm) => {
@@ -4649,7 +4720,7 @@ function WorkspaceShellInner() {
                     canAskAi={Boolean(activeLecture && supportsLectureQa)}
                     isAskAiOpen={mobileAskSheetOpen}
                     onOpenAskAi={openMobileAskSheet}
-                    onStart={handleStartLecture}
+                    onStart={handleRequestLectureForCourse}
                     onPause={(lectureId) => void capture.pause(lectureId)}
                     onResume={handleResumeLecture}
                     onRequestStop={(lectureId, requiresConfirm) => {
@@ -4732,7 +4803,7 @@ function WorkspaceShellInner() {
           },
           onStartLecture: (courseId) => {
             setStudioRailSheetOpen(false);
-            handleStartLecture(courseId);
+            handleRequestLectureForCourse(courseId);
           },
         })}
       </MobileStudioRailSheet>
@@ -4809,7 +4880,7 @@ function WorkspaceShellInner() {
         theme={vault.state.theme}
         initialQuery={globalSearchInitialQuery}
         courses={doc.state.courses}
-        lectures={doc.state.lectures}
+        lectures={reconciledLectures}
         activeBlocks={doc.state.blocks}
         searchQuery={doc.state.searchQuery ?? ''}
         searchHits={doc.state.searchHits ?? []}
