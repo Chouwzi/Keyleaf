@@ -4129,4 +4129,182 @@ describe('SmartCaptureOrchestrator real pipeline integration', () => {
 
     orchestrator.dispose();
   });
+
+  it('never stays stuck in Capturing screen / Snapping when captureFrameNow, groundVisual, or IDB storage hangs indefinitely', async () => {
+    let nowMs = 20_000;
+    const clock = () => nowMs;
+    const { store, lectureId } = createTestStore(clock);
+    const slide = makeRichSlide(66);
+    const fakeTrack = {
+      readyState: 'live',
+      muted: false,
+      label: 'Phone screen',
+      getSettings: () => ({ displaySurface: 'window' as const }),
+    } as unknown as MediaStreamTrack;
+
+    // 1. Hanging sampler.captureFrameNow() MUST time out cleanly instead of hanging Snap Now forever!
+    const hangingFrameOrch = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: createInMemoryAssetStore(),
+      clock,
+      manualFrameGrabTimeoutMs: 40,
+      samplerFactory: () => ({
+        start: () => undefined,
+        stop: () => undefined,
+        getMetrics: () => ({
+          mode: 'track_processor',
+          videoFramesReceived: 0,
+          videoFramesClosed: 0,
+          displaySurface: 'window',
+          trackLabel: 'Phone screen',
+          surfaceSwitchCount: 0,
+          tickCount: 0,
+          lockHeld: false,
+        }),
+        captureFrameNow: () => new Promise(() => undefined), // never resolves
+      }),
+      groundVisual: async () => makeDefaultGroundResult(),
+    });
+    hangingFrameOrch.startSession({
+      lectureId,
+      track: fakeTrack,
+      displaySurface: 'window',
+      trackLabel: 'Phone screen',
+    });
+    const frameTimeoutRes = await Promise.race([
+      hangingFrameOrch.triggerManualCapture(lectureId),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 350)),
+    ]);
+    expect(frameTimeoutRes).toBe(false);
+    expect(hangingFrameOrch.getStatus().capturing).toBe(false);
+    hangingFrameOrch.dispose();
+
+    // 2. Hanging groundVisual() (e.g. stalled Hosted fetch) MUST abort after manual VLM timeout and commit full-frame fallback!
+    let abortedByTimeout = false;
+    const hangingVlmOrch = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: createInMemoryAssetStore(),
+      clock,
+      manualVisionTimeoutMs: 50,
+      groundVisual: (_req, signal) =>
+        new Promise<SmartCaptureGroundingResult>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            abortedByTimeout = true;
+            const err = new Error('timed out');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        }),
+    });
+    hangingVlmOrch.startSession({ lectureId, displaySurface: 'window' });
+    hangingVlmOrch.ingestVideoFrame({
+      frameId: 'vf_hang_vlm',
+      capturedAtMs: nowMs,
+      width: 320,
+      height: 180,
+      rgba: slide.rgba,
+      displaySurface: 'window',
+    });
+    const vlmTimeoutRes = await Promise.race([
+      hangingVlmOrch.triggerManualCapture(lectureId),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 400)),
+    ]);
+    expect(vlmTimeoutRes).toBe(true);
+    expect(abortedByTimeout).toBe(true);
+    expect(hangingVlmOrch.getStatus().capturing).toBe(false);
+    expect(hangingVlmOrch.getStatus().capturedCount).toBe(1);
+    const committedBlocks = store.getActiveBlocks(lectureId).filter(isScreenCaptureBlock);
+    expect(committedBlocks).toHaveLength(1);
+    expect(parseScreenCapturePayload(committedBlocks[0]!.contentMd)?.title).toBe('Captured screen');
+    hangingVlmOrch.dispose();
+
+    // 3. Hanging storage.putScreenCaptureAsset() (e.g. IDB onblocked) MUST time out cleanly & clear capturing=false!
+    const hangingStorageOrch = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: {
+        putScreenCaptureAsset: () => new Promise<void>(() => undefined),
+        deleteScreenCaptureAssets: async () => undefined,
+      },
+      clock,
+      storageWriteTimeoutMs: 50,
+      groundVisual: async () => makeDefaultGroundResult(),
+    });
+    hangingStorageOrch.startSession({ lectureId, displaySurface: 'window' });
+    nowMs += 5_000;
+    hangingStorageOrch.ingestVideoFrame({
+      frameId: 'vf_hang_idb',
+      capturedAtMs: nowMs,
+      width: 320,
+      height: 180,
+      rgba: slide.rgba,
+      displaySurface: 'window',
+    });
+    const storageTimeoutRes = await Promise.race([
+      hangingStorageOrch.triggerManualCapture(lectureId),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 400)),
+    ]);
+    expect(storageTimeoutRes).toBe(false);
+    expect(hangingStorageOrch.getStatus().capturing).toBe(false);
+    hangingStorageOrch.dispose();
+
+    // 4. Manual Snap Now MUST immediately preempt an in-flight stalled automatic background ticket!
+    let autoAborted = false;
+    let manualGroundCalls = 0;
+    const preemptOrch = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: createInMemoryAssetStore(),
+      clock,
+      triageVisionTimeoutMs: 10_000,
+      manualVisionTimeoutMs: 5_000,
+      groundVisual: (req, signal) => {
+        if (req.mode === 'triage') {
+          return new Promise<SmartCaptureGroundingResult>((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              autoAborted = true;
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        manualGroundCalls += 1;
+        return Promise.resolve(
+          makeDefaultGroundResult({
+            canonicalLabel: 'Manual Preempted Slide',
+            ocrSummary: 'Preempted stalled auto triage',
+          }),
+        );
+      },
+    });
+    preemptOrch.startSession({ lectureId, displaySurface: 'window' });
+    nowMs += 5_000;
+    preemptOrch.ingestVideoFrame({
+      frameId: 'vf_preempt_1',
+      capturedAtMs: nowMs,
+      width: 320,
+      height: 180,
+      rgba: slide.rgba,
+      displaySurface: 'window',
+    });
+    nowMs += 2_000;
+    preemptOrch.tick(nowMs); // Fires Stage 1B silent_visual triage -> stalls in-flight!
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(preemptOrch.getStatus().capturing).toBe(true);
+
+    // Clicking Snap Now must preempt the stalled auto ticket in < 250ms (NOT wait 10s)!
+    const preemptRes = await Promise.race([
+      preemptOrch.triggerManualCapture(lectureId),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 350)),
+    ]);
+    expect(preemptRes).toBe(true);
+    expect(autoAborted).toBe(true);
+    expect(manualGroundCalls).toBe(1);
+    expect(preemptOrch.getStatus().capturing).toBe(false);
+    preemptOrch.dispose();
+  });
 });

@@ -34,7 +34,7 @@ export function resolveSmartCaptureStatusText(
   status: SmartCaptureStatusSnapshot,
   snapping: boolean,
 ): string {
-  if (snapping || status.capturing) {
+  if (snapping) {
     return 'Capturing screen...';
   }
   if (status.displaySurface === 'monitor' || status.mode === 'monitor_manual_only') {
@@ -69,7 +69,7 @@ export function SmartCaptureToolbarButton({
   const isAutoSuppressed = !status.paused && status.mode === 'paused';
   const isPausedVisual = isUserPaused || isAutoSuppressed;
   const isCircuitOpen = status.mode === 'circuit_open';
-  const isBusy = snapping || status.capturing;
+  const isBusy = snapping;
   const statusText = resolveSmartCaptureStatusText(status, snapping);
 
   const handleSnapClick = useCallback(async () => {

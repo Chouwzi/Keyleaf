@@ -1470,6 +1470,7 @@ export interface CloudSyncClientOptions {
   fetchFn?: typeof fetch;
   maxAudioBytes?: number;
   maxSynthesisAudioBytes?: number;
+  visualGroundingTimeoutMs?: number;
 }
 
 /**
@@ -1492,6 +1493,7 @@ export class CloudSyncClient {
   private readonly fetchFn: typeof fetch;
   private readonly maxAudioBytes: number;
   private readonly maxSynthesisAudioBytes: number;
+  private readonly visualGroundingTimeoutMs: number;
 
   constructor(options: CloudSyncClientOptions) {
     this.baseUrl = validateCloudBaseUrl(options.baseUrl);
@@ -1504,6 +1506,11 @@ export class CloudSyncClient {
       typeof rawSynthesisCap === 'number' && Number.isFinite(rawSynthesisCap) && rawSynthesisCap > 0
         ? Math.min(this.maxAudioBytes, Math.trunc(rawSynthesisCap))
         : Math.min(this.maxAudioBytes, DEFAULT_MAX_SYNTHESIS_AUDIO_BYTES);
+    const rawVisionTimeout = options.visualGroundingTimeoutMs;
+    this.visualGroundingTimeoutMs =
+      typeof rawVisionTimeout === 'number' && Number.isFinite(rawVisionTimeout) && rawVisionTimeout >= 20
+        ? Math.trunc(rawVisionTimeout)
+        : 15_000;
   }
 
   hasAuthConfigured(): boolean {
@@ -2123,19 +2130,39 @@ export class CloudSyncClient {
       ...(pointerHintBox2d !== undefined ? { pointerHintBox2d } : {}),
     };
 
-    const res = await this.authorizedFetch('/v1/synthesis/visual_grounding', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal,
-    });
-    const parsed = await this.parseJsonResponse<unknown>(res);
-    return sanitizeVisualGroundingResponse(parsed, {
-      lectureId: safeLectureId,
-      mode: request.mode,
-      frameCount: serializedFrames.length,
-      validEntityIds,
-    });
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        controller.abort(signal.reason);
+      } else {
+        signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    const timer = setTimeout(() => {
+      const err = new Error('Visual grounding timed out.');
+      err.name = 'TimeoutError';
+      controller.abort(err);
+    }, this.visualGroundingTimeoutMs);
+
+    try {
+      const res = await this.authorizedFetch('/v1/synthesis/visual_grounding', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const parsed = await this.parseJsonResponse<unknown>(res);
+      return sanitizeVisualGroundingResponse(parsed, {
+        lectureId: safeLectureId,
+        mode: request.mode,
+        frameCount: serializedFrames.length,
+        validEntityIds,
+      });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   private async resolveAuthHeader(required: boolean): Promise<{

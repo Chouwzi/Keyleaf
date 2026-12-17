@@ -1959,4 +1959,92 @@ describe('8. pcAudioEngine — Zero-Picker Meeting Video Tap, Sync setFocusBehav
     expect(fallbackFrames).toEqual([nowMs]);
     await recoveringSampler.stop();
   });
+
+  it('never hangs when ImageCapture.grabFrame() stalls indefinitely: prefers warm <video>, bounds grabFrame timeout, and closes late bitmaps', async () => {
+    const nowMs = 2_000;
+    const trackState = {
+      readyState: 'live' as const,
+      muted: false,
+      label: 'Phone screen',
+      getSettings: () => ({ displaySurface: 'window' as const }),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    let resolveHangingGrab!: (bitmap: { width: number; height: number; close: () => void }) => void;
+    let lateBitmapClosed = false;
+    class HangingImageCapture {
+      constructor(public readonly track: MediaStreamTrack) {}
+      grabFrame() {
+        return new Promise<{ width: number; height: number; close: () => void }>((resolve) => {
+          resolveHangingGrab = resolve;
+        });
+      }
+    }
+    class SimpleOffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      }
+      getContext() {
+        return {
+          drawImage: vi.fn(),
+          getImageData: (_x: number, _y: number, w: number, h: number) => ({
+            data: new Uint8ClampedArray(w * h * 4).fill(180),
+            width: w,
+            height: h,
+          }),
+        };
+      }
+      async convertToBlob() {
+        const webp = new Uint8Array([
+          0x52, 0x49, 0x46, 0x46, 0x10, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+        ]);
+        return { type: 'image/webp', arrayBuffer: async () => webp.buffer };
+      }
+    }
+    vi.stubGlobal('ImageCapture', HangingImageCapture);
+    vi.stubGlobal('OffscreenCanvas', SimpleOffscreenCanvas);
+
+    const SilentProcessor: TrackProcessorCtor = class {
+      readonly readable = new ReadableStream<VideoFrameLike>({
+        start() {
+          // Simulates static WGC track emitting 0 VideoFrames
+        },
+      });
+    };
+
+    // 1. Even with a hanging ImageCapture.grabFrame() and unready <video>, captureFrameNow resolves cleanly within grabFrameTimeoutMs!
+    const sampler = new BrowserVideoFrameSampler({
+      track: trackState as unknown as MediaStreamTrack,
+      clock: () => nowMs,
+      trackProcessorCtor: SilentProcessor,
+      grabFrameTimeoutMs: 40,
+      videoReadyTimeoutMs: 40,
+    });
+    sampler.start();
+
+    const startedAt = Date.now();
+    const res = await Promise.race([
+      sampler.captureFrameNow(),
+      new Promise<'HUNG'>((resolve) => setTimeout(() => resolve('HUNG'), 350)),
+    ]);
+    expect(res).toBeNull();
+    expect(Date.now() - startedAt).toBeLessThan(320);
+
+    // Late-resolving grabFrame bitmap MUST be closed immediately so zero GPU memory leaks!
+    resolveHangingGrab({
+      width: 1280,
+      height: 720,
+      close: () => {
+        lateBitmapClosed = true;
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(lateBitmapClosed).toBe(true);
+    await sampler.stop();
+  });
 });

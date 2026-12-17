@@ -641,6 +641,8 @@ export interface BrowserVideoFrameSamplerOptions {
   readonly maxCaptureWidth?: number;
   readonly maxCaptureHeight?: number;
   readonly encodeQuality?: number;
+  readonly grabFrameTimeoutMs?: number;
+  readonly videoReadyTimeoutMs?: number;
   readonly trackProcessorCtor?: TrackProcessorCtor | null;
   /** Optional hook to extract RGBA/WebP from a VideoFrame (useful in tests or workers). */
   readonly extractFromVideoFrame?: (
@@ -683,6 +685,8 @@ export class BrowserVideoFrameSampler {
   private readonly maxCaptureWidth: number;
   private readonly maxCaptureHeight: number;
   private readonly encodeQuality: number;
+  private readonly grabFrameTimeoutMs: number;
+  private readonly videoReadyTimeoutMs: number;
   private readonly trackProcessorCtor: TrackProcessorCtor | null;
   private readonly extractFromVideoFrame?: BrowserVideoFrameSamplerOptions['extractFromVideoFrame'];
   private readonly fallbackCaptureFrame?: BrowserVideoFrameSamplerOptions['fallbackCaptureFrame'];
@@ -742,6 +746,8 @@ export class BrowserVideoFrameSampler {
     this.maxCaptureWidth = options.maxCaptureWidth ?? 1920;
     this.maxCaptureHeight = options.maxCaptureHeight ?? 1080;
     this.encodeQuality = options.encodeQuality ?? 0.82;
+    this.grabFrameTimeoutMs = Math.max(20, options.grabFrameTimeoutMs ?? 600);
+    this.videoReadyTimeoutMs = Math.max(20, options.videoReadyTimeoutMs ?? 450);
     this.trackProcessorCtor =
       options.trackProcessorCtor === undefined
         ? resolveDefaultTrackProcessorCtor()
@@ -949,12 +955,40 @@ export class BrowserVideoFrameSampler {
       return null;
     }
     let bitmap: ImageBitmap | null = null;
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const capturer = new ImageCaptureCtor(this.track);
       if (typeof capturer.grabFrame !== 'function') {
         return null;
       }
-      bitmap = await capturer.grabFrame();
+      const grabPromise = Promise.resolve(capturer.grabFrame()).then(
+        (lateBitmap) => {
+          if (timedOut) {
+            try {
+              lateBitmap?.close();
+            } catch {
+              // Ignore late bitmap close errors
+            }
+            return null;
+          }
+          return lateBitmap;
+        },
+        () => null,
+      );
+      bitmap = await Promise.race([
+        grabPromise,
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve(null);
+          }, this.grabFrameTimeoutMs);
+        }),
+      ]);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (!bitmap || bitmap.width <= 0 || bitmap.height <= 0) {
         return null;
       }
@@ -969,6 +1003,9 @@ export class BrowserVideoFrameSampler {
     } catch {
       return null;
     } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
       try {
         bitmap?.close();
       } catch {
@@ -977,7 +1014,9 @@ export class BrowserVideoFrameSampler {
     }
   }
 
-  private async waitForFallbackVideoReady(timeoutMs = 350): Promise<HTMLVideoElement | null> {
+  private async waitForFallbackVideoReady(
+    timeoutMs = this.videoReadyTimeoutMs,
+  ): Promise<HTMLVideoElement | null> {
     if (!this.fallbackVideoEl) {
       this.setupFallbackVideoElement();
     }
@@ -1009,7 +1048,9 @@ export class BrowserVideoFrameSampler {
   /**
    * Grabs a single frame on demand from the live display track even when
    * compositor-damage streams (`MediaStreamTrackProcessor`) have emitted 0 frames
-   * on a static shared window/tab/monitor.
+   * on a static shared window/tab/monitor. Prefers a warm hidden `<video>` draw
+   * (non-blocking on static Chrome WGC streams) and bounds `ImageCapture.grabFrame()`
+   * with a strict timeout so capture can never hang indefinitely.
    */
   async captureFrameNow(): Promise<SampledVideoFrame | null> {
     if (this.stopped || this.track.readyState !== 'live' || this.track.muted) {
@@ -1024,13 +1065,13 @@ export class BrowserVideoFrameSampler {
       sampled = await this.fallbackCaptureFrame(this.track, capturedAtMs);
     }
     if (!sampled) {
-      sampled = await this.grabFrameViaImageCapture(capturedAtMs);
-    }
-    if (!sampled) {
-      const readyVideo = await this.waitForFallbackVideoReady();
+      const readyVideo = await this.waitForFallbackVideoReady(this.videoReadyTimeoutMs);
       if (readyVideo) {
         sampled = await this.captureFallbackFrame(capturedAtMs);
       }
+    }
+    if (!sampled) {
+      sampled = await this.grabFrameViaImageCapture(capturedAtMs);
     }
     if (
       !sampled ||
@@ -1306,6 +1347,10 @@ export class BrowserVideoFrameSampler {
 
     if (!processorStarted) {
       this.mode = 'video_canvas_fallback';
+      this.setupFallbackVideoElement();
+    } else if (!this.fallbackCaptureFrame) {
+      // Keep Chrome's video frame pipeline warm on static WGC display tracks until
+      // MediaStreamTrackProcessor delivers its first live VideoFrame (torn down on frame #1).
       this.setupFallbackVideoElement();
     }
 
