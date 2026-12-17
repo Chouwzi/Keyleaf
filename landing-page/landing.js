@@ -1,6 +1,6 @@
 /*
  * Keyleaf Landing Page Controller
- * - Bilingual VI/EN switcher persisted to localStorage['keyleaf:landing_lang']
+ * - Browser-language auto-detection (VI/EN) with manual switcher synced across `/` and `/app/`
  * - Top-level Mobile Navigation Drawer (scroll lock, backdrop close, Escape, resize guard)
  * - Clean scroll-spy resetting at the closing footer (#contact)
  * Safe textContent/setAttribute DOM APIs only, zero external dependencies, strict CSP compliant.
@@ -8,6 +8,7 @@
 (() => {
   'use strict';
 
+  const APP_STORAGE_KEY = 'keyleaf.language.v1';
   const STORAGE_KEY = 'keyleaf:landing_lang';
 
   const COPY = [
@@ -237,21 +238,76 @@
     ['footer_resources', 'Tài nguyên', 'Resources'],
     ['footer_webapp', 'Ứng dụng web', 'Web App'],
     ['footer_langs', 'Hỗ trợ tiếng Việt và tiếng Anh', 'Vietnamese and English'],
+
+    /* 404 Not Found Page */
+    ['not_found_page_title', 'Keyleaf: Không tìm thấy trang', 'Keyleaf: Page not found'],
+    ['not_found_title', 'Không tìm thấy trang này.', 'This page could not be found.'],
+    [
+      'not_found_body',
+      'Đường dẫn có thể đã thay đổi hoặc không còn tồn tại. Bạn có thể quay về trang chủ hoặc mở thẳng ứng dụng ghi chú Keyleaf.',
+      'This link may have moved or no longer exists. Return to the Keyleaf home page or open the web app directly.',
+    ],
+    ['not_found_home', 'Về trang chủ', 'Back to home'],
   ];
 
   const LOOKUP = new Map(COPY.map(([key, vi, en]) => [key, { vi, en }]));
-  let currentLang = 'vi';
+  let currentLang = 'en';
 
   function getText(key) {
     const entry = LOOKUP.get(key);
     return entry ? entry[currentLang] : '';
   }
 
-  function applyLang(lang) {
-    currentLang = lang === 'en' ? 'en' : 'vi';
+  function detectBrowserLang() {
+    const candidates = [];
+    if (typeof window !== 'undefined' && window.navigator) {
+      if (Array.isArray(window.navigator.languages)) {
+        candidates.push(...window.navigator.languages);
+      }
+      if (typeof window.navigator.language === 'string') {
+        candidates.push(window.navigator.language);
+      }
+    }
+    for (const raw of candidates) {
+      if (typeof raw !== 'string') continue;
+      const normalized = raw.trim().toLowerCase();
+      if (normalized === 'vi' || normalized.startsWith('vi-') || normalized.startsWith('vi_')) {
+        return 'vi';
+      }
+      if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
+        return 'en';
+      }
+    }
+    return 'en';
+  }
+
+  function readStoredLang() {
+    try {
+      const appStored = window.localStorage.getItem(APP_STORAGE_KEY);
+      if (appStored === 'en' || appStored === 'vi') return appStored;
+      const landingStored = window.localStorage.getItem(STORAGE_KEY);
+      if (landingStored === 'en' || landingStored === 'vi') return landingStored;
+    } catch {
+      /* ignore restricted storage */
+    }
+    return null;
+  }
+
+  function persistLang(lang) {
+    try {
+      window.localStorage.setItem(APP_STORAGE_KEY, lang);
+      window.localStorage.setItem(STORAGE_KEY, lang);
+    } catch {
+      /* ignore restricted storage */
+    }
+  }
+
+  function applyLang(lang, persist) {
+    currentLang = lang === 'vi' ? 'vi' : 'en';
     document.documentElement.lang = currentLang;
 
-    const title = getText('page_title');
+    const titleKey = (document.body && document.body.dataset && document.body.dataset.i18nTitle) || 'page_title';
+    const title = getText(titleKey);
     if (title) document.title = title;
 
     const metaDesc = document.querySelector('meta[name="description"]');
@@ -272,34 +328,32 @@
       btn.setAttribute('aria-pressed', String(btn.dataset.langBtn === currentLang));
     });
 
-    try {
-      window.localStorage.setItem(STORAGE_KEY, currentLang);
-    } catch {
-      /* ignore restricted storage */
+    if (persist) {
+      persistLang(currentLang);
     }
   }
 
   function initLanguage() {
-    let initial = 'vi';
-    try {
-      const stored = window.localStorage.getItem(STORAGE_KEY);
-      if (stored === 'en' || stored === 'vi') initial = stored;
-    } catch {
-      /* default vi */
-    }
+    const initial = readStoredLang() || detectBrowserLang();
 
     document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const target = btn.dataset.langBtn;
-        if (target && target !== currentLang) {
-          applyLang(target);
+        if (target && (target === 'vi' || target === 'en')) {
+          applyLang(target, true);
         }
       });
     });
 
-    if (initial === 'en') {
-      applyLang('en');
-    }
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === APP_STORAGE_KEY || ev.key === STORAGE_KEY) {
+        if (ev.newValue === 'vi' || ev.newValue === 'en') {
+          applyLang(ev.newValue, false);
+        }
+      }
+    });
+
+    applyLang(initial, false);
   }
 
   function initMobileDrawer() {

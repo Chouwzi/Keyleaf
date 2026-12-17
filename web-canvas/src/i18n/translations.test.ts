@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_LANGUAGE,
+  detectBrowserLanguage,
+  LANDING_LANGUAGE_STORAGE_KEY,
   LANGUAGE_STORAGE_KEY,
   readStoredLanguage,
   translate,
@@ -17,9 +19,34 @@ function memoryStorage(initial: Record<string, string> = {}) {
 }
 
 describe('i18n translations', () => {
-  it('defaults to English so existing UI copy stays stable until the user picks a language', () => {
+  it('detects Vietnamese or English from browser navigator preferences and falls back to English', () => {
     expect(DEFAULT_LANGUAGE).toBe('en');
-    expect(readStoredLanguage(memoryStorage())).toBe('en');
+    expect(detectBrowserLanguage({ languages: ['vi-VN', 'en-US'], language: 'en-US' })).toBe('vi');
+    expect(detectBrowserLanguage({ languages: ['en-US', 'vi-VN'], language: 'vi-VN' })).toBe('en');
+    expect(detectBrowserLanguage({ languages: ['ja-JP', 'vi'], language: 'ja-JP' })).toBe('vi');
+    expect(detectBrowserLanguage({ languages: ['fr-FR'], language: 'fr-FR' })).toBe('en');
+    expect(detectBrowserLanguage({ language: 'vi_VN' })).toBe('vi');
+    expect(detectBrowserLanguage(null)).toBe('en');
+  });
+
+  it('prefers stored app language, then shared landing language, then browser language', () => {
+    const viNav = { languages: ['vi-VN'], language: 'vi-VN' };
+    const enNav = { languages: ['en-US'], language: 'en-US' };
+
+    expect(readStoredLanguage(memoryStorage(), viNav)).toBe('vi');
+    expect(readStoredLanguage(memoryStorage(), enNav)).toBe('en');
+    expect(
+      readStoredLanguage(memoryStorage({ [LANDING_LANGUAGE_STORAGE_KEY]: 'vi' }), enNav),
+    ).toBe('vi');
+    expect(
+      readStoredLanguage(
+        memoryStorage({
+          [LANGUAGE_STORAGE_KEY]: 'en',
+          [LANDING_LANGUAGE_STORAGE_KEY]: 'vi',
+        }),
+        viNav,
+      ),
+    ).toBe('en');
   });
 
   it('keeps the same keys in Vietnamese and English with no empty values', () => {
@@ -40,10 +67,12 @@ describe('i18n translations', () => {
     expect(translate('en', 'settings.connected', {} as Record<string, string>)).toBe('Connected ({seconds}s)');
   });
 
-  it('persists the chosen language and ignores invalid stored values', () => {
+  it('persists the chosen language to both app and landing keys and ignores invalid stored values', () => {
     const storage = memoryStorage();
-    writeStoredLanguage('en', storage);
-    expect(readStoredLanguage(storage)).toBe('en');
-    expect(readStoredLanguage(memoryStorage({ [LANGUAGE_STORAGE_KEY]: 'fr' }))).toBe('en');
+    writeStoredLanguage('vi', storage);
+    expect(storage.getItem(LANGUAGE_STORAGE_KEY)).toBe('vi');
+    expect(storage.getItem(LANDING_LANGUAGE_STORAGE_KEY)).toBe('vi');
+    expect(readStoredLanguage(storage, { language: 'en-US' })).toBe('vi');
+    expect(readStoredLanguage(memoryStorage({ [LANGUAGE_STORAGE_KEY]: 'fr' }), { language: 'en-US' })).toBe('en');
   });
 });

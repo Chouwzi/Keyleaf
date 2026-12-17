@@ -15,28 +15,60 @@
     <link rel="stylesheet" href="/styles.css" />
     <title>Keyleaf: Không tìm thấy trang</title>
   </head>
-  <body class="page-404">
+  <body class="page-404" data-i18n-title="not_found_page_title">
     <main class="not-found-shell" id="main-content">
       <div class="not-found-card">
-        <a class="brand-link not-found-brand" href="/" aria-label="Keyleaf">
-          <svg class="brand-mark" viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
-            <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
-          </svg>
-          <span>Keyleaf</span>
-        </a>
+        <div class="not-found-head">
+          <a class="brand-link not-found-brand" href="/" aria-label="Keyleaf">
+            <svg class="brand-mark" viewBox="0 0 512 512" width="24" height="24" aria-hidden="true">
+              <path d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
+            </svg>
+            <span>Keyleaf</span>
+          </a>
+
+          <div
+            class="lang-switch"
+            role="group"
+            aria-label="Chọn ngôn ngữ giao diện"
+            data-i18n-aria="lang_aria"
+          >
+            <svg class="lang-switch__icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M3 12h18" />
+              <path d="M12 3a14.5 14.5 0 0 0 0 18" />
+              <path d="M12 3a14.5 14.5 0 0 1 0 18" />
+            </svg>
+            <button
+              type="button"
+              class="lang-pill"
+              data-lang-btn="vi"
+              aria-pressed="true"
+              aria-label="Tiếng Việt"
+            >
+              VI
+            </button>
+            <button
+              type="button"
+              class="lang-pill"
+              data-lang-btn="en"
+              aria-pressed="false"
+              aria-label="English"
+            >
+              EN
+            </button>
+          </div>
+        </div>
         <p class="eyebrow mono-num">404</p>
-        <h1 class="not-found-title">Không tìm thấy trang này.</h1>
-        <p class="not-found-body">
+        <h1 class="not-found-title" data-i18n="not_found_title">Không tìm thấy trang này.</h1>
+        <p class="not-found-body" data-i18n="not_found_body">
           Đường dẫn có thể đã thay đổi hoặc không còn tồn tại. Bạn có thể quay về trang chủ hoặc mở thẳng ứng dụng ghi chú Keyleaf.
         </p>
-        <p class="not-found-body-en" lang="en">
-          This page could not be found. Return to the Keyleaf home page or open the web app directly.
-        </p>
         <div class="btn-row">
-          <a class="btn btn--prominent" href="/">Về trang chủ</a>
-          <a class="btn btn--tinted" href="/app/">Mở ứng dụng web</a>
+          <a class="btn btn--prominent" href="/" data-i18n="not_found_home">Về trang chủ</a>
+          <a class="btn btn--tinted" href="/app/" data-i18n="cta_primary">Mở ứng dụng web</a>
         </div>
       </div>
     </main>
+    <script src="/landing.js" defer></script>
   </body>
 </html>

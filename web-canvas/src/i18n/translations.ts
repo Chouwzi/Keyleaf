@@ -2,6 +2,7 @@ export type Language = 'vi' | 'en';
 
 export const DEFAULT_LANGUAGE: Language = 'en';
 export const LANGUAGE_STORAGE_KEY = 'keyleaf.language.v1';
+export const LANDING_LANGUAGE_STORAGE_KEY = 'keyleaf:landing_lang';
 
 const en = {
   'common.cancel': 'Cancel',
@@ -955,6 +956,76 @@ const en = {
   'pwa.updateAvailableTitle': 'Update available',
   'pwa.updateAvailableDesc': 'A newer version of Keyleaf is ready to load.',
   'pwa.updateAction': 'Reload',
+
+  'auth.connecting': 'Connecting to Keyleaf...',
+  'auth.backToWorkspace': 'Back to workspace',
+  'auth.back': 'Back',
+  'auth.switchToDark': 'Switch to dark mode',
+  'auth.switchToLight': 'Switch to light mode',
+  'auth.themeDark': 'Dark',
+  'auth.themeLight': 'Light',
+  'auth.languageLabel': 'Select display language',
+  'auth.overviewAria': 'Keyleaf overview',
+  'auth.heroTitle': 'Turn every lecture into structured, searchable knowledge.',
+  'auth.heroSubtitle':
+    'Record classroom audio, capture live mathematical notation, and ask AI across all your courses without leaving your notes.',
+  'auth.highlight1': 'Live audio transcription synced to every note block',
+  'auth.highlight2': 'Instant math equations, code blocks, and exam callouts',
+  'auth.highlight3': 'Seamless study workflow across PC Studio and Mobile',
+  'auth.mobileHeroSignIn': 'Welcome back to Keyleaf',
+  'auth.mobileHeroSignUp': 'Create your Keyleaf account',
+  'auth.mobileTagline': 'Structured notes, synced audio, zero friction.',
+  'auth.activeProfile': 'Active profile:',
+  'auth.modeAria': 'Authentication mode',
+  'auth.tabSignIn': 'Sign in',
+  'auth.tabCreateAccount': 'Create account',
+  'auth.cardTitleSignIn': 'Welcome back',
+  'auth.cardTitleSignUp': 'Create your Keyleaf account',
+  'auth.cardSubtitleCloud':
+    'Sign in or create a free Keyleaf account to save and sync your courses and lecture notes across devices.',
+  'auth.cardSubtitleLocalSignUp': 'Start recording lectures and organizing your notes in seconds.',
+  'auth.cardSubtitleLocalSignIn': 'Sign in to access your lecture notes, transcripts, and courses.',
+  'auth.continueWithProvider': 'Continue with {provider}',
+  'auth.quickSignInLocalHint': 'Quick sign-in saves a local profile on this device.',
+  'auth.orContinueWithEmail': 'or continue with email',
+  'auth.fullNameLabel': 'Full name',
+  'auth.fullNamePlaceholder': 'Your full name',
+  'auth.emailLabelDesktop': 'Email address',
+  'auth.emailLabelCompact': 'Email',
+  'auth.emailPlaceholder': 'you@university.edu',
+  'auth.passwordLabel': 'Password',
+  'auth.passwordPlaceholder': 'Enter password',
+  'auth.forgotDesktop': 'Forgot password?',
+  'auth.forgotCompact': 'Forgot?',
+  'auth.showPassword': 'Show',
+  'auth.hidePassword': 'Hide',
+  'auth.showPasswordAria': 'Show password',
+  'auth.hidePasswordAria': 'Hide password',
+  'auth.submitBusySignUp': 'Creating account...',
+  'auth.submitBusySignIn': 'Signing in...',
+  'auth.submitSignUpDesktop': 'Create Keyleaf account',
+  'auth.submitSignUpCompact': 'Create Academic Account',
+  'auth.submitSignInDesktop': 'Sign in to Keyleaf',
+  'auth.submitSignInCompact': 'Continue to Keyleaf',
+  'auth.continueGuest': 'Continue without an account',
+  'auth.legalNote': "By continuing, you agree to Keyleaf's Terms and Privacy Policy.",
+  'auth.errNameShort': 'Enter at least 2 characters for your name.',
+  'auth.errInvalidEmail': 'Enter a valid email address to continue.',
+  'auth.errShortPassword': 'Password must be at least {min} characters.',
+  'auth.errCreateFailed': 'Could not create your account right now. Please try again.',
+  'auth.errSignInFailed': 'Could not sign in right now. Check your email and password.',
+  'auth.toastSignedInProvider': 'Signed in with {provider}',
+  'auth.toastLocalSaved': 'Local workspace profile saved on this device.',
+  'auth.toastPasswordResetTitle': 'Password reset',
+  'auth.toastPasswordResetDesc': 'Contact your workspace administrator to reset your password.',
+  'auth.toastLocalProfileTitle': 'Local profile mode',
+  'auth.toastLocalProfileWithEmail':
+    'Sign in directly as {email} or update your profile anytime in Settings.',
+  'auth.toastLocalProfileNoEmail': 'Sign in directly or manage your profile anytime in Settings.',
+  'auth.toastGuestTitle': 'Local workspace ready',
+  'auth.toastGuestDesc': 'Your notes and audio stay saved on this device.',
+  'auth.toastAccountCreated': 'Account created',
+  'auth.toastSignedInKeyleaf': 'Signed in to Keyleaf',
 } as const;
 
 export type TranslationKey = keyof typeof en;
@@ -1911,12 +1982,111 @@ const vi: Record<TranslationKey, string> = {
   'pwa.updateAvailableTitle': 'Có bản cập nhật mới',
   'pwa.updateAvailableDesc': 'Phiên bản mới của Keyleaf đã sẵn sàng.',
   'pwa.updateAction': 'Tải lại',
+
+  'auth.connecting': 'Đang kết nối với Keyleaf...',
+  'auth.backToWorkspace': 'Quay lại không gian làm việc',
+  'auth.back': 'Quay lại',
+  'auth.switchToDark': 'Chuyển sang giao diện tối',
+  'auth.switchToLight': 'Chuyển sang giao diện sáng',
+  'auth.themeDark': 'Tối',
+  'auth.themeLight': 'Sáng',
+  'auth.languageLabel': 'Chọn ngôn ngữ giao diện',
+  'auth.overviewAria': 'Tổng quan Keyleaf',
+  'auth.heroTitle': 'Biến mọi buổi học thành ghi chú mạch lạc, dễ tra cứu.',
+  'auth.heroSubtitle':
+    'Ghi âm bài giảng, tự định dạng công thức toán học và hỏi AI xuyên suốt mọi môn học ngay trên trang ghi chú.',
+  'auth.highlight1': 'Ghi chú trực tiếp đồng bộ mốc âm thanh tới từng đoạn',
+  'auth.highlight2': 'Công thức toán, đoạn mã và điểm trọng tâm ôn thi tức thì',
+  'auth.highlight3': 'Mạch học tập liền mạch giữa máy tính và điện thoại',
+  'auth.mobileHeroSignIn': 'Chào mừng trở lại Keyleaf',
+  'auth.mobileHeroSignUp': 'Tạo tài khoản Keyleaf',
+  'auth.mobileTagline': 'Ghi chú mạch lạc, âm thanh đồng bộ, không gián đoạn.',
+  'auth.activeProfile': 'Hồ sơ đang dùng:',
+  'auth.modeAria': 'Chế độ xác thực',
+  'auth.tabSignIn': 'Đăng nhập',
+  'auth.tabCreateAccount': 'Tạo tài khoản',
+  'auth.cardTitleSignIn': 'Chào mừng trở lại',
+  'auth.cardTitleSignUp': 'Tạo tài khoản Keyleaf',
+  'auth.cardSubtitleCloud':
+    'Đăng nhập hoặc tạo tài khoản Keyleaf miễn phí để lưu và đồng bộ các môn học cùng ghi chú trên mọi thiết bị.',
+  'auth.cardSubtitleLocalSignUp': 'Bắt đầu ghi âm bài giảng và sắp xếp ghi chú chỉ trong vài giây.',
+  'auth.cardSubtitleLocalSignIn': 'Đăng nhập để mở các ghi chú, bản ghi và môn học của bạn.',
+  'auth.continueWithProvider': 'Tiếp tục với {provider}',
+  'auth.quickSignInLocalHint': 'Đăng nhập nhanh lưu hồ sơ cục bộ trên thiết bị này.',
+  'auth.orContinueWithEmail': 'hoặc tiếp tục bằng email',
+  'auth.fullNameLabel': 'Họ và tên',
+  'auth.fullNamePlaceholder': 'Họ và tên của bạn',
+  'auth.emailLabelDesktop': 'Địa chỉ email',
+  'auth.emailLabelCompact': 'Email',
+  'auth.emailPlaceholder': 'ban@truongdaihoc.edu.vn',
+  'auth.passwordLabel': 'Mật khẩu',
+  'auth.passwordPlaceholder': 'Nhập mật khẩu',
+  'auth.forgotDesktop': 'Quên mật khẩu?',
+  'auth.forgotCompact': 'Quên?',
+  'auth.showPassword': 'Hiện',
+  'auth.hidePassword': 'Ẩn',
+  'auth.showPasswordAria': 'Hiện mật khẩu',
+  'auth.hidePasswordAria': 'Ẩn mật khẩu',
+  'auth.submitBusySignUp': 'Đang tạo tài khoản...',
+  'auth.submitBusySignIn': 'Đang đăng nhập...',
+  'auth.submitSignUpDesktop': 'Tạo tài khoản Keyleaf',
+  'auth.submitSignUpCompact': 'Tạo tài khoản học tập',
+  'auth.submitSignInDesktop': 'Đăng nhập Keyleaf',
+  'auth.submitSignInCompact': 'Tiếp tục vào Keyleaf',
+  'auth.continueGuest': 'Tiếp tục không cần tài khoản',
+  'auth.legalNote': 'Khi tiếp tục, bạn đồng ý với Điều khoản sử dụng và Chính sách quyền riêng tư của Keyleaf.',
+  'auth.errNameShort': 'Nhập ít nhất 2 ký tự cho họ và tên.',
+  'auth.errInvalidEmail': 'Nhập địa chỉ email hợp lệ để tiếp tục.',
+  'auth.errShortPassword': 'Mật khẩu cần ít nhất {min} ký tự.',
+  'auth.errCreateFailed': 'Hiện chưa thể tạo tài khoản. Vui lòng thử lại.',
+  'auth.errSignInFailed': 'Hiện chưa thể đăng nhập. Hãy kiểm tra lại email và mật khẩu.',
+  'auth.toastSignedInProvider': 'Đã đăng nhập bằng {provider}',
+  'auth.toastLocalSaved': 'Đã lưu hồ sơ không gian làm việc trên thiết bị này.',
+  'auth.toastPasswordResetTitle': 'Đặt lại mật khẩu',
+  'auth.toastPasswordResetDesc': 'Hãy liên hệ quản trị viên để đặt lại mật khẩu tài khoản.',
+  'auth.toastLocalProfileTitle': 'Chế độ hồ sơ cục bộ',
+  'auth.toastLocalProfileWithEmail':
+    'Đăng nhập trực tiếp bằng {email} hoặc cập nhật hồ sơ bất kỳ lúc nào trong Cài đặt.',
+  'auth.toastLocalProfileNoEmail': 'Đăng nhập trực tiếp hoặc quản lý hồ sơ bất kỳ lúc nào trong Cài đặt.',
+  'auth.toastGuestTitle': 'Không gian cục bộ đã sẵn sàng',
+  'auth.toastGuestDesc': 'Ghi chú và bản ghi âm của bạn được lưu trên thiết bị này.',
+  'auth.toastAccountCreated': 'Đã tạo tài khoản',
+  'auth.toastSignedInKeyleaf': 'Đã đăng nhập Keyleaf',
 };
 
 export const TRANSLATIONS: Record<Language, Record<TranslationKey, string>> = { en, vi };
 
 export function isLanguage(value: unknown): value is Language {
   return value === 'vi' || value === 'en';
+}
+
+export function detectBrowserLanguage(
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
+  const source = nav !== undefined ? nav : typeof navigator !== 'undefined' ? navigator : null;
+  if (!source) return DEFAULT_LANGUAGE;
+
+  const candidates: string[] = [];
+  if (Array.isArray(source.languages)) {
+    for (const item of source.languages) {
+      if (typeof item === 'string') candidates.push(item);
+    }
+  }
+  if (typeof source.language === 'string') {
+    candidates.push(source.language);
+  }
+
+  for (const raw of candidates) {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized === 'vi' || normalized.startsWith('vi-') || normalized.startsWith('vi_')) {
+      return 'vi';
+    }
+    if (normalized === 'en' || normalized.startsWith('en-') || normalized.startsWith('en_')) {
+      return 'en';
+    }
+  }
+
+  return DEFAULT_LANGUAGE;
 }
 
 export function translate(
@@ -1931,13 +2101,19 @@ export function translate(
   );
 }
 
-export function readStoredLanguage(storage?: Pick<Storage, 'getItem'>): Language {
+export function readStoredLanguage(
+  storage?: Pick<Storage, 'getItem'>,
+  nav?: Partial<Pick<Navigator, 'language' | 'languages'>> | null,
+): Language {
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
-    const raw = target?.getItem(LANGUAGE_STORAGE_KEY);
-    return isLanguage(raw) ? raw : DEFAULT_LANGUAGE;
+    const primary = target?.getItem(LANGUAGE_STORAGE_KEY);
+    if (isLanguage(primary)) return primary;
+    const sharedLanding = target?.getItem(LANDING_LANGUAGE_STORAGE_KEY);
+    if (isLanguage(sharedLanding)) return sharedLanding;
+    return detectBrowserLanguage(nav);
   } catch {
-    return DEFAULT_LANGUAGE;
+    return detectBrowserLanguage(nav);
   }
 }
 
@@ -1945,6 +2121,7 @@ export function writeStoredLanguage(language: Language, storage?: Pick<Storage, 
   try {
     const target = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined);
     target?.setItem(LANGUAGE_STORAGE_KEY, language);
+    target?.setItem(LANDING_LANGUAGE_STORAGE_KEY, language);
   } catch {
     // Storage can be unavailable (private mode); the choice then lasts for this session only.
   }

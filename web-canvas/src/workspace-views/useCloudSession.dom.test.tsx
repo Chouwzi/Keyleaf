@@ -10,6 +10,11 @@ import {
   type CloudModelCatalog,
   type HostCapabilities,
 } from '../bridge-client';
+import {
+  I18nProvider,
+  LANDING_LANGUAGE_STORAGE_KEY,
+  LANGUAGE_STORAGE_KEY,
+} from '../i18n';
 import { ToastProvider } from '../ui-primitives';
 import { AccountStatusButton } from './AccountStatusButton';
 import { CloudAuthGate } from './CloudAuthGate';
@@ -87,7 +92,7 @@ function makeMockCloudSession(
 }
 
 describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)', () => {
-  it('hides unconfigured OAuth buttons in cloud mode and renders the quiet Apple HIG note beneath the form (User A3)', () => {
+  it('hides unconfigured OAuth buttons in cloud mode and omits unconfigured OAuth & bottom brand boilerplate', () => {
     const cloud = makeMockCloudSession();
     const el = mount(
       <WelcomeSignInView
@@ -103,12 +108,70 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
 
     expect(el.querySelector('[data-testid="welcome-oauth-providers"]')).toBeNull();
     expect(el.querySelector('[data-testid="welcome-oauth-google"]')).toBeNull();
-    const note = el.querySelector('[data-testid="welcome-oauth-unconfigured-note"]');
-    expect(note).not.toBeNull();
-    expect(note?.textContent).toContain('Email and password sign-in is active.');
+    expect(el.querySelector('[data-testid="welcome-oauth-unconfigured-note"]')).toBeNull();
+    expect(el.textContent).not.toContain('Email and password sign-in is active.');
+    expect(el.textContent).not.toContain('Keyleaf Academic Studio');
+    expect(el.textContent).not.toContain('Local-first & private');
     // Mandatory cloud auth gate hides guest bypass and Back escape button
     expect(el.textContent).not.toContain('Continue without an account');
     expect(el.querySelector('button[aria-label="Back to workspace"]')).toBeNull();
+  });
+
+  it('auto-detects browser language on WelcomeSignInView and lets visitors switch language via the header menu', () => {
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
+    const origLanguages = Object.getOwnPropertyDescriptor(window.navigator, 'languages');
+    const origLanguage = Object.getOwnPropertyDescriptor(window.navigator, 'language');
+    Object.defineProperty(window.navigator, 'languages', {
+      configurable: true,
+      get: () => ['vi-VN', 'en-US'],
+    });
+    Object.defineProperty(window.navigator, 'language', {
+      configurable: true,
+      get: () => 'vi-VN',
+    });
+
+    try {
+      const cloud = makeMockCloudSession();
+      const el = mount(
+        <I18nProvider>
+          <WelcomeSignInView
+            isCompact={false}
+            theme="light"
+            currentProfile={GUEST_USER_PROFILE}
+            cloudAuth={cloud}
+            onCompleteAuth={vi.fn()}
+            onContinueGuest={vi.fn()}
+            onToggleTheme={vi.fn()}
+          />
+        </I18nProvider>,
+      );
+
+      expect(el.textContent).toContain('Chào mừng trở lại');
+      expect(el.textContent).toContain('Đăng nhập Keyleaf');
+
+      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-trigger"]');
+      expect(trigger).not.toBeNull();
+      act(() => {
+        trigger!.click();
+      });
+
+      const enOption = el.querySelector<HTMLButtonElement>('[data-testid="auth-language-option-en"]');
+      expect(enOption).not.toBeNull();
+      act(() => {
+        enOption!.click();
+      });
+
+      expect(el.textContent).toContain('Welcome back');
+      expect(el.textContent).toContain('Sign in to Keyleaf');
+      expect(window.localStorage.getItem(LANGUAGE_STORAGE_KEY)).toBe('en');
+      expect(window.localStorage.getItem(LANDING_LANGUAGE_STORAGE_KEY)).toBe('en');
+    } finally {
+      window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+      window.localStorage.removeItem(LANDING_LANGUAGE_STORAGE_KEY);
+      if (origLanguages) Object.defineProperty(window.navigator, 'languages', origLanguages);
+      if (origLanguage) Object.defineProperty(window.navigator, 'language', origLanguage);
+    }
   });
 
   it('keeps guest entry available in offline mode (cloudAuth omitted / unconfigured)', () => {

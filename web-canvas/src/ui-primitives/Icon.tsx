@@ -86,7 +86,8 @@ export type IconName =
   | 'zoom-out'
   | 'minus'
   | 'palette'
-  | 'layout-grid';
+  | 'layout-grid'
+  | 'globe';
 
 export interface IconProps extends SVGAttributes<SVGSVGElement> {
   name: IconName;
@@ -719,6 +720,15 @@ function renderPaths(name: IconName) {
           <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
           <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5" />
           <rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5" />
+        </>
+      );
+    case 'globe':
+      return (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M3 12h18" />
+          <path d="M12 3a14.5 14.5 0 0 0 0 18" />
+          <path d="M12 3a14.5 14.5 0 0 1 0 18" />
         </>
       );
   }

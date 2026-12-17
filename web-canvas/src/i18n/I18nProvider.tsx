@@ -1,6 +1,14 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { I18nContext, type I18nValue } from './i18nContext';
-import { readStoredLanguage, translate, writeStoredLanguage, type Language } from './translations';
+import {
+  isLanguage,
+  LANDING_LANGUAGE_STORAGE_KEY,
+  LANGUAGE_STORAGE_KEY,
+  readStoredLanguage,
+  translate,
+  writeStoredLanguage,
+  type Language,
+} from './translations';
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const [language, setLanguageState] = useState<Language>(() => readStoredLanguage());
@@ -13,6 +21,20 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     document.documentElement.lang = language;
   }, [language]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== LANGUAGE_STORAGE_KEY && event.key !== LANDING_LANGUAGE_STORAGE_KEY) {
+        return;
+      }
+      if (isLanguage(event.newValue)) {
+        setLanguageState(event.newValue);
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
 
   const value = useMemo<I18nValue>(
     () => ({
