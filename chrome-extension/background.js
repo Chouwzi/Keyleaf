@@ -891,28 +891,32 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
         return undefined;
       }
 
-      const endMeeting = (tabId, { windowId, oldWindowId } = {}) => {
-        void hydrateIfNeeded().then(() => {
-          const state = findStateForTab(tabId, windowId ?? oldWindowId);
-          if (!state?.callStatus.inCall || state.callStatus.tabId !== tabId) return;
-          setTabStageCapture(tabId, false);
-          state.lastOwnerTabId = tabId;
-          state.lastOwnerProvider = state.callStatus.provider;
-          state.callStatus = {
-            ...state.callStatus,
-            inCall: false,
-            captionsEnabled: false,
-            panelOpened: false,
-            tabId: null,
-            presenting: false,
-            adPlaying: false,
-            stageSource: 'none',
-            stageDimensions: null,
-            updatedAt: Date.now(),
-          };
-          persistSnapshot();
-          broadcastStatus(state.callStatus);
-        }).catch(() => {});
+      function endMeetingSync(tabId, { windowId, oldWindowId } = {}) {
+        const state = findStateForTab(tabId, windowId ?? oldWindowId);
+        if (!state?.callStatus.inCall || state.callStatus.tabId !== tabId) return;
+        setTabStageCapture(tabId, false);
+        state.lastOwnerTabId = tabId;
+        state.lastOwnerProvider = state.callStatus.provider;
+        state.callStatus = {
+          ...state.callStatus,
+          inCall: false,
+          captionsEnabled: false,
+          panelOpened: false,
+          tabId: null,
+          presenting: false,
+          adPlaying: false,
+          stageSource: 'none',
+          stageDimensions: null,
+          updatedAt: Date.now(),
+        };
+        persistSnapshot();
+        broadcastStatus(state.callStatus);
+      }
+
+      const endMeeting = (tabId, tabOrInfo = {}) => {
+        void hydrateIfNeeded()
+          .then(() => endMeetingSync(tabId, tabOrInfo))
+          .catch(() => {});
       };
 
       function handleYouTubeUrlUpdate(tabId, nextUrl, tab) {
@@ -928,7 +932,7 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
             callStatus: { windowId: winId },
             purge: buildStagePurgePayload('youtube', 'session_ended'),
           });
-          endMeeting(tabId, { windowId: winId });
+          endMeetingSync(tabId, { windowId: winId });
         } else if (state.callStatus.callCode && parsed.videoId && parsed.videoId !== state.callStatus.callCode) {
           broadcast({
             type: 'MEET_STAGE_PURGE',
@@ -951,12 +955,19 @@ if (typeof importScripts === 'function') importScripts('workspace-config.js');
         refreshMeetingTab(tabId);
       });
       chromeApi?.tabs?.onUpdated?.addListener((tabId, changeInfo, tab) => {
-        if (changeInfo.status === 'loading') endMeeting(tabId, tab);
-        if (typeof changeInfo.url === 'string') {
-          void hydrateIfNeeded()
-            .then(() => handleYouTubeUrlUpdate(tabId, changeInfo.url, tab))
-            .catch(() => {});
-        }
+        const isLoading = changeInfo.status === 'loading';
+        const nextUrl = typeof changeInfo.url === 'string' ? changeInfo.url : null;
+        if (!isLoading && !nextUrl) return;
+        void hydrateIfNeeded()
+          .then(() => {
+            if (nextUrl) {
+              handleYouTubeUrlUpdate(tabId, nextUrl, tab);
+            }
+            if (isLoading) {
+              endMeetingSync(tabId, tab);
+            }
+          })
+          .catch(() => {});
       });
       chromeApi?.windows?.onRemoved?.addListener((windowId) => {
         stageSubscribedWindows.delete(windowId);

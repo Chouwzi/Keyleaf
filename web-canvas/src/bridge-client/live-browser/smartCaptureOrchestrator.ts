@@ -1867,64 +1867,137 @@ export class SmartCaptureOrchestrator {
    */
   dismissCapture(blockId: string, dHash: string, entityId?: string): void {
     const now = this.clock();
-    const cleanHash = dHash.trim().toLowerCase();
-    if (cleanHash.length === 16) {
-      this.dismissedHashes.push({
-        dHash: cleanHash,
-        expiresAtMs: now + DISMISSED_HASH_TTL_MS,
-      });
-    }
+    this.recordSuppressedHashes([dHash], now + DISMISSED_HASH_TTL_MS);
+    this.purgeTrackedEntityAndTickets(blockId, entityId);
+  }
 
-    let resolvedEntityId = entityId?.trim() || null;
-    if (!resolvedEntityId) {
-      for (const entity of this.activeEntities.values()) {
-        if (entity.blockId === blockId) {
-          resolvedEntityId = entity.entityId;
-          break;
-        }
+  /**
+   * Immediately stops tracking a capture after the user Blurs / locks it:
+   * - Suppresses all revision `dHash`es for the remainder of the session
+   * - Removes the entity from `activeEntities` and ROI ink tracking so pre-redaction
+   *   `canonicalLabel` is never sent to external VLMs and no wasted ROI tickets fire
+   * - Drops queued tickets and aborts any in-flight ticket targeting the entity/block
+   */
+  notifyCaptureRedacted(
+    blockId: string,
+    entityId?: string,
+    dHashes?: readonly string[],
+  ): void {
+    const hashesToSuppress: string[] = [...(dHashes ?? [])];
+    const cleanEntityId = entityId?.trim() || null;
+    if (cleanEntityId) {
+      const tracked = this.activeEntities.get(cleanEntityId);
+      if (tracked?.lastDHash) {
+        hashesToSuppress.push(tracked.lastDHash);
       }
     }
-    if (!resolvedEntityId && this.activeLectureId) {
-      const block = this.store.getBlocks(this.activeLectureId).find((b) => b.id === blockId);
-      const parsed = block && isScreenCaptureBlock(block) ? parseScreenCapturePayload(block.contentMd) : null;
-      if (parsed?.entityId) {
-        resolvedEntityId = parsed.entityId;
+    for (const entity of this.activeEntities.values()) {
+      if (entity.blockId === blockId && entity.lastDHash) {
+        hashesToSuppress.push(entity.lastDHash);
       }
     }
+    this.recordSuppressedHashes(hashesToSuppress, Number.MAX_SAFE_INTEGER);
+    this.purgeTrackedEntityAndTickets(blockId, entityId);
+  }
 
-    if (resolvedEntityId) {
-      this.dismissedEntities.add(resolvedEntityId);
-      this.activeEntities.delete(resolvedEntityId);
-      this.tileTracker.removeEntityRoi(resolvedEntityId);
-    } else {
-      for (const [eid, entity] of this.activeEntities.entries()) {
-        if (entity.blockId === blockId) {
-          this.dismissedEntities.add(eid);
-          this.activeEntities.delete(eid);
-          this.tileTracker.removeEntityRoi(eid);
-        }
+  private recordSuppressedHashes(hashes: readonly string[], expiresAtMs: number): void {
+    for (const rawHash of hashes) {
+      const cleanHash = rawHash.trim().toLowerCase();
+      if (cleanHash.length !== 16) continue;
+      const existingIdx = this.dismissedHashes.findIndex((entry) => entry.dHash === cleanHash);
+      if (existingIdx >= 0) {
+        const prev = this.dismissedHashes[existingIdx]!;
+        this.dismissedHashes[existingIdx] = {
+          dHash: cleanHash,
+          expiresAtMs: Math.max(prev.expiresAtMs, expiresAtMs),
+        };
+      } else {
+        this.dismissedHashes.push({ dHash: cleanHash, expiresAtMs });
       }
     }
+  }
 
-    // Drop any queued tickets targeting this entity/block
+  private resolveTrackedEntityId(blockId: string, entityId?: string): string | null {
+    const explicit = entityId?.trim();
+    if (explicit) return explicit;
+    for (const entity of this.activeEntities.values()) {
+      if (entity.blockId === blockId) return entity.entityId;
+    }
+    if (!this.activeLectureId) return null;
+    const block = this.store.getBlocks(this.activeLectureId).find((b) => b.id === blockId);
+    const parsed =
+      block && isScreenCaptureBlock(block) ? parseScreenCapturePayload(block.contentMd) : null;
+    return parsed?.entityId ?? null;
+  }
+
+  private cancelTicketsForEntityOrBlock(blockId: string, resolvedEntityId: string | null): void {
+    const matchesTarget = (ticket: CaptureTicket): boolean =>
+      Boolean(resolvedEntityId && ticket.targetEntityId === resolvedEntityId) ||
+      ticket.anchorBlockId === blockId;
+
     for (let i = this.pendingQueue.length - 1; i >= 0; i -= 1) {
       const ticket = this.pendingQueue[i]!;
-      const matchesEntity = Boolean(resolvedEntityId && ticket.targetEntityId === resolvedEntityId);
-      const matchesBlock = ticket.anchorBlockId === blockId;
-      if (matchesEntity || matchesBlock) {
+      if (matchesTarget(ticket)) {
         this.pendingQueue.splice(i, 1);
         this.abortAndReleaseTicket(ticket);
       }
     }
-
-    // Abort in-flight ticket if it targets this entity or block
-    if (
-      this.activeTicket &&
-      ((resolvedEntityId && this.activeTicket.targetEntityId === resolvedEntityId) ||
-        this.activeTicket.anchorBlockId === blockId)
-    ) {
+    if (this.activeTicket && matchesTarget(this.activeTicket)) {
       this.activeTicket.controller.abort();
     }
+  }
+
+  private purgeTrackedEntityAndTickets(blockId: string, entityId?: string): void {
+    const resolvedEntityId = this.resolveTrackedEntityId(blockId, entityId);
+    if (resolvedEntityId) {
+      this.dismissedEntities.add(resolvedEntityId);
+      this.activeEntities.delete(resolvedEntityId);
+      this.tileTracker.removeEntityRoi(resolvedEntityId);
+    }
+    for (const [eid, entity] of this.activeEntities.entries()) {
+      if (entity.blockId === blockId) {
+        this.dismissedEntities.add(eid);
+        this.activeEntities.delete(eid);
+        this.tileTracker.removeEntityRoi(eid);
+      }
+    }
+    this.cancelTicketsForEntityOrBlock(blockId, resolvedEntityId);
+  }
+
+  private isTrackedEntityBlockedByLiveBlock(
+    entity: TrackedEntity,
+    liveBlocksById: ReadonlyMap<string, NoteBlock>,
+  ): boolean {
+    const liveBlock = liveBlocksById.get(entity.blockId);
+    if (
+      !liveBlock ||
+      liveBlock.status === 'retracted' ||
+      liveBlock.status === 'user_locked' ||
+      !isScreenCaptureBlock(liveBlock)
+    ) {
+      return true;
+    }
+    const parsed = parseScreenCapturePayload(liveBlock.contentMd);
+    return parsed?.redacted === true;
+  }
+
+  private pruneAndCollectLiveActiveEntities(lectureId: string): TrackedEntity[] {
+    if (this.activeEntities.size === 0) return [];
+    const liveBlocksById = new Map<string, NoteBlock>(
+      this.store.getBlocks(lectureId).map((block) => [block.id, block]),
+    );
+    const liveEntities: TrackedEntity[] = [];
+    for (const entity of Array.from(this.activeEntities.values())) {
+      if (this.isTrackedEntityBlockedByLiveBlock(entity, liveBlocksById)) {
+        this.dismissedEntities.add(entity.entityId);
+        this.activeEntities.delete(entity.entityId);
+        this.tileTracker.removeEntityRoi(entity.entityId);
+        this.recordSuppressedHashes([entity.lastDHash], Number.MAX_SAFE_INTEGER);
+        continue;
+      }
+      liveEntities.push(entity);
+    }
+    return liveEntities;
   }
 
   /**
@@ -2327,7 +2400,10 @@ export class SmartCaptureOrchestrator {
   ): void {
     if (!this.activeLectureId || this.activeEntities.size === 0) return;
 
-    const recentEntities = Array.from(this.activeEntities.values())
+    const liveEntities = this.pruneAndCollectLiveActiveEntities(this.activeLectureId);
+    if (liveEntities.length === 0) return;
+
+    const recentEntities = liveEntities
       .sort((a, b) => b.lastSeenAtMs - a.lastSeenAtMs)
       .slice(0, 3);
 
@@ -2404,7 +2480,8 @@ export class SmartCaptureOrchestrator {
   }
 
   private evaluatePendingUnfoldingUpgrades(latestFrame: RingFrameEntry, nowMs: number): void {
-    for (const entity of this.activeEntities.values()) {
+    if (!this.activeLectureId || this.activeEntities.size === 0) return;
+    for (const entity of this.pruneAndCollectLiveActiveEntities(this.activeLectureId)) {
       if (entity.unfoldingPendingSinceMs !== null) {
         this.maybeTriggerUnfoldingUpgrade(entity, latestFrame, nowMs);
       }
@@ -3786,11 +3863,12 @@ export class SmartCaptureOrchestrator {
     candidateFrame: RingFrameEntry,
   ): VisualGroundingActiveEntityInput[] {
     if (this.activeEntities.size === 0) return [];
-    const all = Array.from(this.activeEntities.values());
+    const all = this.pruneAndCollectLiveActiveEntities(ticket.lectureId);
+    if (all.length === 0) return [];
     const chosen: TrackedEntity[] = [];
     const chosenIds = new Set<string>();
 
-    // Always include explicit targetEntityId first if present
+    // Always include explicit targetEntityId first if present and still live
     if (ticket.targetEntityId) {
       const explicit = this.activeEntities.get(ticket.targetEntityId);
       if (explicit) {

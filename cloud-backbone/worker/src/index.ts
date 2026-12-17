@@ -641,7 +641,7 @@ async function handleVisualGroundingRequest(params: {
       throw new CloudApiError(400, 'INVALID_REQUEST');
     }
 
-    const catalogModels = await adminStore.listModels();
+    const catalogModels = await adminStore.listModels({ includeUsageStats: false });
     const dbGeminiKeys = await adminStore.listProviderKeys('gemini');
     const hasDbGeminiKey = dbGeminiKeys.some((k) => k.enabled && k.status !== 'invalid');
     const resolvedVisionModel = resolveVisionModelFromCatalog(catalogModels, rawMode, env, {

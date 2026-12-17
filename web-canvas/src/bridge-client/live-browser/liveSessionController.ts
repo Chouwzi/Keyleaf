@@ -659,6 +659,14 @@ export class LiveSessionController {
     this.smartCapture.dismissCapture(blockId, dHash, entityId);
   }
 
+  notifyScreenCaptureRedacted(
+    blockId: string,
+    entityId?: string,
+    dHashes?: readonly string[],
+  ): void {
+    this.smartCapture.notifyCaptureRedacted(blockId, entityId, dHashes);
+  }
+
   handleExternalStageStatus(status: ParsedMeetCallStatus): void {
     if (this.disposed) return;
     this.lastExtensionStatus = status;

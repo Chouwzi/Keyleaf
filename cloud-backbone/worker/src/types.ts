@@ -842,7 +842,7 @@ export interface ServerErrorLogRow {
 
 export type SynthesisCacheStatus = 'miss' | 'prompt_hit' | 'server_hit';
 export type CacheableSynthesisAction = 'ask' | 'polish' | 'rebuild';
-export type AdminUsageActionKey = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+export type AdminUsageActionKey = AiUsageAction;
 
 export interface SynthesisCacheEntry {
   userId: string;

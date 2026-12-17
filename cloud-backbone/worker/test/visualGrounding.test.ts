@@ -725,7 +725,10 @@ describe('Hosted Visual Grounding HTTP Endpoint (Real Worker + Real SQLite D1)',
         expect(prompt.contextJson).toContain(
           '[Visual (screen_capture, read-only): Exercise 3 - Solve x^2 - 5x + 6 = 0]',
         );
-        expect(prompt.contextJson).toContain('[Visual (screen_capture, read-only): Redacted Slide]');
+        expect(prompt.contextJson).toContain(
+          '[Visual (screen_capture, read-only): Blurred screen capture]',
+        );
+        expect(prompt.contextJson).not.toContain('Redacted Slide');
         expect(prompt.contextJson).not.toContain('cap_secret_crop_ref');
         expect(prompt.contextJson).not.toContain('0123456789abcdef');
         expect(prompt.contextJson).not.toContain('SENSITIVE_PHONE_555_0199');
@@ -2197,31 +2200,145 @@ describe('Security Hardening Regressions (HIGH-1, HIGH-2, MEDIUM-1..3)', () => {
       expect(flash25Row?.totalTokens).toBe(12_000);
       expect(flash25Row?.estimatedCostUsd).toBeGreaterThan(0);
 
-      // Verify InMemoryAdminStore overview parity for visual_grounding
+      // Verify /v1/admin/usage/summary, /v1/admin/usage/users, and /v1/admin/usage/users/:id include visual_grounding in D1
+      const usageSummaryRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/usage/summary?range=24h', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${admin.accessToken}` },
+        }),
+        env,
+      );
+      expect(usageSummaryRes.status).toBe(200);
+      const usageSummary = (await usageSummaryRes.json()) as {
+        totals: { aiRequests: number; totalTokens: number; netCostUsd: number };
+        series: {
+          byAction: Array<{ action: string; requests: number; inputTokens: number; outputTokens: number }>;
+        };
+      };
+      expect(usageSummary.totals.aiRequests).toBe(1);
+      expect(usageSummary.totals.totalTokens).toBe(12_000);
+      expect(usageSummary.totals.netCostUsd).toBeGreaterThan(0);
+      const d1VisAction = usageSummary.series.byAction.find((a) => a.action === 'visual_grounding');
+      expect(d1VisAction).toBeDefined();
+      expect(d1VisAction?.requests).toBe(1);
+      expect(d1VisAction?.inputTokens).toBe(10_000);
+      expect(d1VisAction?.outputTokens).toBe(2_000);
+
+      const usageUsersRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/admin/usage/users?range=24h', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${admin.accessToken}` },
+        }),
+        env,
+      );
+      expect(usageUsersRes.status).toBe(200);
+      const usageUsers = (await usageUsersRes.json()) as {
+        items: Array<{ userId: string; period: { aiRequests: number; totalTokens: number } }>;
+      };
+      const d1UserRow = usageUsers.items.find((row) => row.userId === user.userId);
+      expect(d1UserRow?.period.aiRequests).toBe(1);
+      expect(d1UserRow?.period.totalTokens).toBe(12_000);
+
+      const usageUserDetailRes = await worker.fetch(
+        new Request(`https://api.keyleaf.dev/v1/admin/usage/users/${user.userId}?range=24h`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${admin.accessToken}` },
+        }),
+        env,
+      );
+      expect(usageUserDetailRes.status).toBe(200);
+      const usageUserDetail = (await usageUserDetailRes.json()) as {
+        period: { aiRequests: number; totalTokens: number };
+        byAction: Array<{ action: string; requests: number }>;
+      };
+      expect(usageUserDetail.period.aiRequests).toBe(1);
+      expect(usageUserDetail.period.totalTokens).toBe(12_000);
+      expect(usageUserDetail.byAction.find((a) => a.action === 'visual_grounding')?.requests).toBe(1);
+
+      // Verify InMemoryAdminStore overview + usage analytics parity for visual_grounding
+      // AND verify handleVisualGroundingRequest passes { includeUsageStats: false } to listModels()
       const memSync = new InMemorySyncStorageBackend(() => FIXED_NOW);
       const memAdmin = new InMemoryAdminStore({ syncBackend: memSync, env, clock: () => FIXED_NOW });
-      await memAdmin.recordUsageEvent({
-        userId: user.userId,
-        lectureId: 'lec-m3-mem',
-        action: 'visual_grounding',
-        provider: 'gemini',
-        modelId: 'gemini-2.5-flash',
-        clientMode: 'hosted',
-        statusCode: 200,
-        latencyMs: 120,
-        inputTokens: 10_000,
-        outputTokens: 2_000,
-        estimatedCostUsd: 0.008,
-        audioBytes: 0,
-        createdAt: FIXED_NOW,
+      const listModelsCalls: Array<unknown> = [];
+      const origListModels = memAdmin.listModels.bind(memAdmin);
+      memAdmin.listModels = async (opts) => {
+        listModelsCalls.push(opts);
+        return origListModels(opts);
+      };
+      const memWorker = createCloudBackboneWorker({
+        clock: () => FIXED_NOW,
+        logSink: () => {},
+        adminStore: memAdmin,
+        fetchFn: (async () =>
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          selected_frame_index: 0,
+                          visual_adds_value: true,
+                          artifact_type: 'math_derivation',
+                          canonical_label: 'Theorem 1',
+                          confidence: 0.95,
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: {
+                promptTokenCount: 10_000,
+                candidatesTokenCount: 2_000,
+                totalTokenCount: 12_000,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )) as typeof fetch,
       });
+      const memUser = await registerUser(memWorker, env, 'mem-vis@keyleaf.dev');
+      const memVisRes = await memWorker.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/visual_grounding', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${memUser.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            lectureId: 'lec-m3-mem',
+            mode: 'ground',
+            frames: [{ mimeType: 'image/webp', base64: webpB64, capturedAtMs: 1000 }],
+          }),
+        }),
+        env,
+      );
+      expect(memVisRes.status).toBe(200);
+      expect(listModelsCalls).toEqual([{ includeUsageStats: false }]);
+
       const memOverview = await memAdmin.getOverview('24h', [], 0);
       expect(memOverview.kpis.aiRequests).toBe(1);
       expect(memOverview.kpis.totalTokens).toBe(12_000);
-      expect(memOverview.kpis.estimatedAiCostUsd).toBe(0.008);
+      expect(memOverview.kpis.estimatedAiCostUsd).toBeGreaterThan(0);
       expect(memOverview.series.modeShare.hostedRequests).toBe(1);
       expect(
         memOverview.series.usageByModel.find((m) => m.modelId === 'gemini-2.5-flash')?.requests,
+      ).toBe(1);
+
+      const memUsageSummary = await memAdmin.getUsageSummary('24h', {
+        systemConfigCache: { hits: 0, misses: 0, ttlSec: 60, ttlMs: 60_000 },
+        jwksCache: { hits: 0, misses: 0, entries: 0, ttlSec: 300, ttlMs: 300_000 },
+      });
+      expect(memUsageSummary.totals.aiRequests).toBe(1);
+      expect(memUsageSummary.totals.totalTokens).toBe(12_000);
+      expect(
+        memUsageSummary.series.byAction.find((a) => a.action === 'visual_grounding')?.requests,
+      ).toBe(1);
+      const memUsageDetail = await memAdmin.getUsageUserDetail(memUser.userId, '24h');
+      expect(memUsageDetail?.period.aiRequests).toBe(1);
+      expect(
+        memUsageDetail?.byAction.find((a) => a.action === 'visual_grounding')?.requests,
       ).toBe(1);
     } finally {
       db.close();

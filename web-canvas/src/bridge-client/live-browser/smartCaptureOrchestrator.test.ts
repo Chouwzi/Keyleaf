@@ -3704,4 +3704,214 @@ describe('SmartCaptureOrchestrator real pipeline integration', () => {
     expect(assetStore.assets.size).toBe(0);
     orchestrator.dispose();
   });
+
+  it('removes blurred screen_capture entities from VLM activeEntities and ROI tracking on notebook.editBlock and defensively prunes user_locked/redacted blocks', async () => {
+    let nowMs = 1_710_002_000_000;
+    const clock = () => nowMs;
+    const { store, lectureId } = createTestStore(clock);
+    const assetStore = createInMemoryAssetStore();
+    const observedCalls: Array<{
+      mode: 'triage' | 'ground';
+      activeEntities: readonly { entityId: string; canonicalLabel: string }[];
+    }> = [];
+
+    let groundSeq = 0;
+    const orchestrator = new SmartCaptureOrchestrator({
+      store,
+      onBlockDeltas: () => undefined,
+      storage: assetStore,
+      clock,
+      getAudioElapsedMs: () => nowMs - 1_710_002_000_000,
+      sleep: async () => undefined,
+      groundVisual: async (req) => {
+        observedCalls.push({
+          mode: req.mode,
+          activeEntities: (req.activeEntities ?? []).map((e) => ({
+            entityId: e.entityId,
+            canonicalLabel: e.canonicalLabel,
+          })),
+        });
+        if (req.mode === 'triage') {
+          return makeDefaultGroundResult({
+            visualAddsValue: false,
+            isCapturableArtifact: false,
+            artifactType: 'none_noise',
+          });
+        }
+        groundSeq += 1;
+        return makeDefaultGroundResult({
+          canonicalLabel:
+            groundSeq === 1
+              ? 'Confidential Payroll Table 99182'
+              : groundSeq === 2
+                ? 'Private Medical Chart 44210'
+                : `Safe Follow-Up Slide ${groundSeq}`,
+          ocrSummary: `OCR details ${groundSeq}`,
+          targetBox2d: [120, 80, 620, 880],
+        });
+      },
+    });
+
+    const hostLink = new BrowserLiveHostLink({
+      store,
+      clock,
+      smartCaptureOrchestrator: orchestrator,
+    });
+
+    orchestrator.startSession({
+      lectureId,
+      displaySurface: 'browser',
+      trackLabel: 'Google Meet',
+      isMeetingTabTrack: true,
+    });
+
+    // 1. Capture sensitive entity #1 via manual snap
+    const slide1 = createSlideCanvas(320, 180);
+    drawTextStrokes(slide1, 30, 30, 240, 30, 101, [15, 23, 42], 1.1);
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_blur_1',
+      capturedAtMs: 4_000,
+      width: 320,
+      height: 180,
+      rgba: slide1.rgba,
+      displaySurface: 'browser',
+    });
+    nowMs += 2_000;
+    orchestrator.tick(nowMs);
+    await orchestrator.triggerManualCapture(lectureId);
+
+    const block1 = store.getActiveBlocks(lectureId).find(isScreenCaptureBlock)!;
+    expect(block1).toBeDefined();
+    const payload1 = parseScreenCapturePayload(block1.contentMd)!;
+    expect(payload1.title).toBe('Confidential Payroll Table 99182');
+    expect(orchestrator.getMetrics().activeEntityCount).toBe(1);
+
+    // 2. User clicks Blur -> BrowserLiveHostLink handles notebook.editBlock with redacted: true
+    hostLink.send({
+      frame: 'intent_req',
+      intentId: 'i_blur_cap_1',
+      domain: 'notebook',
+      op: 'notebook.editBlock',
+      payload: {
+        lectureId,
+        blockId: block1.id,
+        type: 'code',
+        codeLang: SCREEN_CAPTURE_CODE_LANG,
+        contentMd: serializeScreenCapturePayload({
+          ...payload1,
+          title: 'Blurred screen capture',
+          ocrSummary: '',
+          redacted: true,
+        }),
+      },
+    });
+    expect(orchestrator.getMetrics().activeEntityCount).toBe(0);
+
+    // 3. Heavy ink growth inside entity #1's former ROI MUST NOT spawn any ROI ground VLM ticket!
+    const groundsBeforeRoi = groundSeq;
+    nowMs += 25_000;
+    const slide1Heavy = createSlideCanvas(320, 180);
+    slide1Heavy.rgba.set(slide1.rgba);
+    drawTextStrokes(slide1Heavy, 30, 70, 240, 70, 202, [15, 23, 42], 1.8);
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_blur_1_ink',
+      capturedAtMs: 29_000,
+      width: 320,
+      height: 180,
+      rgba: slide1Heavy.rgba,
+      displaySurface: 'browser',
+    });
+    nowMs += 4_000;
+    orchestrator.tick(nowMs);
+    await orchestrator.flush();
+    expect(groundSeq).toBe(groundsBeforeRoi);
+
+    // 4. Subsequent capture #2 MUST NOT leak entity #1's pre-Blur canonicalLabel in activeEntities!
+    nowMs += 2_000;
+    const slide2 = createSlideCanvas(320, 180);
+    drawTextStrokes(slide2, 40, 110, 260, 110, 303, [20, 60, 140], 1.3);
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_blur_2',
+      capturedAtMs: 35_000,
+      width: 320,
+      height: 180,
+      rgba: slide2.rgba,
+      displaySurface: 'browser',
+    });
+    nowMs += 2_000;
+    orchestrator.tick(nowMs);
+    await orchestrator.triggerManualCapture(lectureId);
+
+    expect(groundSeq).toBe(2);
+    const groundCallsAfter2 = observedCalls.filter((c) => c.mode === 'ground');
+    expect(groundCallsAfter2[1]!.activeEntities).toEqual([]);
+
+    const block2 = store
+      .getActiveBlocks(lectureId)
+      .filter(isScreenCaptureBlock)
+      .find((b) => b.id !== block1.id)!;
+    const payload2 = parseScreenCapturePayload(block2.contentMd)!;
+    expect(payload2.title).toBe('Private Medical Chart 44210');
+    expect(orchestrator.getMetrics().activeEntityCount).toBe(1);
+
+    // 5. Defensive live-block guard: mutate block #2 directly in NotebookStore to user_locked + redacted
+    //    WITHOUT calling notifyCaptureRedacted -> both ROI evaluation AND selectHybridTop8Entities MUST skip & prune it!
+    store.applyUserEditBlock({
+      lectureId,
+      blockId: block2.id,
+      type: 'code',
+      codeLang: SCREEN_CAPTURE_CODE_LANG,
+      contentMd: serializeScreenCapturePayload({
+        ...payload2,
+        title: 'Blurred screen capture',
+        ocrSummary: '',
+        redacted: true,
+      }),
+    });
+
+    // Ink growth in block #2's ROI must NOT trigger ROI ground VLM ticket (defensively pruned!)
+    nowMs += 25_000;
+    const slide2Heavy = createSlideCanvas(320, 180);
+    slide2Heavy.rgba.set(slide2.rgba);
+    drawTextStrokes(slide2Heavy, 40, 140, 260, 140, 404, [20, 60, 140], 1.8);
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_blur_2_ink',
+      capturedAtMs: 62_000,
+      width: 320,
+      height: 180,
+      rgba: slide2Heavy.rgba,
+      displaySurface: 'browser',
+    });
+    nowMs += 4_000;
+    orchestrator.tick(nowMs);
+    await orchestrator.flush();
+    expect(groundSeq).toBe(2);
+    expect(orchestrator.getMetrics().activeEntityCount).toBe(0);
+
+    // Next VLM call #3 receives ZERO leaked labels from either redacted block!
+    nowMs += 2_000;
+    const slide3 = createSlideCanvas(320, 180);
+    drawTextStrokes(slide3, 50, 45, 250, 130, 505, [120, 30, 30], 1.2);
+    orchestrator.ingestVideoFrame({
+      frameId: 'vf_blur_3',
+      capturedAtMs: 68_000,
+      width: 320,
+      height: 180,
+      rgba: slide3.rgba,
+      displaySurface: 'browser',
+    });
+    nowMs += 2_000;
+    orchestrator.tick(nowMs);
+    await orchestrator.triggerManualCapture(lectureId);
+
+    expect(groundSeq).toBe(3);
+    for (const call of observedCalls) {
+      for (const entity of call.activeEntities) {
+        expect(entity.canonicalLabel).not.toContain('Confidential Payroll');
+        expect(entity.canonicalLabel).not.toContain('Private Medical');
+      }
+    }
+
+    hostLink.dispose();
+  });
 });

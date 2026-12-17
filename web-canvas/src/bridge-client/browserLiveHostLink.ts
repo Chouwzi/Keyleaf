@@ -115,6 +115,7 @@ import {
   runLiveStudioMindmapGeneration,
   type MindmapRunParams,
 } from './live-browser/pcStudioMindmap';
+import type { SmartCaptureOrchestrator } from './live-browser/smartCaptureOrchestrator';
 import { StudioArtifactsStore } from './live-browser/studioArtifactsStore';
 import {
   buildStudioSourceContext,
@@ -269,6 +270,7 @@ export interface BrowserLiveHostLinkOptions {
   secretSessionStorage?: Storage | null;
   studioArtifactsStore?: StudioArtifactsStore;
   audioRecoveryStore?: AudioRecoveryStore;
+  smartCaptureOrchestrator?: SmartCaptureOrchestrator;
   clock?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -553,6 +555,7 @@ export class BrowserLiveHostLink implements HostLink {
       audioSessionFactory: options.audioSessionFactory ?? createRealBrowserAudioSession,
       aiClient: this.aiClient,
       audioRecoveryStore: options.audioRecoveryStore,
+      smartCaptureOrchestrator: options.smartCaptureOrchestrator,
       hosted: {
         isActive: () => self.isHostedModeActive(),
         getServiceFingerprintContext: () => {
@@ -1133,12 +1136,21 @@ export class BrowserLiveHostLink implements HostLink {
       }
 
       case 'notebook.editBlock': {
+        const existing = this.store
+          .getBlocks(frame.payload.lectureId)
+          .find((b) => b.id === frame.payload.blockId);
         const mutations = this.store.applyUserEditBlock(frame.payload);
         if (mutations.length > 0) {
           this.sessionController.recordUserBlockEdit(
             frame.payload.lectureId,
             frame.payload.blockId,
             'edited_from_ai',
+          );
+          this.maybeNotifyScreenCaptureRedacted(
+            frame.payload.lectureId,
+            frame.payload.blockId,
+            existing,
+            frame.payload.contentMd,
           );
         }
         this.enqueueUserBlockEdit(frame.payload.lectureId, mutations);
@@ -1446,6 +1458,8 @@ export class BrowserLiveHostLink implements HostLink {
 
     const mutations = this.store.applyUserDeleteBlock(lectureId, blockId);
     if (mutations.length > 0) {
+      this.sessionController.recordUserBlockDelete(lectureId, blockId, existing ?? null);
+      this.enqueueUserBlockDelete(lectureId, blockId);
       if (wasUserLocked) {
         this.emitNotebookReset();
       } else {
@@ -1471,6 +1485,33 @@ export class BrowserLiveHostLink implements HostLink {
     ).deleteScreenCaptureAssets;
     if (typeof fn !== 'function') return;
     await fn(assetIds).catch(() => undefined);
+  }
+
+  private maybeNotifyScreenCaptureRedacted(
+    lectureId: string,
+    blockId: string,
+    existing: NoteBlock | undefined,
+    nextContentMd: string,
+  ): void {
+    if (!existing || !isScreenCaptureBlock(existing)) return;
+    const existingPayload = parseScreenCapturePayload(existing.contentMd);
+    const nextPayload = parseScreenCapturePayload(nextContentMd);
+    const updatedBlock = this.store.getBlocks(lectureId).find((b) => b.id === blockId);
+    if (nextPayload?.redacted !== true && updatedBlock?.status !== 'user_locked') {
+      return;
+    }
+    const dHashes = new Set<string>();
+    for (const rev of existingPayload?.revisions ?? []) {
+      if (rev.dHash) dHashes.add(rev.dHash);
+    }
+    for (const rev of nextPayload?.revisions ?? []) {
+      if (rev.dHash) dHashes.add(rev.dHash);
+    }
+    this.sessionController.notifyScreenCaptureRedacted(
+      blockId,
+      nextPayload?.entityId ?? existingPayload?.entityId,
+      [...dHashes],
+    );
   }
 
   private extractScreenCaptureCleanup(

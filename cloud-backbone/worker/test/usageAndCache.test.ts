@@ -755,6 +755,7 @@ describe('Token Parsing, Cache-Aware Costing, Tenant-Isolated Server Cache & Adm
         'ask',
         'polish',
         'rebuild',
+        'visual_grounding',
       ]);
       expect(summary.series.byAction.find((a) => a.action === 'ask')?.requests).toBe(2);
       expect(summary.series.byAction.find((a) => a.action === 'polish')?.requests).toBe(1);

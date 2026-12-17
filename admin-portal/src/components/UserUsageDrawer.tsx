@@ -30,6 +30,7 @@ const ACTION_LABELS: Record<UsageActionKind, string> = {
   ask: 'Ask Notes',
   polish: 'Polish Notes',
   rebuild: 'Rebuild Notes',
+  visual_grounding: 'Screen Capture',
 };
 
 const CHART_COLORS = [

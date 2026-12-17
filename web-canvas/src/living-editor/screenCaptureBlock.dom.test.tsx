@@ -838,6 +838,151 @@ describe('ScreenCaptureBlockNode DOM & TipTap integration', () => {
       pixelateCaptureImageBytes(bomb.buffer, 'image/webp', [0, 0, 1, 1], 320, 180),
     ).rejects.toThrow(/dimensions/i);
   });
+
+  it('commits Blur with addToHistory:false so Ctrl+Z / editor.commands.undo() never restores unredacted metadata', async () => {
+    const fakeIdb = new DomFakeIndexedDB();
+    activeFakeIdb = fakeIdb;
+    vi.stubGlobal('indexedDB', { open: fakeIdb.open });
+
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_crop_1', revId: 'rev_1' }), makeWebpBytes(0x31, 64));
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_full_1', revId: 'rev_1', role: 'full_stage' }), makeWebpBytes(0x32, 96));
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_crop_2', revId: 'rev_2' }), makeWebpBytes(0x33, 64));
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_full_2', revId: 'rev_2', role: 'full_stage' }), makeWebpBytes(0x34, 96));
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_crop_3', revId: 'rev_3' }), makeWebpBytes(0x35, 64));
+    await putScreenCaptureAsset(makeAssetMeta({ id: 'cap_full_3', revId: 'rev_3', role: 'full_stage' }), makeWebpBytes(0x36, 96));
+
+    let urlSeq = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:keyleaf-undo-blur-${++urlSeq}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({
+      width: 640,
+      height: 360,
+      close: vi.fn(),
+    })));
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => ({
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      fillRect: vi.fn(),
+      imageSmoothingEnabled: true,
+      fillStyle: '',
+    }) as unknown as CanvasRenderingContext2D);
+    let blobSeq = 0;
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb, type) => {
+      const next = makeWebpBytes(0xb0 + ++blobSeq, 72);
+      cb(new Blob([next.slice().buffer], { type: type ?? 'image/webp' }));
+    });
+
+    const onEditBlock = vi.fn();
+    let mountedEditor: ReturnType<typeof createLivingEditor> | null = null;
+
+    const siblingBlock: NoteBlock = {
+      id: 'blk_para_1',
+      lectureId: 'lec_1',
+      sortKey: '0000V',
+      type: 'paragraph',
+      contentMd: 'Original sibling note',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 10_000,
+      audioEndMs: 12_000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1_710_000_000_000,
+    };
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={1}
+          hydrateGeneration={1}
+          blocks={[siblingBlock, makeBlock()]}
+          pendingPatch={null}
+          mode="edit"
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onEditBlock={onEditBlock}
+          onEditorReady={(ed) => {
+            mountedEditor = ed;
+          }}
+        />,
+      );
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(mountedEditor).not.toBeNull();
+
+    // Perform a real user text edit on the sibling paragraph so ProseMirror history is non-empty
+    await act(async () => {
+      mountedEditor!.commands.insertContentAt(2, 'EDITED ');
+      await Promise.resolve();
+    });
+
+    // Click Blur on the screenCaptureBlock
+    const blurBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Blur capture"]')!;
+    await act(async () => {
+      blurBtn.click();
+      await Promise.resolve();
+    });
+    await flushMicrotasks(12);
+
+    const readCaptureNodeAttrs = () => {
+      let attrs: Record<string, unknown> | null = null;
+      mountedEditor!.state.doc.forEach((child) => {
+        if (child.type.name === 'screenCaptureBlock' && child.attrs.blockId === 'blk_cap_1') {
+          attrs = child.attrs as Record<string, unknown>;
+        }
+      });
+      return attrs as { contentMd: string; status: string } | null;
+    };
+
+    const attrsAfterBlur = readCaptureNodeAttrs()!;
+    expect(attrsAfterBlur.status).toBe('user_locked');
+    expect(parseScreenCapturePayload(attrsAfterBlur.contentMd)).toMatchObject({
+      redacted: true,
+      title: 'Blurred screen capture',
+      ocrSummary: '',
+    });
+
+    const editCallsAfterBlur = onEditBlock.mock.calls.length;
+
+    // Invoke Ctrl+Z / undo twice: sibling paragraph reverts, screenCaptureBlock NEVER un-blurs!
+    await act(async () => {
+      mountedEditor!.commands.undo();
+      mountedEditor!.commands.undo();
+      await Promise.resolve();
+    });
+    await flushMicrotasks(6);
+
+    const attrsAfterUndo = readCaptureNodeAttrs()!;
+    expect(attrsAfterUndo.status).toBe('user_locked');
+    const parsedAfterUndo = parseScreenCapturePayload(attrsAfterUndo.contentMd)!;
+    expect(parsedAfterUndo.redacted).toBe(true);
+    expect(parsedAfterUndo.title).toBe('Blurred screen capture');
+    expect(parsedAfterUndo.ocrSummary).toBe('');
+    expect(attrsAfterUndo.contentMd).not.toContain('Question 2: Quadratic Roots');
+    expect(attrsAfterUndo.contentMd).not.toContain('99182');
+
+    // Sibling paragraph edit DID undo normally
+    expect(mountedEditor!.state.doc.child(0).textContent).toBe('Original sibling note');
+
+    // Verify no subsequent onEditBlock call ever emitted unredacted screen_capture JSON
+    for (const call of onEditBlock.mock.calls.slice(editCallsAfterBlur)) {
+      const arg = call[0] as { blockId?: string; contentMd?: string };
+      if (arg?.blockId === 'blk_cap_1') {
+        expect(arg.contentMd).not.toContain('99182');
+        expect(arg.contentMd).not.toContain('Question 2: Quadratic Roots');
+      }
+    }
+  });
 });
 
 describe('SmartCaptureToolbarButton DOM, keyboard accessibility, and UX compliance', () => {

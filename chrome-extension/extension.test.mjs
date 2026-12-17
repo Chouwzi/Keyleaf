@@ -2538,6 +2538,112 @@ async function main() {
     }
   });
 
+  await runTest('tabs.onUpdated emits MEET_STAGE_PURGE before ending call on YouTube loading+url navigations', async () => {
+    const extUrl = 'chrome-extension://keyleaf-test/';
+    const panelSender = { url: extUrl + 'sidepanel.html' };
+    const ytSender = (tabId, windowId, url = 'https://www.youtube.com/watch?v=OldVid11111') => ({
+      frameId: 0,
+      url,
+      tab: { id: tabId, windowId, active: true },
+    });
+    const ev = (capture) => ({ addListener(fn) { capture?.(fn); } });
+
+    let onMessage;
+    let onConnect;
+    let onTabUpdated;
+    const broadcasts = [];
+    const chromeApi = {
+      runtime: {
+        getURL: (file) => extUrl + file,
+        onInstalled: ev(),
+        onStartup: ev(),
+        onMessage: ev((fn) => { onMessage = fn; }),
+        onConnect: ev((fn) => { onConnect = fn; }),
+      },
+      sidePanel: { setPanelBehavior: async () => {}, open: async () => {} },
+      scripting: {
+        getRegisteredContentScripts: async () => [],
+        registerContentScripts: async () => {},
+        insertCSS: async () => {},
+        executeScript: async () => {},
+      },
+      storage: {
+        local: { setAccessLevel: async () => {}, get: async () => ({}), set: async () => {}, remove: async () => {} },
+        sync: { setAccessLevel: async () => {}, get: async () => ({}), set: async () => {} },
+        session: { get: async () => ({}), set: async () => {} },
+        onChanged: ev(),
+      },
+      tabs: {
+        query: async () => [],
+        sendMessage: async () => {},
+        onRemoved: ev(),
+        onDetached: ev(),
+        onAttached: ev(),
+        onActivated: ev(),
+        onUpdated: ev((fn) => { onTabUpdated = fn; }),
+      },
+      windows: { onRemoved: ev() },
+    };
+
+    const sandbox = { URL, Date, Math, Set, Map, Array, Object, Promise, Number, String, Boolean, JSON };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'workspace-config.js'), 'utf8'), sandbox);
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, 'background.js'), 'utf8'), sandbox);
+    sandbox.__KeyleafCreateBackgroundController(chromeApi).install();
+
+    const callMsg = (msg, sender) => new Promise((resolve) => {
+      if (onMessage(msg, sender, resolve) !== true) resolve(null);
+    });
+
+    let panelMsg;
+    onConnect({
+      name: 'keyleaf-meeting-panel',
+      sender: panelSender,
+      onMessage: ev((fn) => { panelMsg = fn; }),
+      onDisconnect: ev(),
+      postMessage: (msg) => broadcasts.push(structuredClone(msg)),
+    });
+    panelMsg({ windowId: 12 });
+    await new Promise((r) => setImmediate(r));
+
+    // Case 1: Active YouTube watch tab navigates via full-page load to YouTube home ({ status: 'loading', url })
+    await callMsg(
+      { type: 'MEET_CALL_STATUS', inCall: true, provider: 'youtube', callCode: 'OldVid11111', presenting: true, stageSource: 'video' },
+      ytSender(77, 12),
+    );
+    broadcasts.length = 0;
+
+    onTabUpdated(77, { status: 'loading', url: 'https://www.youtube.com/' }, { id: 77, windowId: 12 });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const purgeIdx1 = broadcasts.findIndex((m) => m.type === 'MEET_STAGE_PURGE');
+    const endSyncEvents1 = broadcasts.filter((m) => m.type === 'MEET_STATUS_SYNC' && m.callStatus?.inCall === false);
+    const endIdx1 = broadcasts.findIndex((m) => m.type === 'MEET_STATUS_SYNC' && m.callStatus?.inCall === false);
+    assert.ok(purgeIdx1 >= 0, 'MEET_STAGE_PURGE must be emitted on loading+url leave from YouTube watch');
+    assert.equal(broadcasts[purgeIdx1].purge.reason, 'session_ended');
+    assert.equal(endSyncEvents1.length, 1, 'endMeetingSync must emit inCall:false once without duplicate status syncs');
+    assert.ok(purgeIdx1 < endIdx1, 'MEET_STAGE_PURGE must precede inCall:false status sync');
+
+    // Case 2: Active YouTube watch tab navigates via full-page load to a DIFFERENT video ({ status: 'loading', url: ...?v=NewVid99999 })
+    await callMsg(
+      { type: 'MEET_CALL_STATUS', inCall: true, provider: 'youtube', callCode: 'OldVid11111', presenting: true, stageSource: 'video' },
+      ytSender(77, 12),
+    );
+    broadcasts.length = 0;
+
+    onTabUpdated(77, { status: 'loading', url: 'https://www.youtube.com/watch?v=NewVid99999' }, { id: 77, windowId: 12 });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+
+    const purgeIdx2 = broadcasts.findIndex((m) => m.type === 'MEET_STAGE_PURGE');
+    const endIdx2 = broadcasts.findIndex((m) => m.type === 'MEET_STATUS_SYNC' && m.callStatus?.inCall === false);
+    assert.ok(purgeIdx2 >= 0, 'MEET_STAGE_PURGE must be emitted on loading+url switch to a new YouTube video');
+    assert.equal(broadcasts[purgeIdx2].purge.reason, 'video_switched');
+    assert.equal(broadcasts[purgeIdx2].purge.videoId, 'NewVid99999');
+    assert.ok(endIdx2 > purgeIdx2, 'inCall:false must follow MEET_STAGE_PURGE on full-page reload');
+  });
+
   console.log(`\nAll ${passed} extension verification checks passed.`);
 }
 

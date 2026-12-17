@@ -333,12 +333,12 @@ function parseScreenCaptureStubFields(contentMd: string): { title: string; ocrSu
       return { title: '', ocrSummary: '' };
     }
     const obj = parsed as Record<string, unknown>;
-    const redacted = obj['redacted'] === true;
+    if (obj['redacted'] === true) {
+      return { title: 'Blurred screen capture', ocrSummary: '' };
+    }
     const title = typeof obj['title'] === 'string' ? sanitizePromptSegment(obj['title'], 120) : '';
     const ocrSummary =
-      !redacted && typeof obj['ocrSummary'] === 'string'
-        ? sanitizePromptSegment(obj['ocrSummary'], 320)
-        : '';
+      typeof obj['ocrSummary'] === 'string' ? sanitizePromptSegment(obj['ocrSummary'], 320) : '';
     return { title, ocrSummary };
   } catch {
     // Non-JSON or truncated payload still produces a clean read-only placeholder.

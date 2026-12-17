@@ -3,7 +3,12 @@ export type UsageRange = '24h' | '7d' | '30d' | '90d';
 
 export type AdminRoutePath = '/' | '/usage' | '/models' | '/users' | '/content' | '/system';
 
-export type UsageActionKind = 'chunk_synthesis' | 'ask' | 'polish' | 'rebuild';
+export type UsageActionKind =
+  | 'chunk_synthesis'
+  | 'ask'
+  | 'polish'
+  | 'rebuild'
+  | 'visual_grounding';
 export type CachePurgeScope = 'expired' | 'all' | 'user';
 export type UsageQuotaStatusFilter = 'all' | 'near_quota' | 'over_limit';
 export type UsageUsersSort =

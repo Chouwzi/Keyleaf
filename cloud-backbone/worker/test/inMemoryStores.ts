@@ -1837,12 +1837,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
   }
 
   private static isAiAction(action: UsageEventRecord['action']): action is AdminUsageActionKey {
-    return (
-      action === 'chunk_synthesis' ||
-      action === 'ask' ||
-      action === 'polish' ||
-      action === 'rebuild'
-    );
+    return isAiUsageAction(action);
   }
 
   private aggregateAiEvents(events: readonly UsageEventRecord[]) {

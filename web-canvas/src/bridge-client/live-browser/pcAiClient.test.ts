@@ -3450,4 +3450,89 @@ describe('PcAiClient thinking options sent from the settings draft', () => {
     expect(seenHttpHeaders[0]!['CF-Access-Client-Id']).toBeUndefined();
     expect(seenHttpHeaders[0]!['CF-Access-Client-Secret']).toBeUndefined();
   });
+
+  it('strips CF-Access headers in executeOpenAiVision for Google OpenAI-compat URLs while preserving them for custom CF-Access gateways', async () => {
+    const webp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+    ]);
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+      });
+      return jsonResponse({
+        choices: [{ message: { content: '{"visual_adds_value":false}' } }],
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new PcAiClient({ fetchImpl });
+
+    // 1. Google public OpenAI-compat endpoint MUST NOT receive CF-Access service token headers
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKey: 'AIza-google-openai-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gemini-2.5-flash',
+      },
+      {
+        lectureId: 'lec_cf_google',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_000, bytes: webp }],
+      },
+    );
+
+    // 2. Google Vertex Express OpenAI-compat endpoint MUST NOT receive CF-Access headers either
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://aiplatform.googleapis.com/v1beta1/openai',
+        apiKey: 'AQ.vertex-express-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gemini-3.1-flash-lite',
+      },
+      {
+        lectureId: 'lec_cf_vertex',
+        mode: 'triage',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 1_500, bytes: webp }],
+      },
+    );
+
+    // 3. Custom CF-Access-protected gateway MUST keep CF-Access headers
+    await client.completeVisualGrounding(
+      {
+        ...thinkingSettings,
+        baseUrl: 'https://gateway.example.com/v1',
+        apiKey: 'sk-gateway-key',
+        cfAccessClientId: 'cf-client-id.access',
+        cfAccessClientSecret: 'cf-client-secret',
+        liveModel: 'gpt-4.1-mini',
+      },
+      {
+        lectureId: 'lec_cf_gateway',
+        mode: 'ground',
+        frames: [{ mimeType: 'image/webp', capturedAtMs: 2_000, bytes: webp }],
+      },
+    );
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    expect(calls[0]!.headers.Authorization).toBe('Bearer AIza-google-openai-key');
+    expect(calls[0]!.headers['CF-Access-Client-Id']).toBeUndefined();
+    expect(calls[0]!.headers['CF-Access-Client-Secret']).toBeUndefined();
+
+    expect(calls[1]!.url).toBe('https://aiplatform.googleapis.com/v1beta1/openai/chat/completions');
+    expect(calls[1]!.headers.Authorization).toBe('Bearer AQ.vertex-express-key');
+    expect(calls[1]!.headers['CF-Access-Client-Id']).toBeUndefined();
+    expect(calls[1]!.headers['CF-Access-Client-Secret']).toBeUndefined();
+
+    expect(calls[2]!.url).toBe('https://gateway.example.com/v1/chat/completions');
+    expect(calls[2]!.headers.Authorization).toBe('Bearer sk-gateway-key');
+    expect(calls[2]!.headers['CF-Access-Client-Id']).toBe('cf-client-id.access');
+    expect(calls[2]!.headers['CF-Access-Client-Secret']).toBe('cf-client-secret');
+  });
 });

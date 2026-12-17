@@ -792,7 +792,39 @@ function ScreenCaptureCardHeader(props: {
   );
 }
 
-function ScreenCaptureBlockView({ node, extension, updateAttributes }: NodeViewProps) {
+function resolveScreenCaptureNodePos(
+  editor: NodeViewProps['editor'],
+  getPos: NodeViewProps['getPos'],
+  blockId: string,
+): number | null {
+  const view = editor?.view;
+  if (!view) return null;
+  const rawPos = typeof getPos === 'function' ? getPos() : undefined;
+  if (typeof rawPos === 'number' && rawPos >= 0) {
+    const atPos = view.state.doc.nodeAt(rawPos);
+    if (
+      atPos &&
+      atPos.type.name === 'screenCaptureBlock' &&
+      (!blockId || String(atPos.attrs.blockId ?? '') === blockId)
+    ) {
+      return rawPos;
+    }
+  }
+  if (!blockId) return null;
+  let foundPos: number | null = null;
+  view.state.doc.forEach((child, offset) => {
+    if (
+      foundPos === null &&
+      child.type.name === 'screenCaptureBlock' &&
+      String(child.attrs.blockId ?? '') === blockId
+    ) {
+      foundPos = offset;
+    }
+  });
+  return foundPos;
+}
+
+function ScreenCaptureBlockView({ node, extension, editor, getPos, updateAttributes }: NodeViewProps) {
   const blockId = String(node.attrs.blockId ?? '');
   const contentMd = String(node.attrs.contentMd ?? '');
   const audioStartMs = Number(node.attrs.audioStartMs ?? 0);
@@ -854,10 +886,25 @@ function ScreenCaptureBlockView({ node, extension, updateAttributes }: NodeViewP
     try {
       const updatedPayload = await redactScreenCapturePayloadAssets(payload, safeRevIndex);
       const serialized = serializeScreenCapturePayload(updatedPayload);
-      updateAttributes({
-        contentMd: serialized,
-        status: 'user_locked',
-      });
+      const resolvedPos = resolveScreenCaptureNodePos(editor, getPos, blockId);
+      if (resolvedPos !== null && editor?.view) {
+        const liveNode = editor.view.state.doc.nodeAt(resolvedPos);
+        if (liveNode) {
+          const tr = editor.view.state.tr
+            .setNodeMarkup(resolvedPos, undefined, {
+              ...liveNode.attrs,
+              contentMd: serialized,
+              status: 'user_locked',
+            })
+            .setMeta('addToHistory', false);
+          editor.view.dispatch(tr);
+        }
+      } else {
+        updateAttributes({
+          contentMd: serialized,
+          status: 'user_locked',
+        });
+      }
       setAssetVersion((v) => v + 1);
       if (blockId) {
         opts.onEditBlock?.({
@@ -872,7 +919,7 @@ function ScreenCaptureBlockView({ node, extension, updateAttributes }: NodeViewP
     } finally {
       setIsRedacting(false);
     }
-  }, [activeRevision, blockId, isPrivate, isRedacting, opts, payload, safeRevIndex, updateAttributes]);
+  }, [activeRevision, blockId, editor, getPos, isPrivate, isRedacting, opts, payload, safeRevIndex, updateAttributes]);
 
   const handleUndoCapture = useCallback(() => {
     if (!blockId) return;

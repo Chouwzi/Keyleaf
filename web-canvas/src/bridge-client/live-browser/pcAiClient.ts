@@ -264,10 +264,8 @@ function canTransmitCredentialsToUrl(targetUrl: string): boolean {
 
 function isGoogleOpenAiUrl(targetUrl: string): boolean {
   try {
-    return (
-      stripTrailingChar(new URL(targetUrl).hostname.toLowerCase(), 0x2e) ===
-      'generativelanguage.googleapis.com'
-    );
+    const host = stripTrailingChar(new URL(targetUrl).hostname.toLowerCase(), 0x2e);
+    return host === 'generativelanguage.googleapis.com' || host === 'aiplatform.googleapis.com';
   } catch {
     return false;
   }
@@ -2297,7 +2295,7 @@ export class PcAiClient implements PcAiClientLike {
     const headers = this.buildRequestHeaders(targetUrl, settings, {
       accept: 'application/json',
       authScheme: 'bearer',
-      includeCfAccess: true,
+      includeCfAccess: !isGoogleOpenAiUrl(targetUrl),
     });
 
     const userContent: Array<Record<string, unknown>> = [{ type: 'text', text: contextJson }];
