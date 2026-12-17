@@ -75,6 +75,7 @@ export type SettingsDialogProps = Readonly<{
   secretPersistence?: SecretPersistenceBridge;
   noteLanguage?: NoteLanguage;
   onChangeNoteLanguage?: (language: NoteLanguage) => void;
+  onReplayOnboarding?: () => void;
 }>;
 
 type SettingsSectionId = 'audio' | 'general' | 'ai' | 'notes';
@@ -116,6 +117,7 @@ export function SettingsDialog({
   secretPersistence,
   noteLanguage: controlledNoteLanguage,
   onChangeNoteLanguage: controlledOnChangeNoteLanguage,
+  onReplayOnboarding,
 }: SettingsDialogProps) {
   const { pushToast } = useToast();
   const { t, language, setLanguage } = useI18n();
@@ -849,6 +851,41 @@ export function SettingsDialog({
             />
           </div>
         </section>
+
+        {onReplayOnboarding ? (
+          <>
+            <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
+
+            {/* Interactive Guide Replay */}
+            <section className="flex flex-col gap-2.5" data-testid="settings-onboarding-section">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-col">
+                  <span
+                    className="text-[13.5px] font-medium"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    {t('settings.replayGuide')}
+                  </span>
+                  <span className="text-[12px]" style={{ color: 'var(--text-secondary)' }}>
+                    {t('settings.replayGuideDesc')}
+                  </span>
+                </div>
+                <CustomButton
+                  variant="secondary"
+                  visualSize="sm"
+                  data-testid="settings-replay-onboarding"
+                  onClick={() => {
+                    handleCancel();
+                    onReplayOnboarding();
+                  }}
+                >
+                  <Icon name="help-circle" size={14} />
+                  {t('settings.replayGuideAction')}
+                </CustomButton>
+              </div>
+            </section>
+          </>
+        ) : null}
 
         <div className="h-px w-full" style={{ backgroundColor: 'var(--border-subtle)' }} />
 
