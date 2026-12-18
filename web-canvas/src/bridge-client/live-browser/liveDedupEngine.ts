@@ -14,6 +14,7 @@ import {
   stripMetaPlaceholderPrefixes,
   type NormalizedAtomicBlock,
 } from '../../shared/markdownBlockNormalizer';
+import { isScreenCaptureBlock } from '../../shared/screenCapturePayload';
 
 export interface CriticalFacts {
   numbers: ReadonlySet<string>;
@@ -3214,4 +3215,84 @@ export function buildDeterministicCleanupPlan(
   }
 
   return actions;
+}
+
+/**
+ * Strict M1 monotonic gate for post-recovery deterministic cleanup (zero critical fact loss
+ * across all note styles including `custom` and `concise`, zero chronology inversions).
+ */
+export function passesStrictRecoveryMonotonicGate(
+  before: DocumentRedundancyAudit,
+  after: DocumentRedundancyAudit,
+): boolean {
+  return (
+    after.criticalFactCount >= before.criticalFactCount &&
+    after.chronologyInversions <= before.chronologyInversions &&
+    after.duplicatePairCount <= before.duplicatePairCount &&
+    after.rawMarkdownDefectCount <= before.rawMarkdownDefectCount
+  );
+}
+
+function isRecoveryCleanupScopeFence(block: NoteBlock): boolean {
+  return block.type === 'h1' || block.type === 'h2' || block.type === 'audio_bookmark';
+}
+
+function isRecoveryCleanupEligible(
+  block: NoteBlock,
+  protectedBlockIds?: ReadonlySet<string>,
+): boolean {
+  if (block.status === 'retracted' || block.status === 'user_locked') return false;
+  if (block.type === 'divider' || block.type === 'audio_bookmark') return false;
+  if (protectedBlockIds?.has(block.id)) return false;
+  if (isScreenCaptureBlock(block)) return false;
+  return true;
+}
+
+/**
+ * Expands a bounded post-recovery cleanup scope (`<= 8` backward for mid-batch page reloads,
+ * `<= 4` forward for forward-neighbor overlap) from `touchedBlockIds`, STOPPING STRICTLY at
+ * `h1`, `h2`, or `audio_bookmark` fences and excluding `user_locked`, `protectedBlockIds`,
+ * `divider`, and `screen_capture` blocks.
+ */
+function expandRecoveryScopeDirection(
+  active: readonly NoteBlock[],
+  startIdx: number,
+  step: -1 | 1,
+  maxCount: number,
+  protectedBlockIds: ReadonlySet<string> | undefined,
+  scope: Set<string>,
+): void {
+  let visited = 0;
+  for (let j = startIdx + step; j >= 0 && j < active.length && visited < maxCount; j += step) {
+    const candidate = active[j]!;
+    if (isRecoveryCleanupScopeFence(candidate)) break;
+    if (isRecoveryCleanupEligible(candidate, protectedBlockIds)) {
+      scope.add(candidate.id);
+      visited += 1;
+    }
+  }
+}
+
+export function buildRecoveryCleanupScope(
+  blocks: readonly NoteBlock[],
+  touchedBlockIds: ReadonlySet<string>,
+  protectedBlockIds?: ReadonlySet<string>,
+  maxBackward = 8,
+  maxForward = 4,
+): Set<string> {
+  const scope = new Set<string>();
+  if (touchedBlockIds.size === 0) return scope;
+
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  for (let idx = 0; idx < active.length; idx += 1) {
+    const anchor = active[idx]!;
+    if (!touchedBlockIds.has(anchor.id)) continue;
+    if (isRecoveryCleanupEligible(anchor, protectedBlockIds)) {
+      scope.add(anchor.id);
+    }
+    if (isRecoveryCleanupScopeFence(anchor)) continue;
+    expandRecoveryScopeDirection(active, idx, -1, maxBackward, protectedBlockIds, scope);
+    expandRecoveryScopeDirection(active, idx, 1, maxForward, protectedBlockIds, scope);
+  }
+  return scope;
 }

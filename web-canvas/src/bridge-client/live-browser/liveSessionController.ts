@@ -55,7 +55,11 @@ import {
   applyLectureAutoTitleUpdate,
   type AutoTitleRecord,
 } from './lectureAutoTitle';
-import { auditDocumentRedundancy } from './liveDedupEngine';
+import {
+  auditDocumentRedundancy,
+  buildRecoveryCleanupScope,
+  passesStrictRecoveryMonotonicGate,
+} from './liveDedupEngine';
 import type { ConsolidateStreamEvent } from './pcAiClient';
 import { importVideoAudio } from './importVideoAudio';
 import {
@@ -383,6 +387,8 @@ export class LiveSessionController {
   private readonly smartCapture: SmartCaptureOrchestrator;
   private readonly audioRecoveryStore: AudioRecoveryStore;
   private readonly audioRecoveryScheduler: AudioRecoveryScheduler;
+  private readonly pendingRecoveryCleanupIdsByLecture = new Map<string, Set<string>>();
+  private readonly recoveryPostOpChainByLecture = new Map<string, Promise<void>>();
   readonly audioRecoveryBridge: AudioRecoveryBridge;
 
   private activeSession: BrowserAudioSession | null = null;
@@ -631,13 +637,39 @@ export class LiveSessionController {
               },
             ]
           : undefined;
+      const touchedBlocks = isSpliced
+        ? [...(event.updatedBlocks ?? []), ...event.insertedBlocks]
+        : [];
+      if (isSpliced && touchedBlocks.length > 0) {
+        let pendingIds = this.pendingRecoveryCleanupIdsByLecture.get(event.lectureId);
+        if (!pendingIds) {
+          pendingIds = new Set<string>();
+          this.pendingRecoveryCleanupIdsByLecture.set(event.lectureId, pendingIds);
+        }
+        for (const blk of touchedBlocks) {
+          pendingIds.add(blk.id);
+        }
+      }
       if (this.userScopeEpoch !== expectedScopeEpoch) return;
-      void this.recordLateAudioRecovery(event.lectureId, isSpliced ? event.insertedBlocks : [], {
-        retractedBookmarkIds: [event.bookmarkBlockId],
-        rangeLabel: isSpliced ? rangeLabel : null,
-        clipCount: isSpliced ? 1 : 0,
-        recoveredTranscripts,
+      const retractedBookmarkIds =
+        event.bookmarkRetracted !== false ? [event.bookmarkBlockId] : [];
+      void this.enqueueLectureRecoveryPostOp(event.lectureId, expectedScopeEpoch, async () => {
+        await this.recordLateAudioRecovery(event.lectureId, touchedBlocks, {
+          retractedBookmarkIds,
+          rangeLabel: isSpliced ? rangeLabel : null,
+          clipCount: isSpliced ? 1 : 0,
+          recoveredTranscripts,
+        });
+        if (this.isRecoveryCleanupQuiescentForLecture(event.lectureId)) {
+          await this.runPostRecoveryDeterministicCleanup(event.lectureId, expectedScopeEpoch);
+        }
       });
+    });
+
+    // Trigger deferred post-recovery cleanup when batches settle, pause, hit 429 cooldown, dismiss, or expire.
+    this.audioRecoveryScheduler.observe(() => {
+      if (this.disposed) return;
+      this.maybeSchedulePendingRecoveryCleanups();
     });
   }
 
@@ -881,6 +913,8 @@ export class LiveSessionController {
     this.sessionCustomPromptByLecture.clear();
     this.liveSwitchPendingByLecture.clear();
     this.canonicalDirtyLectures.clear();
+    this.pendingRecoveryCleanupIdsByLecture.clear();
+    this.recoveryPostOpChainByLecture.clear();
     this.userRenamedLectureIds.clear();
     this.autoAppliedTitleByLecture.clear();
     this.transcriptStore.setUserScope(options.nextUserId);
@@ -1279,6 +1313,8 @@ export class LiveSessionController {
     void this.activeSession?.stop().catch(() => undefined);
     this.activeSession = null;
     this.audioRecoveryScheduler.dispose();
+    this.pendingRecoveryCleanupIdsByLecture.clear();
+    this.recoveryPostOpChainByLecture.clear();
     this.transcriptStore.close();
     this.snapshotStore.close();
     this.styleStateListeners.clear();
@@ -1416,6 +1452,206 @@ export class LiveSessionController {
       .catch(() => undefined);
   }
 
+  private enqueueLectureRecoveryPostOp(
+    lectureId: string,
+    expectedScopeEpoch: number,
+    task: () => Promise<void>,
+  ): Promise<void> {
+    const prev = this.recoveryPostOpChainByLecture.get(lectureId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+        await task();
+      })
+      .catch(() => undefined);
+    this.recoveryPostOpChainByLecture.set(lectureId, next);
+    void next.finally(() => {
+      if (this.recoveryPostOpChainByLecture.get(lectureId) === next) {
+        this.recoveryPostOpChainByLecture.delete(lectureId);
+      }
+    });
+    return next;
+  }
+
+  private readProtectedBlockIdsFailClosed(
+    lectureId: string,
+    blocks?: readonly NoteBlock[],
+  ): ReadonlySet<string> | null {
+    try {
+      return this.getProtectedBlockIds(lectureId, blocks);
+    } catch {
+      return null;
+    }
+  }
+
+  private isRecoveryCleanupQuiescentForLecture(lectureId: string): boolean {
+    if (this.disposed || this.consolidating || this.drainingQueue) return false;
+    if (!this.store.getLectures().some((l) => l.id === lectureId)) return false;
+
+    const snap = this.audioRecoveryScheduler.getSnapshot();
+    const views = Object.values(snap.byBlockId);
+
+    // RECORDING quiescence: defer ONLY while live pipeline is busy or a clip is actively retrying
+    // (never block indefinitely on nextAutoRetryAtMs while liveRecoveryTokens === 0).
+    if (this.captureState === 'RECORDING') {
+      if (this.chunkQueue.length > 0) return false;
+      return !views.some((v) => v.lectureId === lectureId && v.state === 'retrying');
+    }
+
+    // IDLE / PAUSED quiescence: defer while an unpaused batch targets lectureId or a clip
+    // is actively retrying / queued within the next 5s.
+    if (snap.batch && snap.batch.active && !snap.batch.paused && snap.batch.lectureId === lectureId) {
+      return false;
+    }
+    const now = this.clock();
+    for (const view of views) {
+      if (view.lectureId !== lectureId) continue;
+      if (view.state === 'retrying') return false;
+      if (
+        view.state === 'queued' &&
+        view.nextAutoRetryAtMs !== null &&
+        view.nextAutoRetryAtMs <= now + 5_000
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private maybeSchedulePendingRecoveryCleanups(lectureIdFilter?: string): void {
+    if (this.disposed) return;
+    const expectedScopeEpoch = this.userScopeEpoch;
+    for (const lectureId of Array.from(this.pendingRecoveryCleanupIdsByLecture.keys())) {
+      if (lectureIdFilter && lectureId !== lectureIdFilter) continue;
+      const pending = this.pendingRecoveryCleanupIdsByLecture.get(lectureId);
+      if (!pending || pending.size === 0) continue;
+      if (!this.isRecoveryCleanupQuiescentForLecture(lectureId)) continue;
+      void this.enqueueLectureRecoveryPostOp(lectureId, expectedScopeEpoch, () =>
+        this.runPostRecoveryDeterministicCleanup(lectureId, expectedScopeEpoch),
+      );
+    }
+  }
+
+  private partitionAppliedCleanupDeltas(applied: readonly BlockDelta[]): {
+    updatedBlocks: NoteBlock[];
+    insertedBlocks: NoteBlock[];
+    retractedBlockIds: string[];
+  } {
+    const updatedBlocks: NoteBlock[] = [];
+    const insertedBlocks: NoteBlock[] = [];
+    const retractedBlockIds: string[] = [];
+    for (const d of applied) {
+      if (d.type === 'update') updatedBlocks.push(d.block);
+      else if (d.type === 'insert') insertedBlocks.push(d.block);
+      else if (d.type === 'retract') retractedBlockIds.push(d.blockId);
+      else if (d.type === 'replace') {
+        retractedBlockIds.push(d.retractedBlockId);
+        insertedBlocks.push(d.replacement);
+      }
+    }
+    return { updatedBlocks, insertedBlocks, retractedBlockIds };
+  }
+
+  private async runCompressedCanonicalRecoveryCleanup(
+    lectureId: string,
+    touchedIds: ReadonlySet<string>,
+    prefs: NoteCapturePreferences,
+    expectedScopeEpoch: number,
+  ): Promise<void> {
+    const segs = await this.transcriptStore.getSegments(lectureId).catch(() => []);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    const cleaned = await this.snapshotStore
+      .applyCanonicalCleanup(lectureId, {
+        touchedBlockIds: touchedIds,
+        readProtectedBlockIds: (blocks) => this.readProtectedBlockIdsFailClosed(lectureId, blocks),
+        transcriptSegmentCount: segs.length,
+        noteLanguage: prefs.noteLanguage,
+        customPrompt: prefs.customSummaryPrompt,
+      })
+      .catch(() => null);
+    if (cleaned && !this.disposed && this.userScopeEpoch === expectedScopeEpoch) {
+      this.notifyStyleStateListeners();
+    }
+  }
+
+  private async runPostRecoveryDeterministicCleanup(
+    lectureId: string,
+    expectedScopeEpoch: number,
+  ): Promise<void> {
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    if (!this.store.getLectures().some((l) => l.id === lectureId)) {
+      this.pendingRecoveryCleanupIdsByLecture.delete(lectureId);
+      return;
+    }
+    if (!this.isRecoveryCleanupQuiescentForLecture(lectureId)) return;
+
+    const pending = this.pendingRecoveryCleanupIdsByLecture.get(lectureId);
+    if (!pending || pending.size === 0) return;
+    const touchedIds = new Set(pending);
+    this.pendingRecoveryCleanupIdsByLecture.delete(lectureId);
+
+    const snap = this.snapshotStore.getRecordSync(lectureId);
+    const prefs = this.resolvePreferencesForLecture(lectureId);
+    const activeStyle = this.getEffectiveStyleForLecture(
+      lectureId,
+      snap?.activeStyle ?? prefs.summaryStyle,
+    );
+    const isCompressedView =
+      this.recordingLectureId !== lectureId &&
+      Boolean(snap && snap.canonicalBlocks.length > 0) &&
+      isCompressedSummaryStyle(activeStyle);
+
+    if (isCompressedView) {
+      await this.runCompressedCanonicalRecoveryCleanup(lectureId, touchedIds, prefs, expectedScopeEpoch);
+      return;
+    }
+
+    const latestBlocks = this.store.getBlocks(lectureId);
+    const protectedBlockIds = this.readProtectedBlockIdsFailClosed(lectureId, latestBlocks);
+    if (protectedBlockIds === null) return;
+
+    const scopeBlockIds = buildRecoveryCleanupScope(latestBlocks, touchedIds, protectedBlockIds);
+    if (scopeBlockIds.size === 0) return;
+
+    const cleanupOps = runDeterministicCleanupOps(latestBlocks, protectedBlockIds, scopeBlockIds, {
+      style: 'auto',
+      enforceAntiSlop: false,
+    });
+    if (cleanupOps.length === 0) return;
+
+    const beforeAudit = auditDocumentRedundancy(latestBlocks, protectedBlockIds, { style: 'auto' });
+    const sim = applySanitizedOpsToBlocks(
+      lectureId,
+      latestBlocks,
+      this.store.getRevision() + 1,
+      cleanupOps,
+    );
+    if (sim.mutations.length === 0) return;
+
+    const afterAudit = auditDocumentRedundancy(sim.blocks, protectedBlockIds, { style: 'auto' });
+    if (!passesStrictRecoveryMonotonicGate(beforeAudit, afterAudit)) return;
+
+    const applied = this.store.applyBlockDeltas(lectureId, sim.mutations);
+    if (applied.length === 0) return;
+    this.delegate.onBlockDeltas(lectureId, this.store.getRevision(), applied);
+
+    const segs = await this.transcriptStore.getSegments(lectureId).catch(() => []);
+    if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
+    await this.snapshotStore
+      .applyCanonicalCleanup(lectureId, {
+        appliedDeltas: this.partitionAppliedCleanupDeltas(applied),
+        readProtectedBlockIds: (blocks) => this.readProtectedBlockIdsFailClosed(lectureId, blocks),
+        transcriptSegmentCount: segs.length,
+        noteLanguage: prefs.noteLanguage,
+        customPrompt: prefs.customSummaryPrompt,
+      })
+      .catch(() => undefined);
+    if (!this.disposed && this.userScopeEpoch === expectedScopeEpoch) {
+      this.notifyStyleStateListeners();
+    }
+  }
+
   async recordLateAudioRecovery(
     lectureId: string,
     recoveredBlocks: readonly NoteBlock[],
@@ -1500,6 +1736,14 @@ export class LiveSessionController {
     }
     if (this.isBusyForPolish(false)) {
       return { ok: false, reason: 'busy' };
+    }
+
+    const pendingPostOp = this.recoveryPostOpChainByLecture.get(lectureId);
+    if (pendingPostOp) {
+      await pendingPostOp;
+      if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) {
+        return { ok: false, reason: 'error' };
+      }
     }
 
     const existingSnap = await this.snapshotStore.getRecord(lectureId);
@@ -2029,6 +2273,7 @@ export class LiveSessionController {
     this.delegate.onLectureLifecycleChanged?.(lectureId, true);
     this.delegate.onCaptureStateChanged();
     this.delegate.onNotebookReset(null);
+    this.maybeSchedulePendingRecoveryCleanups(lectureId);
   }
 
   async resumeCapture(lectureId: string): Promise<CaptureActionResult> {
@@ -3180,6 +3425,11 @@ export class LiveSessionController {
       return;
     }
 
+    this.maybeSchedulePendingRecoveryCleanups(lectureId);
+    const pendingPostOp = this.recoveryPostOpChainByLecture.get(lectureId);
+    if (pendingPostOp) {
+      await pendingPostOp;
+    }
     await this.tryIdleConsolidation(lectureId, 1, 0);
     if (!this.isPostStopCancelled(lectureId, expectedToken)) {
       this.setRefinementStatus(null, 'idle', '', 0);
@@ -3446,6 +3696,7 @@ export class LiveSessionController {
     this.pendingChunksOverride = null;
     this.delegate.onCapturePendingChange(this.getPendingChunks());
     this.audioRecoveryScheduler.notifyLivePipelineIdle();
+    this.maybeSchedulePendingRecoveryCleanups();
   }
 
   private reportMasterReviewProgress(
@@ -4039,6 +4290,7 @@ export class LiveSessionController {
         );
       } else {
         this.audioRecoveryScheduler.notifyLivePipelineIdle();
+        this.maybeSchedulePendingRecoveryCleanups();
       }
     }
   }
