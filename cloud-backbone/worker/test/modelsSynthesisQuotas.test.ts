@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { generateEs256KeyPair, signEs256Jwt } from '../src/auth';
+import { D1AdminStore } from '../src/d1Storage';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
 import { handleR2AudioUpload } from '../src/r2Audio';
@@ -132,19 +133,24 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
       expect(authCatalog.userQuota?.monthlyRequestLimit).toBe(2000);
 
       // 4. Synthesis allowlist rejects disabled model (MODEL_DISABLED) & unlisted model (MODEL_NOT_AVAILABLE)
-      await db
-        .prepare(
-          `INSERT INTO ai_models (
-             id, display_name, provider, tier, roles_json, enabled,
-             supports_audio, supports_native_ogg, supports_streaming, priority,
-             max_context_tokens, input_cost_per_1m_usd, output_cost_per_1m_usd,
-             description, is_default_fast, is_default_deep, created_at, updated_at
-           ) VALUES (
-             'gemini-disabled-test', 'Gemini Disabled Test', 'gemini', 'deep', '["deep"]', 0,
-             1, 1, 1, 30, 1048576, 1.0, 5.0, 'Disabled test model', 0, 0, 1765450000000, 1765450000000
-           )`,
-        )
-        .run();
+      await new D1AdminStore(db, { env, clock: () => FIXED_NOW }).createModel({
+        id: 'gemini-disabled-test',
+        displayName: 'Gemini Disabled Test',
+        provider: 'gemini',
+        tier: 'deep',
+        roles: ['deep'],
+        enabled: false,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 30,
+        maxContextTokens: 1_048_576,
+        inputCostPer1mUsd: 1.0,
+        outputCostPer1mUsd: 5.0,
+        description: 'Disabled test model',
+        setAsDefaultFast: false,
+        setAsDefaultDeep: false,
+      });
 
       const disabledModelRes = await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/synthesis/polish', {

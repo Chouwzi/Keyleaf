@@ -94,7 +94,11 @@ export class SqliteD1TestDatabase implements D1DatabaseLike {
         const concrete = stmt as SqlitePreparedStatement;
         const params = concrete.bindings.map((v) => (v === undefined ? null : v));
         const trimmed = concrete.query.trim().toUpperCase();
-        if (trimmed.startsWith('SELECT') || trimmed.startsWith('WITH')) {
+        if (
+          trimmed.startsWith('SELECT') ||
+          trimmed.startsWith('WITH') ||
+          /\bRETURNING\b/.test(trimmed)
+        ) {
           const rows = this.sqlite.query(concrete.query).all(...params);
           results.push({ results: rows as T[], success: true });
         } else {

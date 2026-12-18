@@ -327,6 +327,18 @@ export interface UpsertSynthesisCacheInput {
   createdAt: number;
 }
 
+export interface RateLimitBucketIncrementSpec {
+  bucketKey: string;
+  windowMs: number;
+  /** Optional cap checked by subsequent specs in an atomic batch so short-window rejections never burn longer-window buckets. */
+  limit?: number;
+}
+
+export interface RateLimitBucketState {
+  count: number;
+  windowStartMs: number;
+}
+
 export interface ControlPlaneStore {
   // Models Catalog (Issue #78)
   listModels(options?: { includeUsageStats?: boolean }): Promise<AdminModelRecord[]>;
@@ -490,7 +502,11 @@ export interface ControlPlaneStore {
     bucketKey: string,
     windowMs: number,
     nowMs: number,
-  ): Promise<{ count: number; windowStartMs: number }>;
+  ): Promise<RateLimitBucketState>;
+  incrementRateLimitBucketsBatch(
+    specs: readonly RateLimitBucketIncrementSpec[],
+    nowMs: number,
+  ): Promise<RateLimitBucketState[]>;
   pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number>;
 }
 

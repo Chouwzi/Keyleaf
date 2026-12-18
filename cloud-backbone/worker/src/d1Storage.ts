@@ -21,6 +21,8 @@ import {
   type ListUsersResult,
   type PatchSystemConfigInput,
   type PatchUserInput,
+  type RateLimitBucketIncrementSpec,
+  type RateLimitBucketState,
   type RefreshTokenLogoutLookup,
   type RefreshTokenRecord,
   type RotateRefreshTokenParams,
@@ -255,6 +257,20 @@ function mapProviderKeyRow(r: Record<string, unknown>): StoredProviderKeyRecord 
   };
 }
 
+const RATE_LIMIT_UPSERT_CONFLICT_SQL = `ON CONFLICT (bucket_key) DO UPDATE SET
+  request_count = CASE
+    WHEN rate_limit_buckets.window_start_ms = excluded.window_start_ms
+    THEN rate_limit_buckets.request_count + 1
+    ELSE 1
+  END,
+  window_start_ms = excluded.window_start_ms,
+  updated_at = excluded.updated_at
+RETURNING request_count, window_start_ms`;
+
+const RATE_LIMIT_SINGLE_UPSERT_SQL = `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
+VALUES (?, ?, 1, ?)
+${RATE_LIMIT_UPSERT_CONFLICT_SQL}`;
+
 const RATE_BUCKET_RETENTION_MS = 48 * 3_600_000; // 48 hours for short-window buckets
 const VISION_30D_BUCKET_RETENTION_MS = 31 * 86_400_000; // 31 days for 30-day vision cap buckets
 const VISION_30D_BUCKET_EXTRA_RETENTION_MS =
@@ -263,6 +279,8 @@ const VISION_30D_BUCKET_LIKE = 'rl:vis:30d:%';
 const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
 const SYNTHESIS_CACHE_PRUNE_INTERVAL_OPS = 100;
 const SYSTEM_CONFIG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, invalidated on writes
+const MODELS_CATALOG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, aligned with system_config
+const PROVIDER_KEYS_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, aligned with system_config
 
 // Isolate-scoped WeakSet/WeakMap state keyed by D1 binding so per-request D1AdminStore instances
 // do not re-run seed checks on every call or lose their rate-limit pruning counter.
@@ -274,6 +292,37 @@ const systemConfigCache = new WeakMap<
   { value: SystemConfigRecord; expiresAt: number }
 >();
 const systemConfigCacheMetrics = new WeakMap<D1DatabaseLike, { hits: number; misses: number }>();
+const modelsCatalogCache = new WeakMap<
+  D1DatabaseLike,
+  { value: AdminModelRecord[]; expiresAt: number }
+>();
+const modelsCatalogGeneration = new WeakMap<D1DatabaseLike, number>();
+const providerKeysCache = new WeakMap<
+  D1DatabaseLike,
+  Map<'gemini', { value: StoredProviderKeyRecord[]; expiresAt: number }>
+>();
+const providerKeysGeneration = new WeakMap<D1DatabaseLike, number>();
+
+function cloneModelRecord(model: AdminModelRecord): AdminModelRecord {
+  return {
+    ...model,
+    roles: [...model.roles],
+  };
+}
+
+function cloneProviderKeyRecord(record: StoredProviderKeyRecord): StoredProviderKeyRecord {
+  return { ...record };
+}
+
+function invalidateModelsCatalogCache(db: D1DatabaseLike): void {
+  modelsCatalogCache.delete(db);
+  modelsCatalogGeneration.set(db, (modelsCatalogGeneration.get(db) ?? 0) + 1);
+}
+
+function invalidateProviderKeysCache(db: D1DatabaseLike): void {
+  providerKeysCache.delete(db);
+  providerKeysGeneration.set(db, (providerKeysGeneration.get(db) ?? 0) + 1);
+}
 
 function getOrInitSystemConfigMetrics(db: D1DatabaseLike): { hits: number; misses: number } {
   let stats = systemConfigCacheMetrics.get(db);
@@ -1165,15 +1214,31 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async listModels(options?: { includeUsageStats?: boolean }): Promise<AdminModelRecord[]> {
-    await this.ensureSeeded();
     const includeStats = options?.includeUsageStats !== false;
     if (!includeStats) {
+      const nowMs = this.clock();
+      const cached = modelsCatalogCache.get(this.db);
+      if (cached && nowMs < cached.expiresAt) {
+        return cached.value.map(cloneModelRecord);
+      }
+      const genBefore = modelsCatalogGeneration.get(this.db) ?? 0;
+      await this.ensureSeeded();
       const rowsRes = await this.db
         .prepare(`SELECT * FROM ai_models ORDER BY priority ASC, id ASC`)
         .all<Record<string, unknown>>();
       const emptyStats = new Map<string, { requests: number; tokens: number; cost: number }>();
-      return sortModelsByPriority(rowsRes.results.map((r) => this.mapModelRow(r, emptyStats)));
+      const resolved = sortModelsByPriority(
+        rowsRes.results.map((r) => this.mapModelRow(r, emptyStats)),
+      );
+      if ((modelsCatalogGeneration.get(this.db) ?? 0) === genBefore) {
+        modelsCatalogCache.set(this.db, {
+          value: resolved.map(cloneModelRecord),
+          expiresAt: nowMs + MODELS_CATALOG_CACHE_TTL_MS,
+        });
+      }
+      return resolved;
     }
+    await this.ensureSeeded();
     const [rowsRes, statsMap] = await Promise.all([
       this.db
         .prepare(`SELECT * FROM ai_models ORDER BY priority ASC, id ASC`)
@@ -1249,6 +1314,7 @@ export class D1AdminStore implements ControlPlaneStore {
       }
       throw err;
     }
+    invalidateModelsCatalogCache(this.db);
     const created = await this.getModel(input.id);
     if (!created) throw new CloudApiError(500, 'INTERNAL_ERROR');
     return created;
@@ -1300,6 +1366,7 @@ export class D1AdminStore implements ControlPlaneStore {
         id,
       )
       .run();
+    invalidateModelsCatalogCache(this.db);
     const updated = await this.getModel(id);
     if (!updated) throw new CloudApiError(500, 'INTERNAL_ERROR');
     return updated;
@@ -1333,6 +1400,7 @@ export class D1AdminStore implements ControlPlaneStore {
       this.db.prepare(`UPDATE ai_models SET enabled = 1, updated_at = ? WHERE id = ?`).bind(now, id),
     );
     await this.db.batch(stmts);
+    invalidateModelsCatalogCache(this.db);
     const models = await this.listModels();
     const defaults = resolveDefaultModelIds(models);
     const updated = models.find((m) => m.id === id);
@@ -1359,6 +1427,7 @@ export class D1AdminStore implements ControlPlaneStore {
       }
     }
     await this.db.prepare(`DELETE FROM ai_models WHERE id = ?`).bind(id).run();
+    invalidateModelsCatalogCache(this.db);
   }
 
   private mapStoredUser(r: Record<string, unknown>): StoredUserRecord {
@@ -2784,6 +2853,8 @@ export class D1AdminStore implements ControlPlaneStore {
       .first<Record<string, unknown>>();
     const res = await this.db.prepare(`DELETE FROM synthesis_cache`).run();
     systemConfigCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
+    invalidateProviderKeysCache(this.db);
     return {
       purged: true,
       scope: 'all',
@@ -3326,6 +3397,13 @@ export class D1AdminStore implements ControlPlaneStore {
   }
 
   async listProviderKeys(provider: 'gemini'): Promise<StoredProviderKeyRecord[]> {
+    const nowMs = this.clock();
+    const byProvider = providerKeysCache.get(this.db);
+    const cached = byProvider?.get(provider);
+    if (cached && nowMs < cached.expiresAt) {
+      return cached.value.map(cloneProviderKeyRecord);
+    }
+    const genBefore = providerKeysGeneration.get(this.db) ?? 0;
     const res = await this.db
       .prepare(
         `SELECT * FROM provider_api_keys
@@ -3334,10 +3412,26 @@ export class D1AdminStore implements ControlPlaneStore {
       )
       .bind(provider)
       .all<Record<string, unknown>>();
-    return res.results.map(mapProviderKeyRow);
+    const rows = res.results.map(mapProviderKeyRow);
+    if ((providerKeysGeneration.get(this.db) ?? 0) === genBefore) {
+      const currentMap =
+        providerKeysCache.get(this.db) ??
+        new Map<'gemini', { value: StoredProviderKeyRecord[]; expiresAt: number }>();
+      currentMap.set(provider, {
+        value: rows.map(cloneProviderKeyRecord),
+        expiresAt: nowMs + PROVIDER_KEYS_CACHE_TTL_MS,
+      });
+      providerKeysCache.set(this.db, currentMap);
+    }
+    return rows;
   }
 
   async hasEnabledUsableProviderKey(provider: 'gemini'): Promise<boolean> {
+    const nowMs = this.clock();
+    const cached = providerKeysCache.get(this.db)?.get(provider);
+    if (cached && nowMs < cached.expiresAt) {
+      return cached.value.some((k) => k.enabled && k.status !== 'invalid');
+    }
     const row = await this.db
       .prepare(
         `SELECT 1 AS ok FROM provider_api_keys
@@ -3381,6 +3475,7 @@ export class D1AdminStore implements ControlPlaneStore {
         input.updatedAt,
       )
       .run();
+    invalidateProviderKeysCache(this.db);
     return (await this.getProviderKey(input.id))!;
   }
 
@@ -3428,6 +3523,7 @@ export class D1AdminStore implements ControlPlaneStore {
         id,
       )
       .run();
+    invalidateProviderKeysCache(this.db);
     return (await this.getProviderKey(id))!;
   }
 
@@ -3480,6 +3576,45 @@ export class D1AdminStore implements ControlPlaneStore {
         id,
       )
       .run();
+    // Always invalidate cache immediately on any error or non-healthy status transition (cooldown/invalid/disabled).
+    // For routine healthy success updates, keep the isolate cache warm by synchronizing counters in-place.
+    if (errorsDelta > 0 || stats.status !== 'healthy') {
+      invalidateProviderKeysCache(this.db);
+    } else {
+      const byProvider = providerKeysCache.get(this.db);
+      if (!byProvider) {
+        invalidateProviderKeysCache(this.db);
+      } else {
+        let updatedInPlace = false;
+        for (const cached of byProvider.values()) {
+          const entry = cached.value.find((k) => k.id === id);
+          if (!entry) continue;
+          if (!entry.enabled || entry.status !== 'healthy' || entry.consecutiveErrors > 0) {
+            invalidateProviderKeysCache(this.db);
+            updatedInPlace = true;
+            break;
+          }
+          if (entry.updatedAt <= stats.updatedAt) {
+            entry.lastErrorCode = stats.lastErrorCode;
+            if (stats.lastUsedAt !== undefined && stats.lastUsedAt !== null) {
+              entry.lastUsedAt = stats.lastUsedAt;
+            }
+            if (stats.lastLatencyMs !== undefined && stats.lastLatencyMs !== null) {
+              entry.lastLatencyMs = stats.lastLatencyMs;
+            }
+            if (stats.ewmaLatencyMs !== undefined && stats.ewmaLatencyMs !== null) {
+              entry.ewmaLatencyMs = stats.ewmaLatencyMs;
+            }
+            entry.updatedAt = stats.updatedAt;
+          }
+          entry.totalRequests += requestsDelta;
+          updatedInPlace = true;
+        }
+        if (!updatedInPlace) {
+          invalidateProviderKeysCache(this.db);
+        }
+      }
+    }
   }
 
   async deleteProviderKey(id: string): Promise<boolean> {
@@ -3487,6 +3622,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .prepare(`DELETE FROM provider_api_keys WHERE id = ?`)
       .bind(id)
       .run();
+    invalidateProviderKeysCache(this.db);
     return asInt(res.meta?.changes, 0) > 0;
   }
 
@@ -3687,41 +3823,95 @@ export class D1AdminStore implements ControlPlaneStore {
     };
   }
 
-  async incrementRateLimitBucket(
-    bucketKey: string,
-    windowMs: number,
-    nowMs: number,
-  ): Promise<{ count: number; windowStartMs: number }> {
-    const windowStartMs = Math.floor(nowMs / windowMs) * windowMs;
-    const row = await this.db
-      .prepare(
-        `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
-         VALUES (?, ?, 1, ?)
-         ON CONFLICT (bucket_key) DO UPDATE SET
-           request_count = CASE
-             WHEN rate_limit_buckets.window_start_ms = excluded.window_start_ms
-             THEN rate_limit_buckets.request_count + 1
-             ELSE 1
-           END,
-           window_start_ms = excluded.window_start_ms,
-           updated_at = excluded.updated_at
-         RETURNING request_count, window_start_ms`,
-      )
-      .bind(bucketKey, windowStartMs, nowMs)
-      .first<Record<string, unknown>>();
-
-    const nextCount = (pruneCounters.get(this.db) ?? 0) + 1;
+  private async maybePruneRateLimitBuckets(opsDelta: number, nowMs: number): Promise<void> {
+    const nextCount = (pruneCounters.get(this.db) ?? 0) + opsDelta;
     if (nextCount >= RATE_BUCKET_PRUNE_INTERVAL_OPS) {
       pruneCounters.set(this.db, 0);
       await this.pruneExpiredRateLimitBuckets(nowMs - RATE_BUCKET_RETENTION_MS).catch(() => 0);
     } else {
       pruneCounters.set(this.db, nextCount);
     }
+  }
+
+  async incrementRateLimitBucket(
+    bucketKey: string,
+    windowMs: number,
+    nowMs: number,
+  ): Promise<RateLimitBucketState> {
+    const windowStartMs = Math.floor(nowMs / windowMs) * windowMs;
+    const row = await this.db
+      .prepare(RATE_LIMIT_SINGLE_UPSERT_SQL)
+      .bind(bucketKey, windowStartMs, nowMs)
+      .first<Record<string, unknown>>();
+
+    await this.maybePruneRateLimitBuckets(1, nowMs);
 
     return {
       count: asInt(row?.['request_count'], 1),
       windowStartMs: asInt(row?.['window_start_ms'], windowStartMs),
     };
+  }
+
+  async incrementRateLimitBucketsBatch(
+    specs: readonly RateLimitBucketIncrementSpec[],
+    nowMs: number,
+  ): Promise<RateLimitBucketState[]> {
+    if (specs.length === 0) {
+      return [];
+    }
+
+    const preparedWindows = specs.map((spec) => ({
+      ...spec,
+      windowStartMs: Math.floor(nowMs / spec.windowMs) * spec.windowMs,
+    }));
+
+    const stmts: D1PreparedStatementLike[] = preparedWindows.map((spec, idx) => {
+      const priorLimited = preparedWindows
+        .slice(0, idx)
+        .filter((prev) => prev.limit !== undefined && prev.limit > 0);
+
+      if (priorLimited.length === 0) {
+        return this.db
+          .prepare(RATE_LIMIT_SINGLE_UPSERT_SQL)
+          .bind(spec.bucketKey, spec.windowStartMs, nowMs);
+      }
+
+      // Atomic conditional upsert: skip incrementing longer-window buckets when a shorter-window
+      // bucket in the same transaction has already exceeded its cap.
+      const guardPredicates = priorLimited
+        .map(() => `(bucket_key = ? AND window_start_ms = ? AND request_count > ?)`)
+        .join(' OR ');
+      const guardBindings: unknown[] = [];
+      for (const prev of priorLimited) {
+        guardBindings.push(prev.bucketKey, prev.windowStartMs, prev.limit);
+      }
+
+      return this.db
+        .prepare(
+          `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
+           SELECT ?, ?, 1, ?
+           WHERE NOT EXISTS (
+             SELECT 1 FROM rate_limit_buckets
+             WHERE ${guardPredicates}
+           )
+           ${RATE_LIMIT_UPSERT_CONFLICT_SQL}`,
+        )
+        .bind(spec.bucketKey, spec.windowStartMs, nowMs, ...guardBindings);
+    });
+
+    const batchResults = await this.db.batch<Record<string, unknown>>(stmts);
+    await this.maybePruneRateLimitBuckets(specs.length, nowMs);
+
+    return preparedWindows.map((spec, idx) => {
+      const row = batchResults[idx]?.results?.[0];
+      if (!row) {
+        return { count: 0, windowStartMs: spec.windowStartMs };
+      }
+      return {
+        count: asInt(row['request_count'], 1),
+        windowStartMs: asInt(row['window_start_ms'], spec.windowStartMs),
+      };
+    });
   }
 
   async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {

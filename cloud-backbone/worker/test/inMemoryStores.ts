@@ -26,6 +26,8 @@ import {
   type ListUsersResult,
   type PatchSystemConfigInput,
   type PatchUserInput,
+  type RateLimitBucketIncrementSpec,
+  type RateLimitBucketState,
   type RefreshTokenLogoutLookup,
   type RefreshTokenRecord,
   type RotateRefreshTokenParams,
@@ -2600,7 +2602,7 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     bucketKey: string,
     windowMs: number,
     nowMs: number,
-  ): Promise<{ count: number; windowStartMs: number }> {
+  ): Promise<RateLimitBucketState> {
     if (this.rateBuckets.size > 500) {
       for (const [k, entry] of this.rateBuckets.entries()) {
         if (entry.expiresAt <= nowMs) {
@@ -2619,6 +2621,27 @@ export class InMemoryAdminStore implements ControlPlaneStore {
     existing.updatedAt = nowMs;
     existing.expiresAt = expiresAt;
     return { count: existing.count, windowStartMs };
+  }
+
+  async incrementRateLimitBucketsBatch(
+    specs: readonly RateLimitBucketIncrementSpec[],
+    nowMs: number,
+  ): Promise<RateLimitBucketState[]> {
+    const out: RateLimitBucketState[] = [];
+    let blocked = false;
+    for (const spec of specs) {
+      const windowStartMs = Math.floor(nowMs / spec.windowMs) * spec.windowMs;
+      if (blocked) {
+        out.push({ count: 0, windowStartMs });
+        continue;
+      }
+      const res = await this.incrementRateLimitBucket(spec.bucketKey, spec.windowMs, nowMs);
+      out.push(res);
+      if (spec.limit !== undefined && spec.limit > 0 && res.count > spec.limit) {
+        blocked = true;
+      }
+    }
+    return out;
   }
 
   async pruneExpiredRateLimitBuckets(cutoffMs: number): Promise<number> {

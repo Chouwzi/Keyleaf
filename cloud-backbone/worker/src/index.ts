@@ -39,6 +39,7 @@ import {
   type SynthesisAction,
   type SynthesisRequestInput,
   type SynthesisResult,
+  type UpstreamTimeoutOptions,
 } from './noteSynthesis';
 import {
   getOAuthProvidersPublicStatus,
@@ -120,6 +121,7 @@ interface CloudBackboneDependencies {
   syncEngine?: OpLogSyncEngine;
   adminStore?: ControlPlaneStore;
   synthesisModule?: NoteSynthesisModule;
+  upstreamTimeouts?: UpstreamTimeoutOptions;
   jwksResolver?: () => Promise<JwksDocument>;
   googleJwksResolver?: JwksResolverFn;
   clock?: () => number;
@@ -1310,6 +1312,7 @@ export function createCloudBackboneWorker(deps: CloudBackboneDependencies = {}) 
           ),
           fetchFn: deps.fetchFn,
           clock,
+          upstreamTimeouts: deps.upstreamTimeouts,
         });
       };
 
