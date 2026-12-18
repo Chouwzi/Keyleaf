@@ -230,12 +230,13 @@ export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const DEFAULT_OPENAI_TRANSCRIPTION_MODEL = 'gpt-4o-transcribe';
 const DEFAULT_OPENAI_CHAT_MODEL = 'gpt-4o-audio-preview';
 
-function decodeBase64Strict(base64: string): Uint8Array {
-  const bytes = base64ToBytes(base64, true);
+function decodeBase64StrictNormalized(base64: string): { bytes: Uint8Array; base64: string } {
+  const normalized = /\s/.test(base64) ? base64.replace(/\s+/g, '') : base64;
+  const bytes = base64ToBytes(normalized, false);
   if (!bytes) {
     throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
   }
-  return bytes;
+  return { bytes, base64: normalized };
 }
 
 function hasRiffWaveHeader(bytes: Uint8Array): boolean {
@@ -508,6 +509,12 @@ const VISUAL_GROUNDING_RESPONSE_SCHEMA = {
   ],
 };
 
+const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+const PCM16_OVERALL_PEAK_RAW_MIN = 0.006 * 32768;
+const PCM16_OVERALL_RMS_SQ_RAW_FACTOR = (0.0025 * 32768) ** 2;
+const PCM16_FRAME_PEAK_RAW_MIN = 0.008 * 32768;
+const PCM16_FRAME_RMS_SQ_RAW_FACTOR = (0.0035 * 32768) ** 2;
+
 /**
  * Inspects standard PCM16 RIFF/WAVE audio payloads and returns `false` when the
  * audio contains only digital silence or low ambient hiss (preventing silent-audio
@@ -565,35 +572,71 @@ export function hasAudiblePcm16WaveSpeech(bytes: Uint8Array): boolean {
   if (totalSamples === 0) return false;
   if (totalSamples < 3200) return true;
 
-  let peak = 0;
-  let sumSq = 0;
-  let activeFrames = 0;
   const frameSize = 512;
-  for (let i = 0; i < totalSamples; i += 1) {
-    const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
-    if (v > peak) peak = v;
-    sumSq += v * v;
-  }
-  const overallRms = Math.sqrt(sumSq / totalSamples);
-  if (overallRms < 0.0025 || peak < 0.006) return false;
-
-  for (let start = 0; start + 256 <= totalSamples; start += frameSize) {
-    const end = Math.min(totalSamples, start + frameSize);
-    let fSumSq = 0;
-    let fPeak = 0;
-    for (let i = start; i < end; i += 1) {
-      const v = Math.abs(view.getInt16(dataStart + i * 2, true)) / 32768;
-      if (v > fPeak) fPeak = v;
-      fSumSq += v * v;
-    }
-    const fRms = Math.sqrt(fSumSq / (end - start));
-    if (fRms >= 0.0035 && fPeak >= 0.008) {
-      activeFrames += 1;
-    }
-  }
   const totalFrames = Math.max(1, Math.floor(totalSamples / frameSize));
   const minFrames = totalFrames <= 4 ? 2 : 4;
-  return activeFrames >= minFrames;
+  const overallSumSqRawMin = totalSamples * PCM16_OVERALL_RMS_SQ_RAW_FACTOR;
+
+  // Use zero-copy Int16Array fast path when byteOffset + dataStart is 2-byte aligned on LE hosts;
+  // fall back cleanly to DataView for odd-offset subarrays.
+  const alignedSamples =
+    HOST_IS_LITTLE_ENDIAN && (bytes.byteOffset + dataStart) % 2 === 0
+      ? new Int16Array(bytes.buffer, bytes.byteOffset + dataStart, totalSamples)
+      : null;
+
+  let overallPeakRaw = 0;
+  let overallSumSqRaw = 0;
+  let activeFrames = 0;
+
+  for (let start = 0; start < totalSamples; start += frameSize) {
+    const end = Math.min(totalSamples, start + frameSize);
+    const frameLen = end - start;
+    let fSumSqRaw = 0;
+    let fPeakRaw = 0;
+
+    if (alignedSamples) {
+      for (let i = start; i < end; i += 1) {
+        const s = alignedSamples[i]!;
+        const abs = s < 0 ? -s : s;
+        if (abs > fPeakRaw) fPeakRaw = abs;
+        fSumSqRaw += s * s;
+      }
+    } else {
+      for (let i = start; i < end; i += 1) {
+        const s = view.getInt16(dataStart + i * 2, true);
+        const abs = s < 0 ? -s : s;
+        if (abs > fPeakRaw) fPeakRaw = abs;
+        fSumSqRaw += s * s;
+      }
+    }
+
+    if (fPeakRaw > overallPeakRaw) overallPeakRaw = fPeakRaw;
+    overallSumSqRaw += fSumSqRaw;
+
+    if (
+      frameLen >= 256 &&
+      fPeakRaw >= PCM16_FRAME_PEAK_RAW_MIN &&
+      fSumSqRaw >= frameLen * PCM16_FRAME_RMS_SQ_RAW_FACTOR
+    ) {
+      activeFrames += 1;
+    }
+
+    // All three quantities (activeFrames, overallPeakRaw, overallSumSqRaw) are monotonically
+    // non-decreasing, so early-exit is mathematically exact once all thresholds are satisfied.
+    if (
+      activeFrames >= minFrames &&
+      overallPeakRaw >= PCM16_OVERALL_PEAK_RAW_MIN &&
+      overallSumSqRaw >= overallSumSqRawMin
+    ) {
+      return true;
+    }
+  }
+
+  return (
+    activeFrames >= minFrames &&
+    overallPeakRaw >= PCM16_OVERALL_PEAK_RAW_MIN &&
+    overallSumSqRaw >= overallSumSqRawMin
+  );
 }
 
 const MAX_OUTLINE_HEADINGS = 20;
@@ -3254,8 +3297,11 @@ export class NoteSynthesisModule {
     );
 
     let audioOggBytes: Uint8Array | null = null;
+    let audioOggBase64: string | null = null;
     if (hasOgg) {
-      audioOggBytes = decodeBase64Strict(input.audioOggBase64!);
+      const decodedOgg = decodeBase64StrictNormalized(input.audioOggBase64!);
+      audioOggBytes = decodedOgg.bytes;
+      audioOggBase64 = decodedOgg.base64;
       const magic = validateOggMagicBytes(audioOggBytes);
       if (!magic.valid) {
         throw new CloudApiError(400, 'INVALID_AUDIO_FORMAT');
@@ -3263,12 +3309,15 @@ export class NoteSynthesisModule {
     }
 
     let audioWavBytes: Uint8Array | null = null;
+    let audioWavBase64: string | null = null;
     if (hasWav) {
       // Quick upper-bound check before allocating decoded array (~4/3 base64 ratio)
       if (input.audioWavBase64!.length > Math.ceil((MAX_WAV_AUDIO_BYTES * 4) / 3) + 64) {
         throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
       }
-      audioWavBytes = decodeBase64Strict(input.audioWavBase64!);
+      const decodedWav = decodeBase64StrictNormalized(input.audioWavBase64!);
+      audioWavBytes = decodedWav.bytes;
+      audioWavBase64 = decodedWav.base64;
       if (audioWavBytes.byteLength > MAX_WAV_AUDIO_BYTES) {
         throw new CloudApiError(413, 'AUDIO_TOO_LARGE');
       }
@@ -3341,7 +3390,9 @@ export class NoteSynthesisModule {
       enableVisualCues,
       lockedBlockIds,
       audioOggBytes,
+      audioOggBase64,
       audioWavBytes,
+      audioWavBase64,
       audioBytes,
       systemInstruction,
       contextPayload,
@@ -3440,7 +3491,9 @@ export class NoteSynthesisModule {
       upstreamUrl,
       lockedBlockIds,
       audioOggBytes,
+      audioOggBase64,
       audioWavBytes,
+      audioWavBase64,
       audioBytes,
       systemInstruction,
       contextPayload,
@@ -3483,22 +3536,22 @@ export class NoteSynthesisModule {
 
     if (provider === 'gemini') {
       const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(contextPayload) }];
-      if (audioOggBytes) {
-        // ADR-003: Gemini accepts canonical RFC 7845 audio/ogg directly (zero transcode CPU).
+      if (audioOggBase64) {
+        // ADR-003: Gemini accepts canonical RFC 7845 audio/ogg directly (zero transcode/re-encode CPU).
         audioDeliveryMode = 'ogg_passthrough';
         parts.push({
           inline_data: {
             mime_type: 'audio/ogg',
-            data: bytesToBase64(audioOggBytes),
+            data: audioOggBase64,
           },
         });
-      } else if (audioWavBytes) {
-        // Web browser PCM16 WAV routed natively to Gemini (zero transcode CPU).
+      } else if (audioWavBase64) {
+        // Web browser PCM16 WAV routed natively to Gemini (zero transcode/re-encode CPU).
         audioDeliveryMode = 'wav_passthrough';
         parts.push({
           inline_data: {
             mime_type: 'audio/wav',
-            data: bytesToBase64(audioWavBytes),
+            data: audioWavBase64,
           },
         });
       }
@@ -3593,12 +3646,12 @@ export class NoteSynthesisModule {
         { type: 'text', text: JSON.stringify(contextPayload) },
       ];
 
-      if (audioWavBytes) {
+      if (audioWavBase64) {
         audioDeliveryMode = 'wav_passthrough';
         userContent.push({
           type: 'input_audio',
           input_audio: {
-            data: bytesToBase64(audioWavBytes),
+            data: audioWavBase64,
             format: 'wav',
           },
         });
@@ -3759,20 +3812,20 @@ export class NoteSynthesisModule {
 
     const parts: Array<Record<string, unknown>> = [{ text: JSON.stringify(prep.contextPayload) }];
     let audioDeliveryMode: AudioDeliveryMode = 'text_only';
-    if (prep.audioOggBytes) {
+    if (prep.audioOggBase64) {
       audioDeliveryMode = 'ogg_passthrough';
       parts.push({
         inline_data: {
           mime_type: 'audio/ogg',
-          data: bytesToBase64(prep.audioOggBytes),
+          data: prep.audioOggBase64,
         },
       });
-    } else if (prep.audioWavBytes) {
+    } else if (prep.audioWavBase64) {
       audioDeliveryMode = 'wav_passthrough';
       parts.push({
         inline_data: {
           mime_type: 'audio/wav',
-          data: bytesToBase64(prep.audioWavBytes),
+          data: prep.audioWavBase64,
         },
       });
     }

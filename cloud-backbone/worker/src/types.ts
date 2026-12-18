@@ -1646,17 +1646,56 @@ export function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
+interface Uint8ArrayWithNativeBase64 extends Uint8Array {
+  toBase64?: () => string;
+}
+
+interface Uint8ArrayConstructorWithNativeBase64 extends Uint8ArrayConstructor {
+  fromBase64?: (
+    input: string,
+    options?: {
+      alphabet?: 'base64' | 'base64url';
+      lastChunkHandling?: 'loose' | 'strict' | 'stop-before-partial';
+    },
+  ) => Uint8Array;
+}
+
+const BASE64_CHUNK_SIZE = 0x8000; // 32 KiB per String.fromCharCode.apply chunk (zero stack overflow)
+
 export function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i += 1) {
-    binary += String.fromCharCode(bytes[i]!);
+  if (bytes.byteLength === 0) {
+    return '';
   }
-  return btoa(binary);
+  const nativeToBase64 = (bytes as Uint8ArrayWithNativeBase64).toBase64;
+  if (typeof nativeToBase64 === 'function') {
+    return nativeToBase64.call(bytes);
+  }
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += BASE64_CHUNK_SIZE) {
+    const slice = bytes.subarray(offset, Math.min(offset + BASE64_CHUNK_SIZE, bytes.byteLength));
+    chunks.push(String.fromCharCode.apply(null, slice as unknown as number[]));
+  }
+  return btoa(chunks.join(''));
 }
 
 export function base64ToBytes(raw: string, stripWhitespace: boolean = false): Uint8Array | null {
-  const cleaned = stripWhitespace ? raw.replace(/\s+/g, '') : raw;
-  if (!cleaned || cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+  const hasWhitespace = /\s/.test(raw);
+  if (!stripWhitespace && hasWhitespace) {
+    return null;
+  }
+  const cleaned = stripWhitespace && hasWhitespace ? raw.replace(/\s+/g, '') : raw;
+  if (!cleaned || cleaned.length % 4 !== 0) {
+    return null;
+  }
+  const nativeFromBase64 = (Uint8Array as Uint8ArrayConstructorWithNativeBase64).fromBase64;
+  if (typeof nativeFromBase64 === 'function') {
+    try {
+      return nativeFromBase64(cleaned, { alphabet: 'base64', lastChunkHandling: 'loose' });
+    } catch {
+      return null;
+    }
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
     return null;
   }
   let binary: string;
