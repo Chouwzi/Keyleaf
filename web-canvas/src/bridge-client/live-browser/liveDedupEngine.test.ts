@@ -12,6 +12,7 @@ import {
   extractBlockSignature,
   leadTermsConflict,
   listItemsMatch,
+  mergeMatchedListItemWithChildren,
   parseTopLevelListItems,
   resolveLiveCandidateDedup,
   tableRowsMatch,
@@ -1577,5 +1578,434 @@ describe('Notion-Grade Note Quality: Singleton H1, Exact-Subject Upgrade, Synony
       '  - **Stack**: Duyệt ngoặc hợp lệ và Monotonic Stack',
     ]);
     expect(parseTopLevelListItems(normalized[0]!.contentMd)).toHaveLength(1);
+  });
+});
+
+describe('Audio-Recovery Dedup Hardening (Tier 1: Sub-Bullet Tree Merge, Critical-Fact Guards & Private H1/H2 Isolation)', () => {
+  function applyCleanupPlanToBlocks(
+    initialBlocks: readonly NoteBlock[],
+    actions: ReturnType<typeof buildDeterministicCleanupPlan>,
+  ): NoteBlock[] {
+    const blocks = initialBlocks.map((b) => ({ ...b }));
+    for (const action of actions) {
+      if (action.kind === 'update') {
+        const target = blocks.find((b) => b.id === action.targetBlockId);
+        if (target) {
+          target.type = action.type;
+          target.contentMd = action.contentMd;
+          target.codeLang = action.codeLang;
+          target.calloutKind = action.calloutKind;
+        }
+      } else if (action.kind === 'retract') {
+        const target = blocks.find((b) => b.id === action.targetBlockId);
+        if (target) {
+          target.status = 'retracted';
+        }
+      }
+    }
+    return blocks.filter((b) => b.status !== 'retracted');
+  }
+
+  it('[D1] merges exact production D1 iV->j->k->l sub-bullet trees losslessly (4 -> 2 blocks, 0 facts lost, Pass-2 idempotent)', () => {
+    const iV = makeBlock({
+      id: 'blk_iV',
+      sortKey: 'iV',
+      type: 'bullet',
+      contentMd:
+        'Khi gửi gói tin, hệ thống thực hiện so khớp địa chỉ đích với lớp mạng cục bộ:\n  - Nếu cùng **Subnet**, gói tin được chuyển tiếp trực tiếp (layer 2).\n  - Nếu khác **Subnet**, gói tin bắt buộc phải đi qua **Default Gateway** (router) để định tuyến sang phân đoạn mạng khác.',
+      audioStartMs: 1_736_000,
+      audioEndMs: 1_756_000,
+    });
+    const j = makeBlock({
+      id: 'blk_j',
+      sortKey: 'j',
+      type: 'bullet',
+      contentMd:
+        'Cơ chế xử lý khi khác **Subnet**:\n  - Nếu đích đến nằm ngoài phân đoạn mạng, hệ thống gửi toàn bộ gói tin tới **Default Gateway**.\n  - Địa chỉ này chính là IP trên cổng kết nối trực tiếp của **Router** với mạng nội bộ.',
+      audioStartMs: 1_756_000,
+      audioEndMs: 1_776_000,
+    });
+    const k = makeBlock({
+      id: 'blk_k',
+      sortKey: 'k',
+      type: 'bullet',
+      contentMd:
+        'Yêu cầu cấu hình **Default Gateway**:\n  - Phải có địa chỉ IP nằm trong dải mạng cục bộ (cùng subnet).\n  - Là đích đến trung gian để thiết bị thực hiện forward gói tin ra ngoài mạng nội bộ.',
+      audioStartMs: 1_776_000,
+      audioEndMs: 1_798_000,
+    });
+    const l = makeBlock({
+      id: 'blk_l',
+      sortKey: 'l',
+      type: 'bullet',
+      contentMd:
+        'Điều kiện cần để định tuyến qua **Default Gateway**:\n  - Địa chỉ IP cấu hình cho **Default Gateway** phải nằm trong cùng dải mạng với thiết bị.\n  - Nếu IP của **Gateway** sai hoặc khác **Subnet**, thiết bị không thể xác định được đường đi để forward gói tin ra ngoài.',
+      audioStartMs: 1_798_000,
+      audioEndMs: 1_822_000,
+    });
+
+    const pass1Actions = buildDeterministicCleanupPlan([iV, j, k, l]);
+    const afterPass1 = applyCleanupPlanToBlocks([iV, j, k, l], pass1Actions);
+    expect(afterPass1).toHaveLength(2);
+
+    const combined = afterPass1.map((b) => b.contentMd).join('\n');
+    expect(combined).toContain('layer 2');
+    expect(combined).toContain('**Router**');
+    expect(combined).toContain('mạng nội bộ');
+    expect(combined).toContain('**Subnet**');
+    expect(combined).toContain('**Default Gateway**');
+    expect(combined).toContain('không thể');
+
+    // Pass 2 must be strictly idempotent
+    expect(buildDeterministicCleanupPlan(afterPass1)).toEqual([]);
+
+    // Lock guard: user_locked k with incoming l (which adds a unique child) must NOT mutate k or lose l's fact
+    const lockedK: NoteBlock = { ...k, status: 'user_locked' };
+    const lockedRes = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: l.contentMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: l.audioStartMs,
+      },
+      [lockedK],
+    );
+    expect(lockedRes.action).toBe('keep');
+
+    // Lock guard: if locked block already covers 100% of incoming children losslessly, drop incoming cleanly
+    const redundantIncoming =
+      'Điều kiện cần để định tuyến qua **Default Gateway**:\n  - Phải có địa chỉ IP nằm trong dải mạng cục bộ (cùng subnet).';
+    const lockedCoveredRes = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: redundantIncoming,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: l.audioStartMs,
+      },
+      [lockedK],
+    );
+    expect(lockedCoveredRes.action).toBe('drop');
+  });
+
+  it('[D1 + Blocker 1] enforces all 7 hard header guards against adversarial false positives', () => {
+    const cases: Array<{ name: string; a: string; b: string }> = [
+      {
+        name: 'FP1: Cấu hình định tuyến tĩnh vs động',
+        a: 'Cấu hình định tuyến tĩnh trên bộ định tuyến:\n  - Gói tin được chuyển tiếp tới bộ định tuyến kế tiếp trong cùng phân đoạn mạng.\n  - Quản trị viên phải cấu hình thủ công từng tuyến đường.',
+        b: 'Cấu hình định tuyến động trên bộ định tuyến:\n  - Gói tin được chuyển tiếp tới bộ định tuyến kế tiếp theo bảng định tuyến tự động.\n  - Các bộ định tuyến tự động trao đổi thông tin đường đi với nhau.',
+      },
+      {
+        name: 'FP1b: bold Vietnamese concepts tĩnh vs động',
+        a: '- Đặc điểm **định tuyến tĩnh**:\n  - Gói tin được chuyển tiếp tới bộ định tuyến kế tiếp theo bảng định tuyến cấu hình sẵn.\n  - Không tiêu tốn băng thông trao đổi bản tin định tuyến.',
+        b: '- Đặc điểm **định tuyến động**:\n  - Gói tin được chuyển tiếp tới bộ định tuyến kế tiếp theo bảng định tuyến cấu hình sẵn.\n  - Tự động thích nghi khi liên kết mạng thay đổi.',
+      },
+      {
+        name: 'FP2: hướng kết nối vs không hướng kết nối',
+        a: 'Giao thức hướng kết nối:\n  - Dữ liệu được truyền qua tầng vận chuyển tới đúng cổng ứng dụng trên máy đích.\n  - Cần thiết lập phiên kết nối ba bước trước khi gửi.',
+        b: 'Giao thức không hướng kết nối:\n  - Dữ liệu được truyền qua tầng vận chuyển tới đúng cổng ứng dụng trên máy đích.\n  - Gửi từng gói tin độc lập không cần bắt tay.',
+      },
+      {
+        name: 'FP2b: Khi không dùng vs Khi dùng Default Gateway',
+        a: '- Khi **không** dùng Default Gateway:\n  - Gói tin được chuyển tiếp trực tiếp trong cùng phân đoạn mạng nội bộ.\n  - Chỉ giao tiếp được giữa các máy cùng subnet.',
+        b: '- Khi dùng Default Gateway:\n  - Gói tin được chuyển tiếp trực tiếp trong cùng phân đoạn mạng nội bộ.\n  - Cho phép định tuyến sang mạng bên ngoài.',
+      },
+      {
+        name: 'FP3: Bộ nhớ trong vs Bộ nhớ ngoài',
+        a: 'Bộ nhớ trong:\n  - Lưu trữ dữ liệu và lệnh chương trình phục vụ trực tiếp cho bộ xử lý trung tâm.\n  - Tốc độ truy xuất rất cao nhưng dung lượng giới hạn.',
+        b: 'Bộ nhớ ngoài:\n  - Lưu trữ dữ liệu và lệnh chương trình phục vụ trực tiếp cho bộ xử lý trung tâm.\n  - Giữ dữ liệu bền vững ngay cả khi mất nguồn điện.',
+      },
+      {
+        name: 'D1.2: mutually exclusive lowercase bold CLI commands conf t vs show ip route',
+        a: '- Chế độ cấu hình (**conf t**):\n  - Thực thi trực tiếp trong phiên quản trị thiết bị định tuyến qua giao diện dòng lệnh.\n  - Thay đổi cấu hình đang chạy của router.',
+        b: '- Kiểm tra bảng tuyến (**show ip route**):\n  - Thực thi trực tiếp trong phiên quản trị thiết bị định tuyến qua giao diện dòng lệnh.\n  - Hiển thị danh sách tuyến mạng đang hoạt động.',
+      },
+      {
+        name: 'Guard 1: vi mô vs vĩ mô diacritic minimal pair',
+        a: 'Đặc điểm kinh tế vi mô:\n  - Phân tích hành vi ra quyết định phân bổ nguồn lực khan hiếm trên thị trường.\n  - Tập trung vào hộ gia đình và từng doanh nghiệp riêng lẻ.',
+        b: 'Đặc điểm kinh tế vĩ mô:\n  - Phân tích hành vi ra quyết định phân bổ nguồn lực khan hiếm trên thị trường.\n  - Nghiên cứu tổng sản phẩm quốc nội, lạm phát và thất nghiệp.',
+      },
+      {
+        name: 'Guard 4: Ưu điểm vs Nhược điểm contrast prefixes',
+        a: 'Ưu điểm của định tuyến tĩnh:\n  - Quản trị viên kiểm soát trực tiếp đường đi của gói tin trong toàn bộ hệ thống mạng.\n  - Không tốn tài nguyên CPU cho giao thức định tuyến.',
+        b: 'Nhược điểm của định tuyến tĩnh:\n  - Quản trị viên kiểm soát trực tiếp đường đi của gói tin trong toàn bộ hệ thống mạng.\n  - Khó bảo trì khi quy mô mạng mở rộng lớn.',
+      },
+      {
+        name: 'Guard 2: OSPF vs RIP all-caps acronyms in multi-word headers',
+        a: 'Cơ chế hoạt động của giao thức định tuyến OSPF:\n  - Các bộ định tuyến trao đổi thông tin mạng định kỳ để xây dựng bảng định tuyến tối ưu.\n  - Sử dụng thuật toán Dijkstra tìm đường đi ngắn nhất.',
+        b: 'Cơ chế hoạt động của giao thức định tuyến RIP:\n  - Các bộ định tuyến trao đổi thông tin mạng định kỳ để xây dựng bảng định tuyến tối ưu.\n  - Sử dụng số bước nhảy hop count làm thước đo.',
+      },
+      {
+        name: 'Guard 2: Lab 1 vs Lab 2 version/ordinal numbers with shared boilerplate child',
+        a: 'Bài thực hành Lab 1 cấu hình mạng cơ bản:\n  - Khởi động thiết bị mô phỏng và kiểm tra kết nối giữa các cổng mạng.\n  - Gán địa chỉ IP tĩnh cho hai máy trạm.',
+        b: 'Bài thực hành Lab 2 cấu hình mạng cơ bản:\n  - Khởi động thiết bị mô phỏng và kiểm tra kết nối giữa các cổng mạng.\n  - Thiết lập bảng định tuyến giữa hai router.',
+      },
+      {
+        name: 'Guard 6: Windows vs Linux mid-sentence capitalized entities',
+        a: 'Cấu hình tường lửa bảo mật trên Windows:\n  - Quản trị viên thiết lập quy tắc lọc lưu lượng mạng vào và ra theo cổng dịch vụ.\n  - Quản lý quy tắc qua Windows Defender Firewall.',
+        b: 'Cấu hình tường lửa bảo mật trên Linux:\n  - Quản trị viên thiết lập quy tắc lọc lưu lượng mạng vào và ra theo cổng dịch vụ.\n  - Quản lý quy tắc qua nftables hoặc ufw.',
+      },
+      {
+        name: 'Guard 3: Stack vs Queue pure-ASCII short disjoint headers',
+        a: 'Stack:\n  - Cấu trúc dữ liệu tuyến tính hỗ trợ thêm và lấy phần tử ở đầu cấu trúc hiệu quả.\n  - Hoạt động theo nguyên lý vào sau ra trước LIFO.',
+        b: 'Queue:\n  - Cấu trúc dữ liệu tuyến tính hỗ trợ thêm và lấy phần tử ở đầu cấu trúc hiệu quả.\n  - Hoạt động theo nguyên lý vào trước ra trước FIFO.',
+      },
+      {
+        name: 'Guard 7: Parallel-stem distinguishing modifier phân trang vs phân đoạn',
+        a: 'Cơ chế quản lý bộ nhớ phân trang:\n  - Hệ điều hành ánh xạ địa chỉ logic sang địa chỉ vật lý qua bảng quản lý trong bộ nhớ.\n  - Chia bộ nhớ thành các khung trang kích thước cố định.',
+        b: 'Cơ chế quản lý bộ nhớ phân đoạn:\n  - Hệ điều hành ánh xạ địa chỉ logic sang địa chỉ vật lý qua bảng quản lý trong bộ nhớ.\n  - Chia chương trình thành các đoạn logic có kích thước thay đổi.',
+      },
+    ];
+
+    for (const tc of cases) {
+      const blkA = makeBlock({ id: 'blk_a', sortKey: 'a01', type: 'bullet', contentMd: tc.a });
+      const blkB = makeBlock({ id: 'blk_b', sortKey: 'a02', type: 'bullet', contentMd: tc.b });
+      const res = resolveLiveCandidateDedup(
+        {
+          type: 'bullet',
+          contentMd: tc.b,
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 25_000,
+        },
+        [blkA],
+      );
+      expect(res.action, `Expected keep for ${tc.name}`).toBe('keep');
+      expect(buildDeterministicCleanupPlan([blkA, blkB]), `Expected [] cleanup for ${tc.name}`).toEqual([]);
+    }
+  });
+
+  it('[D3] extracts IPv4 and CIDR masks verbatim so permutations (10.1.1.1 vs 1.1.10.1) and /24 vs /25 or bare 24 stay distinct', () => {
+    const ipA = extractBlockSignature('paragraph', 'Cổng router sử dụng địa chỉ 10.1.1.1 để chuyển tiếp gói tin.');
+    const ipB = extractBlockSignature('paragraph', 'Cổng router sử dụng địa chỉ 1.1.10.1 để chuyển tiếp gói tin.');
+    expect(ipA.criticalFacts.numbers.has('10.1.1.1')).toBe(true);
+    expect(ipB.criticalFacts.numbers.has('1.1.10.1')).toBe(true);
+    expect(canSafelyConsolidate(ipA, ipB)).toBe('distinct');
+
+    const cidr24 = extractBlockSignature('paragraph', 'Mạng cục bộ sử dụng mặt nạ /24 cho toàn bộ phân đoạn.');
+    const cidr25 = extractBlockSignature('paragraph', 'Mạng cục bộ sử dụng mặt nạ /25 cho toàn bộ phân đoạn.');
+    const bare24 = extractBlockSignature('paragraph', 'Mạng cục bộ sử dụng tối đa 24 máy trạm cho toàn bộ phân đoạn.');
+    expect(cidr24.criticalFacts.numbers.has('/24')).toBe(true);
+    expect(cidr24.criticalFacts.numbers.has('24')).toBe(false);
+    expect(cidr25.criticalFacts.numbers.has('/25')).toBe(true);
+    expect(canSafelyConsolidate(cidr24, cidr25)).toBe('distinct');
+    expect(canSafelyConsolidate(cidr24, bare24)).toBe('distinct');
+
+    const ipCidr24 = extractBlockSignature('paragraph', 'Dải mạng 192.168.1.0/24 là tuyến mặc định.');
+    const ipCidr25 = extractBlockSignature('paragraph', 'Dải mạng 192.168.1.0/25 là tuyến mặc định.');
+    expect(ipCidr24.criticalFacts.numbers.has('192.168.1.0/24')).toBe(true);
+    expect(canSafelyConsolidate(ipCidr24, ipCidr25)).toBe('distinct');
+  });
+
+  it('[D2] preserves critical facts on allow_drop_new child merges and protects 3rd-level grandchildren with unique IP or negation', () => {
+    // 1. Flat list merge: itemA has critical fact (10.1.1.1), wordier itemB omits it -> allow_drop_new MUST keep itemA
+    const listA = makeBlock({
+      id: 'list_a',
+      sortKey: 'a01',
+      type: 'bullet',
+      contentMd:
+        '- Cấu hình địa chỉ cổng gateway 10.1.1.1 trên router nội bộ.\n- Kiểm tra kết nối giữa các máy trạm.',
+    });
+    const listBMd =
+      '- Cấu hình địa chỉ cổng gateway trên router nội bộ trong toàn bộ hệ thống mạng doanh nghiệp lớn hiện đại.\n- Kiểm tra kết nối giữa các máy trạm.\n- Xác nhận bảng định tuyến hoạt động ổn định.';
+    const listMerge = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: listBMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 22_000,
+      },
+      [listA],
+    );
+    expect(listMerge.action).toBe('update');
+    if (listMerge.action === 'update') {
+      expect(listMerge.contentMd).toContain('10.1.1.1');
+    }
+
+    // 2. Sub-bullet tree merge: existing child has IP 10.1.1.1, wordier incoming child omits it -> MUST keep 10.1.1.1
+    const treeA = makeBlock({
+      id: 'tree_a',
+      sortKey: 'a05',
+      type: 'bullet',
+      contentMd:
+        'Yêu cầu cấu hình **Default Gateway**:\n  - Gán địa chỉ 10.1.1.1 cho cổng router nội bộ để chuyển tiếp gói tin.\n  - Đảm bảo máy trạm nằm cùng subnet.',
+    });
+    const treeBMd =
+      'Điều kiện cấu hình **Default Gateway**:\n  - Gán địa chỉ cho cổng router nội bộ để chuyển tiếp toàn bộ gói tin đi ra ngoài hệ thống mạng doanh nghiệp.\n  - Kiểm tra bảng định tuyến sau khi gán địa chỉ.';
+    const treeMerge = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: treeBMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 25_000,
+      },
+      [treeA],
+    );
+    expect(treeMerge.action).toBe('update');
+    if (treeMerge.action === 'update') {
+      expect(treeMerge.contentMd).toContain('10.1.1.1');
+    }
+
+    // 3. 3rd-level grandchild with unique IP or unique negation is preserved by mergeMatchedListItemWithChildren even with >= 0.68 token overlap
+    const oldWithIpGrandchild = [
+      '  - Thiết lập cổng kết nối router nội bộ để chuyển tiếp gói tin.',
+      '    - Cổng router nội bộ sử dụng 10.1.1.1.',
+    ].join('\n');
+    const newWithoutIp =
+      '  - Thiết lập cổng kết nối router nội bộ sử dụng cấu hình chuẩn để chuyển tiếp gói tin ra mạng ngoài.';
+    const mergedIp = mergeMatchedListItemWithChildren(oldWithIpGrandchild, newWithoutIp);
+    expect(mergedIp).toContain('10.1.1.1');
+
+    const oldWithNegGrandchild = [
+      '  - Thiết lập cổng kết nối router nội bộ.',
+      '    - Router nội bộ không tự động cập nhật tuyến.',
+    ].join('\n');
+    const newWithoutNeg =
+      '  - Thiết lập cổng kết nối router nội bộ tự động cập nhật tuyến theo cấu hình ban đầu.';
+    const mergedNeg = mergeMatchedListItemWithChildren(oldWithNegGrandchild, newWithoutNeg);
+    expect(mergedNeg).toContain('không tự động cập nhật tuyến');
+  });
+
+  it('inserts unmatched sub-bullet children immediately after the matched child (anaphoric order) and preserves 3rd-level grandchildren', () => {
+    const existingTree = makeBlock({
+      id: 'ana_a',
+      sortKey: 'a01',
+      type: 'bullet',
+      contentMd: [
+        'Khi gửi gói tin, hệ thống thực hiện so khớp địa chỉ đích với lớp mạng cục bộ:',
+        '  - Nếu khác **Subnet**, gói tin bắt buộc phải đi qua **Default Gateway** (router) để định tuyến sang phân đoạn mạng khác.',
+        '    - Sử dụng địa chỉ `192.168.1.1` làm cổng mặc định.',
+        '  - Quản trị viên theo dõi lưu lượng định kỳ trên bộ định tuyến biên.',
+        '  - Lưu lại nhật ký định tuyến phục vụ kiểm toán bảo mật.',
+      ].join('\n'),
+    });
+    const incomingTreeMd = [
+      'Cơ chế xử lý khi khác **Subnet**:',
+      '  - Nếu đích đến nằm ngoài phân đoạn mạng, hệ thống gửi toàn bộ gói tin tới **Default Gateway**.',
+      '  - Địa chỉ này chính là IP trên cổng kết nối trực tiếp của **Router** với mạng nội bộ.',
+    ].join('\n');
+
+    const res = resolveLiveCandidateDedup(
+      {
+        type: 'bullet',
+        contentMd: incomingTreeMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 30_000,
+      },
+      [existingTree],
+    );
+    expect(res.action).toBe('update');
+    if (res.action === 'update') {
+      const lines = res.contentMd.split('\n');
+      const idxGateway = lines.findIndex((l) => l.includes('Default Gateway') && l.trimStart().startsWith('- '));
+      const idxGrandchild = lines.findIndex((l) => l.includes('`192.168.1.1`'));
+      const idxAnaphora = lines.findIndex((l) => l.includes('Địa chỉ này chính là IP'));
+      const idxMonitor = lines.findIndex((l) => l.includes('theo dõi lưu lượng định kỳ'));
+      expect(idxGateway).toBeGreaterThan(0);
+      expect(idxGrandchild).toBe(idxGateway + 1);
+      expect(idxAnaphora).toBe(idxGrandchild + 1);
+      expect(idxAnaphora).toBeLessThan(idxMonitor);
+    }
+  });
+
+  it('[P4] isolates Private h1/h2 blocks from section tracker (never demotes public h1/h2 and resets currentH2Section)', () => {
+    const privateH1 = makeBlock({
+      id: 'priv_h1',
+      sortKey: 'a01',
+      type: 'h1',
+      contentMd: 'Ghi chú riêng tư của tôi',
+      status: 'draft',
+    });
+    const publicH1 = makeBlock({
+      id: 'pub_h1',
+      sortKey: 'a02',
+      type: 'h1',
+      contentMd: 'Định tuyến tĩnh trong mạng máy tính',
+      status: 'draft',
+    });
+    const publicH1SameAsPrivate = makeBlock({
+      id: 'pub_h1_same',
+      sortKey: 'a02',
+      type: 'h1',
+      contentMd: 'Ghi chú riêng tư của tôi',
+      status: 'draft',
+    });
+
+    const protectedSet = new Set(['priv_h1']);
+    expect(buildDeterministicCleanupPlan([privateH1, publicH1], protectedSet)).toEqual([]);
+    expect(auditDocumentRedundancy([privateH1, publicH1], protectedSet).duplicatePairCount).toBe(0);
+    expect(buildDeterministicCleanupPlan([privateH1, publicH1SameAsPrivate], protectedSet)).toEqual([]);
+    expect(
+      resolveLiveCandidateDedup(
+        {
+          type: 'h1',
+          contentMd: 'Ghi chú riêng tư của tôi',
+          codeLang: null,
+          calloutKind: null,
+          audioStartMs: 25_000,
+        },
+        [privateH1],
+        protectedSet,
+      ).action,
+    ).toBe('keep');
+
+    // Private h2 must NOT seed seenH2Sections AND must reset currentH2Section = null
+    // so blocks after Private h2 cannot leak into the preceding public h2's section snapshot
+    const pubH2A = makeBlock({
+      id: 'pub_h2_a',
+      sortKey: 'a03',
+      type: 'h2',
+      contentMd: 'Cấu hình định tuyến tĩnh',
+    });
+    const bodyA = makeBlock({
+      id: 'body_a',
+      sortKey: 'a04',
+      type: 'bullet',
+      contentMd: '- Gán tuyến mặc định qua lệnh ip route.',
+    });
+    const privH2 = makeBlock({
+      id: 'priv_h2',
+      sortKey: 'a05',
+      type: 'h2',
+      contentMd: 'Ghi chú cá nhân trước kỳ thi',
+    });
+    const bodyAfterPrivH2 = makeBlock({
+      id: 'body_after_priv',
+      sortKey: 'a06',
+      type: 'bullet',
+      contentMd: '- Kiểm tra bảng định tuyến bằng lệnh show ip route trên thiết bị biên.',
+    });
+    const pubH2SameAsPriv = makeBlock({
+      id: 'pub_h2_same_priv',
+      sortKey: 'a07',
+      type: 'h2',
+      contentMd: 'Ghi chú cá nhân trước kỳ thi',
+    });
+    const pubH2DupA = makeBlock({
+      id: 'pub_h2_dup_a',
+      sortKey: 'a08',
+      type: 'h2',
+      contentMd: 'Cấu hình định tuyến tĩnh',
+    });
+    const bodyDupOfAfterPriv = makeBlock({
+      id: 'body_dup_after_priv',
+      sortKey: 'a09',
+      type: 'bullet',
+      contentMd: '- Kiểm tra bảng định tuyến bằng lệnh show ip route trên thiết bị biên.',
+    });
+
+    const privH2Set = new Set(['priv_h2']);
+    const plan = buildDeterministicCleanupPlan(
+      [pubH2A, bodyA, privH2, bodyAfterPrivH2, pubH2SameAsPriv, pubH2DupA, bodyDupOfAfterPriv],
+      privH2Set,
+    );
+    // pubH2SameAsPriv must NOT be retracted by Private priv_h2
+    expect(plan.some((a) => a.kind === 'retract' && a.targetBlockId === 'pub_h2_same_priv')).toBe(false);
+    // pubH2DupA must NOT be retracted because bodyDupOfAfterPriv was NOT inside pub_h2_a (priv_h2 closed pub_h2_a!)
+    expect(plan.some((a) => a.kind === 'retract' && a.targetBlockId === 'pub_h2_dup_a')).toBe(false);
   });
 });

@@ -312,6 +312,20 @@ function extractAlgebraicInequalities(normalized: string): string[] {
   return out;
 }
 
+function extractIpv4AndCidrFacts(text: string, numbers: Set<string>): string {
+  const withoutIpv4 = text.replaceAll(
+    /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g,
+    (match) => {
+      numbers.add(match);
+      return ' ';
+    },
+  );
+  return withoutIpv4.replaceAll(/(^|[\s(])(\/\d{1,2})\b/g, (_match, prefix: string, cidr: string) => {
+    numbers.add(cidr);
+    return `${prefix} `;
+  });
+}
+
 function extractCriticalFacts(rawText: string): CriticalFacts {
   const normalized = rawText.replaceAll('\r\n', '\n').replaceAll('\r', '\n').normalize('NFC');
   const numbers = new Set<string>();
@@ -325,7 +339,9 @@ function extractCriticalFacts(rawText: string): CriticalFacts {
     .map((line) => line.replace(/^\s*\d{1,3}[.)]\s+/, ''))
     .join('\n');
 
-  const numMatches = withoutOrdinals.match(/\b\d+(?:[.,]\d+)?(?:\s*(?:%|ms|s|m|h|km|mb|gb|bit))?\b/gi) ?? [];
+  const withoutIpAndCidr = extractIpv4AndCidrFacts(withoutOrdinals, numbers);
+
+  const numMatches = withoutIpAndCidr.match(/\b\d+(?:[.,]\d+)?(?:\s*(?:%|ms|s|m|h|km|mb|gb|bit))?\b/gi) ?? [];
   for (const num of numMatches) {
     numbers.add(num.toLowerCase().replaceAll(/\s+/g, ''));
   }
@@ -536,35 +552,177 @@ function extractRawLeadSegment(rawMd: string): { rawLabel: string; body: string 
  * Big-O notation, inline code/math spans, version/ordinal numbers, and all-caps acronyms
  * or symbol-suffixed identifiers (e.g., BFS, DFS, TCP, UDP, C++, C#, L1, L2).
  */
-function extractLeadTechnicalIds(rawLabel: string): Set<string> {
-  const ids = new Set<string>();
-  if (!/[A-Z0-9`$ΘΩ]/.test(rawLabel)) return ids;
-  if (rawLabel.includes('(')) {
-    const bigOMatches = rawLabel.match(/[OΘΩ]\([^)\n]{1,40}\)/g) ?? [];
-    for (const m of bigOMatches) {
-      ids.add(`bigo:${m.toLowerCase().replaceAll(/\s+/g, '')}`);
+const CONTRASTIVE_ANTONYM_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['tĩnh', 'động'],
+  ['static', 'dynamic'],
+  ['trong', 'ngoài'],
+  ['internal', 'external'],
+  ['đồng bộ', 'bất đồng bộ'],
+  ['sync', 'async'],
+  ['đối xứng', 'bất đối xứng'],
+  ['cục bộ', 'toàn cục'],
+  ['local', 'global'],
+  ['công khai', 'riêng tư'],
+  ['public', 'private'],
+  ['vật lý', 'logic'],
+  ['đơn', 'đa'],
+  ['trực tiếp', 'gián tiếp'],
+  ['cứng', 'mềm'],
+  ['chủ động', 'bị động'],
+  ['vào', 'ra'],
+  ['gửi', 'nhận'],
+  ['đọc', 'ghi'],
+  ['tăng', 'giảm'],
+  ['trước', 'sau'],
+  ['client', 'server'],
+  ['upstream', 'downstream'],
+];
+
+const TREE_HEADER_REPEATABLE_PREFIXES: readonly string[] = [
+  'ưu điểm',
+  'nhược điểm',
+  'khuyết điểm',
+  'hạn chế',
+  'lợi ích',
+  'điểm mạnh',
+  'điểm yếu',
+  'pros',
+  'cons',
+  'advantages',
+  'disadvantages',
+  'strengths',
+  'weaknesses',
+  'ví dụ',
+  'example',
+  'lưu ý',
+  'chú ý',
+  'cảnh báo',
+  'note',
+  'tip',
+  'warning',
+  'tóm tắt',
+  'kết luận',
+  'câu hỏi',
+  'trả lời',
+];
+
+const TREE_HEADER_FRAMING_NOUNS = new Set([
+  'yêu',
+  'cầu',
+  'điều',
+  'kiện',
+  'cần',
+  'cơ',
+  'chế',
+  'cách',
+  'nguyên',
+  'lý',
+  'quy',
+  'tắc',
+  'đặc',
+  'điểm',
+  'vai',
+  'trò',
+  'tổng',
+  'quan',
+  'xử',
+  'khái',
+  'niệm',
+  'phương',
+  'pháp',
+  'thông',
+  'tin',
+  'mục',
+  'tiêu',
+  'chức',
+  'năng',
+  'requirements',
+  'conditions',
+  'rules',
+  'mechanism',
+  'overview',
+  'handling',
+  'process',
+]);
+
+function normalizeAntonymScanText(raw: string): string {
+  const cleaned = stripMarkdownMarkup(raw)
+    .normalize('NFC')
+    .toLowerCase()
+    .replaceAll(/[\p{P}\p{S}]+/gu, ' ')
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+  return cleaned ? ` ${cleaned} ` : ' ';
+}
+
+function paddedTextHasAntonymTerm(
+  padded: string,
+  term: string,
+  excludedCompound?: string,
+): boolean {
+  const source = excludedCompound
+    ? padded.replaceAll(` ${excludedCompound} `, ' ')
+    : padded;
+  return source.includes(` ${term} `);
+}
+
+function hasContrastiveAntonymTerms(rawA: string, rawB: string): boolean {
+  const padA = normalizeAntonymScanText(rawA);
+  const padB = normalizeAntonymScanText(rawB);
+  for (const [left, right] of CONTRASTIVE_ANTONYM_PAIRS) {
+    const leftExcluded = right.endsWith(` ${left}`) ? right : undefined;
+    const rightExcluded = left.endsWith(` ${right}`) ? left : undefined;
+    const aL = paddedTextHasAntonymTerm(padA, left, leftExcluded);
+    const aR = paddedTextHasAntonymTerm(padA, right, rightExcluded);
+    const bL = paddedTextHasAntonymTerm(padB, left, leftExcluded);
+    const bR = paddedTextHasAntonymTerm(padB, right, rightExcluded);
+    if ((aL && !aR && bR && !bL) || (aR && !aL && bL && !bR)) {
+      return true;
     }
   }
-  if (rawLabel.includes('`')) {
-    for (const span of extractInlineDelimitedSpans(rawLabel, '`')) {
-      if (span.length > 0) ids.add(`code:${span}`);
-    }
+  return false;
+}
+
+function addDelimitedTechIds(
+  text: string,
+  delim: string,
+  prefix: string,
+  ids: Set<string>,
+): void {
+  if (!text.includes(delim)) return;
+  for (const span of extractInlineDelimitedSpans(text, delim)) {
+    if (span.length > 0) ids.add(`${prefix}:${span}`);
   }
-  if (rawLabel.includes('$')) {
-    for (const span of extractInlineDelimitedSpans(rawLabel, '$')) {
-      if (span.length > 0) ids.add(`math:${span}`);
-    }
-  }
-  const numMatches = rawLabel.match(/\d+(?:\.\d+)*/g) ?? [];
-  for (const num of numMatches) {
-    ids.add(`num:${num}`);
-  }
-  const tokens = rawLabel.split(/[\s.,;:!?"'()[\]{}<>\\/]+/);
-  for (const tok of tokens) {
+}
+
+function addAcronymTechIds(text: string, ids: Set<string>): void {
+  for (const tok of text.split(/[\s.,;:!?"'()[\]{}<>\\/]+/)) {
     if (tok.length >= 2 && /^[A-Z][A-Z0-9_+#-]{1,}$/.test(tok)) {
       ids.add(`acr:${tok}`);
     }
   }
+}
+
+function extractLeadTechnicalIds(rawLabel: string): Set<string> {
+  const ids = new Set<string>();
+  if (!/[A-Z0-9`$ΘΩ/]/.test(rawLabel)) return ids;
+  const ipFacts = new Set<string>();
+  const strippedIp = extractIpv4AndCidrFacts(rawLabel, ipFacts);
+  for (const fact of ipFacts) {
+    const tag = fact.startsWith('/') ? 'cidr' : 'ip';
+    ids.add(`${tag}:${fact}`);
+  }
+  if (strippedIp.includes('(')) {
+    for (const m of strippedIp.match(/[OΘΩ]\([^)\n]{1,40}\)/g) ?? []) {
+      ids.add(`bigo:${m.toLowerCase().replaceAll(/\s+/g, '')}`);
+    }
+  }
+  addDelimitedTechIds(strippedIp, '`', 'code', ids);
+  addDelimitedTechIds(strippedIp, '$', 'math', ids);
+  for (const num of strippedIp.match(/\d+(?:\.\d+)*/g) ?? []) {
+    ids.add(`num:${num}`);
+  }
+  addAcronymTechIds(strippedIp, ids);
   return ids;
 }
 
@@ -660,6 +818,9 @@ export function leadTermsConflict(mdA: string, mdB: string): boolean {
 
   // Hard Guard 2: Distinct Big-O, code/math, numbers/versions, or all-caps acronyms (BFS/DFS, C++/C#, Bước 1/2)
   if (hasTechnicalLeadIdConflict(rawA, rawB)) return true;
+
+  // Hard Guard 2b: Explicit contrastive antonym pairs (tĩnh/động, trong/ngoài, đồng bộ/bất đồng bộ, etc.)
+  if (hasContrastiveAntonymTerms(termA, termB)) return true;
 
   const tokA = tokenizeNfcSalient(termA);
   const tokB = tokenizeNfcSalient(termB);
@@ -916,9 +1077,10 @@ function isNearDuplicateH1Title(titleA: string, titleB: string): boolean {
 export function resolveSingletonH1Action(
   incomingTitle: string,
   existingBlocks: readonly LiveCandidateBlock[],
+  protectedBlockIds?: ReadonlySet<string>,
 ): { action: 'keep' } | { action: 'drop'; matchedBlockId: string } | { action: 'demote_h2'; existingH1Id: string } {
   for (const b of existingBlocks) {
-    if (b.status === 'retracted' || b.type !== 'h1') continue;
+    if (b.status === 'retracted' || b.type !== 'h1' || protectedBlockIds?.has(b.id)) continue;
     if (isNearDuplicateH1Title(b.contentMd, incomingTitle)) {
       return { action: 'drop', matchedBlockId: b.id };
     }
@@ -997,6 +1159,24 @@ function hasExactNonGenericSubjectMatch(mdA: string, mdB: string): boolean {
   return overlap.shared >= 1 || overlap.containMin >= 0.25;
 }
 
+function hasAnyCriticalFact(facts: CriticalFacts): boolean {
+  return (
+    facts.numbers.size > 0 ||
+    facts.math.size > 0 ||
+    facts.code.size > 0 ||
+    facts.negations.size > 0
+  );
+}
+
+function shouldUpgradeMatchedItem(
+  existingSig: BlockSignature,
+  incomingSig: BlockSignature,
+  safety: 'distinct' | 'allow_upgrade' | 'allow_drop_new' | 'allow_both',
+): boolean {
+  if (safety === 'allow_upgrade') return true;
+  return safety === 'allow_both' && incomingSig.richnessScore > existingSig.richnessScore;
+}
+
 /**
  * Merges a richer replacement list item with any non-overlapping indented child lines
  * from the older item so nested `  - detail` sub-bullets are never lost on upgrade.
@@ -1011,8 +1191,14 @@ export function mergeMatchedListItemWithChildren(oldItem: string, newItem: strin
   const preserved: string[] = [];
   for (const childLine of oldChildren) {
     const childSig = extractBlockSignature('bullet', childLine);
+    if (childSig.coreTokensNoGloss.size === 0 && !hasAnyCriticalFact(childSig.criticalFacts)) {
+      continue;
+    }
+    const childSafety = canSafelyConsolidate(newSig, childSig);
+    const canDropChild = childSafety === 'allow_drop_new' || childSafety === 'allow_both';
     if (
-      childSig.coreTokensNoGloss.size === 0 ||
+      canDropChild &&
+      childSig.coreTokensNoGloss.size > 0 &&
       setContainment(childSig.coreTokensNoGloss, newSig.coreTokensNoGloss) >= 0.68
     ) {
       continue;
@@ -1061,7 +1247,8 @@ function mergeTwoLists(
       matchedCount += 1;
       const sigA = extractBlockSignature(existingType, merged[matchIdx]!);
       const sigB = extractBlockSignature(existingType, itemB);
-      if (sigB.richnessScore > sigA.richnessScore) {
+      const safety = canSafelyConsolidate(sigA, sigB);
+      if (shouldUpgradeMatchedItem(sigA, sigB, safety)) {
         merged[matchIdx] = mergeMatchedListItemWithChildren(merged[matchIdx]!, itemB);
       } else {
         merged[matchIdx] = mergeMatchedListItemWithChildren(itemB, merged[matchIdx]!);
@@ -1122,7 +1309,7 @@ function checkHeadingDuplicate(
 ): LiveDedupResolution | null {
   // Singleton h1 invariant: scan all active blocks regardless of intermediate headings or locks
   if (incomingType === 'h1') {
-    const h1Decision = resolveSingletonH1Action(incomingMd, existingBlocks);
+    const h1Decision = resolveSingletonH1Action(incomingMd, existingBlocks, protectedBlockIds);
     if (h1Decision.action === 'drop') {
       return {
         action: 'drop',
@@ -1419,6 +1606,485 @@ function checkGeneralOverlap(
   );
 }
 
+interface ParsedSubBulletTree {
+  headerLine: string;
+  headerText: string;
+  children: string[];
+  childIndent: string;
+}
+
+function parseSubBulletTree(type: BlockType, contentMd: string): ParsedSubBulletTree | null {
+  if (type !== 'bullet') return null;
+  if (parseTopLevelListItems(contentMd).length !== 1) return null;
+  const lines = contentMd
+    .replaceAll('\r\n', '\n')
+    .replaceAll('\r', '\n')
+    .split('\n')
+    .filter((l) => l.trim().length > 0);
+  if (lines.length < 2) return null;
+  const headerLine = lines[0]!.trimEnd();
+  if (!headerLine.endsWith(':')) return null;
+
+  const restLines = lines.slice(1);
+  const children = parseTopLevelListItems(restLines.join('\n'));
+  if (children.length === 0) return null;
+  for (const child of children) {
+    if (!/^\s*[-*•]\s+/.test(child)) return null;
+  }
+
+  const headerText = headerLine.trim().replace(/^[-*•]\s+/, '').slice(0, -1).trim();
+  if (!headerText) return null;
+  const firstChild = children[0]!;
+  const indentLen = firstChild.length - firstChild.trimStart().length;
+  const childIndent = indentLen > 0 ? firstChild.slice(0, indentLen) : '  ';
+  return { headerLine, headerText, children, childIndent };
+}
+
+function extractSpacedDelimitedSpans(text: string, delim: string): string[] {
+  const out: string[] = [];
+  let idx = text.indexOf(delim);
+  while (idx !== -1) {
+    const end = text.indexOf(delim, idx + delim.length);
+    if (end === -1) break;
+    const inner = text.slice(idx + delim.length, end).trim();
+    if (inner.length > 0 && inner.length <= 120) {
+      out.push(inner.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' '));
+    }
+    idx = text.indexOf(delim, end + delim.length);
+  }
+  return out;
+}
+
+function extractParentheticalSpans(text: string): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const open = text.indexOf('(', i);
+    if (open === -1) break;
+    const close = text.indexOf(')', open + 1);
+    if (close === -1) break;
+    if (close - open <= 64) {
+      const inner = stripMarkdownMarkup(text.slice(open + 1, close))
+        .normalize('NFC')
+        .toLowerCase()
+        .replaceAll(/\s+/g, ' ')
+        .trim();
+      if (inner.length > 0) out.push(inner);
+    }
+    i = close + 1;
+  }
+  return out;
+}
+
+function extractMidSentenceCapitalizedTerms(rawHeader: string): string[] {
+  const cleaned = rawHeader
+    .replaceAll('**', ' ')
+    .replaceAll('`', ' ')
+    .replaceAll('==', ' ');
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let run: string[] = [];
+
+  const flushRun = (): void => {
+    if (run.length > 0) {
+      out.push(run.join(' ').normalize('NFC').toLowerCase());
+      run = [];
+    }
+  };
+
+  for (let i = 1; i < words.length; i += 1) {
+    const stripped = words[i]!.replace(/^[^A-Za-z0-9\p{L}]+|[^A-Za-z0-9\p{L}_+#-]+$/gu, '');
+    if (stripped.length >= 2 && /^\p{Lu}[\p{L}\p{N}_+#-]+$/u.test(stripped)) {
+      run.push(stripped);
+    } else {
+      flushRun();
+    }
+  }
+  flushRun();
+  return out;
+}
+
+function extractMarkedHeaderTerms(rawHeader: string): string[] {
+  const seen = new Set<string>();
+  const add = (term: string): void => {
+    const norm = term.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' ').trim();
+    if (norm.length > 0) seen.add(norm);
+  };
+  for (const s of extractSpacedDelimitedSpans(rawHeader, '**')) add(s);
+  for (const s of extractSpacedDelimitedSpans(rawHeader, '`')) add(s);
+  for (const s of extractParentheticalSpans(rawHeader)) add(s);
+  for (const s of extractMidSentenceCapitalizedTerms(rawHeader)) add(s);
+  return Array.from(seen);
+}
+
+function normalizePhraseBoundaryText(text: string): string {
+  const cleaned = stripMarkdownMarkup(text)
+    .normalize('NFC')
+    .toLowerCase()
+    .replaceAll(/[\s.,;:!?"'()[\]{}<>\\*_+~|–—]+/g, ' ')
+    .trim();
+  return cleaned ? ` ${cleaned} ` : ' ';
+}
+
+function isPhrasePresentInNormalized(term: string, normalizedHaystack: string): boolean {
+  const normTerm = term
+    .normalize('NFC')
+    .toLowerCase()
+    .replaceAll(/[\s.,;:!?"'()[\]{}<>\\*_+~|–—]+/g, ' ')
+    .trim();
+  return normTerm.length > 0 && normalizedHaystack.includes(` ${normTerm} `);
+}
+
+function extractHeaderRepeatablePrefix(normHdr: string): string | null {
+  for (const prefix of TREE_HEADER_REPEATABLE_PREFIXES) {
+    if (normHdr === prefix || normHdr.startsWith(`${prefix} `)) {
+      return prefix;
+    }
+  }
+  return null;
+}
+
+function hasDiacriticMinimalPairInHeaders(
+  normHdrA: string,
+  normHdrB: string,
+  hdrTokA: ReadonlySet<string>,
+  hdrTokB: ReadonlySet<string>,
+  existingFullSig: BlockSignature,
+  incomingFullSig: BlockSignature,
+): boolean {
+  if (normHdrA !== normHdrB && foldVietnameseDiacritics(normHdrA) === foldVietnameseDiacritics(normHdrB)) {
+    return true;
+  }
+  const remBByFold = new Map<string, string>();
+  for (const tb of hdrTokB) {
+    if (TREE_HEADER_FRAMING_NOUNS.has(tb) || existingFullSig.salientTokens.has(tb)) continue;
+    remBByFold.set(foldVietnameseDiacritics(tb), tb);
+  }
+  for (const ta of hdrTokA) {
+    if (TREE_HEADER_FRAMING_NOUNS.has(ta) || incomingFullSig.salientTokens.has(ta)) continue;
+    const tb = remBByFold.get(foldVietnameseDiacritics(ta));
+    if (tb && tb !== ta) return true;
+  }
+  return false;
+}
+
+function hasHeaderFactOrTechConflict(
+  headerTextA: string,
+  headerTextB: string,
+  hdrSigA: BlockSignature,
+  hdrSigB: BlockSignature,
+  existingFullSig: BlockSignature,
+): boolean {
+  if (!setsEqual(hdrSigA.criticalFacts.negations, hdrSigB.criticalFacts.negations)) return true;
+  if (canSafelyConsolidate(hdrSigA, hdrSigB) === 'distinct') return true;
+  if (!isSubsetOf(hdrSigB.criticalFacts.numbers, existingFullSig.criticalFacts.numbers)) return true;
+  if (!isSubsetOf(hdrSigB.criticalFacts.math, existingFullSig.criticalFacts.math)) return true;
+  if (!isSubsetOf(hdrSigB.criticalFacts.code, existingFullSig.criticalFacts.code)) return true;
+
+  const techA = extractLeadTechnicalIds(headerTextA);
+  const techB = extractLeadTechnicalIds(headerTextB);
+  return (techA.size > 0 || techB.size > 0) && !setsEqual(techA, techB);
+}
+
+function hasMutuallyExclusiveMarkedTerms(
+  headerTextA: string,
+  headerTextB: string,
+  normExistingText: string,
+  normIncomingText: string,
+): boolean {
+  const termsA = extractMarkedHeaderTerms(headerTextA);
+  const termsB = extractMarkedHeaderTerms(headerTextB);
+  if (termsA.length === 0 || termsB.length === 0) return false;
+  const aExclusive = termsA.some((t) => !isPhrasePresentInNormalized(t, normIncomingText));
+  const bExclusive = termsB.some((t) => !isPhrasePresentInNormalized(t, normExistingText));
+  return aExclusive && bExclusive;
+}
+
+function hasParallelStemModifierConflict(
+  hdrTokA: ReadonlySet<string>,
+  hdrTokB: ReadonlySet<string>,
+  existingFullSig: BlockSignature,
+  incomingFullSig: BlockSignature,
+): boolean {
+  if (setContainMin(hdrTokA, hdrTokB) < 0.5) return false;
+  let aHasUnique = false;
+  for (const tok of hdrTokA) {
+    if (!TREE_HEADER_FRAMING_NOUNS.has(tok) && !incomingFullSig.salientTokens.has(tok)) {
+      aHasUnique = true;
+      break;
+    }
+  }
+  if (!aHasUnique) return false;
+  for (const tok of hdrTokB) {
+    if (!TREE_HEADER_FRAMING_NOUNS.has(tok) && !existingFullSig.salientTokens.has(tok)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function headersConflictForTreeMerge(
+  treeA: ParsedSubBulletTree,
+  treeB: ParsedSubBulletTree,
+  existingFullSig: BlockSignature,
+  incomingFullSig: BlockSignature,
+  hdrSigA: BlockSignature,
+  hdrSigB: BlockSignature,
+  normExistingText: string,
+  normIncomingText: string,
+): boolean {
+  const normHdrA = stripMarkdownMarkup(treeA.headerText)
+    .normalize('NFC')
+    .toLowerCase()
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+  const normHdrB = stripMarkdownMarkup(treeB.headerText)
+    .normalize('NFC')
+    .toLowerCase()
+    .replaceAll(/\s+/g, ' ')
+    .trim();
+
+  if (normHdrA === normHdrB) return false;
+
+  const hdrTokA = hdrSigA.coreTokensNoGloss;
+  const hdrTokB = hdrSigB.coreTokensNoGloss;
+  const hdrShared = setIntersectionCount(hdrTokA, hdrTokB);
+
+  // Guard 1: Vietnamese diacritic minimal pairs (vi mô / vĩ mô)
+  if (hasDiacriticMinimalPairInHeaders(normHdrA, normHdrB, hdrTokA, hdrTokB, existingFullSig, incomingFullSig)) {
+    return true;
+  }
+  // Guard 2: Header critical facts, polarity & full-line technical IDs (IPv4/CIDR, Big-O, code/math, numbers, acronyms)
+  if (hasHeaderFactOrTechConflict(treeA.headerText, treeB.headerText, hdrSigA, hdrSigB, existingFullSig)) {
+    return true;
+  }
+  // Guard 3: Pure-ASCII short disjoint headers (Stack / Queue)
+  if (isPureAsciiShortDisjointLabel(normHdrA, normHdrB, hdrShared)) return true;
+  // Guard 4: Distinct repeatable / contrast prefix (ưu điểm / nhược điểm, pros / cons, ví dụ, lưu ý...)
+  const prefixA = extractHeaderRepeatablePrefix(normHdrA);
+  const prefixB = extractHeaderRepeatablePrefix(normHdrB);
+  if ((prefixA || prefixB) && prefixA !== prefixB) return true;
+  // Guard 5: Explicit Vietnamese/English contrastive antonym pairs
+  if (hasContrastiveAntonymTerms(treeA.headerText, treeB.headerText)) return true;
+  // Guard 6: Mutually exclusive marked/named header terms (**bold**, `code`, (paren), mid-sentence capitals)
+  if (hasMutuallyExclusiveMarkedTerms(treeA.headerText, treeB.headerText, normExistingText, normIncomingText)) {
+    return true;
+  }
+  // Guard 7: Parallel-stem distinguishing modifier guard
+  return hasParallelStemModifierConflict(hdrTokA, hdrTokB, existingFullSig, incomingFullSig);
+}
+
+function hasTreeTopicAnchor(
+  treeA: ParsedSubBulletTree,
+  treeB: ParsedSubBulletTree,
+  hdrSigA: BlockSignature,
+  hdrSigB: BlockSignature,
+  normExistingText: string,
+  normIncomingText: string,
+): boolean {
+  const boldCodeA = [
+    ...extractSpacedDelimitedSpans(treeA.headerText, '**'),
+    ...extractSpacedDelimitedSpans(treeA.headerText, '`'),
+  ];
+  if (boldCodeA.some((term) => isPhrasePresentInNormalized(term, normIncomingText))) {
+    return true;
+  }
+  const boldCodeB = [
+    ...extractSpacedDelimitedSpans(treeB.headerText, '**'),
+    ...extractSpacedDelimitedSpans(treeB.headerText, '`'),
+  ];
+  if (boldCodeB.some((term) => isPhrasePresentInNormalized(term, normExistingText))) {
+    return true;
+  }
+  const hdrTokA = hdrSigA.coreTokensNoGloss;
+  const hdrTokB = hdrSigB.coreTokensNoGloss;
+  return setIntersectionCount(hdrTokA, hdrTokB) >= 2 && setContainMin(hdrTokA, hdrTokB) >= 0.5;
+}
+
+function unionStringSets(a: ReadonlySet<string>, b: ReadonlySet<string>): Set<string> {
+  const out = new Set<string>(a);
+  for (const item of b) out.add(item);
+  return out;
+}
+
+function treeChildrenMatch(
+  childA: string,
+  childB: string,
+  sigA: BlockSignature,
+  sigB: BlockSignature,
+  hdrTokA: ReadonlySet<string>,
+  hdrTokB: ReadonlySet<string>,
+): boolean {
+  if (leadTermsConflict(childA, childB)) return false;
+  if (canSafelyConsolidate(sigA, sigB) === 'distinct') return false;
+  if (listItemsMatch(childA, childB)) return true;
+
+  const tokA = sigA.coreTokensNoGloss;
+  const tokB = sigB.coreTokensNoGloss;
+  if (Math.min(tokA.size, tokB.size) < 4) return false;
+  if (setIntersectionCount(tokA, tokB) < 6) return false;
+  if (setContainMin(tokA, tokB) < 0.42) return false;
+
+  const contextualContain = Math.max(
+    setContainment(tokB, unionStringSets(hdrTokA, tokA)),
+    setContainment(tokA, unionStringSets(hdrTokB, tokB)),
+  );
+  return contextualContain >= 0.7;
+}
+
+function reindentTreeChild(child: string, targetIndent: string): string {
+  const lines = child.split('\n');
+  const first = lines[0] ?? '';
+  const baseIndent = first.length - first.trimStart().length;
+  return lines
+    .map((line) => {
+      const currIndent = line.length - line.trimStart().length;
+      const extraIndent = Math.max(0, currIndent - baseIndent);
+      return `${targetIndent}${' '.repeat(extraIndent)}${line.trimStart()}`;
+    })
+    .join('\n');
+}
+
+function applyMatchedTreeChild(
+  mergedChildren: string[],
+  matchIdx: number,
+  childB: string,
+  sigB: BlockSignature,
+): boolean {
+  const existingChild = mergedChildren[matchIdx]!;
+  const sigA = extractBlockSignature('bullet', existingChild);
+  const safety = canSafelyConsolidate(sigA, sigB);
+  const canDropIncoming = safety === 'allow_drop_new' || safety === 'allow_both';
+  if (shouldUpgradeMatchedItem(sigA, sigB, safety)) {
+    mergedChildren[matchIdx] = mergeMatchedListItemWithChildren(existingChild, childB);
+  } else {
+    mergedChildren[matchIdx] = mergeMatchedListItemWithChildren(childB, existingChild);
+  }
+  return canDropIncoming;
+}
+
+function mergeSubBulletTreeChildren(
+  existingTree: ParsedSubBulletTree,
+  incomingTree: ParsedSubBulletTree,
+  hdrTokA: ReadonlySet<string>,
+  hdrTokB: ReadonlySet<string>,
+): { mergedChildren: string[]; matchedCount: number; allCanDropIncoming: boolean } {
+  const mergedChildren = [...existingTree.children];
+  let matchedCount = 0;
+  let allCanDropIncoming = true;
+  let insertCursor = mergedChildren.length;
+
+  for (const rawChildB of incomingTree.children) {
+    const childB = reindentTreeChild(rawChildB, existingTree.childIndent);
+    const sigB = extractBlockSignature('bullet', childB);
+    const matchIdx = mergedChildren.findIndex((childA) =>
+      treeChildrenMatch(
+        childA,
+        childB,
+        extractBlockSignature('bullet', childA),
+        sigB,
+        hdrTokA,
+        hdrTokB,
+      ),
+    );
+
+    if (matchIdx >= 0) {
+      matchedCount += 1;
+      if (!applyMatchedTreeChild(mergedChildren, matchIdx, childB, sigB)) {
+        allCanDropIncoming = false;
+      }
+      insertCursor = matchIdx + 1;
+    } else {
+      mergedChildren.splice(insertCursor, 0, childB);
+      insertCursor += 1;
+    }
+  }
+
+  return { mergedChildren, matchedCount, allCanDropIncoming };
+}
+
+function trySubBulletTreeMerge(
+  existing: LiveCandidateBlock,
+  existingSig: BlockSignature,
+  incoming: { type: BlockType; contentMd: string },
+  incomingSig: BlockSignature,
+  existingTree: ParsedSubBulletTree,
+  incomingTree: ParsedSubBulletTree,
+  protectedBlockIds?: ReadonlySet<string>,
+): { resolution: LiveDedupResolution | null; headersConflicted: boolean } {
+  const hdrSigA = extractBlockSignature('paragraph', existingTree.headerText);
+  const hdrSigB = extractBlockSignature('paragraph', incomingTree.headerText);
+  const normExistingText = normalizePhraseBoundaryText(existing.contentMd);
+  const normIncomingText = normalizePhraseBoundaryText(incoming.contentMd);
+
+  if (
+    headersConflictForTreeMerge(
+      existingTree,
+      incomingTree,
+      existingSig,
+      incomingSig,
+      hdrSigA,
+      hdrSigB,
+      normExistingText,
+      normIncomingText,
+    )
+  ) {
+    return { resolution: null, headersConflicted: true };
+  }
+
+  const hasTopicAnchor = hasTreeTopicAnchor(
+    existingTree,
+    incomingTree,
+    hdrSigA,
+    hdrSigB,
+    normExistingText,
+    normIncomingText,
+  );
+  const { mergedChildren, matchedCount, allCanDropIncoming } = mergeSubBulletTreeChildren(
+    existingTree,
+    incomingTree,
+    hdrSigA.coreTokensNoGloss,
+    hdrSigB.coreTokensNoGloss,
+  );
+
+  const ratio = matchedCount / incomingTree.children.length;
+  if (matchedCount < 1 || ratio < 0.5 || (!hasTopicAnchor && ratio < 1) || mergedChildren.length > 6) {
+    return { resolution: null, headersConflicted: false };
+  }
+
+  const finalMd = [existingTree.headerLine, ...mergedChildren].join('\n');
+  const unchanged = finalMd.trim() === existing.contentMd.trim();
+  const fullyCoveredLosslessly =
+    matchedCount === incomingTree.children.length && allCanDropIncoming && unchanged;
+
+  if (!isMutableUnprotectedBlock(existing, protectedBlockIds)) {
+    return {
+      resolution: fullyCoveredLosslessly
+        ? { action: 'drop', matchedBlockId: existing.id, reason: 'sub_bullet_tree_subset_of_locked' }
+        : null,
+      headersConflicted: false,
+    };
+  }
+  if (unchanged) {
+    return {
+      resolution: fullyCoveredLosslessly
+        ? { action: 'drop', matchedBlockId: existing.id, reason: 'sub_bullet_tree_already_covered' }
+        : null,
+      headersConflicted: false,
+    };
+  }
+  return {
+    resolution: {
+      action: 'update',
+      targetBlockId: existing.id,
+      type: 'bullet',
+      contentMd: finalMd,
+      reason: 'sub_bullet_tree_merge',
+    },
+    headersConflicted: false,
+  };
+}
+
 function tryItemLevelListMerge(
   existing: LiveCandidateBlock,
   existingSig: BlockSignature,
@@ -1429,6 +2095,12 @@ function tryItemLevelListMerge(
   if (
     (existing.type !== 'bullet' && existing.type !== 'numbered') ||
     (incoming.type !== 'bullet' && incoming.type !== 'numbered')
+  ) {
+    return null;
+  }
+  if (
+    parseSubBulletTree(existing.type, existing.contentMd) !== null &&
+    parseSubBulletTree(incoming.type, incoming.contentMd) !== null
   ) {
     return null;
   }
@@ -1498,12 +2170,28 @@ function resolveSectionSemanticDedup(
   sectionBlocks: readonly LiveCandidateBlock[],
   protectedBlockIds?: ReadonlySet<string>,
 ): LiveDedupResolution | null {
+  const incomingTree = parseSubBulletTree(incoming.type, incoming.contentMd);
   for (const existing of sectionBlocks.slice(0, 10)) {
     const existingSig = extractBlockSignature(existing.type, existing.contentMd, existing.calloutKind);
     if (existingSig.isTable) continue;
 
     const listMerge = tryItemLevelListMerge(existing, existingSig, incoming, incomingSig, protectedBlockIds);
     if (listMerge) return listMerge;
+
+    const existingTree = incomingTree ? parseSubBulletTree(existing.type, existing.contentMd) : null;
+    if (existingTree && incomingTree) {
+      const treeOutcome = trySubBulletTreeMerge(
+        existing,
+        existingSig,
+        incoming,
+        incomingSig,
+        existingTree,
+        incomingTree,
+        protectedBlockIds,
+      );
+      if (treeOutcome.resolution) return treeOutcome.resolution;
+      if (treeOutcome.headersConflicted) continue;
+    }
 
     const special = checkSemanticDuplicatePair(
       existing,
@@ -1738,6 +2426,20 @@ function recordCandidateInSectionTracker(
   } else if (tracker.currentH2Section) {
     tracker.currentH2Section.blocks.push(snap);
   }
+}
+
+function recordBlockInSectionTracker(
+  tracker: SectionTrackerState,
+  snap: LiveCandidateBlock,
+  isProtected: boolean,
+): void {
+  if (isProtected) {
+    if (snap.type === 'h1' || snap.type === 'h2') {
+      tracker.currentH2Section = null;
+    }
+    return;
+  }
+  recordCandidateInSectionTracker(tracker, snap);
 }
 
 function tryAuditDuplicateH2Section(
@@ -1980,12 +2682,13 @@ export function auditDocumentRedundancy(
     }
 
     const mutable = isMutableUnprotectedBlock(b, protectedBlockIds);
+    const isProtected = protectedBlockIds?.has(b.id) === true;
     if (b.type === 'h1') {
       if (tracker.seenH1 !== null && mutable) duplicatePairCount += 1;
       if (mutable && hasRawMarkdownDefect(b)) rawMarkdownDefectCount += 1;
       const snap = toCandidateSnapshot(b);
       seenInSection.push(snap);
-      recordCandidateInSectionTracker(tracker, snap);
+      recordBlockInSectionTracker(tracker, snap, isProtected);
       continue;
     }
 
@@ -2004,7 +2707,7 @@ export function auditDocumentRedundancy(
     rawMarkdownDefectCount += counts.rawDefects;
     const snap = toCandidateSnapshot(b);
     seenInSection.push(snap);
-    recordCandidateInSectionTracker(tracker, snap);
+    recordBlockInSectionTracker(tracker, snap, isProtected);
   }
 
   return {
@@ -2459,7 +3162,7 @@ export function buildDeterministicCleanupPlan(
     if (!isMutableUnprotectedBlock(b, protectedBlockIds) || !inScope) {
       const snap = toCandidateSnapshot(b);
       simSeen.push(snap);
-      recordCandidateInSectionTracker(tracker, snap);
+      recordBlockInSectionTracker(tracker, snap, protectedBlockIds?.has(b.id) === true);
       continue;
     }
 
