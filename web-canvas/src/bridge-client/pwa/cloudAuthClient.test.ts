@@ -16,8 +16,78 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const TEST_CLOUD_BASE_URL = 'https://api.keyleaf.dev';
+
+interface TestSessionUser {
+  id: string;
+  email: string;
+  displayName: string;
+  role: 'user';
+  status: 'active';
+}
+
+function makeTestUser(id: string, email: string, displayName: string): TestSessionUser {
+  return { id, email, displayName, role: 'user', status: 'active' };
+}
+
+function makeStoredCloudSessionJson(options: {
+  refreshToken: string;
+  expiresAt: number;
+  user: TestSessionUser;
+  provider?: 'email' | 'google' | 'github';
+  baseUrl?: string;
+}): string {
+  return JSON.stringify({
+    baseUrl: options.baseUrl ?? TEST_CLOUD_BASE_URL,
+    refreshToken: options.refreshToken,
+    expiresAt: options.expiresAt,
+    provider: options.provider ?? 'email',
+    user: options.user,
+  });
+}
+
+function seedStubbedWindowLocalStorage(sessionJson: string): Storage {
+  const local = makeMemoryStorage();
+  local.setItem(CLOUD_SESSION_STORAGE_KEY, sessionJson);
+  vi.stubGlobal('window', {
+    localStorage: local,
+    sessionStorage: makeMemoryStorage(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  return local;
+}
+
+function makeDeferredFetch(): {
+  fetchMock: typeof fetch;
+  resolve: (res: Response) => void;
+} {
+  let resolve!: (res: Response) => void;
+  const pending = new Promise<Response>((res) => {
+    resolve = res;
+  });
+  const fetchMock = vi.fn(() => pending) as unknown as typeof fetch;
+  return { fetchMock, resolve };
+}
+
+function makeAuthTokenResponse(options: {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  user: TestSessionUser;
+}): Response {
+  return jsonResponse({
+    accessToken: options.accessToken,
+    refreshToken: options.refreshToken,
+    expiresAt: options.expiresAt,
+    tokenType: 'Bearer',
+    user: options.user,
+  });
+}
+
 afterEach(() => {
   setCloudAuthTokenProvider(null);
+  vi.unstubAllGlobals();
 });
 
 describe('CloudAuthClient', () => {
@@ -352,5 +422,649 @@ describe('CloudSessionManager', () => {
     expect(manager.getSnapshot().authenticated).toBe(false);
     expect(storage.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
     manager.dispose();
+  });
+
+  it('persists default sessions to window.localStorage (surviving new tabs with empty sessionStorage), never writes accessToken, and falls back when localStorage throws', async () => {
+    const now = 1_700_000_000_000;
+    const local = makeMemoryStorage();
+    let session = makeMemoryStorage();
+    const listeners = new Map<string, Set<(event: StorageEvent) => void>>();
+
+    vi.stubGlobal('window', {
+      get localStorage() {
+        return local;
+      },
+      get sessionStorage() {
+        return session;
+      },
+      addEventListener(type: string, listener: (event: StorageEvent) => void) {
+        const set = listeners.get(type) ?? new Set();
+        set.add(listener);
+        listeners.set(type, set);
+      },
+      removeEventListener(type: string, listener: (event: StorageEvent) => void) {
+        listeners.get(type)?.delete(listener);
+      },
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/auth/login')) {
+        return jsonResponse({
+          accessToken: 'ram_only_access_1',
+          refreshToken: 'persist_refresh_1',
+          expiresAt: now + 900_000,
+          tokenType: 'Bearer',
+          user: {
+            id: 'u_chuong',
+            email: 'ntd.chuong@gmail.com',
+            displayName: 'Chuong Nguyen',
+            role: 'user',
+            status: 'active',
+          },
+        });
+      }
+      if (url.endsWith('/v1/auth/refresh')) {
+        const body = JSON.parse(String(init?.body)) as { refreshToken: string };
+        expect(body.refreshToken).toBe('persist_refresh_1');
+        return jsonResponse({
+          accessToken: 'ram_only_access_2',
+          refreshToken: 'persist_refresh_2',
+          expiresAt: now + 1_800_000,
+          tokenType: 'Bearer',
+          user: {
+            id: 'u_chuong',
+            email: 'ntd.chuong@gmail.com',
+            displayName: 'Chuong Nguyen',
+            role: 'user',
+            status: 'active',
+          },
+        });
+      }
+      return jsonResponse({ error: 'NOT_FOUND' }, 404);
+    });
+
+    // Tab 1 signs in using default browser storage
+    const tab1 = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    await tab1.signInWithPassword('ntd.chuong@gmail.com', 'supersecret123');
+    tab1.dispose();
+
+    const storedInLocal = local.getItem(CLOUD_SESSION_STORAGE_KEY);
+    expect(storedInLocal).toBeTruthy();
+    expect(storedInLocal).toContain('persist_refresh_1');
+    expect(storedInLocal).not.toContain('ram_only_access_1');
+    expect(storedInLocal).not.toContain('supersecret123');
+    expect(session.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+
+    // Simulate closing the tab & opening a brand-new tab with empty sessionStorage
+    session = makeMemoryStorage();
+    const tab2 = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(tab2.hasStoredRefreshSession()).toBe(true);
+    expect(await tab2.restoreSession()).toBe(true);
+    expect(tab2.getSnapshot().authenticated).toBe(true);
+    expect(tab2.getSnapshot().user?.email).toBe('ntd.chuong@gmail.com');
+    expect(await tab2.getValidAccessToken()).toBe('ram_only_access_2');
+    expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('persist_refresh_2');
+    expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).not.toContain('ram_only_access_2');
+    expect(session.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+    tab2.dispose();
+
+    // Fallback: when window.localStorage throws, CloudSessionManager falls back to sessionStorage
+    const fallbackSession = makeMemoryStorage();
+    vi.stubGlobal('window', {
+      get localStorage(): Storage {
+        throw new Error('SecurityError');
+      },
+      get sessionStorage() {
+        return fallbackSession;
+      },
+    });
+    const fallbackManager = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    await fallbackManager.signInWithPassword('ntd.chuong@gmail.com', 'supersecret123');
+    expect(fallbackSession.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('persist_refresh_1');
+    expect(fallbackSession.getItem(CLOUD_SESSION_STORAGE_KEY)).not.toContain('ram_only_access_1');
+    fallbackManager.dispose();
+
+    // Explicit `storage` option takes precedence over deprecated `sessionStorage` option
+    const explicitStorage = makeMemoryStorage();
+    const ignoredSession = makeMemoryStorage();
+    const explicitManager = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      storage: explicitStorage,
+      sessionStorage: ignoredSession,
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+      registerGlobalTokenProvider: false,
+    });
+    await explicitManager.signInWithPassword('ntd.chuong@gmail.com', 'supersecret123');
+    expect(explicitStorage.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('persist_refresh_1');
+    expect(ignoredSession.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+    explicitManager.dispose();
+  });
+
+  it('migrates legacy window.sessionStorage session into window.localStorage and clears sessionStorage', async () => {
+    const now = 1_700_000_000_000;
+    const local = makeMemoryStorage();
+    const legacySession = makeMemoryStorage();
+
+    legacySession.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: 'https://api.keyleaf.dev',
+        refreshToken: 'legacy_refresh_token',
+        expiresAt: now + 600_000,
+        provider: 'google',
+        user: {
+          id: 'u_legacy',
+          email: 'legacy@uni.edu',
+          displayName: 'Legacy User',
+          role: 'user',
+          status: 'active',
+        },
+      }),
+    );
+
+    vi.stubGlobal('window', {
+      localStorage: local,
+      sessionStorage: legacySession,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('https://api.keyleaf.dev/v1/auth/refresh');
+      expect(JSON.parse(String(init?.body))).toEqual({ refreshToken: 'legacy_refresh_token' });
+      return jsonResponse({
+        accessToken: 'migrated_access',
+        refreshToken: 'migrated_refresh',
+        expiresAt: now + 900_000,
+        tokenType: 'Bearer',
+        user: {
+          id: 'u_legacy',
+          email: 'legacy@uni.edu',
+          displayName: 'Legacy User',
+          role: 'user',
+          status: 'active',
+        },
+      });
+    });
+
+    const manager = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(manager.hasStoredRefreshSession()).toBe(true);
+    expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('legacy_refresh_token');
+    expect(legacySession.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+    expect(await manager.restoreSession()).toBe(true);
+    expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('migrated_refresh');
+    expect(legacySession.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+    manager.dispose();
+  });
+
+  it('wipes BOTH localStorage and legacy sessionStorage on signOut, 401 AUTH_REQUIRED, USER_SUSPENDED, and setBaseUrl', async () => {
+    const now = 1_700_000_000_000;
+    const seedRecord = (refreshToken: string) =>
+      JSON.stringify({
+        baseUrl: 'https://api.keyleaf.dev',
+        refreshToken,
+        expiresAt: now + 600_000,
+        provider: 'email',
+        user: {
+          id: 'u_wipe',
+          email: 'wipe@uni.edu',
+          displayName: 'Wipe User',
+          role: 'user',
+          status: 'active',
+        },
+      });
+
+    const runScenario = async (
+      action: (mgr: CloudSessionManager) => Promise<void>,
+      fetchImpl: (input: RequestInfo | URL) => Promise<Response>,
+    ) => {
+      const local = makeMemoryStorage();
+      const legacy = makeMemoryStorage();
+      local.setItem(CLOUD_SESSION_STORAGE_KEY, seedRecord('rt_local'));
+      legacy.setItem(CLOUD_SESSION_STORAGE_KEY, seedRecord('rt_legacy'));
+      vi.stubGlobal('window', {
+        localStorage: local,
+        sessionStorage: legacy,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      });
+      const onSessionExpired = vi.fn();
+      const mgr = new CloudSessionManager({
+        baseUrl: 'https://api.keyleaf.dev',
+        clock: () => now,
+        fetchFn: vi.fn(fetchImpl) as unknown as typeof fetch,
+        onSessionExpired,
+      });
+      await action(mgr);
+      expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+      expect(legacy.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+      expect(mgr.getSnapshot().authenticated).toBe(false);
+      mgr.dispose();
+      return { onSessionExpired };
+    };
+
+    // 1. signOut()
+    await runScenario(
+      async (mgr) => {
+        await mgr.signOut();
+      },
+      async () => new Response(null, { status: 204 }),
+    );
+
+    // 2. 401 AUTH_REQUIRED
+    const authReq = await runScenario(
+      async (mgr) => {
+        expect(await mgr.restoreSession()).toBe(false);
+      },
+      async () => jsonResponse({ error: 'AUTH_REQUIRED' }, 401),
+    );
+    expect(authReq.onSessionExpired).toHaveBeenCalledTimes(1);
+
+    // 3. USER_SUSPENDED
+    const suspended = await runScenario(
+      async (mgr) => {
+        expect(await mgr.restoreSession()).toBe(false);
+      },
+      async () => jsonResponse({ error: 'USER_SUSPENDED' }, 403),
+    );
+    expect(suspended.onSessionExpired).toHaveBeenCalledTimes(1);
+
+    // 4. setBaseUrl()
+    await runScenario(
+      async (mgr) => {
+        mgr.setBaseUrl('https://other.keyleaf.dev');
+      },
+      async () => jsonResponse({ error: 'NOT_FOUND' }, 404),
+    );
+  });
+
+  it('coordinates cross-tab rotating refresh tokens (adopts rotated token, aborts when cleared, reacts to storage events)', async () => {
+    const now = 1_700_000_000_000;
+    const local = makeMemoryStorage();
+    const legacy = makeMemoryStorage();
+    const storageHandlers = new Set<(event: StorageEvent) => void>();
+
+    vi.stubGlobal('window', {
+      localStorage: local,
+      sessionStorage: legacy,
+      addEventListener(type: string, cb: (event: StorageEvent) => void) {
+        if (type === 'storage') storageHandlers.add(cb);
+      },
+      removeEventListener(type: string, cb: (event: StorageEvent) => void) {
+        if (type === 'storage') storageHandlers.delete(cb);
+      },
+    });
+
+    const emitStorageEvent = (key: string | null, newValue: string | null, storageArea: Storage = local) => {
+      const event = { key, newValue, storageArea } as unknown as StorageEvent;
+      for (const handler of [...storageHandlers]) {
+        handler(event);
+      }
+    };
+
+    // Seed initial token rt_1
+    local.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: 'https://api.keyleaf.dev',
+        refreshToken: 'rt_1',
+        expiresAt: now + 600_000,
+        provider: 'email',
+        user: {
+          id: 'u_sync',
+          email: 'sync@uni.edu',
+          displayName: 'Sync User',
+          role: 'user',
+          status: 'active',
+        },
+      }),
+    );
+
+    const seenRefreshTokens: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body)) as { refreshToken: string };
+      seenRefreshTokens.push(parsed.refreshToken);
+      return jsonResponse({
+        accessToken: `at_for_${parsed.refreshToken}`,
+        refreshToken: `${parsed.refreshToken}_next`,
+        expiresAt: now + 900_000,
+        tokenType: 'Bearer',
+        user: {
+          id: 'u_sync',
+          email: 'sync@uni.edu',
+          displayName: 'Sync User',
+          role: 'user',
+          status: 'active',
+        },
+      });
+    });
+
+    const manager = new CloudSessionManager({
+      baseUrl: 'https://api.keyleaf.dev',
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+    expect(storageHandlers.size).toBe(1);
+
+    // 1. Another tab rotates rt_1 -> rt_2 in localStorage BEFORE this tab refreshes (no storage event yet)
+    local.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: 'https://api.keyleaf.dev',
+        refreshToken: 'rt_2',
+        expiresAt: now + 700_000,
+        provider: 'google',
+        user: {
+          id: 'u_sync',
+          email: 'sync@uni.edu',
+          displayName: 'Sync User Updated',
+          role: 'user',
+          status: 'active',
+        },
+      }),
+    );
+
+    expect(await manager.restoreSession()).toBe(true);
+    expect(seenRefreshTokens).toEqual(['rt_2']);
+    expect(manager.getSnapshot().provider).toBe('google');
+    expect(await manager.getValidAccessToken()).toBe('at_for_rt_2');
+
+    // 2. Storage event for SAME user updates refreshToken while preserving valid RAM accessToken
+    const changeSpy = vi.fn();
+    manager.subscribe(changeSpy);
+    const sameUserNext = JSON.stringify({
+      baseUrl: 'https://api.keyleaf.dev',
+      refreshToken: 'rt_3',
+      expiresAt: now + 900_000,
+      provider: 'google',
+      user: {
+        id: 'u_sync',
+        email: 'sync@uni.edu',
+        displayName: 'Sync User Updated',
+        role: 'user',
+        status: 'active',
+      },
+    });
+    local.setItem(CLOUD_SESSION_STORAGE_KEY, sameUserNext);
+    emitStorageEvent(CLOUD_SESSION_STORAGE_KEY, sameUserNext, local);
+    expect(changeSpy).toHaveBeenCalledTimes(1);
+    expect(await manager.getValidAccessToken()).toBe('at_for_rt_2');
+
+    // 3. Storage event for DIFFERENT user.id drops stale RAM accessToken
+    const otherUserNext = JSON.stringify({
+      baseUrl: 'https://api.keyleaf.dev',
+      refreshToken: 'rt_other_user',
+      expiresAt: now + 900_000,
+      provider: 'github',
+      user: {
+        id: 'u_other',
+        email: 'other@uni.edu',
+        displayName: 'Other User',
+        role: 'user',
+        status: 'active',
+      },
+    });
+    local.setItem(CLOUD_SESSION_STORAGE_KEY, otherUserNext);
+    emitStorageEvent(CLOUD_SESSION_STORAGE_KEY, otherUserNext, local);
+    expect(manager.getSnapshot().user?.id).toBe('u_other');
+    expect(await manager.getValidAccessToken()).toBe('at_for_rt_other_user');
+    expect(seenRefreshTokens).toEqual(['rt_2', 'rt_other_user']);
+
+    // 4. Another tab signs out via storage event (newValue === null) -> signs out this tab immediately
+    local.removeItem(CLOUD_SESSION_STORAGE_KEY);
+    emitStorageEvent(CLOUD_SESSION_STORAGE_KEY, null, local);
+    expect(manager.getSnapshot().authenticated).toBe(false);
+    expect(manager.getSnapshot().user).toBeNull();
+    expect(getCloudAuthTokenProvider()).toBeNull();
+
+    // 5. Another tab clears localStorage without storage event before refresh -> aborts without replaying token
+    local.setItem(CLOUD_SESSION_STORAGE_KEY, sameUserNext);
+    emitStorageEvent(CLOUD_SESSION_STORAGE_KEY, sameUserNext, local);
+    local.removeItem(CLOUD_SESSION_STORAGE_KEY);
+    const refreshCallsBefore = fetchMock.mock.calls.length;
+    expect(await manager.restoreSession()).toBe(false);
+    expect(fetchMock.mock.calls.length).toBe(refreshCallsBefore);
+    expect(manager.getSnapshot().authenticated).toBe(false);
+
+    // 6. dispose() removes window storage listener cleanly
+    manager.dispose();
+    expect(storageHandlers.size).toBe(0);
+  });
+
+  it('serializes concurrent cross-tab refreshes through navigator.locks so two tabs never replay a single-use refreshToken', async () => {
+    const now = 1_700_000_000_000;
+    const lockUser = makeTestUser('u_lock', 'lock@uni.edu', 'Lock User');
+    const local = seedStubbedWindowLocalStorage(
+      makeStoredCloudSessionJson({
+        refreshToken: 'rt_single_use_1',
+        expiresAt: now + 600_000,
+        user: lockUser,
+      }),
+    );
+
+    // Real promise-chain mutex mock for navigator.locks.request
+    const requestedLockNames: string[] = [];
+    const lockChains = new Map<string, Promise<unknown>>();
+    const requestLock = vi.fn(
+      async <T,>(name: string, callback: () => Promise<T>): Promise<T> => {
+        requestedLockNames.push(name);
+        const previous = lockChains.get(name) ?? Promise.resolve();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const nextChain = previous.then(() => gate);
+        lockChains.set(name, nextChain);
+        await previous;
+        try {
+          return await callback();
+        } finally {
+          release();
+        }
+      },
+    );
+    vi.stubGlobal('navigator', { locks: { request: requestLock } });
+
+    // Server enforces single-use rotating refresh tokens with reuse detection
+    let activeServerRefreshToken = 'rt_single_use_1';
+    let rotationStep = 1;
+    const receivedTokens: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { refreshToken: string };
+      receivedTokens.push(body.refreshToken);
+      // Simulate network latency so Tab B would race if locks were absent
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      if (body.refreshToken !== activeServerRefreshToken) {
+        return jsonResponse({ error: 'AUTH_REQUIRED' }, 401);
+      }
+      rotationStep += 1;
+      activeServerRefreshToken = `rt_single_use_${rotationStep}`;
+      return makeAuthTokenResponse({
+        accessToken: `at_step_${rotationStep}`,
+        refreshToken: activeServerRefreshToken,
+        expiresAt: now + 900_000,
+        user: lockUser,
+      });
+    });
+
+    const tabA = new CloudSessionManager({
+      baseUrl: TEST_CLOUD_BASE_URL,
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+      registerGlobalTokenProvider: false,
+    });
+    const tabB = new CloudSessionManager({
+      baseUrl: TEST_CLOUD_BASE_URL,
+      clock: () => now,
+      fetchFn: fetchMock as unknown as typeof fetch,
+      registerGlobalTokenProvider: false,
+    });
+
+    const [restoredA, restoredB] = await Promise.all([
+      tabA.restoreSession(),
+      tabB.restoreSession(),
+    ]);
+
+    expect(restoredA).toBe(true);
+    expect(restoredB).toBe(true);
+    expect(requestedLockNames).toEqual([
+      'keyleaf:cloud_auth_refresh:https://api.keyleaf.dev',
+      'keyleaf:cloud_auth_refresh:https://api.keyleaf.dev',
+    ]);
+    expect(receivedTokens).toEqual(['rt_single_use_1', 'rt_single_use_2']);
+    expect(await tabA.getValidAccessToken()).toBe('at_step_2');
+    expect(await tabB.getValidAccessToken()).toBe('at_step_3');
+    expect(local.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain('rt_single_use_3');
+
+    tabA.dispose();
+    tabB.dispose();
+  });
+
+  it('aborts in-flight refresh without clobbering localStorage when another tab performs a concurrent fresh login', async () => {
+    const now = 1_700_000_000_000;
+    const oldUser = makeTestUser('u_old', 'old@uni.edu', 'Old User');
+    const newUser = makeTestUser('u_new', 'new@uni.edu', 'New User');
+    const local = seedStubbedWindowLocalStorage(
+      makeStoredCloudSessionJson({
+        refreshToken: 'rt_old_session',
+        expiresAt: now + 600_000,
+        user: oldUser,
+      }),
+    );
+
+    const { fetchMock, resolve: resolveRefresh } = makeDeferredFetch();
+    const manager = new CloudSessionManager({
+      baseUrl: TEST_CLOUD_BASE_URL,
+      clock: () => now,
+      fetchFn: fetchMock,
+    });
+
+    const restorePromise = manager.restoreSession();
+
+    // Another tab signs in freshly while this tab's refresh HTTP request is still in flight
+    local.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      makeStoredCloudSessionJson({
+        refreshToken: 'rt_concurrent_fresh_login',
+        expiresAt: now + 900_000,
+        provider: 'google',
+        user: newUser,
+      }),
+    );
+
+    resolveRefresh(
+      makeAuthTokenResponse({
+        accessToken: 'at_stale_old',
+        refreshToken: 'rt_stale_old_2',
+        expiresAt: now + 900_000,
+        user: oldUser,
+      }),
+    );
+
+    expect(await restorePromise).toBe(false);
+    // Concurrent fresh login in localStorage MUST NOT be clobbered by stale refresh result
+    const storedAfter = local.getItem(CLOUD_SESSION_STORAGE_KEY);
+    expect(storedAfter).toContain('rt_concurrent_fresh_login');
+    expect(storedAfter).not.toContain('rt_stale_old_2');
+    expect(manager.getSnapshot().user?.id).toBe('u_new');
+    expect(manager.getSnapshot().provider).toBe('google');
+    manager.dispose();
+  });
+
+  it('prevents post-dispose refresh commit from scheduling timers or re-registering global token provider while keeping StrictMode dispose->attach working', async () => {
+    const now = 1_700_000_000_000;
+    const lifeUser = makeTestUser('u_life', 'life@uni.edu', 'Life User');
+    const makeSeededStorage = () => {
+      const storage = makeMemoryStorage();
+      storage.setItem(
+        CLOUD_SESSION_STORAGE_KEY,
+        makeStoredCloudSessionJson({
+          refreshToken: 'rt_lifecycle_1',
+          expiresAt: now + 600_000,
+          user: lifeUser,
+        }),
+      );
+      return storage;
+    };
+
+    // 1. Permanent dispose() while refresh is in flight -> never re-schedules timer or re-registers token provider
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const { fetchMock: permFetch, resolve: resolvePermRefresh } = makeDeferredFetch();
+      const permManager = new CloudSessionManager({
+        baseUrl: TEST_CLOUD_BASE_URL,
+        storage: makeSeededStorage(),
+        clock: () => now,
+        fetchFn: permFetch,
+      });
+
+      const permRestore = permManager.restoreSession();
+      permManager.dispose();
+      expect(getCloudAuthTokenProvider()).toBeNull();
+
+      setTimeoutSpy.mockClear();
+      resolvePermRefresh(
+        makeAuthTokenResponse({
+          accessToken: 'at_after_dispose',
+          refreshToken: 'rt_after_dispose',
+          expiresAt: now + 900_000,
+          user: lifeUser,
+        }),
+      );
+
+      expect(await permRestore).toBe(false);
+      expect(getCloudAuthTokenProvider()).toBeNull();
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+
+      // 2. StrictMode dispose() -> attach() while refresh is in flight -> commits cleanly and schedules timer
+      const { fetchMock: strictFetch, resolve: resolveStrictRefresh } = makeDeferredFetch();
+      const strictManager = new CloudSessionManager({
+        baseUrl: TEST_CLOUD_BASE_URL,
+        storage: makeSeededStorage(),
+        clock: () => now,
+        fetchFn: strictFetch,
+      });
+
+      const strictRestore = strictManager.restoreSession();
+      strictManager.dispose();
+      strictManager.attach();
+
+      setTimeoutSpy.mockClear();
+      resolveStrictRefresh(
+        makeAuthTokenResponse({
+          accessToken: 'at_strict_ok',
+          refreshToken: 'rt_strict_ok',
+          expiresAt: now + 900_000,
+          user: lifeUser,
+        }),
+      );
+
+      expect(await strictRestore).toBe(true);
+      expect(getCloudAuthTokenProvider()).not.toBeNull();
+      expect(await strictManager.getValidAccessToken()).toBe('at_strict_ok');
+      expect(setTimeoutSpy).toHaveBeenCalledTimes(1);
+      strictManager.dispose();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
   });
 });

@@ -1,14 +1,39 @@
 // @vitest-environment happy-dom
-import { act } from 'react';
+import { act, StrictMode, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const sameOriginTestHooks = vi.hoisted(() => ({
+  candidate: null as string | null,
+  probe: null as (() => Promise<string | null>) | null,
+}));
+
+vi.mock('../bridge-client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../bridge-client')>();
+  return {
+    ...actual,
+    getSameOriginCloudCandidate: (
+      ...args: Parameters<typeof actual.getSameOriginCloudCandidate>
+    ) => sameOriginTestHooks.candidate ?? actual.getSameOriginCloudCandidate(...args),
+    probeSameOriginCloudBaseUrl: (
+      ...args: Parameters<typeof actual.probeSameOriginCloudBaseUrl>
+    ) =>
+      sameOriginTestHooks.probe
+        ? sameOriginTestHooks.probe()
+        : actual.probeSameOriginCloudBaseUrl(...args),
+  };
+});
+
 import {
   CLOUD_AUTH_USER_MESSAGES,
+  CLOUD_SESSION_STORAGE_KEY,
   DEFAULT_AI_MODEL,
+  setCloudAuthTokenProvider,
   type AppSettings,
   type CloudAuthProvidersResponse,
   type CloudModelCatalog,
   type HostCapabilities,
+  type HostRuntime,
 } from '../bridge-client';
 import {
   I18nProvider,
@@ -19,7 +44,11 @@ import { ToastProvider } from '../ui-primitives';
 import { AccountStatusButton } from './AccountStatusButton';
 import { CloudAuthGate } from './CloudAuthGate';
 import { SettingsDialog } from './SettingsDialog';
-import { CloudSessionContext, type CloudSessionController } from './useCloudSession';
+import {
+  CloudSessionContext,
+  useCloudSession,
+  type CloudSessionController,
+} from './useCloudSession';
 import { GUEST_USER_PROFILE, type UserProfile } from './useWorkspaceStorage';
 import { WelcomeSignInView } from './WelcomeSignInView';
 
@@ -43,6 +72,13 @@ function unmountCurrent() {
 
 afterEach(() => {
   unmountCurrent();
+  sameOriginTestHooks.candidate = null;
+  sameOriginTestHooks.probe = null;
+  setCloudAuthTokenProvider(null);
+  window.localStorage.removeItem(CLOUD_SESSION_STORAGE_KEY);
+  window.sessionStorage.removeItem(CLOUD_SESSION_STORAGE_KEY);
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 function mount(node: React.ReactNode) {
@@ -642,5 +678,327 @@ describe('Cloud Auth UI (WelcomeSignInView, AccountStatusButton, SettingsDialog)
     expect(alert).not.toBeNull();
     expect(alert?.textContent).toContain('no AI service keys are configured on this server yet');
     expect(document.body.textContent).toContain('Cloud sync active');
+  });
+});
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function makeStubCloudRuntime(initialBaseUrl: string | null) {
+  let currentUrl = initialBaseUrl;
+  const authNotifications: Array<{ authenticated: boolean; userId: string | null }> = [];
+  const runtime = {
+    getCloudBaseUrl: () => currentUrl,
+    setCloudBaseUrl: (next: string | null) => {
+      currentUrl = next;
+    },
+    getCloudSyncStatus: () => ({
+      status: 'local' as const,
+      pendingCount: 0,
+      lastSyncedAt: null,
+      lastError: null,
+    }),
+    notifyCloudAuthChanged: vi.fn(async (authenticated: boolean, userId: string | null) => {
+      authNotifications.push({ authenticated, userId });
+    }),
+  } as unknown as HostRuntime;
+  return { runtime, authNotifications };
+}
+
+function CloudSessionHarness({
+  runtime,
+  onSnapshot,
+  children,
+}: {
+  runtime: HostRuntime;
+  onSnapshot: (session: CloudSessionController) => void;
+  children: ReactNode;
+}) {
+  const session = useCloudSession(runtime);
+  onSnapshot(session);
+  return (
+    <I18nProvider>
+      <CloudSessionContext.Provider value={session}>
+        <CloudAuthGate
+          isCompact={false}
+          theme="light"
+          onCompleteAuth={vi.fn()}
+          onToggleTheme={vi.fn()}
+        >
+          {children}
+        </CloudAuthGate>
+      </CloudSessionContext.Provider>
+    </I18nProvider>
+  );
+}
+
+describe('useCloudSession persistent localStorage boot restore & StrictMode safety', () => {
+  it('restores persisted localStorage session on boot with empty sessionStorage under StrictMode without flashing login, and stays subscribed to cross-tab sign-out', async () => {
+    const now = Date.now();
+    window.sessionStorage.clear();
+    window.localStorage.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: 'https://api.keyleaf.dev',
+        refreshToken: 'refresh_boot_1',
+        expiresAt: now + 600_000,
+        provider: 'email',
+        user: {
+          id: 'u_chuong',
+          email: 'ntd.chuong@gmail.com',
+          displayName: 'Chuong Nguyen',
+          role: 'user',
+          status: 'active',
+        },
+      }),
+    );
+
+    let resolveRefresh!: (res: Response) => void;
+    let refreshCount = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/v1/auth/providers')) {
+        return Promise.resolve(
+          jsonResponse({
+            emailPassword: true,
+            registrationEnabled: true,
+            providers: {
+              google: { enabled: false, displayName: 'Google' },
+              facebook: { enabled: false, displayName: 'Facebook' },
+              github: { enabled: false, displayName: 'GitHub' },
+            },
+          }),
+        );
+      }
+      if (url.endsWith('/v1/auth/refresh')) {
+        refreshCount += 1;
+        const body = JSON.parse(String(init?.body)) as { refreshToken: string };
+        expect(body.refreshToken).toBe('refresh_boot_1');
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ error: 'NOT_FOUND' }, 404));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { runtime } = makeStubCloudRuntime('https://api.keyleaf.dev');
+    const snapshotBox: { current: CloudSessionController | null } = { current: null };
+    let everSawAuthGateBeforeRestore = false;
+
+    const el = mount(
+      <StrictMode>
+        <CloudSessionHarness
+          runtime={runtime}
+          onSnapshot={(s) => {
+            snapshotBox.current = s;
+            if (!s.authBootstrapping && s.requiresAuthGate) {
+              everSawAuthGateBeforeRestore = true;
+            }
+          }}
+        >
+          <div data-testid="protected-workspace">Workspace Ready</div>
+        </CloudSessionHarness>
+      </StrictMode>,
+    );
+
+    // While refresh is in flight, bootstrapping view is displayed and neither login nor workspace flashes
+    expect(snapshotBox.current?.authBootstrapping).toBe(true);
+    expect(el.querySelector('[data-view="auth-bootstrapping"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+    expect(el.querySelector('[data-testid="protected-workspace"]')).toBeNull();
+
+    // Complete refresh -> enters app directly without ever flashing Login
+    await act(async () => {
+      resolveRefresh(
+        jsonResponse({
+          accessToken: 'access_boot_ram_only',
+          refreshToken: 'refresh_boot_2',
+          expiresAt: now + 900_000,
+          tokenType: 'Bearer',
+          user: {
+            id: 'u_chuong',
+            email: 'ntd.chuong@gmail.com',
+            displayName: 'Chuong Nguyen',
+            role: 'user',
+            status: 'active',
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(refreshCount).toBe(1);
+    expect(everSawAuthGateBeforeRestore).toBe(false);
+    expect(snapshotBox.current?.authBootstrapping).toBe(false);
+    expect(snapshotBox.current?.isAuthenticated).toBe(true);
+    expect(snapshotBox.current?.requiresAuthGate).toBe(false);
+    expect(el.querySelector('[data-testid="protected-workspace"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+
+    const stored = window.localStorage.getItem(CLOUD_SESSION_STORAGE_KEY);
+    expect(stored).toContain('refresh_boot_2');
+    expect(stored).not.toContain('access_boot_ram_only');
+    expect(window.sessionStorage.getItem(CLOUD_SESSION_STORAGE_KEY)).toBeNull();
+
+    // StrictMode remount MUST keep the window storage listener active so cross-tab sign-out locks immediately
+    act(() => {
+      window.localStorage.removeItem(CLOUD_SESSION_STORAGE_KEY);
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: CLOUD_SESSION_STORAGE_KEY,
+          newValue: null,
+          storageArea: window.localStorage,
+        }),
+      );
+    });
+    expect(snapshotBox.current?.isAuthenticated).toBe(false);
+    expect(snapshotBox.current?.requiresAuthGate).toBe(true);
+    expect(el.querySelector('[data-view="auth-gate"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="protected-workspace"]')).toBeNull();
+  });
+
+  it('probes same-origin cloud server and restores localStorage session directly into workspace under StrictMode', async () => {
+    const now = Date.now();
+    const probeResolvers: Array<(detected: string | null) => void> = [];
+    sameOriginTestHooks.candidate = 'https://keyleaf.app';
+    sameOriginTestHooks.probe = () =>
+      new Promise<string | null>((resolve) => {
+        probeResolvers.push(resolve);
+      });
+
+    window.sessionStorage.clear();
+    window.localStorage.setItem(
+      CLOUD_SESSION_STORAGE_KEY,
+      JSON.stringify({
+        baseUrl: 'https://keyleaf.app',
+        refreshToken: 'refresh_same_origin_1',
+        expiresAt: now + 600_000,
+        provider: 'google',
+        user: {
+          id: 'u_chuong',
+          email: 'ntd.chuong@gmail.com',
+          displayName: 'Chuong Nguyen',
+          role: 'user',
+          status: 'active',
+        },
+      }),
+    );
+
+    let resolveRefresh: ((res: Response) => void) | null = null;
+    let refreshCount = 0;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://keyleaf.app/v1/auth/providers') {
+        return Promise.resolve(
+          jsonResponse({
+            emailPassword: true,
+            registrationEnabled: true,
+            providers: {
+              google: { enabled: true, displayName: 'Google' },
+              facebook: { enabled: false, displayName: 'Facebook' },
+              github: { enabled: false, displayName: 'GitHub' },
+            },
+          }),
+        );
+      }
+      if (url === 'https://keyleaf.app/v1/auth/refresh') {
+        refreshCount += 1;
+        const body = JSON.parse(String(init?.body)) as { refreshToken: string };
+        expect(body.refreshToken).toBe('refresh_same_origin_1');
+        return new Promise<Response>((resolve) => {
+          resolveRefresh = resolve;
+        });
+      }
+      return Promise.resolve(jsonResponse({ error: 'NOT_FOUND' }, 404));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { runtime } = makeStubCloudRuntime(null);
+    const snapshotBox: { current: CloudSessionController | null } = { current: null };
+    let everSawLoginGate = false;
+
+    const el = mount(
+      <StrictMode>
+        <CloudSessionHarness
+          runtime={runtime}
+          onSnapshot={(s) => {
+            snapshotBox.current = s;
+            if (!s.authBootstrapping && s.requiresAuthGate) {
+              everSawLoginGate = true;
+            }
+          }}
+        >
+          <div data-testid="protected-workspace">Same-Origin Workspace</div>
+        </CloudSessionHarness>
+      </StrictMode>,
+    );
+
+    // 1. During same-origin probe: stays in authBootstrapping (no login/workspace flash)
+    expect(snapshotBox.current?.authBootstrapping).toBe(true);
+    expect(el.querySelector('[data-view="auth-bootstrapping"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+    expect(el.querySelector('[data-testid="protected-workspace"]')).toBeNull();
+    expect(probeResolvers.length).toBeGreaterThanOrEqual(1);
+
+    // 2. Resolve same-origin probe -> cloudBaseUrl becomes https://keyleaf.app, refresh starts, STILL authBootstrapping!
+    await act(async () => {
+      for (const resolveProbe of probeResolvers) {
+        resolveProbe('https://keyleaf.app');
+      }
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(snapshotBox.current?.cloudBaseUrl).toBe('https://keyleaf.app');
+    expect(snapshotBox.current?.authBootstrapping).toBe(true);
+    expect(el.querySelector('[data-view="auth-bootstrapping"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+    expect(resolveRefresh).not.toBeNull();
+
+    // 3. Resolve /v1/auth/refresh -> enters workspace directly without EVER flashing login!
+    await act(async () => {
+      resolveRefresh!(
+        jsonResponse({
+          accessToken: 'access_same_origin_ram',
+          refreshToken: 'refresh_same_origin_2',
+          expiresAt: now + 900_000,
+          tokenType: 'Bearer',
+          user: {
+            id: 'u_chuong',
+            email: 'ntd.chuong@gmail.com',
+            displayName: 'Chuong Nguyen',
+            role: 'user',
+            status: 'active',
+          },
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(refreshCount).toBe(1);
+    expect(everSawLoginGate).toBe(false);
+    expect(snapshotBox.current?.cloudBaseUrl).toBe('https://keyleaf.app');
+    expect(snapshotBox.current?.authBootstrapping).toBe(false);
+    expect(snapshotBox.current?.isAuthenticated).toBe(true);
+    expect(snapshotBox.current?.requiresAuthGate).toBe(false);
+    expect(el.querySelector('[data-testid="protected-workspace"]')).not.toBeNull();
+    expect(el.querySelector('[data-view="auth-gate"]')).toBeNull();
+    expect(window.localStorage.getItem(CLOUD_SESSION_STORAGE_KEY)).toContain(
+      'refresh_same_origin_2',
+    );
+    expect(window.localStorage.getItem(CLOUD_SESSION_STORAGE_KEY)).not.toContain(
+      'access_same_origin_ram',
+    );
   });
 });

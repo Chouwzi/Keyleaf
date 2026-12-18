@@ -11,6 +11,7 @@ import {
 } from '../ui-primitives';
 import { AuthLanguageMenu } from './AuthLanguageMenu';
 import { isValidEmailAddress, MAX_EMAIL_LENGTH } from './emailValidation';
+import { resolveLandingPageUrl } from './landingNavigation';
 import { sanitizePlainError } from './plainErrors';
 import { useOptionalCloudSession, type CloudSessionController } from './useCloudSession';
 import {
@@ -50,7 +51,7 @@ function deriveNameFromEmail(email: string): string {
     .split(/[._-]+/)
     .map((part) => part.trim())
     .filter(Boolean);
-  if (words.length === 0) return 'Academic Learner';
+  if (words.length === 0) return 'Keyleaf Learner';
   return words
     .slice(0, 3)
     .map((word) => `${word[0]?.toUpperCase() ?? ''}${word.slice(1)}`)
@@ -122,6 +123,10 @@ export function WelcomeSignInView({
   const effectiveCloud = cloudAuth !== undefined ? cloudAuth : ctxCloud;
   const isCloudMode = Boolean(effectiveCloud?.isCloudConfigured);
   const isMandatoryAuth = mandatoryAuth ?? Boolean(isCloudMode && !effectiveCloud?.isAuthenticated);
+  const showActiveProfileBanner =
+    currentProfile.provider !== 'guest' &&
+    (!isCloudMode || Boolean(effectiveCloud?.isAuthenticated));
+  const landingUrl = resolveLandingPageUrl();
   const registrationAllowed = !isCloudMode || effectiveCloud?.providers?.registrationEnabled !== false;
 
   const [mode, setMode] = useState<AuthMode>('signin');
@@ -342,9 +347,10 @@ export function WelcomeSignInView({
 
   const authCardContent = (
     <div className="w-full max-w-[396px]">
-      {currentProfile.provider !== 'guest' ? (
+      {showActiveProfileBanner ? (
         <div
-          className="mb-4 flex items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-[12.5px]"
+          data-testid="welcome-active-profile-banner"
+          className="mb-4 flex items-center gap-2 rounded-[10px] px-3 py-2 text-[12.5px]"
           style={{
             backgroundColor: 'var(--bg-rail)',
             border: '1px solid var(--border-hairline)',
@@ -354,15 +360,6 @@ export function WelcomeSignInView({
           <span className="truncate">
             {t('auth.activeProfile')}{' '}
             <strong style={{ color: 'var(--text-primary)' }}>{currentProfile.name}</strong>
-          </span>
-          <span
-            className="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium"
-            style={{
-              backgroundColor: 'var(--accent-soft)',
-              color: 'var(--accent-text)',
-            }}
-          >
-            {currentProfile.plan}
           </span>
         </div>
       ) : null}
@@ -726,7 +723,14 @@ export function WelcomeSignInView({
             ) : null}
           </div>
           <div className="justify-self-center">
-            <KeyleafLogo size={18} />
+            <a
+              href={landingUrl}
+              data-testid="welcome-landing-link"
+              aria-label={t('auth.backToLanding')}
+              className="inline-flex min-h-[44px] items-center rounded-[10px] px-1.5 no-underline transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+            >
+              <KeyleafLogo size={18} />
+            </a>
           </div>
           <div className="flex items-center gap-1 justify-self-end">
             <AuthLanguageMenu compact />
@@ -787,7 +791,14 @@ export function WelcomeSignInView({
         }}
       >
         <div className="flex shrink-0 items-center gap-3 px-7 pt-6 min-h-[68px]">
-          <KeyleafLogo size={22} />
+          <a
+            href={landingUrl}
+            data-testid="welcome-landing-link"
+            aria-label={t('auth.backToLanding')}
+            className="inline-flex min-h-[44px] items-center rounded-[10px] px-1.5 -ml-1.5 no-underline transition-opacity hover:opacity-80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+          >
+            <KeyleafLogo size={22} />
+          </a>
           {!isMandatoryAuth ? (
             <CustomButton
               variant="ghost"

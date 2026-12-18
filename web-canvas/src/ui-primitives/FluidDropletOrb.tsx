@@ -116,6 +116,92 @@ function clampUnit(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
+interface OrbVisualPalette {
+  rippleBorderInner: string;
+  rippleBorderOuter: string;
+  svgDropShadow: string;
+  pedestalBg: string;
+  pedestalBorder: string;
+  pedestalShadow: string;
+  bodyHighlightStop: string;
+  bodyGlowStop: string;
+  specTopStop: string;
+  specTopOpacity: string;
+  specBottomStop: string;
+  auraInnerOpacity: string;
+  auraOuterOpacity: string;
+}
+
+const DARK_SVG_DROP_SHADOWS: Record<FluidDropletOrbSize, string> = {
+  sm: 'drop-shadow(0 5px 10px rgba(59, 130, 246, 0.42))',
+  md: 'drop-shadow(0 10px 18px rgba(59, 130, 246, 0.38)) drop-shadow(0 2px 6px rgba(15, 23, 42, 0.45))',
+  lg: 'drop-shadow(0 12px 22px rgba(59, 130, 246, 0.42)) drop-shadow(0 4px 8px rgba(15, 23, 42, 0.45))',
+  'mobile-auth':
+    'drop-shadow(0 12px 22px rgba(59, 130, 246, 0.42)) drop-shadow(0 4px 8px rgba(15, 23, 42, 0.45))',
+};
+
+const LIGHT_SVG_DROP_SHADOWS: Record<FluidDropletOrbSize, string> = {
+  sm: 'drop-shadow(0 5px 8px rgba(37, 99, 235, 0.34))',
+  md: 'drop-shadow(0 10px 14px rgba(37, 99, 235, 0.32)) drop-shadow(0 3px 5px rgba(15, 23, 42, 0.14))',
+  lg: 'drop-shadow(0 12px 16px rgba(37, 99, 235, 0.32)) drop-shadow(0 4px 6px rgba(15, 23, 42, 0.14))',
+  'mobile-auth':
+    'drop-shadow(0 12px 16px rgba(37, 99, 235, 0.32)) drop-shadow(0 4px 6px rgba(15, 23, 42, 0.14))',
+};
+
+function resolveSvgDropShadow(isDark: boolean, size: FluidDropletOrbSize): string {
+  return isDark ? DARK_SVG_DROP_SHADOWS[size] : LIGHT_SVG_DROP_SHADOWS[size];
+}
+
+function resolvePedestalShadow(isDark: boolean, size: FluidDropletOrbSize): string {
+  if (isDark) {
+    return size === 'sm'
+      ? '0 6px 14px -4px rgba(0, 0, 0, 0.52), 0 0 18px -4px rgba(59, 130, 246, 0.24), inset 0 1px 1px rgba(147, 197, 253, 0.16)'
+      : '0 16px 32px -10px rgba(0, 0, 0, 0.62), 0 0 28px -6px rgba(59, 130, 246, 0.26), inset 0 1px 1px rgba(147, 197, 253, 0.16)';
+  }
+  return size === 'sm'
+    ? '0 6px 12px -4px rgba(15, 23, 42, 0.12), inset 0 1px 2px rgba(255, 255, 255, 0.9)'
+    : '0 14px 28px -10px rgba(15, 23, 42, 0.14), 0 4px 10px -2px rgba(15, 23, 42, 0.06), inset 0 2px 4px rgba(255, 255, 255, 0.95)';
+}
+
+function resolveOrbPalette(isDark: boolean, size: FluidDropletOrbSize): OrbVisualPalette {
+  const svgDropShadow = resolveSvgDropShadow(isDark, size);
+  const pedestalShadow = resolvePedestalShadow(isDark, size);
+
+  if (isDark) {
+    return {
+      rippleBorderInner: '1.5px solid rgba(96, 165, 250, 0.28)',
+      rippleBorderOuter: '1.5px solid rgba(96, 165, 250, 0.14)',
+      svgDropShadow,
+      pedestalBg: 'rgba(22, 27, 38, 0.92)',
+      pedestalBorder: '1px solid rgba(147, 197, 253, 0.16)',
+      pedestalShadow,
+      bodyHighlightStop: '#dbeafe',
+      bodyGlowStop: '#bae6fd',
+      specTopStop: '#dbeafe',
+      specTopOpacity: '0.88',
+      specBottomStop: '#bae6fd',
+      auraInnerOpacity: '0.34',
+      auraOuterOpacity: '0.08',
+    };
+  }
+
+  return {
+    rippleBorderInner: '1.5px solid rgba(37, 99, 235, 0.22)',
+    rippleBorderOuter: '1.5px solid rgba(37, 99, 235, 0.12)',
+    svgDropShadow,
+    pedestalBg: 'var(--bg-elevated)',
+    pedestalBorder: '1px solid var(--border-hairline)',
+    pedestalShadow,
+    bodyHighlightStop: '#eff6ff',
+    bodyGlowStop: '#e0f2fe',
+    specTopStop: '#eff6ff',
+    specTopOpacity: '0.92',
+    specBottomStop: '#e0f2fe',
+    auraInnerOpacity: '0.28',
+    auraOuterOpacity: '0.06',
+  };
+}
+
 export function FluidDropletOrb({
   size = 'lg',
   theme = 'light',
@@ -241,30 +327,8 @@ export function FluidDropletOrb({
     return () => cancelAnimationFrame(rafId);
   }, [hasCustomChildren, reducedMotion]);
 
-  const isDark = theme === 'dark';
-  const rippleBorderInner = isDark
-    ? '1.5px solid rgba(96, 165, 250, 0.28)'
-    : '1.5px solid rgba(37, 99, 235, 0.22)';
-  const rippleBorderOuter = isDark
-    ? '1.5px solid rgba(96, 165, 250, 0.14)'
-    : '1.5px solid rgba(37, 99, 235, 0.12)';
-
+  const palette = resolveOrbPalette(theme === 'dark', size);
   const childLevel = reducedMotion ? 0 : active ? Math.max(0.24, clampUnit(audioLevel)) : clampUnit(audioLevel);
-
-  const svgDropShadow =
-    size === 'sm'
-      ? 'drop-shadow(0 5px 8px rgba(37, 99, 235, 0.34))'
-      : size === 'md'
-        ? 'drop-shadow(0 10px 14px rgba(37, 99, 235, 0.32)) drop-shadow(0 3px 5px rgba(15, 23, 42, 0.14))'
-        : 'drop-shadow(0 12px 16px rgba(37, 99, 235, 0.32)) drop-shadow(0 4px 6px rgba(15, 23, 42, 0.14))';
-
-  const pedestalShadow = isDark
-    ? size === 'sm'
-      ? '0 6px 14px -4px rgba(0, 0, 0, 0.5), inset 0 1px 1px rgba(255, 255, 255, 0.08)'
-      : '0 16px 32px -10px rgba(0, 0, 0, 0.6), inset 0 1px 2px rgba(255, 255, 255, 0.08)'
-    : size === 'sm'
-      ? '0 6px 12px -4px rgba(15, 23, 42, 0.12), inset 0 1px 2px rgba(255, 255, 255, 0.9)'
-      : '0 14px 28px -10px rgba(15, 23, 42, 0.14), 0 4px 10px -2px rgba(15, 23, 42, 0.06), inset 0 2px 4px rgba(255, 255, 255, 0.95)';
 
   const innerContent = (
     <>
@@ -276,7 +340,7 @@ export function FluidDropletOrb({
             className="pointer-events-none absolute rounded-full transition-transform duration-150 ease-out"
             style={{
               inset: `${preset.outerInsetPx}px`,
-              border: rippleBorderOuter,
+              border: palette.rippleBorderOuter,
               transform: hasCustomChildren ? `scale(${(1 + childLevel * 0.4).toFixed(3)})` : undefined,
               opacity: hasCustomChildren ? Number((0.18 + childLevel * 0.36).toFixed(3)) : 0.22,
             }}
@@ -287,7 +351,7 @@ export function FluidDropletOrb({
             className="pointer-events-none absolute rounded-full transition-transform duration-150 ease-out"
             style={{
               inset: `${preset.innerInsetPx}px`,
-              border: rippleBorderInner,
+              border: palette.rippleBorderInner,
               transform: hasCustomChildren ? `scale(${(1 + childLevel * 0.26).toFixed(3)})` : undefined,
               opacity: hasCustomChildren ? Number((0.34 + childLevel * 0.44).toFixed(3)) : 0.36,
             }}
@@ -307,9 +371,9 @@ export function FluidDropletOrb({
             : {
                 width: `${preset.pedestalPx}px`,
                 height: `${preset.pedestalPx}px`,
-                backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-hairline)',
-                boxShadow: pedestalShadow,
+                backgroundColor: palette.pedestalBg,
+                border: palette.pedestalBorder,
+                boxShadow: palette.pedestalShadow,
               }
         }
       >
@@ -322,23 +386,27 @@ export function FluidDropletOrb({
             viewBox="-60 -60 120 120"
             aria-hidden="true"
             className="pointer-events-none overflow-visible select-none"
-            style={{ filter: svgDropShadow }}
+            style={{
+              filter: palette.svgDropShadow,
+              forcedColorAdjust: 'none',
+              colorScheme: 'light',
+            }}
           >
             <defs>
               <radialGradient id={`${uid}-body`} cx="35%" cy="28%" r="72%" fx="30%" fy="24%">
-                <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="20%" stopColor="#dbeafe" />
+                <stop offset="0%" stopColor={palette.bodyHighlightStop} />
+                <stop offset="20%" stopColor={palette.bodyGlowStop} />
                 <stop offset="52%" stopColor="#60a5fa" />
                 <stop offset="84%" stopColor="#2563eb" />
                 <stop offset="100%" stopColor="#1d4ed8" />
               </radialGradient>
               <radialGradient id={`${uid}-aura`} cx="50%" cy="50%" r="50%">
-                <stop offset="55%" stopColor="#60a5fa" stopOpacity="0.28" />
-                <stop offset="100%" stopColor="#2563eb" stopOpacity="0.06" />
+                <stop offset="55%" stopColor="#60a5fa" stopOpacity={palette.auraInnerOpacity} />
+                <stop offset="100%" stopColor="#2563eb" stopOpacity={palette.auraOuterOpacity} />
               </radialGradient>
               <linearGradient id={`${uid}-spec`} x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#ffffff" stopOpacity="0.92" />
-                <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
+                <stop offset="0%" stopColor={palette.specTopStop} stopOpacity={palette.specTopOpacity} />
+                <stop offset="100%" stopColor={palette.specBottomStop} stopOpacity="0" />
               </linearGradient>
               <radialGradient id={`${uid}-rim`} cx="50%" cy="85%" r="55%">
                 <stop offset="0%" stopColor="#bfdbfe" stopOpacity="0.55" />
