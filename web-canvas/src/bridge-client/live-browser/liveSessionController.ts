@@ -388,6 +388,7 @@ export class LiveSessionController {
   private readonly audioRecoveryStore: AudioRecoveryStore;
   private readonly audioRecoveryScheduler: AudioRecoveryScheduler;
   private readonly pendingRecoveryCleanupIdsByLecture = new Map<string, Set<string>>();
+  private readonly pendingRecoveryRecordCountByLecture = new Map<string, number>();
   private readonly recoveryPostOpChainByLecture = new Map<string, Promise<void>>();
   readonly audioRecoveryBridge: AudioRecoveryBridge;
 
@@ -653,13 +654,29 @@ export class LiveSessionController {
       if (this.userScopeEpoch !== expectedScopeEpoch) return;
       const retractedBookmarkIds =
         event.bookmarkRetracted !== false ? [event.bookmarkBlockId] : [];
+      this.pendingRecoveryRecordCountByLecture.set(
+        event.lectureId,
+        (this.pendingRecoveryRecordCountByLecture.get(event.lectureId) ?? 0) + 1,
+      );
       void this.enqueueLectureRecoveryPostOp(event.lectureId, expectedScopeEpoch, async () => {
-        await this.recordLateAudioRecovery(event.lectureId, touchedBlocks, {
-          retractedBookmarkIds,
-          rangeLabel: isSpliced ? rangeLabel : null,
-          clipCount: isSpliced ? 1 : 0,
-          recoveredTranscripts,
-        });
+        try {
+          await this.recordLateAudioRecovery(event.lectureId, touchedBlocks, {
+            retractedBookmarkIds,
+            rangeLabel: isSpliced ? rangeLabel : null,
+            clipCount: isSpliced ? 1 : 0,
+            recoveredTranscripts,
+          });
+        } finally {
+          if (this.userScopeEpoch === expectedScopeEpoch) {
+            const remaining =
+              (this.pendingRecoveryRecordCountByLecture.get(event.lectureId) ?? 0) - 1;
+            if (remaining <= 0) {
+              this.pendingRecoveryRecordCountByLecture.delete(event.lectureId);
+            } else {
+              this.pendingRecoveryRecordCountByLecture.set(event.lectureId, remaining);
+            }
+          }
+        }
         if (this.isRecoveryCleanupQuiescentForLecture(event.lectureId)) {
           await this.runPostRecoveryDeterministicCleanup(event.lectureId, expectedScopeEpoch);
         }
@@ -914,6 +931,7 @@ export class LiveSessionController {
     this.liveSwitchPendingByLecture.clear();
     this.canonicalDirtyLectures.clear();
     this.pendingRecoveryCleanupIdsByLecture.clear();
+    this.pendingRecoveryRecordCountByLecture.clear();
     this.recoveryPostOpChainByLecture.clear();
     this.userRenamedLectureIds.clear();
     this.autoAppliedTitleByLecture.clear();
@@ -1314,6 +1332,7 @@ export class LiveSessionController {
     this.activeSession = null;
     this.audioRecoveryScheduler.dispose();
     this.pendingRecoveryCleanupIdsByLecture.clear();
+    this.pendingRecoveryRecordCountByLecture.clear();
     this.recoveryPostOpChainByLecture.clear();
     this.transcriptStore.close();
     this.snapshotStore.close();
@@ -1487,6 +1506,7 @@ export class LiveSessionController {
 
   private isRecoveryCleanupQuiescentForLecture(lectureId: string): boolean {
     if (this.disposed || this.consolidating || this.drainingQueue) return false;
+    if ((this.pendingRecoveryRecordCountByLecture.get(lectureId) ?? 0) > 0) return false;
     if (!this.store.getLectures().some((l) => l.id === lectureId)) return false;
 
     const snap = this.audioRecoveryScheduler.getSnapshot();
@@ -1582,6 +1602,7 @@ export class LiveSessionController {
     if (this.disposed || this.userScopeEpoch !== expectedScopeEpoch) return;
     if (!this.store.getLectures().some((l) => l.id === lectureId)) {
       this.pendingRecoveryCleanupIdsByLecture.delete(lectureId);
+      this.pendingRecoveryRecordCountByLecture.delete(lectureId);
       return;
     }
     if (!this.isRecoveryCleanupQuiescentForLecture(lectureId)) return;
@@ -2031,6 +2052,8 @@ export class LiveSessionController {
     this.sessionCustomPromptByLecture.delete(lectureId);
     this.liveSwitchPendingByLecture.delete(lectureId);
     this.canonicalDirtyLectures.delete(lectureId);
+    this.pendingRecoveryCleanupIdsByLecture.delete(lectureId);
+    this.pendingRecoveryRecordCountByLecture.delete(lectureId);
     this.userRenamedLectureIds.delete(lectureId);
     this.autoAppliedTitleByLecture.delete(lectureId);
     this.clearCommittedChunkWindows(lectureId);

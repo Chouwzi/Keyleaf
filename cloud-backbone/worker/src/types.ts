@@ -1,4 +1,4 @@
-export const CLOUD_BACKBONE_VERSION = '2.0.0';
+export const CLOUD_BACKBONE_VERSION = '2.0.1';
 
 export type BlockType =
   | 'h1'
