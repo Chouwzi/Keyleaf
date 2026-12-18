@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { saveStoredServiceMode } from '../aiServiceConfig';
 import { BrowserLiveHostLink } from '../browserLiveHostLink';
 import type { HostToWebFrame } from '../hostLink';
 import { createHostRuntime } from '../hostRuntime';
 import { InMemoryNotebookPersistence, NotebookStore } from '../notebookStore';
+import { CloudSyncClient } from '../pwa/cloudSyncClient';
 import type { AppSettings, KotlinToWebMessage, NoteBlock } from '../types';
+import { AudioRecoveryScheduler } from './audioRecoveryScheduler';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import { PcAiError, type PcAiClientLike } from './pcAiClient';
 import { LiveNoteSynthesisEngine } from './pcAiPipeline';
@@ -1542,6 +1545,148 @@ describe('5. rebuildLectureFromAudio snapshot safety, error propagation & import
       expect(notices[0]!.error.userMessage).toBe('Invalid access key.');
     });
     link.dispose();
+  });
+
+  it.each([
+    [4, 'Could not read the saved audio. Try another copy or format.'],
+    [50 * 1024 * 1024 + 1, 'Split audio into files of 50 MB or less to rebuild notes.'],
+  ])('explains why stored audio of %i bytes cannot be rebuilt', async (size, message) => {
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Saved audio', colorHex: '#2563eb' });
+    const lecture = store.createLecture(course.id);
+    store.updateLecture(lecture.id, { status: 'COMPLETED', audioPath: 'saved.wav' });
+    const read = vi.fn(async () => new ArrayBuffer(4));
+    await savePcAudioBlob(lecture.id, { size, arrayBuffer: read } as unknown as Blob);
+    audioBlobIdsToClean.push(lecture.id);
+    const runtime = createHostRuntime(new BrowserLiveHostLink({ store }));
+    runtime.start();
+    try {
+      const reply = await runtime.submit('notebook.runAssistant', { action: 'rebuild', lectureId: lecture.id });
+      expect(reply).toMatchObject({ ok: false, error: { userMessage: message } });
+      if (size > 4) expect(read).not.toHaveBeenCalled();
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it('waits for active polishing, then syncs multiple Home imports before their rebuilt blocks', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const cloud = new CloudSyncClient({ baseUrl: 'https://cloud.example', getAuthToken: () => 'test-token' });
+    vi.spyOn(cloud, 'pullOps').mockResolvedValue({ ops: [], latestSeq: 0, hasMore: false });
+    let serverSeq = 0;
+    const push = vi.spyOn(cloud, 'pushOps').mockImplementation(async (ops) => ({
+      results: ops.map(({ clientOpId }) => ({
+        clientOpId, outcome: 'APPLIED', serverSeq: ++serverSeq, revision: 1,
+        conflictReason: null, needsRebalance: false,
+      })),
+      shouldRebalanceLectureIds: [],
+      lockedConflicts: [],
+    }));
+    const serviceModeStorage = makeMemoryStorage();
+    saveStoredServiceMode('personal', serviceModeStorage);
+    const manualCanFinish = makeDeferred();
+    let releaseFirst!: () => void;
+    const firstCanFinish = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const completeAudioChunk = vi.fn(async () => {
+      await firstCanFinish;
+      return makeDraftResponse('Audio summary', ['Recognized speech from the saved file.']);
+    });
+    const consolidateDrafts = vi.fn(async () => {
+      await manualCanFinish.promise;
+      return { rawContent: '{"ops":[]}', latencyMs: 10 };
+    });
+    const link = new BrowserLiveHostLink({
+      store,
+      cloudSyncClient: cloud,
+      serviceModeStorage,
+      sleep: vi.fn(async () => {}),
+      aiClient: {
+        testConnection: vi.fn(),
+        completeAudioChunk,
+        consolidateDrafts,
+      },
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((frame) => frames.push(frame));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    const signal = new AbortController().signal;
+    try {
+      await link.notifyCloudAuthChanged(true, 'audio-import-test');
+      store.updateEndpoint({ baseUrl: BASE_SETTINGS.baseUrl }, { apiKey: BASE_SETTINGS.apiKey });
+      const course = store.saveCourse({ title: 'Imported', colorHex: '#2563EB', glossaryHint: '' });
+      const manual = store.createLecture(course.id, 'Earlier lecture');
+      store.updateLecture(manual.id, { status: 'COMPLETED', audioPath: 'earlier.wav' });
+      await seedLectureWithBlocksAndAudio(store, manual.id);
+      const polish = runtime.submit('notebook.runAssistant', { action: 'polish', lectureId: manual.id });
+      await vi.waitFor(() => expect(consolidateDrafts).toHaveBeenCalledTimes(1));
+      await link.importCourseFile(course.id, new File(['audio'], 'first.wav', { type: 'audio/wav' }), signal);
+      await link.importCourseFile(course.id, new File(['video'], 'second.mp4', { type: 'video/mp4' }), signal);
+      const lectures = store.getLectures().filter((lecture) => lecture.courseId === course.id && lecture.id !== manual.id);
+      audioBlobIdsToClean.push(...lectures.map((lecture) => lecture.id));
+      expect(lectures).toHaveLength(2);
+      expect(completeAudioChunk).not.toHaveBeenCalled();
+      manualCanFinish.resolve();
+      expect((await polish).ok).toBe(true);
+      await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
+      releaseFirst();
+      await vi.waitFor(async () => {
+        await link.triggerCloudSync();
+        for (const lecture of lectures) {
+          expect(store.getBlocks(lecture.id).some((block) => block.contentMd.includes('Recognized speech'))).toBe(true);
+          const ops = push.mock.calls.flatMap(([batch]) => batch).filter(({ lectureId }) => lectureId === lecture.id);
+          expect(ops[0]).toMatchObject({ opKind: 'upsert_lecture', payload: { audioPath: expect.any(String) } });
+          expect(ops.some((op) => op.opKind === 'insert_block' && String(op.payload.contentMd).includes('Recognized speech'))).toBe(true);
+        }
+      }, { timeout: 10_000 });
+      expect(frames.some((frame) =>
+        frame.frame === 'intent_res' && !frame.ok && frame.error.code === 'CONFLICT')).toBe(false);
+    } finally {
+      manualCanFinish.resolve();
+      releaseFirst();
+      runtime.dispose();
+    }
+  });
+
+  it('waits for recovery after Stop before rebuilding an imported file', async () => {
+    stubAudioContextForDecode(makeMultiChunkSpeechPcm());
+    const store = makeHostStore();
+    const course = store.saveCourse({ title: 'Imports', colorHex: '#2563eb' });
+    const recovery = makeDeferred<{ processed: number; remaining: number }>();
+    const drain = vi.spyOn(AudioRecoveryScheduler.prototype, 'drainBeforeFinalReview')
+      .mockReturnValue(recovery.promise);
+    const complete = vi.fn(async () => makeDraftResponse('Imported audio', ['Note from the queued file.']));
+    const link = new BrowserLiveHostLink({
+      store,
+      audioSessionFactory: createStubAudioHarness().audioSessionFactory,
+      aiClient: makeStubAiClient(complete),
+    });
+    const frames: HostToWebFrame[] = [];
+    link.subscribe((frame) => frames.push(frame));
+    const runtime = createHostRuntime(link);
+    runtime.start();
+    try {
+      expect((await runtime.submit('capture.start', { courseId: course.id, title: 'Recording' })).ok).toBe(true);
+      const recording = store.getLectures().find((lecture) => lecture.status === 'RECORDING')!;
+      expect((await runtime.submit('capture.stop', { lectureId: recording.id })).ok).toBe(true);
+      await vi.waitFor(() => expect(drain).toHaveBeenCalledTimes(1));
+      // Stop already replied. Recovery is still running before Final Review takes the consolidation lock.
+      await link.importCourseFile(course.id, new File(['media'], 'queued.wav', { type: 'audio/wav' }),
+        new AbortController().signal);
+      const imported = store.getLectures().find((lecture) => lecture.title === 'queued')!;
+      audioBlobIdsToClean.push(imported.id, recording.id);
+      expect(complete).not.toHaveBeenCalled();
+      expect(store.getBlocks(imported.id)).toEqual([]);
+      recovery.resolve({ processed: 0, remaining: 0 });
+      await vi.waitFor(() => expect(store.getBlocks(imported.id).map(({ contentMd }) => contentMd).join(' '))
+        .toContain('Note from the queued file.'), { timeout: 5_000 });
+      expect(frames.some((frame) =>
+        frame.frame === 'intent_res' && !frame.ok && frame.error.code === 'CONFLICT')).toBe(false);
+    } finally {
+      recovery.resolve({ processed: 0, remaining: 0 });
+      runtime.dispose();
+    }
   });
 
   it('BrowserLiveHostLink & BrowserLiveAdapter: mid-rebuild fatal abort after chunk 1 succeeds surfaces error without wiping chunk 1 rebuilt notes', async () => {

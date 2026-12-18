@@ -4,14 +4,19 @@ import { preview } from 'vite';
 import type { Course } from '../src/bridge-client/types';
 import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM, type FileSummaryEvent } from '../src/shared/fileSummary.ts';
 
-async function seedSession(page: Page): Promise<void> {
-  await page.addInitScript(() => {
+async function seedSession(page: Page, vietnameseImport = false): Promise<void> {
+  await page.addInitScript((useVietnamese) => {
     const key = 'keyleaf:pc:notebook:v1';
+    if (useVietnamese) localStorage.setItem('keyleaf.language.v1', 'vi');
     if (localStorage.getItem(key)) return;
     localStorage.setItem(key, JSON.stringify({
       courses: [
         { id: 'course', title: 'Course', colorHex: '#2563eb', glossaryHint: '', createdAt: 1, updatedAt: 1 },
+        ...(useVietnamese
+          ? [{ id: 'physics', title: 'Vật lý', colorHex: '#7c3aed', glossaryHint: '', createdAt: 2, updatedAt: 2 }]
+          : []),
       ] satisfies Course[],
+      ...(useVietnamese ? { settings: { theme: 'dark' } } : {}),
       lectures: [{ id: 'lecture', courseId: 'course', title: 'Session 1', startedAt: 1, endedAt: 2,
         durationMs: 0, audioPath: '', status: 'COMPLETED' }],
       activeCourseId: 'course',
@@ -23,7 +28,7 @@ async function seedSession(page: Page): Promise<void> {
           audioEndMs: 0, status: 'user_locked', supersededBy: null, revision: 1, updatedAt: 1 }],
       },
     }));
-  });
+  }, vietnameseImport);
 }
 
 async function openFileSummary(page: Page): Promise<void> {
@@ -35,6 +40,63 @@ async function openFileSummary(page: Page): Promise<void> {
   await expect(exportDialog).toBeHidden();
   await expect(page.getByRole('dialog', { name: 'Import File & Video' })).toBeVisible();
 }
+
+test('imports into the chosen course in Vietnamese from Home and Course Detail', async ({ page }) => {
+  const mobile = (page.viewportSize()?.width ?? 0) < 960;
+  await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 });
+  await seedSession(page, true);
+  let rateLimited = false;
+  await page.route('**/__file_summary', (route) => rateLimited
+    ? route.fulfill({ status: 429, json: {
+      error: 'Gemini has reached its usage limit for file summaries. Try again in about 2 hr.',
+    } })
+    : route.fulfill({ json: { overview: 'Nội dung mẫu', points: [] } }));
+  const importButton = page.getByRole('button', { name: 'Nhập tệp', exact: true }).filter({ visible: true });
+  const dialog = page.getByRole('dialog', { name: 'Nhập tệp và video' });
+  const fileInput = dialog.locator('input[type=file]');
+  const files = [
+    { name: 'Handout.docx', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', buffer: Buffer.from('docx') },
+    { name: 'Slides.pdf', mimeType: 'application/pdf', buffer: Buffer.from('pdf') },
+  ];
+  const assertCourse = async (title: string, courseId: string) => {
+    const found = await page.evaluate((name) => {
+      const snapshot = JSON.parse(localStorage.getItem('keyleaf:pc:notebook:v1')!);
+      return snapshot.lectures.find((lecture: { title: string }) => lecture.title === name);
+    }, title);
+    expect(found).toMatchObject({ courseId, status: 'COMPLETED' });
+  };
+
+  await page.goto('/?live=1&view=home');
+  await importButton.first().click();
+  await expect(dialog.getByRole('button', { name: 'Chọn tệp' })).toBeVisible();
+  await expect(dialog.getByText(/PDF tối đa 50 MB/)).toBeVisible();
+  await dialog.getByRole('combobox', { name: 'Môn học đích' }).click();
+  await page.getByRole('option', { name: 'Vật lý', exact: true }).click();
+  await expect(dialog.getByText('Tạo một buổi học mới trong môn Vật lý cho mỗi tệp.')).toBeVisible();
+  await fileInput.setInputFiles({ name: 'Empty.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(0) });
+  await expect(dialog.getByRole('alert')).toHaveText('Tệp này trống.');
+  await fileInput.setInputFiles(files);
+  await dialog.getByRole('button', { name: 'Nhập tệp', exact: true }).click();
+  await expect(dialog.getByText('Đã nhập 2 tệp.', { exact: true })).toBeVisible();
+  await assertCourse('Handout', 'physics');
+  await assertCourse('Slides', 'physics');
+  await dialog.getByRole('button', { name: 'Đóng', exact: true }).last().click();
+
+  await page.goto('/?live=1&view=course&course=course');
+  await importButton.first().click();
+  await expect(dialog.getByRole('combobox', { name: 'Môn học đích' })).toHaveCount(0);
+  await expect(dialog.getByText('Tạo một buổi học mới trong môn Course cho mỗi tệp.')).toBeVisible();
+  await fileInput.setInputFiles({ ...files[0]!, name: 'Course handout.docx' });
+  rateLimited = true;
+  await dialog.getByRole('button', { name: 'Nhập tệp', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'Gemini đã đạt giới hạn sử dụng để tóm tắt tệp. Hãy thử lại sau khoảng 2 giờ.',
+  );
+  rateLimited = false;
+  await dialog.getByRole('button', { name: 'Nhập tệp', exact: true }).click();
+  await expect(dialog.getByText('Đã nhập 1 tệp.', { exact: true })).toBeVisible();
+  await assertCourse('Course handout', 'course');
+});
 
 test('imports files from Export, retries failures, and preserves the existing notes', async ({ page }) => {
   if ((page.viewportSize()?.width ?? 0) >= 960) await page.setViewportSize({ width: 1440, height: 900 });

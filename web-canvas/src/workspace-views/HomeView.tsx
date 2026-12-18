@@ -8,6 +8,7 @@ import {
 } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { useI18n } from '../i18n';
+import { AUDIO_VIDEO_IMPORT_ACCEPT } from '../shared/fileSummary';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   CustomButton,
@@ -45,6 +46,7 @@ export type HomeViewProps = Readonly<{
   onNewCourse: () => void;
   onStartNewLecture: (courseId: string) => void;
   onImportAudioFile: (courseId: string, file: File) => void;
+  onOpenFileImport?: (courseId: string) => void;
   onToggleStarred: (lectureId: string) => void;
   onOpenGlobalSearch: (initialQuery?: string) => void;
   onToggleTheme: () => void;
@@ -131,6 +133,7 @@ export function HomeView({
   onNewCourse,
   onStartNewLecture,
   onImportAudioFile,
+  onOpenFileImport,
   onToggleStarred,
   onOpenGlobalSearch,
   onToggleTheme,
@@ -255,7 +258,8 @@ export function HomeView({
       onNewCourse();
       return;
     }
-    fileInputRef.current?.click();
+    if (onOpenFileImport) onOpenFileImport(targetCourseId);
+    else fileInputRef.current?.click();
   };
 
   const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
@@ -267,11 +271,6 @@ export function HomeView({
       onNewCourse();
       return;
     }
-    pushToast({
-      kind: 'info',
-      title: t('home.importingAudio'),
-      description: file.name,
-    });
     onImportAudioFile(targetCourseId, file);
   };
 
@@ -328,15 +327,15 @@ export function HomeView({
         color: 'var(--text-primary)',
       }}
     >
-      <input
+      {!onOpenFileImport ? <input
         ref={fileInputRef}
         type="file"
-        accept="audio/*"
-        aria-label="Import audio file"
+        accept={AUDIO_VIDEO_IMPORT_ACCEPT}
+        aria-label={t('fileImport.inputCourse')}
         data-testid="home-import-audio-input"
         style={{ display: 'none' }}
         onChange={handleFileChange}
-      />
+      /> : null}
 
       {/* Top Bar */}
       <header
@@ -531,7 +530,7 @@ export function HomeView({
                     onClick={handleTriggerImportClick}
                   >
                     <Icon name="upload" size={15} />
-                    <span>{t('courseDetail.importAudio')}</span>
+                    <span>{t(onOpenFileImport ? 'home.importFile' : 'courseDetail.importAudio')}</span>
                   </CustomButton>
                   <CustomButton
                     variant="primary"
@@ -607,7 +606,7 @@ export function HomeView({
                     onClick={handleTriggerImportClick}
                   >
                     <Icon name="upload" size={15} />
-                    <span>{t('courseDetail.importAudio')}</span>
+                    <span>{t(onOpenFileImport ? 'home.importFile' : 'courseDetail.importAudio')}</span>
                   </CustomButton>
                 </div>
 

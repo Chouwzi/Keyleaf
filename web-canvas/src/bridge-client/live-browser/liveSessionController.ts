@@ -57,6 +57,7 @@ import {
 } from './lectureAutoTitle';
 import { auditDocumentRedundancy } from './liveDedupEngine';
 import type { ConsolidateStreamEvent } from './pcAiClient';
+import { importVideoAudio } from './importVideoAudio';
 import {
   applySanitizedOpsToBlocks,
   filterPublicTranscriptSegments,
@@ -242,6 +243,7 @@ export interface LiveSessionHostDelegate {
   onCaptureTelemetry(): void;
   onCapturePendingChange(pendingChunks: number): void;
   onNotebookReset(requestId?: string | null): void;
+  onNewLectureSaved?(lectureId: string): void;
   onPlaybackReset(): void;
   onBlockDeltas(lectureId: string, revision: number, mutations: BlockDelta[]): void;
   onLectureListChanged(changedLectureId?: string): void;
@@ -322,6 +324,38 @@ async function probeImportedAudioDurationMs(
   }
 }
 
+const MAX_DIRECT_VIDEO_BYTES = 50 * 1024 * 1024;
+const MAX_AUDIO_DECODE_BYTES = 50 * 1024 * 1024;
+const LARGE_AUDIO_REBUILD_MESSAGE = 'Split audio into files of 50 MB or less to rebuild notes.';
+
+function probeLargeAudioMetadata(file: File, signal: AbortSignal): Promise<number | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  const audio = document.createElement('audio');
+  const url = URL.createObjectURL(file);
+  return new Promise((resolve) => {
+    const finish = (duration: number | null) => {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', cancel);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.removeAttribute('src');
+      audio.load();
+      URL.revokeObjectURL(url);
+      resolve(duration);
+    };
+    const cancel = () => finish(null);
+    const timeout = setTimeout(cancel, 30_000);
+    signal.addEventListener('abort', cancel, { once: true });
+    audio.onloadedmetadata = () => {
+      const duration = Math.round(audio.duration * 1000);
+      finish(Number.isSafeInteger(duration) && duration > 0 ? duration : 0);
+    };
+    audio.onerror = cancel;
+    audio.preload = 'metadata';
+    audio.src = url;
+  });
+}
+
 export class LiveSessionController {
   private readonly store: NotebookStore;
   private readonly audioSessionFactory: BrowserAudioSessionFactory;
@@ -373,11 +407,13 @@ export class LiveSessionController {
   };
 
   private activeStopFinalize: Promise<void> | null = null;
+  private readonly activePostStopWork = new Set<Promise<void>>();
   private activeStopLectureId: string | null = null;
 
   private chunkQueue: QueuedAudioChunk[] = [];
   private readonly drainRunner = createSingleFlightDrain();
   private consolidating = false;
+  private importedAudioRebuilds: Promise<void> = Promise.resolve();
   private consolidationKind: ConsolidationKind = 'none';
   private consolidationLectureId: string | null = null;
   private consolidationCancelToken = 0;
@@ -393,6 +429,7 @@ export class LiveSessionController {
   private refinementProgressPercent = 0;
   private lastExtensionStatus: ParsedMeetCallStatus | null = null;
   private disposed = false;
+  private fileImports = new AbortController();
 
   private get drainingQueue(): boolean {
     return this.drainRunner.active;
@@ -1217,11 +1254,17 @@ export class LiveSessionController {
   }
 
   markStarted(): void {
+    if (this.fileImports.signal.aborted) {
+      this.fileImports = new AbortController();
+      this.importedAudioRebuilds = Promise.resolve();
+    }
     this.disposed = false;
   }
 
   dispose(): void {
     this.disposed = true;
+    this.fileImports.abort();
+    this.activePostStopWork.clear();
     this.smartCapture.dispose();
     this.sleeper.cancel();
     this.recovery.reset();
@@ -1783,40 +1826,88 @@ export class LiveSessionController {
       type: 'paragraph',
       contentMd: '',
     });
+    this.delegate.onNewLectureSaved?.(lecture.id);
     this.delegate.onNotebookReset(null);
     return lecture.id;
   }
 
-  async importAudioFile(courseId: string, file: File): Promise<string | null> {
+  async importAudioFile(courseId: string, file: File, importSignal?: AbortSignal): Promise<string | null> {
     if (this.disposed || !courseId.trim()) return null;
     if (!this.store.getCourses().some((c) => c.id === courseId)) return null;
 
     const validated = validateImportedAudioFile(file);
     if (!validated.ok) return null;
 
-    const probed = await probeImportedAudioDurationMs(file, () => this.disposed);
-    if (!probed.ok || this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
+    let audio: Blob = file;
+    let filename = validated.filename;
+    let durationMs: number;
+    const lifetime = this.fileImports.signal;
+    const signal = importSignal ? AbortSignal.any([importSignal, lifetime]) : lifetime;
+    const video = validated.videoExtension;
+    if (signal.aborted) return null;
+    if (video) {
+      const probed = file.size <= MAX_DIRECT_VIDEO_BYTES && (video === 'mp4' || video === 'webm')
+        ? await probeImportedAudioDurationMs(file, () => signal.aborted)
+        : null;
+      if (probed?.ok) {
+        durationMs = probed.durationMs;
+      } else {
+        if (signal.aborted) return null;
+        try {
+          ({ audio, durationMs } = await importVideoAudio(file, video, signal));
+        } catch (error) {
+          if (signal.aborted) return null;
+          throw error;
+        }
+        if (signal.aborted || !audio.size) return null;
+        filename = filename.replace(/\.[^/.]+$/, '') + '.mp3';
+      }
+    } else if (file.size > MAX_AUDIO_DECODE_BYTES) {
+      if (typeof document === 'undefined') return null;
+      const duration = await probeLargeAudioMetadata(file, signal);
+      if (duration === null) return null;
+      durationMs = duration;
+    } else {
+      const probed = await probeImportedAudioDurationMs(file, () => signal.aborted);
+      if (!probed.ok) return null;
+      durationMs = probed.durationMs;
+    }
+    if (signal.aborted || this.disposed || !this.store.getCourses().some((c) => c.id === courseId)) {
       return null;
     }
 
     const lecture = this.store.createLecture(courseId, validated.title);
     const saved = await this.saveImportedAudioForLecture(
       lecture.id,
-      file,
-      probed.durationMs,
-      validated.filename,
+      audio,
+      durationMs,
+      filename,
+      signal,
     );
     if (!saved) return null;
 
+    this.delegate.onNewLectureSaved?.(lecture.id);
     this.delegate.onNotebookReset(null);
     const settings = this.store.getInternalSettings();
     const canAutoRebuild = this.isHostedModeActive()
       ? true
       : settings.baseUrl.trim().length > 0 && settings.apiKey.trim().length > 0;
-    if (canAutoRebuild) {
-      void this.rebuildLectureFromAudio(lecture.id)
+    if (canAutoRebuild && audio.size > MAX_AUDIO_DECODE_BYTES) {
+      this.delegate.onPipelineNotice?.('VALIDATION_ERROR', 'Audio saved. ' + LARGE_AUDIO_REBUILD_MESSAGE);
+    } else if (canAutoRebuild) {
+      this.importedAudioRebuilds = this.importedAudioRebuilds
+        .then(async () => {
+          while (!lifetime.aborted) {
+            const activeWork = this.activeStopFinalize ?? this.activePostStopWork.values().next().value
+              ?? this.activeConsolidation;
+            if (!activeWork) break;
+            await activeWork.catch(() => undefined);
+          }
+          if (lifetime.aborted || !this.store.getLectures().some((saved) => saved.id === lecture.id)) return null;
+          return this.rebuildLectureFromAudio(lecture.id);
+        })
         .then((res) => {
-          if (this.disposed) return;
+          if (lifetime.aborted || !res) return;
           if (res.ok) {
             if (res.emitToast) {
               this.delegate.onToast?.(true, res.message);
@@ -2006,6 +2097,7 @@ export class LiveSessionController {
     const segIndex = this.activeSegmentIndex;
     const baseOffset = this.activeSegmentBaseOffsetMs;
     const session = this.activeSession;
+    const stopLifetime = this.fileImports.signal;
     const stopToken = this.getLectureConsolidationToken(lectureId);
     const hadAudibleSpeechBeforeStop = this.activeSegmentHadAudibleSpeech;
     const hadCaptionHintBeforeStop = this.activeSegmentHadCaptionHint;
@@ -2055,11 +2147,18 @@ export class LiveSessionController {
       !discardAudio &&
       !noSpeechDetected &&
       !this.disposed &&
+      !stopLifetime.aborted &&
       this.recordingLectureId !== lectureId &&
       this.getLectureConsolidationToken(lectureId) === stopToken &&
       this.store.getLectures().some((l) => l.id === lectureId)
     ) {
-      await this.runPostStopConsolidation(lectureId, stopToken);
+      const work = Promise.resolve().then(() => this.runPostStopConsolidation(lectureId, stopToken, stopLifetime));
+      this.activePostStopWork.add(work);
+      try {
+        await work;
+      } finally {
+        this.activePostStopWork.delete(work);
+      }
     }
   }
 
@@ -3024,22 +3123,24 @@ export class LiveSessionController {
   private async runPostStopConsolidation(
     lectureId: string,
     expectedToken: number,
+    lifetime: AbortSignal,
   ): Promise<void> {
-    if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+    const isCancelled = () => lifetime.aborted || this.isPostStopCancelled(lectureId, expectedToken);
+    if (isCancelled()) return;
 
     if (this.drainingQueue || this.chunkQueue.length > 0) {
       this.setRefinementStatus(lectureId, 'finishing_audio', 'Finishing last audio...', 20);
       await this.drainChunkQueue();
-      if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+      if (isCancelled()) return;
     }
 
     while (this.activeConsolidation) {
       await this.activeConsolidation;
-      if (this.isPostStopCancelled(lectureId, expectedToken)) return;
+      if (isCancelled()) return;
     }
 
     if (
-      this.isPostStopCancelled(lectureId, expectedToken) ||
+      isCancelled() ||
       this.consolidating ||
       this.drainingQueue ||
       this.recordingLectureId !== null ||
@@ -3062,7 +3163,7 @@ export class LiveSessionController {
 
     // Trigger T4: bounded <= 12s pre-Master-Review drain so recovered clips enter Final Review
     await this.audioRecoveryScheduler.drainBeforeFinalReview(lectureId, RECOVERY_STOP_DRAIN_CAP_MS);
-    if (this.isPostStopCancelled(lectureId, expectedToken)) {
+    if (isCancelled()) {
       if (
         !this.disposed &&
         this.refinementLectureId === lectureId &&
@@ -3416,6 +3517,14 @@ export class LiveSessionController {
           emitToast: true,
         };
       }
+      if (segments.some(({ blob }) => blob.size > MAX_AUDIO_DECODE_BYTES)) {
+        return {
+          ok: false,
+          message: LARGE_AUDIO_REBUILD_MESSAGE,
+          errorCode: 'VALIDATION_ERROR',
+          emitToast: true,
+        };
+      }
 
       const decoded = await decodeSavedAudioSegmentsToSpeechChunks(segments);
       if (this.disposed) {
@@ -3435,12 +3544,14 @@ export class LiveSessionController {
         };
       }
       if (!decoded.ok) {
+        const messages = {
+          unreadable: 'Could not read the saved audio. Try another copy or format.',
+          too_short: 'Recorded audio is too short to rebuild notes.',
+          no_speech: 'No clear speech detected in the saved recording.',
+        };
         return {
           ok: false,
-          message:
-            decoded.reason === 'too_short'
-              ? 'Recorded audio is too short to rebuild notes.'
-              : 'No clear speech detected in the saved recording.',
+          message: messages[decoded.reason],
           errorCode: 'VALIDATION_ERROR',
           emitToast: true,
         };
@@ -4295,23 +4406,28 @@ export class LiveSessionController {
 
   private async saveImportedAudioForLecture(
     lectureId: string,
-    file: File,
+    audio: Blob,
     durationMs: number,
     filename: string,
+    signal: AbortSignal,
   ): Promise<boolean> {
     try {
-      await savePcAudioBlob(lectureId, file);
-      if (this.disposed) {
+      await savePcAudioBlob(lectureId, audio);
+      if (signal.aborted || this.disposed) {
         this.store.deleteLecture(lectureId);
         await deleteLectureAudio(lectureId).catch(() => undefined);
         return false;
       }
-      this.store.updateLecture(lectureId, {
+      const savedLecture = this.store.updateLecture(lectureId, {
         status: 'COMPLETED',
         endedAt: this.clock(),
         durationMs,
         audioPath: filename,
       });
+      if (!savedLecture) {
+        await deleteLectureAudio(lectureId).catch(() => undefined);
+        return false;
+      }
       this.delegate.onAudioUpdated?.(lectureId);
       return true;
     } catch {

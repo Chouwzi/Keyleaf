@@ -125,6 +125,8 @@ import { PwaInstallBanner, usePwaWorkspaceEffects } from './PwaInstallControl';
 import { QuickMarkBar, quickMarkForShortcut, type QuickMarkKind } from './QuickMarkBar';
 import { selectReviewSegments } from './reviewSegments';
 import { sanitizePlainError } from './plainErrors';
+import { validateImportedAudioFile } from '../bridge-client/audioImportValidation';
+import { localizeFileImportError } from './fileImportMessages';
 import { RefinementStatusBanner } from './RefinementStatusBanner';
 import { SettingsDialog } from './SettingsDialog';
 import { SetupAndAlertBanners } from './SetupAndAlertBanners';
@@ -465,7 +467,7 @@ const VIEW_DEPTH: Readonly<Record<WorkspaceView, number>> = {
 };
 
 function WorkspaceShellInner() {
-  const { t } = useI18n();
+  const { language, t } = useI18n();
   const [noteLanguage, setNoteLanguage] = useNoteLanguage();
   const runtime = useHostRuntime();
   const doc = useDocumentFacet();
@@ -546,6 +548,9 @@ function WorkspaceShellInner() {
   const [sessionFindFocusNonce, setSessionFindFocusNonce] = useState(0);
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [fileSummaryLecture, setFileSummaryLecture] = useState<Lecture | null>(null);
+  const [fileImportTarget, setFileImportTarget] = useState<{ courseId: string; fromHome: boolean } | null>(null);
+  const fileImportCourse = doc.state.courses.find(({ id }) => id === fileImportTarget?.courseId)
+    ?? (fileImportTarget?.fromHome ? doc.state.courses[0] : undefined);
   const [savedAudioAvailable, setSavedAudioAvailable] = useState(false);
   const [queuedQuestion, setQueuedQuestion] = useState<{ id: number; text: string } | null>(null);
   const [reviewInterruptKey, setReviewInterruptKey] = useState(0);
@@ -2323,6 +2328,30 @@ function WorkspaceShellInner() {
 
   const handleImportAudioFile = useCallback(
     async (courseId: string, file: File) => {
+      const validated = validateImportedAudioFile(file);
+      const video = validated.ok && Boolean(validated.videoExtension);
+      const title = t(video ? 'fileImport.couldNotImportVideo' : 'fileImport.couldNotImportAudio');
+      if (!validated.ok) {
+        pushToast({
+          kind: 'error',
+          title,
+          description: localizeFileImportError({ language, t }, validated.reason, 'fileImport.importFailed'),
+        });
+        return;
+      }
+      if (!runtime.canImportAudioFile) {
+        pushToast({
+          kind: 'error',
+          title,
+          description: t('fileImport.openLocalApp'),
+        });
+        return;
+      }
+      pushToast({
+        kind: 'info',
+        title: t(video ? 'fileImport.importingVideo' : 'home.importingAudio'),
+        description: validated.filename,
+      });
       try {
         const importedId = await doc.importAudioFile(courseId, file);
         if (importedId) {
@@ -2331,29 +2360,37 @@ function WorkspaceShellInner() {
           setActiveView('lecture');
           pushToast({
             kind: 'success',
-            title: 'Audio imported',
-            description: file.name,
+            title: t(video ? 'fileImport.videoImported' : 'fileImport.audioImported'),
+            description: validated.filename,
           });
           return;
         }
         pushToast({
           kind: 'error',
-          title: 'Could not import audio',
-          description: 'Choose a valid audio file up to 100 MB in desktop mode.',
+          title,
+          description: t('fileImport.fileUnreadable'),
         });
       } catch (err) {
         pushToast({
           kind: 'error',
-          title: 'Could not import audio',
-          description: sanitizePlainError(
-            err instanceof Error ? err.message : String(err),
-            'Could not import audio file. Choose a valid audio file up to 100 MB.',
+          title,
+          description: localizeFileImportError(
+            { language, t }, sanitizePlainError(err instanceof Error ? err.message : String(err), ''),
+            'fileImport.fileUnreadable',
           ),
         });
       }
     },
-    [doc, pushToast],
+    [doc, handleChangeEditorMode, language, pushToast, runtime, t],
   );
+
+  const openCourseFileImport = (courseId: string, fromHome: boolean) => {
+    if (isCapturing) {
+      pushToast({ kind: 'info', title: t('fileImport.finishRecording') });
+      return;
+    }
+    setFileImportTarget({ courseId, fromHome });
+  };
 
   const handleToggleStarred = useCallback(
     (lectureId: string) => {
@@ -3076,6 +3113,7 @@ function WorkspaceShellInner() {
     exportModalOpen ||
     confirmDialog !== null ||
     fileSummaryLecture !== null ||
+    fileImportCourse !== undefined ||
     sidebarOpen ||
     studioControlsOpen ||
     studioRailSheetOpen ||
@@ -4001,6 +4039,7 @@ function WorkspaceShellInner() {
           }}
           onStartNewLecture={(courseId) => handleRequestNewLecture(courseId, true)}
           onNewBlankNote={handleCreateBlankNote}
+          onOpenFileImport={runtime.importCourseFile ? (courseId) => openCourseFileImport(courseId, true) : undefined}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
           }}
@@ -4108,6 +4147,7 @@ function WorkspaceShellInner() {
           }}
           onSelectLecture={handleSelectLecture}
           onStartNewLecture={(courseId) => handleRequestNewLecture(courseId, false)}
+          onOpenFileImport={runtime.importCourseFile ? (courseId) => openCourseFileImport(courseId, false) : undefined}
           onImportAudioFile={(courseId, file) => {
             void handleImportAudioFile(courseId, file);
           }}
@@ -5018,6 +5058,15 @@ function WorkspaceShellInner() {
           importLectureFile={runtime.importLectureFile}
           lecture={fileSummaryLecture}
           onClose={() => setFileSummaryLecture(null)}
+        />
+      ) : null}
+
+      {fileImportCourse && runtime.importCourseFile ? (
+        <FileSummaryDialog
+          importCourseFile={runtime.importCourseFile}
+          course={fileImportCourse}
+          courses={fileImportTarget?.fromHome ? doc.state.courses : undefined}
+          onClose={() => setFileImportTarget(null)}
         />
       ) : null}
 

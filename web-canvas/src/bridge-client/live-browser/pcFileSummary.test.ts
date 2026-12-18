@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FILE_SUMMARY_PATH, FILE_SUMMARY_STREAM } from '../../shared/fileSummary';
 import { summarizeFileAsNotes } from './pcFileSummary';
 
@@ -30,9 +30,19 @@ class TestUpload {
 }
 
 afterEach(() => vi.unstubAllGlobals());
+beforeEach(() => vi.stubGlobal('window', { location: new URL('http://127.0.0.1:5173') }));
 
 const sample = () => new File(['media'], 'lecture.PDF', { type: 'application/pdf' });
 const stream = (value: unknown) => JSON.stringify(value) + '\n';
+
+it('never opens a file upload on a hosted origin', async () => {
+  vi.stubGlobal('window', { location: new URL('https://app.keyleaf.example') });
+  const upload = vi.fn();
+  vi.stubGlobal('XMLHttpRequest', upload);
+  await expect(summarizeFileAsNotes(sample(), new AbortController().signal))
+    .rejects.toThrow('Open the local Keyleaf web app to summarize this file.');
+  expect(upload).not.toHaveBeenCalled();
+});
 
 it('reads split NDJSON events, suppresses stale stages, and saves summary text as escaped Markdown', async () => {
   vi.stubGlobal('XMLHttpRequest', TestUpload);

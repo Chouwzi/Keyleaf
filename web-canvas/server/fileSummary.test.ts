@@ -11,12 +11,14 @@ import {
   FILE_SUMMARY_PATH,
   FILE_SUMMARY_STREAM,
   MAX_SUMMARY_FILE_BYTES,
+  MAX_SUMMARY_PDF_BYTES,
   MAX_SUMMARY_VIDEO_BYTES,
-  MAX_SUMMARY_WORD_BYTES,
   MAX_VISUAL_IMAGE_BYTES,
+  VIDEO_AUDIO_DURATION_HEADER,
+  VIDEO_AUDIO_IMPORT_PATH,
 } from '../src/shared/fileSummary.ts';
-import { createFileSummaryMiddleware } from './fileSummary.ts';
-import type { VideoAudioTools } from './videoAudio.ts';
+import { createFileSummaryMiddleware, MAX_INLINE_SUMMARY_BYTES } from './fileSummary.ts';
+import { MAX_EXTRACTED_VIDEO_AUDIO_BYTES, type VideoAudioTools } from './videoAudio.ts';
 
 const summary = { overview: 'Sample lecture', points: ['First takeaway'] };
 const PDF_HEADERS = { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'pdf' };
@@ -34,8 +36,8 @@ const ffprobe = process.env.KEYLEAF_FFPROBE_PATH ?? 'ffprobe';
 const hasMediaTools = [ffmpeg, ffprobe].every((tool) =>
   spawnSync(tool, ['-version'], { stdio: 'ignore', timeout: 5_000 }).status === 0);
 
-async function listen(fetchImpl: typeof fetch, tools: VideoAudioTools = { ffmpeg, ffprobe }): Promise<string> {
-  const middleware = createFileSummaryMiddleware('test-key', fetchImpl, tools);
+async function listen(fetchImpl: typeof fetch, tools: VideoAudioTools = { ffmpeg, ffprobe }, key = 'test-key'): Promise<string> {
+  const middleware = createFileSummaryMiddleware(key, fetchImpl, tools);
   const localServer = createServer((req, res) => middleware(req, res, () => {
     res.writeHead(404).end();
   }));
@@ -106,7 +108,7 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('sends large slide decks as uploaded PDFs and names PDFs in upload errors', { timeout: 15_000 }, async () => {
+  it.each(['vocabulary', 'summary'] as const)('streams large PDFs for %s', { timeout: 15_000 }, async (task) => {
     const uri = 'https://generativelanguage.googleapis.com/v1beta/files/slide-deck';
     const upstream = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, {
@@ -117,22 +119,50 @@ describe('file summary middleware', () => {
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(null, { status: 400 }));
     const url = await listen(upstream);
-    const body = Buffer.alloc(14 * 1024 * 1024 + 1);
+    const body = Buffer.alloc(MAX_INLINE_SUMMARY_BYTES + 1);
     const send = () => fetch(url, {
       method: 'POST',
-      headers: { ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': 'vocabulary' },
+      headers: task === 'vocabulary' ? { ...PDF_HEADERS, 'X-Keyleaf-Visual-Task': task } : PDF_HEADERS,
       body,
     });
     const result = await send();
     expect(result.status).toBe(200);
     expect(await result.json()).toEqual(summary);
     const [start, , generate, remove] = upstream.mock.calls;
-    expect(JSON.parse(String(start?.[1]?.body))).toEqual({ file: { display_name: 'Keyleaf slide PDF' } });
+    expect(JSON.parse(String(start?.[1]?.body))).toEqual({ file: { display_name: 'Keyleaf PDF' } });
     expect(JSON.parse(String(generate?.[1]?.body)).input[1]).toEqual({ type: 'document', mime_type: 'application/pdf', uri });
     expect(remove?.[1]?.method).toBe('DELETE');
     const failed = await send();
     expect(failed.status).toBe(422);
     expect(await failed.json()).toEqual({ error: 'Gemini could not read this PDF. Try another copy.' });
+  });
+
+  it('streams chunked PDFs with no declared size through the Files API', async () => {
+    const uri = 'https://generativelanguage.googleapis.com/v1beta/files/chunked-pdf';
+    const upstream = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, {
+        headers: { 'X-Goog-Upload-URL': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=chunked&upload_protocol=resumable' },
+      }))
+      .mockResolvedValueOnce(Response.json({ file: { name: 'files/chunked-pdf', state: 'ACTIVE' } }))
+      .mockResolvedValueOnce(completedSummary())
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const url = await listen(upstream);
+    const response = await new Promise<{ status?: number; body: string }>((resolve, reject) => {
+      const req = request(url, { method: 'POST', headers: { ...PDF_HEADERS, 'Transfer-Encoding': 'chunked' } }, (res) => {
+        let body = '';
+        res.on('data', (chunk) => { body += String(chunk); });
+        res.on('end', () => resolve({ status: res.statusCode, body }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.write('PDF ');
+      req.end('test');
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body)).toEqual(summary);
+    expect(JSON.parse(String(upstream.mock.calls[2]?.[1]?.body)).input[1])
+      .toEqual({ type: 'document', mime_type: 'application/pdf', uri });
+    expect(upstream.mock.calls[3]?.[1]?.method).toBe('DELETE');
   });
 
   it('rejects a third active summary and accepts files again when work finishes', async () => {
@@ -164,7 +194,7 @@ describe('file summary middleware', () => {
       const req = request(url, { method: 'POST', headers: { ...PDF_HEADERS, 'Transfer-Encoding': 'chunked' } },
         (res) => { res.resume(); res.once('end', () => resolve(res.statusCode)); });
       req.once('error', reject);
-      req.end(Buffer.alloc(MAX_SUMMARY_FILE_BYTES + 1));
+      req.end(Buffer.alloc(MAX_SUMMARY_PDF_BYTES + 1));
     });
     expect(code).toBe(413);
     expect(upstream).not.toHaveBeenCalled();
@@ -181,7 +211,7 @@ describe('file summary middleware', () => {
       const closed = once(socket, 'close', { signal: deadline });
       const chunks: Buffer[] = [];
       socket.on('data', (chunk: Buffer) => chunks.push(chunk));
-      const size = MAX_SUMMARY_FILE_BYTES + 1;
+      const size = MAX_SUMMARY_PDF_BYTES + 1;
       socket.write([
         'POST ' + address.pathname + ' HTTP/1.1',
         'Host: ' + address.host,
@@ -428,11 +458,12 @@ describe('file summary middleware', () => {
     expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({ type: 'result', summary });
   });
 
-  it('rejects oversized PDF, Word, and video files from their declared sizes', async () => {
+  it('rejects oversized PDF, Word, audio, and video files from their declared sizes', async () => {
     const upstream = vi.fn<typeof fetch>();
     const url = await listen(upstream);
     for (const [extension, limit] of [
-      ['pdf', MAX_SUMMARY_FILE_BYTES], ['docx', MAX_SUMMARY_WORD_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES],
+      ['pdf', MAX_SUMMARY_PDF_BYTES], ['docx', MAX_SUMMARY_FILE_BYTES],
+      ['mp3', MAX_SUMMARY_FILE_BYTES], ['mp4', MAX_SUMMARY_VIDEO_BYTES],
     ] as const) {
       const status = await new Promise<number | undefined>((resolve, reject) => {
         const req = request(url, {
@@ -452,12 +483,15 @@ describe('file summary middleware', () => {
     expect(upstream).not.toHaveBeenCalled();
   });
 
-  it('uploads a large Word file without base64, uses its file reference, and deletes it', { timeout: 20_000 }, async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-large-word-test-'));
+  it.each([
+    ['docx', 'document', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['mp3', 'audio', 'audio/mp3'],
+  ])('uploads a large %s file without base64 and deletes it after summarizing', { timeout: 30_000 }, async (extension, type, mimeType) => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-large-file-test-'));
     try {
-      const input = join(dir, 'word.docx');
+      const input = join(dir, 'sample.' + extension);
       const source = await open(input, 'w');
-      const size = MAX_SUMMARY_FILE_BYTES + 1024;
+      const size = MAX_INLINE_SUMMARY_BYTES + 1;
       try {
         await source.truncate(size);
       } finally {
@@ -482,7 +516,7 @@ describe('file summary middleware', () => {
           Origin: new URL(url).origin,
           Accept: FILE_SUMMARY_STREAM,
           'Content-Type': 'application/octet-stream',
-          'X-Keyleaf-File-Extension': 'docx',
+          'X-Keyleaf-File-Extension': extension,
         },
         body: await openAsBlob(input),
       });
@@ -494,6 +528,7 @@ describe('file summary middleware', () => {
       const [start, upload, poll, generate, remove] = upstream.mock.calls;
       expect(start?.[0]).toBe('https://generativelanguage.googleapis.com/upload/v1beta/files');
       expect(new Headers(start?.[1]?.headers).get('x-goog-upload-header-content-length')).toBe(String(size));
+      expect(new Headers(start?.[1]?.headers).get('x-goog-upload-header-content-type')).toBe(mimeType);
       expect(String(upload?.[0])).toBe('https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=test-123&upload_protocol=resumable');
       expect(upload?.[1]?.body).toBeInstanceOf(Blob);
       expect((upload?.[1]?.body as Blob).size).toBe(size);
@@ -501,7 +536,7 @@ describe('file summary middleware', () => {
       expect(poll?.[0]).toBe(resource);
       const request = JSON.parse(String(generate?.[1]?.body));
       expect(request.input[1]).toEqual({
-        type: 'document', mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        type, mime_type: mimeType,
         uri: resource,
       });
       expect(remove?.[0]).toBe(resource);
@@ -509,6 +544,24 @@ describe('file summary middleware', () => {
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }
+  });
+
+  it('sends audio at the inline cutoff without exceeding the Gemini request budget', { timeout: 15_000 }, async () => {
+    const upstream = vi.fn<typeof fetch>().mockImplementation(async () => completedSummary());
+    const url = await listen(upstream);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { ...PDF_HEADERS, 'X-Keyleaf-File-Extension': 'mp3' },
+      body: Buffer.alloc(MAX_INLINE_SUMMARY_BYTES),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(summary);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    const body = String(upstream.mock.calls[0]?.[1]?.body);
+    expect(Buffer.byteLength(body)).toBeLessThan(20_000_000);
+    const { input: [, audio] } = JSON.parse(body);
+    expect(audio).toMatchObject({ type: 'audio', mime_type: 'audio/mp3' });
+    expect(Buffer.byteLength(audio.data, 'base64')).toBe(MAX_INLINE_SUMMARY_BYTES);
   });
 
   it('reports missing FFmpeg tools without sending the original video to Gemini', async () => {
@@ -536,10 +589,10 @@ describe('file summary middleware', () => {
       try {
         const { size } = await padded.stat();
         const box = Buffer.alloc(8);
-        box.writeUInt32BE(MAX_SUMMARY_FILE_BYTES);
+        box.writeUInt32BE(MAX_EXTRACTED_VIDEO_AUDIO_BYTES);
         box.write('free', 4);
         await padded.write(box, 0, box.length, size);
-        await padded.truncate(size + MAX_SUMMARY_FILE_BYTES);
+        await padded.truncate(size + MAX_EXTRACTED_VIDEO_AUDIO_BYTES);
       } finally {
         await padded.close();
       }
@@ -571,6 +624,86 @@ describe('file summary middleware', () => {
         '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', output,
       ], { encoding: 'utf8' }));
       expect(streams).toEqual([{ codec_name: 'mp3', codec_type: 'audio' }]);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
+  it.skipIf(!hasMediaTools)('uploads extracted MP3 above the inline cutoff and removes the Gemini file', { timeout: 30_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-long-video-test-'));
+    try {
+      const input = join(dir, 'lecture.mp4');
+      execFileSync(ffmpeg, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=1',
+        '-f', 'lavfi', '-i', 'anullsrc=r=16000:cl=mono', '-t', '3000',
+        '-c:v', 'mpeg4', '-c:a', 'aac', input,
+      ]);
+      const uri = 'https://generativelanguage.googleapis.com/v1beta/files/lecture-audio';
+      const upstream = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(new Response(null, {
+          headers: { 'X-Goog-Upload-URL': 'https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=audio&upload_protocol=resumable' },
+        }))
+        .mockImplementationOnce(async (_, init) => {
+          const audio = init?.body as Blob;
+          expect(audio).toBeInstanceOf(Blob);
+          expect(audio.size).toBeGreaterThan(MAX_INLINE_SUMMARY_BYTES);
+          expect(audio.size).toBeLessThanOrEqual(MAX_EXTRACTED_VIDEO_AUDIO_BYTES);
+          expect(new Headers(init?.headers).get('content-type')).toBe('audio/mp3');
+          expect(Buffer.from(await audio.slice(0, 3).arrayBuffer()).toString()).toBe('ID3');
+          return Response.json({ file: { name: 'files/lecture-audio', state: 'ACTIVE' } });
+        })
+        .mockResolvedValueOnce(completedSummary())
+        .mockResolvedValueOnce(new Response(null, { status: 204 }));
+      const url = await listen(upstream);
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { ...PDF_HEADERS, Accept: FILE_SUMMARY_STREAM, 'X-Keyleaf-File-Extension': 'mp4' },
+        body: await openAsBlob(input),
+      });
+      expect(response.status).toBe(200);
+      const events = (await response.text()).trim().split('\n').map((line) => JSON.parse(line));
+      expect(events.slice(-4)).toEqual([
+        { type: 'progress', progress: { stage: 'extracting', percent: 100 } },
+        { type: 'progress', progress: { stage: 'preparing' } },
+        { type: 'progress', progress: { stage: 'summarizing' } },
+        { type: 'result', summary },
+      ]);
+      expect(upstream).toHaveBeenCalledTimes(4);
+      const [start, , generate, remove] = upstream.mock.calls;
+      expect(new Headers(start?.[1]?.headers).get('x-goog-upload-header-content-type')).toBe('audio/mp3');
+      expect(JSON.parse(String(generate?.[1]?.body)).input[1]).toEqual({ type: 'audio', mime_type: 'audio/mp3', uri });
+      expect(remove?.[0]).toBe(uri);
+      expect(remove?.[1]?.method).toBe('DELETE');
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    }
+  });
+
+  it.skipIf(!hasMediaTools)('returns playable audio for Home import without a Gemini key', { timeout: 20_000 }, async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'keyleaf-import-video-'));
+    try {
+      const input = join(dir, 'lecture.mp4');
+      execFileSync(ffmpeg, [
+        '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=32x32:r=4',
+        '-f', 'lavfi', '-i', 'sine=frequency=440', '-t', '1', '-c:v', 'mpeg4', '-c:a', 'aac', input,
+      ]);
+      const upstream = vi.fn<typeof fetch>();
+      const url = new URL(VIDEO_AUDIO_IMPORT_PATH, await listen(upstream, undefined, ''));
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream', 'X-Keyleaf-File-Extension': 'mp4' },
+        body: await openAsBlob(input),
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('audio/mpeg');
+      expect(Number(response.headers.get(VIDEO_AUDIO_DURATION_HEADER))).toBeGreaterThan(900);
+      const output = join(dir, 'lecture.mp3');
+      await writeFile(output, Buffer.from(await response.arrayBuffer()));
+      const { streams } = JSON.parse(execFileSync(ffprobe, [
+        '-v', 'error', '-show_entries', 'stream=codec_type,codec_name', '-of', 'json', output,
+      ], { encoding: 'utf8' }));
+      expect(streams).toEqual([{ codec_name: 'mp3', codec_type: 'audio' }]);
+      expect(upstream).not.toHaveBeenCalled();
     } finally {
       await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     }

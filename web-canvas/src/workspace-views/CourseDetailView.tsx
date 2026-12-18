@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, type ChangeEvent, type ReactNode } from 'react';
 import type { AppTheme, Course, Lecture } from '../bridge-client/types';
 import { useI18n } from '../i18n';
+import { AUDIO_VIDEO_IMPORT_ACCEPT } from '../shared/fileSummary';
 import { formatExportTimestampMs } from '../shared/noteFormatting';
 import {
   CustomAlertDialog,
@@ -40,6 +41,7 @@ export type CourseDetailViewProps = Readonly<{
   onSelectLecture: (lectureId: string) => void;
   onStartNewLecture: (courseId: string) => void;
   onImportAudioFile?: (courseId: string, file: File) => void;
+  onOpenFileImport?: (courseId: string) => void;
   onAskAiForCourse: (courseId: string) => void;
   onEditCourse: (course: Course) => void;
   onDeleteCourse: (course: Course) => void;
@@ -134,6 +136,7 @@ export function CourseDetailView({
   onSelectLecture,
   onStartNewLecture,
   onImportAudioFile,
+  onOpenFileImport,
   onAskAiForCourse,
   onEditCourse,
   onDeleteCourse,
@@ -185,11 +188,6 @@ export function CourseDetailView({
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file || !onImportAudioFile) return;
-    pushToast({
-      kind: 'info',
-      title: t('home.importingAudio'),
-      description: file.name,
-    });
     onImportAudioFile(course.id, file);
   };
 
@@ -309,12 +307,12 @@ export function CourseDetailView({
         color: 'var(--text-primary)',
       }}
     >
-      {onImportAudioFile ? (
+      {onImportAudioFile && !onOpenFileImport ? (
         <input
           ref={fileInputRef}
           type="file"
-          accept="audio/*"
-          aria-label="Import audio file"
+          accept={AUDIO_VIDEO_IMPORT_ACCEPT}
+          aria-label={t('fileImport.inputCourse')}
           data-testid="course-import-audio-input"
           style={{ display: 'none' }}
           onChange={handleImportFileChange}
@@ -610,15 +608,15 @@ export function CourseDetailView({
                 <span>{t('home.newLecture')}</span>
               </CustomButton>
 
-              {onImportAudioFile ? (
+              {onOpenFileImport || onImportAudioFile ? (
                 <CustomButton
                   variant="secondary"
                   visualSize="md"
                   pillClassName={isCompact ? undefined : 'h-[38px] rounded-[9px]'}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => onOpenFileImport ? onOpenFileImport(course.id) : fileInputRef.current?.click()}
                 >
                   <Icon name="upload" size={15} />
-                  <span>{t('courseDetail.importAudio')}</span>
+                  <span>{t(onOpenFileImport ? 'home.importFile' : 'courseDetail.importAudio')}</span>
                 </CustomButton>
               ) : null}
 

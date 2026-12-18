@@ -161,13 +161,14 @@ export function coalesceQueuedWavChunks<T extends CoalescableWavChunk>(
 
 export type DecodedSavedAudioResult =
   | { ok: true; chunks: Array<{ wavBytes: Uint8Array; startMs: number; endMs: number }> }
-  | { ok: false; reason: 'too_short' | 'no_speech' };
+  | { ok: false; reason: 'unreadable' | 'too_short' | 'no_speech' };
 
 export async function decodeSavedAudioToSpeechChunks(
   blob: Blob,
 ): Promise<DecodedSavedAudioResult> {
   const samples16k = await decodeAudioBlobToMono16k(blob);
-  if (!samples16k || samples16k.length < 8000) {
+  if (!samples16k) return { ok: false, reason: 'unreadable' };
+  if (samples16k.length < 8000) {
     return { ok: false, reason: 'too_short' };
   }
   const chunks = slicePcmIntoOverlappingSpeechChunks(samples16k, 16_000);
@@ -208,6 +209,9 @@ export async function decodeSavedAudioSegmentsToSpeechChunks(
     cumulativeMs += segDurationMs;
   }
 
+  if (totalDecodedSamples === 0 && segments.length > 0) {
+    return { ok: false, reason: 'unreadable' };
+  }
   if (totalDecodedSamples < 8000) {
     return { ok: false, reason: 'too_short' };
   }

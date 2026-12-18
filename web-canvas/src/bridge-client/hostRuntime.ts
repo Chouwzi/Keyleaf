@@ -14,7 +14,7 @@ import {
   type AudioRecoveryBridge,
   type AudioRecoverySnapshot,
 } from '../shared/audioRecoveryTypes';
-import type { LectureFileImporter } from '../shared/fileSummary';
+import type { CourseFileImporter, LectureFileImporter } from '../shared/fileSummary';
 import type { VisualNoteWriter } from '../shared/lectureVisuals';
 import type { SmartCaptureStatusSnapshot } from '../shared/screenCapturePayload';
 import type { AiChatBridge } from './aiChatTypes';
@@ -83,6 +83,8 @@ export interface SubmitOptions {
 
 export interface HostRuntime {
   readonly importLectureFile?: LectureFileImporter;
+  readonly importCourseFile?: CourseFileImporter;
+  readonly canImportAudioFile: boolean;
   /**
    * Whether an assistant turn can also write note blocks. The browser host
    * applies the model's ops itself; the desktop and Android hosts only answer
@@ -171,6 +173,7 @@ export interface DefaultHostRuntimeOptions extends ProjectionCoreOptions {
 
 export class DefaultHostRuntime implements HostRuntime {
   readonly importLectureFile?: HostRuntime['importLectureFile'];
+  readonly importCourseFile?: HostRuntime['importCourseFile'];
   readonly assistantEditsNotes: HostRuntime['assistantEditsNotes'];
   readonly addLectureVisualNote?: HostRuntime['addLectureVisualNote'];
   readonly triggerManualScreenCapture?: HostRuntime['triggerManualScreenCapture'];
@@ -217,6 +220,7 @@ export class DefaultHostRuntime implements HostRuntime {
       link instanceof BrowserLiveHostLink || link instanceof InMemoryHostLink;
     if (link instanceof BrowserLiveHostLink) {
       this.importLectureFile = link.importLectureFile.bind(link);
+      this.importCourseFile = link.importCourseFile.bind(link);
       this.addLectureVisualNote = link.addLectureVisualNote.bind(link);
       this.triggerManualScreenCapture = link.triggerManualScreenCapture.bind(link);
       this.setSmartCapturePaused = link.setSmartCapturePaused.bind(link);
@@ -394,6 +398,10 @@ export class DefaultHostRuntime implements HostRuntime {
 
   importAudioFile(courseId: string, file: File): Promise<string | null> {
     return this.link.importAudioFile?.(courseId, file) ?? Promise.resolve(null);
+  }
+
+  get canImportAudioFile(): boolean {
+    return this.link.importAudioFile !== undefined;
   }
 
   getAudioBlob(lectureId: string): Promise<Blob | null> {

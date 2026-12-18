@@ -1,4 +1,5 @@
 import authMessages from './authMessages.json';
+import { fileImportTranslations } from './fileImportTranslations';
 
 export type Language = 'vi' | 'en';
 
@@ -475,7 +476,9 @@ const en = {
   'home.importingAudio': 'Importing audio',
   'home.createCourseFirst': 'Create a course first',
   'home.createCourseFirstDesc': 'Add a course to organize your lectures.',
-  'home.createCourseImportDesc': 'Select or create a course before importing audio.',
+  'home.createCourseImportDesc': 'Select or create a course before importing files.',
+  'home.importFile': 'Import',
+  ...fileImportTranslations('en'),
 
   'courseDetail.filterPlaceholder': 'Filter {code} lectures…',
   'courseDetail.askAiCode': 'Ask AI ({code})',
@@ -1631,7 +1634,9 @@ const vi: Record<TranslationKey, string> = {
   'home.importingAudio': 'Đang nhập âm thanh',
   'home.createCourseFirst': 'Hãy tạo môn học trước',
   'home.createCourseFirstDesc': 'Thêm môn học để sắp xếp các buổi học của bạn.',
-  'home.createCourseImportDesc': 'Chọn hoặc tạo môn học trước khi nhập âm thanh.',
+  'home.createCourseImportDesc': 'Chọn hoặc tạo môn học trước khi nhập tệp.',
+  'home.importFile': 'Nhập tệp',
+  ...fileImportTranslations('vi'),
 
   'courseDetail.filterPlaceholder': 'Lọc buổi học {code}…',
   'courseDetail.askAiCode': 'Hỏi AI ({code})',
@@ -1716,7 +1721,7 @@ const vi: Record<TranslationKey, string> = {
   'export.shareIncludeTimestampsDesc': 'Giữ mốc thời gian trong bản tóm tắt đã sao chép',
   'export.shareAllowCopy': 'Cho phép sao chép ghi chú',
   'export.shareAllowCopyDesc': 'Kèm toàn bộ văn bản ghi chú cùng liên kết',
-  'export.importFileVideo': 'Nhập tệp & Video',
+  'export.importFileVideo': 'Nhập tệp và video',
   'export.copyNotes': 'Sao chép ghi chú',
   'export.saveNoteFile': 'Lưu tệp ghi chú',
   'export.exportPdf': 'Xuất PDF',

@@ -10,6 +10,7 @@ import {
   type FileSummaryProgress,
 } from '../../shared/fileSummary';
 import { escapeMarkdownText } from '../../shared/markdownText';
+import { isLoopbackHost } from '../pwa/cloudSyncClient';
 import type { SanitizedPcOp } from './pcAiPipeline';
 
 const FAILURE_MESSAGE = 'Could not summarize this file. Please try again.';
@@ -28,6 +29,9 @@ function requestSummary(
   onProgress?: (progress: FileSummaryProgress) => void,
 ): Promise<FileSummary> {
   signal.throwIfAborted();
+  if (typeof window === 'undefined' || !isLoopbackHost(window.location.hostname)) {
+    return Promise.reject(new Error('Open the local Keyleaf web app to summarize this file.'));
+  }
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let cursor = 0;
