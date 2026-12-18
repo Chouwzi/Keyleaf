@@ -64,7 +64,7 @@ export const MAX_VISUAL_ACTIVE_ENTITIES = 8;
 export const SCREEN_CAPTURE_CODE_LANG = 'screen_capture';
 const MAX_VISUAL_CUES = 6;
 const DEFAULT_FAST_UPSTREAM_TIMEOUT_MS = 25_000;
-const DEFAULT_DEEP_UPSTREAM_TIMEOUT_MS = 55_000;
+const DEFAULT_DEEP_UPSTREAM_TIMEOUT_MS = 45_000;
 
 class UpstreamTimeoutError extends Error {
   readonly timeoutMs: number;
@@ -72,6 +72,57 @@ class UpstreamTimeoutError extends Error {
     super(`Upstream response timed out after ${timeoutMs}ms`);
     this.name = 'TimeoutError';
     this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * Aborts an upstream fetch if response headers do not arrive within `timeoutMs`,
+ * while respecting any external `init.signal` and cleaning up listeners/timers in `finally`.
+ * Because the timer is cleared immediately once headers resolve, slow SSE streaming bodies
+ * are never aborted mid-stream.
+ */
+export async function fetchWithHeaderTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const effectiveMs = Math.max(1, Math.floor(timeoutMs));
+  const controller = new AbortController();
+  let timedOut = false;
+  const externalSignal = init.signal;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new UpstreamTimeoutError(effectiveMs));
+  }, effectiveMs);
+
+  try {
+    return await fetchFn(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new UpstreamTimeoutError(effectiveMs);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -3114,53 +3165,12 @@ export class NoteSynthesisModule {
     return this.deepAttemptTimeoutMs;
   }
 
-  /**
-   * Aborts an upstream fetch if response headers do not arrive within `timeoutMs`.
-   * Clears the timer immediately once headers resolve so slow SSE streaming bodies
-   * are never aborted mid-stream.
-   */
-  private async fetchWithHeaderTimeout(
+  private fetchWithHeaderTimeout(
     url: string,
     init: RequestInit,
     timeoutMs: number,
   ): Promise<Response> {
-    const effectiveMs = Math.max(1, Math.floor(timeoutMs));
-    const controller = new AbortController();
-    let timedOut = false;
-    const externalSignal = init.signal;
-
-    const onExternalAbort = () => {
-      controller.abort(externalSignal?.reason);
-    };
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        controller.abort(externalSignal.reason);
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new UpstreamTimeoutError(effectiveMs));
-    }, effectiveMs);
-
-    try {
-      return await this.fetchFn(url, {
-        ...init,
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (timedOut) {
-        throw new UpstreamTimeoutError(effectiveMs);
-      }
-      throw err;
-    } finally {
-      clearTimeout(timer);
-      if (externalSignal) {
-        externalSignal.removeEventListener('abort', onExternalAbort);
-      }
-    }
+    return fetchWithHeaderTimeout(this.fetchFn, url, init, timeoutMs);
   }
 
   private resolveDefaultModel(provider: SynthesisProvider): string {
@@ -4304,6 +4314,7 @@ export class NoteSynthesisModule {
               apiKey,
               preferredSurface: meta.preferredSurface,
               onSurfaceWin: meta.setPreferredSurface,
+              timeoutMs: this.resolveAttemptTimeoutMs('probe'),
               buildRequest: (surface) => ({
                 url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
                 init: {
@@ -4402,6 +4413,7 @@ export class NoteSynthesisModule {
           onSurfaceWin: (surface) => {
             this.singleKeyGeminiSurface = surface;
           },
+          timeoutMs: this.resolveAttemptTimeoutMs('probe'),
           buildRequest: (surface) => ({
             url: this.resolveUpstreamUrl('gemini', model, undefined, false, surface),
             init: {
@@ -4529,6 +4541,7 @@ export class NoteSynthesisModule {
               apiKey,
               preferredSurface: meta.preferredSurface,
               onSurfaceWin: meta.setPreferredSurface,
+              timeoutMs: this.resolveAttemptTimeoutMs('probe'),
               buildRequest: (surface) => this.buildGeminiHealthProbe(apiKey, surface, vertexProbeModel),
             });
             if (!attempt.ok) {
@@ -4594,6 +4607,7 @@ export class NoteSynthesisModule {
           onSurfaceWin: (surface) => {
             this.singleKeyGeminiSurface = surface;
           },
+          timeoutMs: this.resolveAttemptTimeoutMs('probe'),
           buildRequest: (surface) => this.buildGeminiHealthProbe(this.geminiApiKey, surface),
         });
         if (attempt.ok) {

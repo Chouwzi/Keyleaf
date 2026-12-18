@@ -279,8 +279,8 @@ const VISION_30D_BUCKET_LIKE = 'rl:vis:30d:%';
 const RATE_BUCKET_PRUNE_INTERVAL_OPS = 250;
 const SYNTHESIS_CACHE_PRUNE_INTERVAL_OPS = 100;
 const SYSTEM_CONFIG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, invalidated on writes
-const MODELS_CATALOG_CACHE_TTL_MS = 30_000; // 30 seconds isolate-local TTL, invalidated on writes
-const PROVIDER_KEYS_CACHE_TTL_MS = 30_000; // 30 seconds isolate-local TTL, invalidated on writes
+const MODELS_CATALOG_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, aligned with system_config
+const PROVIDER_KEYS_CACHE_TTL_MS = 10_000; // 10 seconds isolate-local TTL, aligned with system_config
 
 // Isolate-scoped WeakSet/WeakMap state keyed by D1 binding so per-request D1AdminStore instances
 // do not re-run seed checks on every call or lose their rate-limit pruning counter.
@@ -296,10 +296,12 @@ const modelsCatalogCache = new WeakMap<
   D1DatabaseLike,
   { value: AdminModelRecord[]; expiresAt: number }
 >();
+const modelsCatalogGeneration = new WeakMap<D1DatabaseLike, number>();
 const providerKeysCache = new WeakMap<
   D1DatabaseLike,
   Map<'gemini', { value: StoredProviderKeyRecord[]; expiresAt: number }>
 >();
+const providerKeysGeneration = new WeakMap<D1DatabaseLike, number>();
 
 function cloneModelRecord(model: AdminModelRecord): AdminModelRecord {
   return {
@@ -312,16 +314,14 @@ function cloneProviderKeyRecord(record: StoredProviderKeyRecord): StoredProvider
   return { ...record };
 }
 
-export function clearModelsCatalogCache(db?: D1DatabaseLike): void {
-  if (db) {
-    modelsCatalogCache.delete(db);
-  }
+function invalidateModelsCatalogCache(db: D1DatabaseLike): void {
+  modelsCatalogCache.delete(db);
+  modelsCatalogGeneration.set(db, (modelsCatalogGeneration.get(db) ?? 0) + 1);
 }
 
-export function clearProviderKeysCache(db?: D1DatabaseLike): void {
-  if (db) {
-    providerKeysCache.delete(db);
-  }
+function invalidateProviderKeysCache(db: D1DatabaseLike): void {
+  providerKeysCache.delete(db);
+  providerKeysGeneration.set(db, (providerKeysGeneration.get(db) ?? 0) + 1);
 }
 
 function getOrInitSystemConfigMetrics(db: D1DatabaseLike): { hits: number; misses: number } {
@@ -1221,6 +1221,7 @@ export class D1AdminStore implements ControlPlaneStore {
       if (cached && nowMs < cached.expiresAt) {
         return cached.value.map(cloneModelRecord);
       }
+      const genBefore = modelsCatalogGeneration.get(this.db) ?? 0;
       await this.ensureSeeded();
       const rowsRes = await this.db
         .prepare(`SELECT * FROM ai_models ORDER BY priority ASC, id ASC`)
@@ -1229,10 +1230,12 @@ export class D1AdminStore implements ControlPlaneStore {
       const resolved = sortModelsByPriority(
         rowsRes.results.map((r) => this.mapModelRow(r, emptyStats)),
       );
-      modelsCatalogCache.set(this.db, {
-        value: resolved.map(cloneModelRecord),
-        expiresAt: nowMs + MODELS_CATALOG_CACHE_TTL_MS,
-      });
+      if ((modelsCatalogGeneration.get(this.db) ?? 0) === genBefore) {
+        modelsCatalogCache.set(this.db, {
+          value: resolved.map(cloneModelRecord),
+          expiresAt: nowMs + MODELS_CATALOG_CACHE_TTL_MS,
+        });
+      }
       return resolved;
     }
     await this.ensureSeeded();
@@ -1311,7 +1314,7 @@ export class D1AdminStore implements ControlPlaneStore {
       }
       throw err;
     }
-    modelsCatalogCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
     const created = await this.getModel(input.id);
     if (!created) throw new CloudApiError(500, 'INTERNAL_ERROR');
     return created;
@@ -1363,7 +1366,7 @@ export class D1AdminStore implements ControlPlaneStore {
         id,
       )
       .run();
-    modelsCatalogCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
     const updated = await this.getModel(id);
     if (!updated) throw new CloudApiError(500, 'INTERNAL_ERROR');
     return updated;
@@ -1397,7 +1400,7 @@ export class D1AdminStore implements ControlPlaneStore {
       this.db.prepare(`UPDATE ai_models SET enabled = 1, updated_at = ? WHERE id = ?`).bind(now, id),
     );
     await this.db.batch(stmts);
-    modelsCatalogCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
     const models = await this.listModels();
     const defaults = resolveDefaultModelIds(models);
     const updated = models.find((m) => m.id === id);
@@ -1424,7 +1427,7 @@ export class D1AdminStore implements ControlPlaneStore {
       }
     }
     await this.db.prepare(`DELETE FROM ai_models WHERE id = ?`).bind(id).run();
-    modelsCatalogCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
   }
 
   private mapStoredUser(r: Record<string, unknown>): StoredUserRecord {
@@ -2850,8 +2853,8 @@ export class D1AdminStore implements ControlPlaneStore {
       .first<Record<string, unknown>>();
     const res = await this.db.prepare(`DELETE FROM synthesis_cache`).run();
     systemConfigCache.delete(this.db);
-    modelsCatalogCache.delete(this.db);
-    providerKeysCache.delete(this.db);
+    invalidateModelsCatalogCache(this.db);
+    invalidateProviderKeysCache(this.db);
     return {
       purged: true,
       scope: 'all',
@@ -3400,6 +3403,7 @@ export class D1AdminStore implements ControlPlaneStore {
     if (cached && nowMs < cached.expiresAt) {
       return cached.value.map(cloneProviderKeyRecord);
     }
+    const genBefore = providerKeysGeneration.get(this.db) ?? 0;
     const res = await this.db
       .prepare(
         `SELECT * FROM provider_api_keys
@@ -3409,13 +3413,15 @@ export class D1AdminStore implements ControlPlaneStore {
       .bind(provider)
       .all<Record<string, unknown>>();
     const rows = res.results.map(mapProviderKeyRow);
-    const nextMap = byProvider ?? new Map<'gemini', { value: StoredProviderKeyRecord[]; expiresAt: number }>();
-    nextMap.set(provider, {
-      value: rows.map(cloneProviderKeyRecord),
-      expiresAt: nowMs + PROVIDER_KEYS_CACHE_TTL_MS,
-    });
-    if (!byProvider) {
-      providerKeysCache.set(this.db, nextMap);
+    if ((providerKeysGeneration.get(this.db) ?? 0) === genBefore) {
+      const currentMap =
+        providerKeysCache.get(this.db) ??
+        new Map<'gemini', { value: StoredProviderKeyRecord[]; expiresAt: number }>();
+      currentMap.set(provider, {
+        value: rows.map(cloneProviderKeyRecord),
+        expiresAt: nowMs + PROVIDER_KEYS_CACHE_TTL_MS,
+      });
+      providerKeysCache.set(this.db, currentMap);
     }
     return rows;
   }
@@ -3469,7 +3475,7 @@ export class D1AdminStore implements ControlPlaneStore {
         input.updatedAt,
       )
       .run();
-    providerKeysCache.delete(this.db);
+    invalidateProviderKeysCache(this.db);
     return (await this.getProviderKey(input.id))!;
   }
 
@@ -3517,7 +3523,7 @@ export class D1AdminStore implements ControlPlaneStore {
         id,
       )
       .run();
-    providerKeysCache.delete(this.db);
+    invalidateProviderKeysCache(this.db);
     return (await this.getProviderKey(id))!;
   }
 
@@ -3573,16 +3579,18 @@ export class D1AdminStore implements ControlPlaneStore {
     // Always invalidate cache immediately on any error or non-healthy status transition (cooldown/invalid/disabled).
     // For routine healthy success updates, keep the isolate cache warm by synchronizing counters in-place.
     if (errorsDelta > 0 || stats.status !== 'healthy') {
-      providerKeysCache.delete(this.db);
+      invalidateProviderKeysCache(this.db);
     } else {
       const byProvider = providerKeysCache.get(this.db);
-      if (byProvider) {
+      if (!byProvider) {
+        invalidateProviderKeysCache(this.db);
+      } else {
         let updatedInPlace = false;
         for (const cached of byProvider.values()) {
           const entry = cached.value.find((k) => k.id === id);
           if (!entry) continue;
           if (!entry.enabled || entry.status !== 'healthy' || entry.consecutiveErrors > 0) {
-            providerKeysCache.delete(this.db);
+            invalidateProviderKeysCache(this.db);
             updatedInPlace = true;
             break;
           }
@@ -3603,7 +3611,7 @@ export class D1AdminStore implements ControlPlaneStore {
           updatedInPlace = true;
         }
         if (!updatedInPlace) {
-          providerKeysCache.delete(this.db);
+          invalidateProviderKeysCache(this.db);
         }
       }
     }
@@ -3614,7 +3622,7 @@ export class D1AdminStore implements ControlPlaneStore {
       .prepare(`DELETE FROM provider_api_keys WHERE id = ?`)
       .bind(id)
       .run();
-    providerKeysCache.delete(this.db);
+    invalidateProviderKeysCache(this.db);
     return asInt(res.meta?.changes, 0) > 0;
   }
 

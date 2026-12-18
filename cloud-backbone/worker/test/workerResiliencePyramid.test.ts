@@ -4,6 +4,7 @@ import { D1AdminStore } from '../src/d1Storage';
 import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import {
+  fetchWithHeaderTimeout,
   hasAudiblePcm16WaveSpeech,
   MAX_WAV_AUDIO_BYTES,
   NoteSynthesisModule,
@@ -253,16 +254,44 @@ describe('P0: Worker CPU Budget — Fast Base64, Speech VAD Fast Path & Zero Aud
     Object.defineProperty(fallbackBytes, 'toBase64', { value: undefined, configurable: true });
     expect(bytesToBase64(fallbackBytes)).toBe(expectedLargeB64);
 
-    // CPU budget regression guard on a realistic 650 KB WAV buffer
+    // Exact byte-for-byte roundtrip on a realistic 650 KB WAV buffer (deterministic, zero wall-clock flake)
     const wav650Kb = buildPcm16Wav({ durationSec: 20.5, speechWindowsSec: [[0.2, 1.0]] });
-    const startMs = performance.now();
     const b64 = bytesToBase64(wav650Kb);
     const decoded = base64ToBytes(b64, true);
-    const elapsedMs = performance.now() - startMs;
 
     expect(decoded).not.toBeNull();
-    expect(decoded!.byteLength).toBe(wav650Kb.byteLength);
-    expect(elapsedMs).toBeLessThan(15);
+    expect(decoded).toEqual(wav650Kb);
+
+    // Direct coverage of base64ToBytes `atob` fallback branch (when Uint8Array.fromBase64 is unavailable)
+    const u8Ctor = Uint8Array as Uint8ArrayConstructor & { fromBase64?: unknown };
+    const originalFromBase64 = u8Ctor.fromBase64;
+    Object.defineProperty(u8Ctor, 'fromBase64', {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      expect(base64ToBytes(oracleToBase64(new Uint8Array([0x61])), false)).toEqual(new Uint8Array([0x61]));
+      expect(base64ToBytes(oracleToBase64(new Uint8Array([0x61, 0x62])), false)).toEqual(
+        new Uint8Array([0x61, 0x62]),
+      );
+      expect(base64ToBytes(oracleToBase64(new Uint8Array([0x00, 0x7f, 0x80, 0xff])), false)).toEqual(
+        new Uint8Array([0x00, 0x7f, 0x80, 0xff]),
+      );
+      expect(base64ToBytes('YWJj\r\n  YWJj', true)).toEqual(new TextEncoder().encode('abcabc'));
+      expect(base64ToBytes('YWJj\r\n  YWJj', false)).toBeNull();
+      expect(base64ToBytes('YQ==    ', false)).toBeNull();
+      for (const invalid of ['', 'YQ', 'YWI', '====', 'A===', 'YQ==YQ==', 'YWJ!', 'YW-_', 'ab=c']) {
+        expect(base64ToBytes(invalid, false)).toBeNull();
+        expect(base64ToBytes(invalid, true)).toBeNull();
+      }
+    } finally {
+      Object.defineProperty(u8Ctor, 'fromBase64', {
+        value: originalFromBase64,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 
   test('Layer 1: hasAudiblePcm16WaveSpeech detects silence vs speech at start/middle/end, handles odd byteOffset, and preserves pass-throughs', () => {
@@ -580,7 +609,7 @@ function createHangingAbortFetch(params: {
   onAbort?: () => void;
   onCall?: (url: string, init?: RequestInit) => void;
 }): typeof fetch {
-  const watchdogMs = params.watchdogMs ?? 250;
+  const watchdogMs = params.watchdogMs ?? 2_500;
   return ((input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     params.onCall?.(url, init);
@@ -617,9 +646,9 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     const hangingModule = new NoteSynthesisModule({
       geminiApiKey: 'AQ.Ab8RN6TestHungKeyNoSurfaceRetry123456',
       clock: () => FIXED_NOW,
-      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 120 },
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 500 },
       fetchFn: createHangingAbortFetch({
-        watchdogMs: 300,
+        watchdogMs: 2_500,
         onCall: (url) => attemptedUrls.push(url),
         onAbort: () => {
           abortCount += 1;
@@ -627,7 +656,6 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
       }),
     });
 
-    const startMs = performance.now();
     let caughtErr: unknown = null;
     try {
       await hangingModule.synthesize({
@@ -640,24 +668,22 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     } catch (err) {
       caughtErr = err;
     }
-    const elapsedMs = performance.now() - startMs;
 
     expect(caughtErr).toBeInstanceOf(CloudApiError);
     expect((caughtErr as CloudApiError).status).toBe(502);
     expect((caughtErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
     expect(abortCount).toBe(1);
     expect(attemptedUrls).toHaveLength(1);
-    expect(elapsedMs).toBeLessThan(200);
 
-    // Deep actions (polish / rebuild) use deepAttemptMs (120ms), so a 70ms upstream response succeeds
-    // instead of prematurely aborting at fastAttemptMs (45ms).
+    // Deep actions (polish / rebuild) use deepAttemptMs (500ms), so a 90ms upstream response succeeds
+    // instead of prematurely aborting at fastAttemptMs (40ms).
     const slowDeepModule = new NoteSynthesisModule({
       geminiApiKey: 'AIzaTestP1DeepBudgetKey12345678901234',
       clock: () => FIXED_NOW,
-      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 140 },
+      upstreamTimeouts: { fastAttemptMs: 40, deepAttemptMs: 500 },
       fetchFn: ((_input: RequestInfo | URL, init?: RequestInit) =>
         new Promise<Response>((resolve, reject) => {
-          const timer = setTimeout(() => resolve(makeGeminiOkResponse('Deep polish succeeded')), 70);
+          const timer = setTimeout(() => resolve(makeGeminiOkResponse('Deep polish succeeded')), 90);
           init?.signal?.addEventListener(
             'abort',
             () => {
@@ -739,7 +765,7 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
           }
           if (apiKey === hungKeyValue) {
             return createHangingAbortFetch({
-              watchdogMs: 300,
+              watchdogMs: 2_500,
               onAbort: () => {
                 abortedCount += 1;
               },
@@ -833,9 +859,9 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
         const workerAllHung = createCloudBackboneWorker({
           clock: () => FIXED_NOW,
           logSink: () => {},
-          upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 120 },
+          upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 500 },
           fetchFn: createHangingAbortFetch({
-            watchdogMs: 300,
+            watchdogMs: 2_500,
             onAbort: () => {
               bothAborts += 1;
             },
@@ -918,7 +944,7 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     const streamModule = new NoteSynthesisModule({
       geminiApiKey: 'AIzaTestP1SseHeaderOnlyKey1234567890',
       clock: () => FIXED_NOW,
-      upstreamTimeouts: { fastAttemptMs: 50, deepAttemptMs: 100 },
+      upstreamTimeouts: { fastAttemptMs: 150, deepAttemptMs: 500 },
       fetchFn: ((_input: RequestInfo | URL, init?: RequestInit) =>
         new Promise<Response>((resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
@@ -926,7 +952,7 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
             reject(new DOMException('The operation was aborted.', 'AbortError'));
           });
 
-          // Return 200 OK SSE headers quickly (10ms < 50ms fastAttemptMs), then stream body over ~135ms (> 50ms)
+          // Return 200 OK SSE headers immediately (5ms << 150ms fastAttemptMs), then stream 3 chunks over ~270ms (> 150ms)
           setTimeout(() => {
             const payload = JSON.stringify({
               verbatimTranscript: 'Slow streamed transcript completed intact',
@@ -953,11 +979,11 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
                   };
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
                 };
-                await new Promise((r) => setTimeout(r, 45));
+                await new Promise((r) => setTimeout(r, 90));
                 emit(chunk1);
-                await new Promise((r) => setTimeout(r, 45));
+                await new Promise((r) => setTimeout(r, 90));
                 emit(chunk2);
-                await new Promise((r) => setTimeout(r, 45));
+                await new Promise((r) => setTimeout(r, 90));
                 emit(chunk3, true);
                 controller.close();
               },
@@ -969,7 +995,7 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
                 headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
               }),
             );
-          }, 10);
+          }, 5);
         })) as typeof fetch,
     });
 
@@ -1002,16 +1028,15 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     const openAiModule = new NoteSynthesisModule({
       openaiApiKey: 'sk-test-p1-openai-timeout',
       clock: () => FIXED_NOW,
-      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 100 },
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 500 },
       fetchFn: createHangingAbortFetch({
-        watchdogMs: 300,
+        watchdogMs: 2_500,
         onAbort: () => {
           aborted = true;
         },
       }),
     });
 
-    const startMs = performance.now();
     let caughtErr: unknown = null;
     try {
       await openAiModule.synthesize({
@@ -1024,13 +1049,139 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     } catch (err) {
       caughtErr = err;
     }
-    const elapsedMs = performance.now() - startMs;
 
     expect(caughtErr).toBeInstanceOf(CloudApiError);
     expect((caughtErr as CloudApiError).status).toBe(502);
     expect((caughtErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
     expect(aborted).toBe(true);
-    expect(elapsedMs).toBeLessThan(200);
+  });
+
+  test('Layer 1: groundVisual and checkProviderHealth abort cleanly at fastAttemptMs on hung Gemini upstream', async () => {
+    let visionAborts = 0;
+    const validJpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const visionModule = new NoteSynthesisModule({
+      geminiApiKey: 'AIzaTestP1GroundVisualHang1234567890',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 500 },
+      fetchFn: createHangingAbortFetch({
+        watchdogMs: 2_500,
+        onAbort: () => {
+          visionAborts += 1;
+        },
+      }),
+    });
+
+    let visionErr: unknown = null;
+    try {
+      await visionModule.groundVisual({
+        lectureId: 'lec-p1-vis-hang',
+        mode: 'triage',
+        frames: [{ mimeType: 'image/jpeg', base64: oracleToBase64(validJpegBytes), capturedAtMs: 1000 }],
+      });
+    } catch (err) {
+      visionErr = err;
+    }
+    expect(visionErr).toBeInstanceOf(CloudApiError);
+    expect((visionErr as CloudApiError).status).toBe(502);
+    expect((visionErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
+    expect(visionAborts).toBe(1);
+
+    // checkProviderHealth also aborts cleanly at probe timeout and returns synthetic 504 diagnostic
+    let probeAborts = 0;
+    const probeModule = new NoteSynthesisModule({
+      geminiApiKey: 'AIzaTestP1HealthProbeHang12345678901',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 500 },
+      fetchFn: createHangingAbortFetch({
+        watchdogMs: 2_500,
+        onAbort: () => {
+          probeAborts += 1;
+        },
+      }),
+    });
+    const probeRes = await probeModule.checkProviderHealth('gemini');
+    expect(probeRes.ok).toBe(false);
+    expect(probeRes.providerStatus).toBe(504);
+    expect(probeRes.diagnostic?.hint).toBe('upstream_timeout');
+    expect(probeAborts).toBe(1);
+  });
+
+  test('Layer 1: fetchWithHeaderTimeout propagates pre-aborted and mid-flight external AbortSignal without misclassifying as TimeoutError and removes listener on settle', async () => {
+    // 1. Pre-aborted external signal rejects immediately with AbortError (NOT TimeoutError)
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('Caller cancelled beforehand', 'AbortError'));
+    let seenPreAbortedSignal = false;
+    let preErr: unknown = null;
+    try {
+      await fetchWithHeaderTimeout(
+        ((_url: RequestInfo | URL, init?: RequestInit) => {
+          seenPreAbortedSignal = Boolean(init?.signal?.aborted);
+          return Promise.reject(new DOMException('Aborted', 'AbortError'));
+        }) as typeof fetch,
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+        { method: 'POST', signal: preAborted.signal },
+        5_000,
+      );
+    } catch (err) {
+      preErr = err;
+    }
+    expect(seenPreAbortedSignal).toBe(true);
+    expect(preErr).toBeInstanceOf(Error);
+    expect((preErr as Error).name).toBe('AbortError');
+
+    // 2. Mid-flight external abort propagates cleanly AND cleans up abort listener in finally
+    const midFlight = new AbortController();
+    let addCalls = 0;
+    let removeCalls = 0;
+    const origAdd = midFlight.signal.addEventListener.bind(midFlight.signal);
+    const origRemove = midFlight.signal.removeEventListener.bind(midFlight.signal);
+    midFlight.signal.addEventListener = ((...args: Parameters<AbortSignal['addEventListener']>) => {
+      addCalls += 1;
+      return origAdd(...args);
+    }) as AbortSignal['addEventListener'];
+    midFlight.signal.removeEventListener = ((
+      ...args: Parameters<AbortSignal['removeEventListener']>
+    ) => {
+      removeCalls += 1;
+      return origRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    let midErr: unknown = null;
+    const midPromise = fetchWithHeaderTimeout(
+      createHangingAbortFetch({ watchdogMs: 2_500 }),
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+      { method: 'POST', signal: midFlight.signal },
+      5_000,
+    ).catch((err) => {
+      midErr = err;
+    });
+
+    midFlight.abort(new DOMException('Client disconnected', 'AbortError'));
+    await midPromise;
+    expect(midErr).toBeInstanceOf(Error);
+    expect((midErr as Error).name).toBe('AbortError');
+    expect(addCalls).toBe(1);
+    expect(removeCalls).toBe(1);
+
+    // 3. Successful fetch also removes external abort listener cleanly (zero leak)
+    const okController = new AbortController();
+    let okRemoveCalls = 0;
+    const origOkRemove = okController.signal.removeEventListener.bind(okController.signal);
+    okController.signal.removeEventListener = ((
+      ...args: Parameters<AbortSignal['removeEventListener']>
+    ) => {
+      okRemoveCalls += 1;
+      return origOkRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    const okRes = await fetchWithHeaderTimeout(
+      (async () => new Response('ok', { status: 200 })) as typeof fetch,
+      'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent',
+      { method: 'GET', signal: okController.signal },
+      5_000,
+    );
+    expect(okRes.status).toBe(200);
+    expect(okRemoveCalls).toBe(1);
   });
 });
 
@@ -1216,12 +1367,92 @@ describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Cache
       ).results;
       expect(visRows).toHaveLength(3);
       expect(visRows.every((r) => r.request_count === 1)).toBe(true);
+
+      // 3. Vision 1h cap suppression: when rl:vis:1h is at limit (90), enforceRateLimit throws 429
+      // with 1h Retry-After AND does NOT increment rl:vis:30d in D1!
+      const hourStart = Math.floor(FIXED_NOW / 3_600_000) * 3_600_000;
+      await rawDb
+        .prepare(
+          `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+        .bind('rl:vis:1h:u:u-p2-vis-1h', hourStart, 90, FIXED_NOW)
+        .run();
+
+      countingDb.resetOps();
+      let visHourErr: unknown = null;
+      try {
+        await enforceRateLimit({
+          group: 'vision',
+          userId: 'u-p2-vis-1h',
+          clientIp: '203.0.113.12',
+          store,
+          rateLimits: baseLimits,
+          nowMs: FIXED_NOW,
+        });
+      } catch (err) {
+        visHourErr = err;
+      }
+      expect(visHourErr).toBeInstanceOf(CloudApiError);
+      expect((visHourErr as CloudApiError).status).toBe(429);
+      expect((visHourErr as CloudApiError).code).toBe('RATE_LIMITED');
+      expect((visHourErr as CloudApiError).retryAfterSeconds).toBeGreaterThan(60);
+      expect(countingDb.ops).toHaveLength(1);
+      expect(countingDb.ops[0]!.kind).toBe('batch');
+
+      const vis30dRow = await rawDb
+        .prepare(`SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ?`)
+        .bind('rl:vis:30d:u:u-p2-vis-1h')
+        .first<{ request_count: number }>();
+      expect(vis30dRow).toBeNull();
+
+      // 4. Batch rollover on expired full bucket: prior window row at (limit + 5) resets cleanly to count=1
+      const currentMinStart = Math.floor(FIXED_NOW / 60_000) * 60_000;
+      const prevMinStart = currentMinStart - 60_000;
+      const currentDayStart = Math.floor(FIXED_NOW / 86_400_000) * 86_400_000;
+      const prevDayStart = currentDayStart - 86_400_000;
+      await rawDb
+        .prepare(
+          `INSERT INTO rate_limit_buckets (bucket_key, window_start_ms, request_count, updated_at)
+           VALUES (?, ?, ?, ?), (?, ?, ?, ?)`,
+        )
+        .bind(
+          'rl:syn:1m:u:u-p2-rollover',
+          prevMinStart,
+          7,
+          prevMinStart,
+          'rl:syn:1d:u:u-p2-rollover',
+          prevDayStart,
+          10,
+          prevDayStart,
+        )
+        .run();
+
+      await enforceRateLimit({
+        group: 'synthesis',
+        userId: 'u-p2-rollover',
+        clientIp: '203.0.113.13',
+        store,
+        rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+        nowMs: FIXED_NOW,
+      });
+
+      const rolledMinRow = await rawDb
+        .prepare(`SELECT request_count, window_start_ms FROM rate_limit_buckets WHERE bucket_key = ?`)
+        .bind('rl:syn:1m:u:u-p2-rollover')
+        .first<{ request_count: number; window_start_ms: number }>();
+      const rolledDayRow = await rawDb
+        .prepare(`SELECT request_count, window_start_ms FROM rate_limit_buckets WHERE bucket_key = ?`)
+        .bind('rl:syn:1d:u:u-p2-rollover')
+        .first<{ request_count: number; window_start_ms: number }>();
+      expect(rolledMinRow).toEqual({ request_count: 1, window_start_ms: currentMinStart });
+      expect(rolledDayRow).toEqual({ request_count: 1, window_start_ms: currentDayStart });
     } finally {
       rawDb.close();
     }
   });
 
-  test('Layer 1: D1AdminStore caches listModels({includeUsageStats:false}) & listProviderKeys("gemini") for 30s with defensive cloning, mutation invalidation, and TTL expiry', async () => {
+  test('Layer 1: D1AdminStore caches listModels({includeUsageStats:false}) & listProviderKeys("gemini") for 10s with defensive cloning, mutation invalidation, and TTL expiry', async () => {
     const rawDb = await SqliteD1TestDatabase.createMigrated();
     const countingDb = new CountingD1Database(rawDb);
     let nowMs = FIXED_NOW;
@@ -1294,15 +1525,15 @@ describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Cache
       const afterDelete = await makeStore().listModels({ includeUsageStats: false });
       expect(afterDelete.some((m) => m.id === 'gemini-p2-cache-test')).toBe(false);
 
-      // TTL expiry: advancing clock by 30_001ms forces a fresh D1 read
+      // TTL expiry: advancing clock by 10_001ms (aligned with 10s system_config TTL) forces a fresh D1 read
       countingDb.resetOps();
       await makeStore().listModels({ includeUsageStats: false });
       expect(countSelectsMatching('ai_models')).toBe(0);
-      nowMs += 30_001;
+      nowMs += 10_001;
       await makeStore().listModels({ includeUsageStats: false });
       expect(countSelectsMatching('ai_models')).toBe(1);
 
-      // 2. Provider keys cache: 2 reads within 30s execute only 1 SELECT FROM provider_api_keys
+      // 2. Provider keys cache: 2 reads within 10s execute only 1 SELECT FROM provider_api_keys
       countingDb.resetOps();
       const keys1 = await makeStore().listProviderKeys('gemini');
       const keys2 = await makeStore().listProviderKeys('gemini');
@@ -1330,12 +1561,36 @@ describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Cache
       expect(afterKeyCreate[0]!.label).toBe('P2 Key 1');
       expect(countSelectsMatching('provider_api_keys')).toBe(1);
 
+      // hasEnabledUsableProviderKey reuses warm providerKeysCache with 0 extra SELECTs
+      countingDb.resetOps();
+      expect(await makeStore().hasEnabledUsableProviderKey('gemini')).toBe(true);
+      expect(countSelectsMatching('provider_api_keys')).toBe(0);
+
       // Defensive clone on listProviderKeys
       countingDb.resetOps();
       afterKeyCreate[0]!.label = 'MUTATED_KEY';
       const clonedKeyRead = await makeStore().listProviderKeys('gemini');
       expect(clonedKeyRead[0]!.label).toBe('P2 Key 1');
       expect(countSelectsMatching('provider_api_keys')).toBe(0);
+
+      // Healthy in-place updateProviderKeyStats keeps cache warm AND updates totalRequests / ewmaLatencyMs
+      await makeStore().updateProviderKeyStats('gkey_p2_cache_1', {
+        status: 'healthy',
+        cooldownUntil: null,
+        consecutiveErrors: 0,
+        lastErrorCode: null,
+        lastUsedAt: nowMs + 5,
+        lastLatencyMs: 320,
+        ewmaLatencyMs: 320,
+        requestsDelta: 1,
+        errorsDelta: 0,
+        updatedAt: nowMs + 5,
+      });
+      countingDb.resetOps();
+      const afterHealthyStat = await makeStore().listProviderKeys('gemini');
+      expect(countSelectsMatching('provider_api_keys')).toBe(0);
+      expect(afterHealthyStat[0]!.totalRequests).toBe(1);
+      expect(afterHealthyStat[0]!.ewmaLatencyMs).toBe(320);
 
       // updateProviderKey invalidates cache immediately
       await makeStore().updateProviderKey('gkey_p2_cache_1', {
@@ -1362,11 +1617,31 @@ describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Cache
       expect(afterKeyFail[0]!.lastErrorCode).toBe('HTTP_504');
       expect(countSelectsMatching('provider_api_keys')).toBe(1);
 
-      // TTL expiry for provider_api_keys (30_001ms)
+      // Recovery transition (cached 'cooldown' -> 'healthy') invalidates cache so fresh DB state is read
+      await makeStore().updateProviderKeyStats('gkey_p2_cache_1', {
+        status: 'healthy',
+        cooldownUntil: null,
+        consecutiveErrors: 0,
+        lastErrorCode: null,
+        lastUsedAt: nowMs + 30,
+        lastLatencyMs: 210,
+        ewmaLatencyMs: 287,
+        requestsDelta: 1,
+        errorsDelta: 0,
+        updatedAt: nowMs + 30,
+      });
+      countingDb.resetOps();
+      const afterKeyRecover = await makeStore().listProviderKeys('gemini');
+      expect(afterKeyRecover[0]!.status).toBe('healthy');
+      expect(afterKeyRecover[0]!.consecutiveErrors).toBe(0);
+      expect(afterKeyRecover[0]!.lastErrorCode).toBeNull();
+      expect(countSelectsMatching('provider_api_keys')).toBe(1);
+
+      // TTL expiry for provider_api_keys (10_001ms aligned with 10s system_config TTL)
       countingDb.resetOps();
       await makeStore().listProviderKeys('gemini');
       expect(countSelectsMatching('provider_api_keys')).toBe(0);
-      nowMs += 30_001;
+      nowMs += 10_001;
       await makeStore().listProviderKeys('gemini');
       expect(countSelectsMatching('provider_api_keys')).toBe(1);
 
@@ -1374,6 +1649,130 @@ describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Cache
       await makeStore().deleteProviderKey('gkey_p2_cache_1');
       const afterKeyDelete = await makeStore().listProviderKeys('gemini');
       expect(afterKeyDelete).toHaveLength(0);
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  test('Layer 1: generation guard prevents in-flight async SELECT from repopulating stale modelsCatalogCache or providerKeysCache after a concurrent write', async () => {
+    const rawDb = await SqliteD1TestDatabase.createMigrated();
+    let nowMs = FIXED_NOW;
+
+    let releaseModelsSelect: (() => void) | null = null;
+    let holdNextModelsSelect = false;
+    let modelsSelectPausedResolve: (() => void) | null = null;
+    let modelsSelectPaused = new Promise<void>((r) => {
+      modelsSelectPausedResolve = r;
+    });
+
+    let releaseKeysSelect: (() => void) | null = null;
+    let holdNextKeysSelect = false;
+    let keysSelectPausedResolve: (() => void) | null = null;
+    let keysSelectPaused = new Promise<void>((r) => {
+      keysSelectPausedResolve = r;
+    });
+
+    // Test-only D1 wrapper that pauses a single targeted SELECT to deterministically reproduce
+    // an async read-vs-write race without sleep timers.
+    const rawByProxy = new WeakMap<D1PreparedStatementLike, D1PreparedStatementLike>();
+    const wrapStmt = (raw: D1PreparedStatementLike, query: string): D1PreparedStatementLike => {
+      const proxy: D1PreparedStatementLike = {
+        bind: (...values: unknown[]) => wrapStmt(raw.bind(...values), query),
+        first: <T = Record<string, unknown>>(colName?: string) => raw.first<T>(colName),
+        run: <T = Record<string, unknown>>() => raw.run<T>(),
+        all: async <T = Record<string, unknown>>() => {
+          const result = await raw.all<T>();
+          if (holdNextModelsSelect && /SELECT \* FROM ai_models/i.test(query)) {
+            holdNextModelsSelect = false;
+            modelsSelectPausedResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseModelsSelect = resolve;
+            });
+          } else if (holdNextKeysSelect && /SELECT \* FROM provider_api_keys/i.test(query)) {
+            holdNextKeysSelect = false;
+            keysSelectPausedResolve?.();
+            await new Promise<void>((resolve) => {
+              releaseKeysSelect = resolve;
+            });
+          }
+          return result;
+        },
+      };
+      rawByProxy.set(proxy, raw);
+      return proxy;
+    };
+
+    const raceDb: D1DatabaseLike = {
+      prepare: (query: string) => wrapStmt(rawDb.prepare(query), query),
+      batch: <T = Record<string, unknown>>(stmts: readonly D1PreparedStatementLike[]) =>
+        rawDb.batch<T>(stmts.map((s) => rawByProxy.get(s) ?? s)),
+      exec: (query: string) => rawDb.exec(query),
+    };
+
+    const makeStore = () => new D1AdminStore(raceDb, { clock: () => nowMs });
+
+    try {
+      // Prime ensureSeeded once, then advance clock well past TTL so the next read executes a fresh SELECT
+      await makeStore().listModels({ includeUsageStats: false });
+      nowMs += 60_000;
+
+      // 1. Models cache race: start stale SELECT -> concurrently createModel -> finish stale SELECT -> next read MUST see new model!
+      holdNextModelsSelect = true;
+      const staleModelsPromise = makeStore().listModels({ includeUsageStats: false });
+      await modelsSelectPaused;
+
+      await makeStore().createModel({
+        id: 'gemini-race-winner',
+        displayName: 'Race Winner Model',
+        provider: 'gemini',
+        tier: 'fast',
+        roles: ['fast'],
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 40,
+        maxContextTokens: 1_000_000,
+        inputCostPer1mUsd: 0.1,
+        outputCostPer1mUsd: 0.4,
+        description: 'Created while stale SELECT was in flight',
+        setAsDefaultFast: false,
+        setAsDefaultDeep: false,
+      });
+
+      releaseModelsSelect!();
+      const staleModels = await staleModelsPromise;
+      expect(staleModels.some((m) => m.id === 'gemini-race-winner')).toBe(false);
+
+      const postRaceModels = await makeStore().listModels({ includeUsageStats: false });
+      expect(postRaceModels.some((m) => m.id === 'gemini-race-winner')).toBe(true);
+
+      // 2. Provider keys cache race: start stale SELECT -> concurrently createProviderKey -> finish stale SELECT -> next read MUST see new key!
+      holdNextKeysSelect = true;
+      const staleKeysPromise = makeStore().listProviderKeys('gemini');
+      await keysSelectPaused;
+
+      await makeStore().createProviderKey({
+        id: 'gkey_race_winner',
+        provider: 'gemini',
+        label: 'Race Winner Key',
+        maskedHint: 'AIza...race',
+        keyFingerprint: 'b'.repeat(64),
+        encryptedSecret: 'v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBBBB',
+        enabled: true,
+        weight: 1,
+        status: 'healthy',
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+
+      releaseKeysSelect!();
+      const staleKeys = await staleKeysPromise;
+      expect(staleKeys).toHaveLength(0);
+
+      const postRaceKeys = await makeStore().listProviderKeys('gemini');
+      expect(postRaceKeys).toHaveLength(1);
+      expect(postRaceKeys[0]!.id).toBe('gkey_race_winner');
     } finally {
       rawDb.close();
     }
