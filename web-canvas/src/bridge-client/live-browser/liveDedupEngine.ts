@@ -1677,6 +1677,27 @@ function extractParentheticalSpans(text: string): string[] {
   return out;
 }
 
+function isLeadingWordChar(ch: string): boolean {
+  return /[A-Za-z0-9\p{L}]/u.test(ch);
+}
+
+function isTrailingWordChar(ch: string): boolean {
+  return /[A-Za-z0-9\p{L}_+#-]/u.test(ch);
+}
+
+function trimWordOuterPunctuation(word: string): string {
+  const chars = Array.from(word);
+  let start = 0;
+  while (start < chars.length && !isLeadingWordChar(chars[start]!)) {
+    start += 1;
+  }
+  let end = chars.length;
+  while (end > start && !isTrailingWordChar(chars[end - 1]!)) {
+    end -= 1;
+  }
+  return start < end ? chars.slice(start, end).join('') : '';
+}
+
 function extractMidSentenceCapitalizedTerms(rawHeader: string): string[] {
   const cleaned = rawHeader
     .replaceAll('**', ' ')
@@ -1694,7 +1715,7 @@ function extractMidSentenceCapitalizedTerms(rawHeader: string): string[] {
   };
 
   for (let i = 1; i < words.length; i += 1) {
-    const stripped = words[i]!.replace(/^[^A-Za-z0-9\p{L}]+|[^A-Za-z0-9\p{L}_+#-]+$/gu, '');
+    const stripped = trimWordOuterPunctuation(words[i]!);
     if (stripped.length >= 2 && /^\p{Lu}[\p{L}\p{N}_+#-]+$/u.test(stripped)) {
       run.push(stripped);
     } else {

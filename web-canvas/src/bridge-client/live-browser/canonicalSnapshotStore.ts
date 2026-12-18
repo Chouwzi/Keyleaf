@@ -225,6 +225,11 @@ function isProtectedOrImmutableCanonicalBlock(
   );
 }
 
+function compareBySortKey(a: NoteBlock, b: NoteBlock): number {
+  if (a.sortKey < b.sortKey) return -1;
+  return a.sortKey > b.sortKey ? 1 : 0;
+}
+
 function applyPrecomputedDeltasToCanonical(
   existingBlocks: readonly NoteBlock[],
   deltas: NonNullable<ApplyCanonicalCleanupOptions['appliedDeltas']>,
@@ -259,9 +264,7 @@ function applyPrecomputedDeltasToCanonical(
     changed = true;
   }
 
-  const sorted = [...byId.values()].sort((a, b) =>
-    a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0,
-  );
+  const sorted = [...byId.values()].sort(compareBySortKey);
   return { blocks: sorted, changed };
 }
 
@@ -330,7 +333,7 @@ function applyCleanupActionsToCanonical(
     changed = true;
   }
 
-  working.sort((a, b) => (a.sortKey < b.sortKey ? -1 : a.sortKey > b.sortKey ? 1 : 0));
+  working.sort(compareBySortKey);
   return { blocks: working, changed };
 }
 

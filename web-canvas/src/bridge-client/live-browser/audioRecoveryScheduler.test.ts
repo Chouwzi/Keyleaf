@@ -1569,18 +1569,35 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
     saveLocalAudioBackup: false,
   };
 
-  function createHostedHarness(params: {
+  type HostedSynthOutput = Omit<
+    Awaited<ReturnType<HostedSynthesisBridge['synthesizeAudioChunk']>>,
+    'visualCues'
+  > & {
+    visualCues?: Awaited<ReturnType<HostedSynthesisBridge['synthesizeAudioChunk']>>['visualCues'];
+  };
+
+  function hostedResp(verbatimTranscript: string, deltas: BlockDelta[]): HostedSynthOutput {
+    return {
+      verbatimTranscript,
+      deltas,
+      model: 'gemini-3.1-flash-lite',
+      skippedLockedBlockIds: [],
+      fallbackModelUsed: null,
+    };
+  }
+
+  function createRecoveryHarness(params: {
     blocks: NoteBlock[];
+    canonicalBlocks?: NoteBlock[];
     protectedIds?: () => ReadonlySet<string>;
-    synthesizeImpl: (
+    synthesizeImpl?: (
       input: Parameters<HostedSynthesisBridge['synthesizeAudioChunk']>[0],
-    ) => Promise<
-      Omit<Awaited<ReturnType<HostedSynthesisBridge['synthesizeAudioChunk']>>, 'visualCues'> & {
-        visualCues?: Awaited<ReturnType<HostedSynthesisBridge['synthesizeAudioChunk']>>['visualCues'];
-      }
-    >;
+    ) => Promise<HostedSynthOutput>;
+    completeAudioChunk?: PcAiClientLike['completeAudioChunk'];
     onManualSilenceNotice?: (lectureId: string, startMs: number) => void;
+    hosted?: boolean;
   }) {
+    const isHosted = params.hosted ?? true;
     const timers = createFakeTimerHarness();
     const notebook = new NotebookStore({
       persistence: new InMemoryNotebookPersistence(),
@@ -1593,18 +1610,22 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       lecture.id,
       params.blocks.map((b) => ({ ...b, lectureId: lecture.id })),
     );
+    const canonicalForLecture = params.canonicalBlocks?.map((b) => ({ ...b, lectureId: lecture.id }));
     const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
-    const hostedBridge = {
-      synthesizeAudioChunk: vi.fn(async (input) => ({
-        visualCues: [],
-        ...(await params.synthesizeImpl(input)),
-      })),
-    } as unknown as HostedSynthesisBridge;
+    const hostedBridge = isHosted
+      ? ({
+          synthesizeAudioChunk: vi.fn(async (input) => ({
+            visualCues: [],
+            ...(await params.synthesizeImpl!(input)),
+          })),
+        } as unknown as HostedSynthesisBridge)
+      : null;
+
     const scheduler = new AudioRecoveryScheduler({
       store: recoveryStore,
       aiClient: {
         testConnection: vi.fn(),
-        completeAudioChunk: vi.fn(),
+        completeAudioChunk: params.completeAudioChunk ?? vi.fn(),
         consolidateDrafts: vi.fn(),
       } as unknown as PcAiClientLike,
       clock: timers.clock,
@@ -1618,14 +1639,15 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
         hasLecture: () => true,
         getLectureGlossary: () => '',
         getBlocks: (id) => notebook.getBlocks(id),
-        getProtectedBlockIds: () => (params.protectedIds ? params.protectedIds() : new Set()),
+        ...(canonicalForLecture ? { getCanonicalBlocks: () => canonicalForLecture } : {}),
+        getProtectedBlockIds: () => params.protectedIds?.() ?? new Set(),
         getInternalSettings: () => BASE_SETTINGS,
         getCapturePreferences: () => DEFAULT_PREFS,
         getNextRevision: () => notebook.getRevision() + 1,
-        isHostedModeActive: () => true,
+        isHostedModeActive: () => isHosted,
         getServiceFingerprintContext: () => ({
-          serviceMode: 'hosted',
-          cloudBaseUrl: 'https://api.example',
+          serviceMode: isHosted ? 'hosted' : 'personal',
+          cloudBaseUrl: isHosted ? 'https://api.example' : '',
         }),
         getHostedBridge: () => hostedBridge,
         classifyError: classifyPipelineError,
@@ -1635,12 +1657,43 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
         onManualSilenceNotice: params.onManualSilenceNotice,
       },
     });
-    return { timers, notebook, lecture, recoveryStore, hostedBridge, scheduler };
+    return { timers, notebook, lecture, recoveryStore, hostedBridge: hostedBridge!, scheduler };
+  }
+
+  async function enqueueClip(
+    harness: ReturnType<typeof createRecoveryHarness>,
+    bookmarkBlockId: string,
+    startMs: number,
+    endMs: number,
+    originServiceMode: 'hosted' | 'personal' = 'hosted',
+  ): Promise<void> {
+    await harness.scheduler.recordDroppedChunk({
+      bookmarkBlockId,
+      lectureId: harness.lecture.id,
+      startMs,
+      endMs,
+      wavBytes: makeValidWav(800),
+      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
+      configFingerprint: 'fp',
+      originServiceMode,
+    });
+  }
+
+  async function enqueueAndRetryClip(
+    harness: ReturnType<typeof createRecoveryHarness>,
+    bookmarkBlockId: string,
+    startMs: number,
+    endMs: number,
+    originServiceMode: 'hosted' | 'personal' = 'hosted',
+  ): Promise<void> {
+    await enqueueClip(harness, bookmarkBlockId, startMs, endMs, originServiceMode);
+    await harness.scheduler.retryClip(harness.lecture.id, bookmarkBlockId);
+    await harness.timers.advance(50);
   }
 
   it('[RC1] prevents following h2 from blinding body dedup to preceding blocks while preserving cross-chapter isolation', async () => {
     const manualNotices: number[] = [];
-    const { timers, notebook, lecture, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_curr', 'A', 'h2', 'Cấu hình tuyến tĩnh', 0, 10_000),
         makeBlock(
@@ -1663,71 +1716,51 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
         ),
       ],
       onManualSilenceNotice: (_lecId, startMs) => manualNotices.push(startMs),
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'Nhắc lại Subnet Mask, Next-hop IP, Exit Interface và nhật ký kiểm toán định tuyến.',
-        deltas: [
-          // Duplicate of blk_c (BEFORE bm_m) -> MUST be dropped despite h2_next immediately after bm_m!
-          {
-            type: 'insert',
-            afterBlockId: null,
-            block: makeBlock(
-              'dup_of_c',
-              '',
-              'bullet',
-              '- Khi cấu hình định tuyến tĩnh cần chỉ rõ Subnet Mask, Next-hop IP và Exit Interface trên router.',
-              102_000,
-              110_000,
-            ),
-          },
-          // Same text as blk_next_ch (AFTER h2_next) -> cross-chapter isolation MUST keep it!
-          {
-            type: 'insert',
-            afterBlockId: null,
-            block: makeBlock(
-              'cross_ch',
-              '',
-              'bullet',
-              '- Định kỳ kiểm tra nhật ký kiểm toán định tuyến hàng quý tại trung tâm vận hành mạng.',
-              110_000,
-              118_000,
-            ),
-          },
-          // Duplicate of adjacent following h2 -> MUST be dropped!
-          {
-            type: 'insert',
-            afterBlockId: null,
-            block: makeBlock('dup_h2_next', '', 'h2', 'Quy trình quản trị định tuyến tĩnh', 118_000, 120_000),
-          },
-        ],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+      synthesizeImpl: async () =>
+        hostedResp(
+          'Nhắc lại Subnet Mask, Next-hop IP, Exit Interface và nhật ký kiểm toán định tuyến.',
+          [
+            {
+              type: 'insert',
+              afterBlockId: null,
+              block: makeBlock(
+                'dup_of_c',
+                '',
+                'bullet',
+                '- Khi cấu hình định tuyến tĩnh cần chỉ rõ Subnet Mask, Next-hop IP và Exit Interface trên router.',
+                102_000,
+                110_000,
+              ),
+            },
+            {
+              type: 'insert',
+              afterBlockId: null,
+              block: makeBlock(
+                'cross_ch',
+                '',
+                'bullet',
+                '- Định kỳ kiểm tra nhật ký kiểm toán định tuyến hàng quý tại trung tâm vận hành mạng.',
+                110_000,
+                118_000,
+              ),
+            },
+            {
+              type: 'insert',
+              afterBlockId: null,
+              block: makeBlock('dup_h2_next', '', 'h2', 'Quy trình quản trị định tuyến tĩnh', 118_000, 120_000),
+            },
+          ],
+        ),
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_m',
-      lectureId: lecture.id,
-      startMs: 100_000,
-      endMs: 120_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
+    await enqueueAndRetryClip(harness, 'bm_m', 100_000, 120_000);
 
-    await scheduler.retryClip(lecture.id, 'bm_m');
-    await timers.advance(50);
-
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
-    const cMatches = active.filter((b) => b.contentMd.includes('Exit Interface'));
-    expect(cMatches).toHaveLength(1);
-    const nextChMatches = active.filter((b) => b.contentMd.includes('nhật ký kiểm toán định tuyến'));
-    expect(nextChMatches).toHaveLength(2);
-    const h2NextMatches = active.filter((b) => b.type === 'h2' && b.contentMd.includes('Quy trình quản trị'));
-    expect(h2NextMatches).toHaveLength(1);
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
+    expect(active.filter((b) => b.contentMd.includes('Exit Interface'))).toHaveLength(1);
+    expect(active.filter((b) => b.contentMd.includes('nhật ký kiểm toán định tuyến'))).toHaveLength(2);
+    expect(active.filter((b) => b.type === 'h2' && b.contentMd.includes('Quy trình quản trị'))).toHaveLength(1);
     expect(manualNotices).toHaveLength(0);
-    scheduler.dispose();
+    harness.scheduler.dispose();
   });
 
   it('[RC2] sequentially recovers D1 iV->j->k->l in Hosted mode into 2 lossless blocks via neighbor merge without silence notices', async () => {
@@ -1760,7 +1793,7 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       outcome: string;
     }> = [];
 
-    const { timers, notebook, lecture, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_gw', 'A', 'h2', 'Default Gateway', 1_700_000, 1_710_000),
         makeBlock('bm_iV', 'B', 'audio_bookmark', 'clip iV', 1_736_000, 1_756_000),
@@ -1772,23 +1805,17 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       synthesizeImpl: async (input) => {
         const key = callOrder[callIdx++]!;
         const entry = d1Texts[key]!;
-        return {
-          verbatimTranscript: entry.transcript,
-          deltas: [
-            {
-              type: 'insert',
-              afterBlockId: null,
-              block: makeBlock(`srv_${key}`, '', 'bullet', entry.md, input.startMs, input.endMs),
-            },
-          ],
-          model: 'gemini-3.1-flash-lite',
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-        };
+        return hostedResp(entry.transcript, [
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: makeBlock(`srv_${key}`, '', 'bullet', entry.md, input.startMs, input.endMs),
+          },
+        ]);
       },
     });
 
-    scheduler.observeResolved((ev) => {
+    harness.scheduler.observeResolved((ev) => {
       resolvedEvents.push({
         bookmarkBlockId: ev.bookmarkBlockId,
         insertedCount: ev.insertedBlocks.length,
@@ -1798,29 +1825,17 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       });
     });
 
-    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
     for (const [id, s, e] of [
       ['bm_iV', 1_736_000, 1_756_000],
       ['bm_j', 1_756_000, 1_776_000],
       ['bm_k', 1_776_000, 1_798_000],
       ['bm_l', 1_798_000, 1_822_000],
     ] as const) {
-      await scheduler.recordDroppedChunk({
-        bookmarkBlockId: id,
-        lectureId: lecture.id,
-        startMs: s,
-        endMs: e,
-        wavBytes: makeValidWav(800),
-        classified: netErr,
-        configFingerprint: 'fp',
-        originServiceMode: 'hosted',
-      });
-      await scheduler.retryClip(lecture.id, id);
-      await timers.advance(50);
+      await enqueueAndRetryClip(harness, id, s, e);
     }
 
-    const activeBullets = notebook
-      .getBlocks(lecture.id)
+    const activeBullets = harness.notebook
+      .getBlocks(harness.lecture.id)
       .filter((b) => b.status !== 'retracted' && b.type === 'bullet');
     expect(activeBullets).toHaveLength(2);
     const fullText = activeBullets.map((b) => b.contentMd).join('\n');
@@ -1833,19 +1848,12 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
     expect(resolvedEvents.map((e) => e.outcome)).toEqual(['spliced', 'spliced', 'spliced', 'spliced']);
     expect(resolvedEvents[1]!.insertedCount).toBe(0);
     expect(resolvedEvents[1]!.updatedCount).toBe(1);
-    expect(resolvedEvents[1]!.verbatimTranscript).toContain('Router'.toLowerCase());
-    scheduler.dispose();
+    expect(resolvedEvents[1]!.verbatimTranscript).toContain('router');
+    harness.scheduler.dispose();
   });
 
   it('[RC2 BYOK] labels mutable preceding blocks as b1..b4, read-only as roN locked, and resolves update_block and append_lines', async () => {
-    const timers = createFakeTimerHarness();
-    const notebook = new NotebookStore({
-      persistence: new InMemoryNotebookPersistence(),
-      seedDemo: false,
-      clock: timers.clock,
-    });
-    const lecture = notebook.createLecture('BYOK Backfill');
-    const blocks = [
+    const initBlocks = [
       makeBlock('h1_a', 'A', 'h1', 'Mạng máy tính', 0, 5_000),
       makeBlock('p_locked', 'B', 'bullet', '- Ghi chú khóa sẵn của người dùng.', 10_000, 20_000, 'user_locked'),
       makeBlock(
@@ -1859,11 +1867,13 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       makeBlock('bm_1', 'D', 'audio_bookmark', 'clip 1', 55_000, 75_000),
       makeBlock('bm_2', 'E', 'audio_bookmark', 'clip 2', 75_000, 95_000),
       makeBlock('p_after', 'F', 'paragraph', 'Đoạn tiếp theo sau gap.', 100_000, 120_000),
-    ].map((b) => ({ ...b, lectureId: lecture.id }));
-    notebook.setBlocks(lecture.id, blocks);
+    ];
 
-    const neighbors = selectBackfillNeighbors(blocks, 'bm_1');
-    const byokCtx = buildBackfillUserContext({ neighbors, startMs: 55_000, endMs: 75_000 });
+    const byokCtx = buildBackfillUserContext({
+      neighbors: selectBackfillNeighbors(initBlocks, 'bm_1'),
+      startMs: 55_000,
+      endMs: 75_000,
+    });
     expect(byokCtx).toContain('[b1 bullet]');
     expect(byokCtx).toContain('[ro1 h1 locked]');
     expect(byokCtx).toContain('[ro2 bullet locked]');
@@ -1871,107 +1881,53 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
 
     const manualNotices: number[] = [];
     let callCount = 0;
-    const completeAudioChunk = vi.fn(async () => {
-      callCount += 1;
-      if (callCount === 1) {
-        return {
-          rawContent: JSON.stringify({
-            verbatim_heard: 'Gateway chuyển tiếp gói tin ra ngoài mạng nội bộ.',
-            no_lecture_content: false,
-            ops: [
-              {
-                op: 'update_block',
-                target_id: 'b1',
-                type: 'bullet',
-                content_md:
-                  'Yêu cầu **Default Gateway**:\n  - Phải có địa chỉ IP nằm cùng subnet nội bộ.\n  - Dùng để forward gói tin ra ngoài mạng nội bộ.',
-              },
-            ],
-          }),
-          latencyMs: 10,
-        };
-      }
-      return {
-        rawContent: JSON.stringify({
-          verbatim_heard: 'Nếu IP sai thì không thể đi ra ngoài.',
-          no_lecture_content: false,
-          ops: [
-            {
-              op: 'append_lines',
-              target_id: 'b1',
-              appended_md: '  - Nếu IP sai, thiết bị không thể forward gói tin ra ngoài.',
-            },
-          ],
-        }),
-        latencyMs: 10,
-      };
+    const harness = createRecoveryHarness({
+      hosted: false,
+      blocks: initBlocks,
+      onManualSilenceNotice: (_l, s) => manualNotices.push(s),
+      completeAudioChunk: vi.fn(async () => {
+        callCount += 1;
+        const payload =
+          callCount === 1
+            ? {
+                verbatim_heard: 'Gateway chuyển tiếp gói tin ra ngoài mạng nội bộ.',
+                no_lecture_content: false,
+                ops: [
+                  {
+                    op: 'update_block',
+                    target_id: 'b1',
+                    type: 'bullet',
+                    content_md:
+                      'Yêu cầu **Default Gateway**:\n  - Phải có địa chỉ IP nằm cùng subnet nội bộ.\n  - Dùng để forward gói tin ra ngoài mạng nội bộ.',
+                  },
+                ],
+              }
+            : {
+                verbatim_heard: 'Nếu IP sai thì không thể đi ra ngoài.',
+                no_lecture_content: false,
+                ops: [
+                  {
+                    op: 'append_lines',
+                    target_id: 'b1',
+                    appended_md: '  - Nếu IP sai, thiết bị không thể forward gói tin ra ngoài.',
+                  },
+                ],
+              };
+        return { rawContent: JSON.stringify(payload), latencyMs: 10 };
+      }),
     });
 
-    const recoveryStore = new AudioRecoveryStore({ useMemoryOnly: true, clock: timers.clock });
-    const scheduler = new AudioRecoveryScheduler({
-      store: recoveryStore,
-      aiClient: { testConnection: vi.fn(), completeAudioChunk, consolidateDrafts: vi.fn() } as unknown as PcAiClientLike,
-      clock: timers.clock,
-      setTimer: timers.setTimer,
-      clearTimer: timers.clearTimer,
-      sleep: timers.sleep,
-      host: {
-        getActiveLectureId: () => lecture.id,
-        getCaptureState: () => 'IDLE',
-        isLivePipelineBusy: () => false,
-        hasLecture: () => true,
-        getLectureGlossary: () => '',
-        getBlocks: (id) => notebook.getBlocks(id),
-        getProtectedBlockIds: () => new Set(),
-        getInternalSettings: () => BASE_SETTINGS,
-        getCapturePreferences: () => DEFAULT_PREFS,
-        getNextRevision: () => notebook.getRevision() + 1,
-        isHostedModeActive: () => false,
-        getServiceFingerprintContext: () => ({ serviceMode: 'personal', cloudBaseUrl: '' }),
-        getHostedBridge: () => null,
-        classifyError: classifyPipelineError,
-        shouldKeepLocalAudio: () => false,
-        commitBlockDeltas: (id, deltas) => notebook.applyBlockDeltas(id, deltas),
-        deleteBookmarkBlock: (id, blockId) => notebook.applyUserDeleteBlock(id, blockId).length > 0,
-        onManualSilenceNotice: (_l, s) => manualNotices.push(s),
-      },
-    });
+    await enqueueAndRetryClip(harness, 'bm_1', 55_000, 75_000, 'personal');
+    await enqueueAndRetryClip(harness, 'bm_2', 75_000, 95_000, 'personal');
 
-    const netErr = classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true }));
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_1',
-      lectureId: lecture.id,
-      startMs: 55_000,
-      endMs: 75_000,
-      wavBytes: makeValidWav(800),
-      classified: netErr,
-      configFingerprint: 'fp',
-      originServiceMode: 'personal',
-    });
-    await scheduler.retryClip(lecture.id, 'bm_1');
-    await timers.advance(50);
-
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_2',
-      lectureId: lecture.id,
-      startMs: 75_000,
-      endMs: 95_000,
-      wavBytes: makeValidWav(800),
-      classified: netErr,
-      configFingerprint: 'fp',
-      originServiceMode: 'personal',
-    });
-    await scheduler.retryClip(lecture.id, 'bm_2');
-    await timers.advance(50);
-
-    const updatedMut = notebook.getBlocks(lecture.id).find((b) => b.id === 'p_mut')!;
+    const updatedMut = harness.notebook.getBlocks(harness.lecture.id).find((b) => b.id === 'p_mut')!;
     expect(updatedMut.contentMd).toContain('cùng subnet nội bộ');
     expect(updatedMut.contentMd).toContain('forward gói tin ra ngoài mạng nội bộ');
     expect(updatedMut.contentMd).toContain('không thể forward gói tin ra ngoài');
     expect(updatedMut.audioStartMs).toBe(30_000);
     expect(updatedMut.audioEndMs).toBe(95_000);
     expect(manualNotices).toHaveLength(0);
-    scheduler.dispose();
+    harness.scheduler.dispose();
   });
 
   it('[Blocker 3.2 & 3.3] coalesces rawAiUpdate + rawCandidate on the same target without clobber and pairs Hosted update overflow _p1 / replace', async () => {
@@ -1983,16 +1939,14 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       20_000,
       40_000,
     );
-    const { timers, notebook, lecture, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'Định tuyến', 0, 10_000),
         pPrev,
         makeBlock('bm_1', 'C', 'audio_bookmark', 'clip 1', 45_000, 65_000),
       ],
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'Thêm Next-hop IP và Exit Interface, kèm ghi chú lệnh ip route.',
-        deltas: [
-          // Hosted replace targeting mutablePrecedingId -> routed as rawAiUpdate (never retracting p_prev!)
+      synthesizeImpl: async () =>
+        hostedResp('Thêm Next-hop IP và Exit Interface, kèm ghi chú lệnh ip route.', [
           {
             type: 'replace',
             retractedBlockId: 'p_prev',
@@ -2002,17 +1956,15 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
               'B',
               'bullet',
               '- Thiết lập định tuyến tĩnh gồm địa chỉ mạng đích.\n- Sử dụng Subnet Mask chuẩn.\n- Chỉ định Next-hop IP cho router kế tiếp.',
-              999_000, // wrong audioStartMs -> must stay pinned to 20_000!
+              999_000,
               60_000,
             ),
           },
-          // Hosted overflow insert paired with the update/replace
           {
             type: 'insert',
             afterBlockId: 'srv_rep',
             block: makeBlock('srv_rep_p1', '', 'paragraph', 'Cú pháp thực hành dùng lệnh `ip route`.', 50_000, 62_000),
           },
-          // Separate rawCandidate that ALSO merges into p_prev -> must see pre-seeded Next-hop IP and coalesce!
           {
             type: 'insert',
             afterBlockId: null,
@@ -2025,27 +1977,12 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
               64_000,
             ),
           },
-        ],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+        ]),
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_1',
-      lectureId: lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
-    await scheduler.retryClip(lecture.id, 'bm_1');
-    await timers.advance(50);
+    await enqueueAndRetryClip(harness, 'bm_1', 45_000, 65_000);
 
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
     const updatedPrev = active.find((b) => b.id === 'p_prev');
     expect(updatedPrev).toBeDefined();
     expect(updatedPrev!.audioStartMs).toBe(20_000);
@@ -2053,67 +1990,70 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
     expect(updatedPrev!.contentMd).toContain('Exit Interface');
     expect(active.some((b) => b.contentMd.includes('`ip route`'))).toBe(true);
     expect(active.some((b) => b.id === 'bm_1')).toBe(false);
-    scheduler.dispose();
+    harness.scheduler.dispose();
   });
 
   it('[D4] rejects in-place polarity flip on target while rescuing genuinely new lines and pinning audioStartMs', async () => {
-    const target = makeBlock(
-      'p_dijk',
-      'B',
-      'bullet',
-      '- Thuật toán Dijkstra áp dụng cho đồ thị có trọng số cạnh dương.',
-      30_000,
-      45_000,
-    );
-    const { timers, notebook, lecture, scheduler } = createHostedHarness({
+    const dijkstraText = '- Thuật toán Dijkstra áp dụng cho đồ thị có trọng số cạnh dương.';
+    const flippedDijkstraText = '- Thuật toán Dijkstra không áp dụng cho đồ thị có trọng số cạnh dương.';
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'Đường đi ngắn nhất', 0, 10_000),
-        target,
+        makeBlock('p_dijk', 'B', 'bullet', dijkstraText, 30_000, 45_000),
         makeBlock('bm_dijk', 'C', 'audio_bookmark', 'clip', 50_000, 70_000),
       ],
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'Bellman-Ford hỗ trợ trọng số âm.',
-        deltas: [
+      synthesizeImpl: async () =>
+        hostedResp('Bellman-Ford hỗ trợ trọng số âm.', [
           {
             type: 'update',
             block: makeBlock(
               'p_dijk',
               'B',
               'bullet',
-              '- Thuật toán Dijkstra không áp dụng cho đồ thị có trọng số cạnh dương.\n- Bellman-Ford xử lý được trọng số âm nhờ lặp giãn cạnh $V - 1$ lần.',
+              `${flippedDijkstraText}\n- Bellman-Ford xử lý được trọng số âm nhờ lặp giãn cạnh $V - 1$ lần.`,
               999_000,
               68_000,
             ),
           },
-        ],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+        ]),
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_dijk',
-      lectureId: lecture.id,
-      startMs: 50_000,
-      endMs: 70_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
-    await scheduler.retryClip(lecture.id, 'bm_dijk');
-    await timers.advance(50);
+    await enqueueAndRetryClip(harness, 'bm_dijk', 50_000, 70_000);
 
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
     const keptTarget = active.find((b) => b.id === 'p_dijk')!;
-    expect(keptTarget.contentMd).toBe('- Thuật toán Dijkstra áp dụng cho đồ thị có trọng số cạnh dương.');
+    expect(keptTarget.contentMd).toBe(dijkstraText);
     expect(keptTarget.audioStartMs).toBe(30_000);
-    // Polarity-flipped line MUST NOT leak onto canvas, while genuinely new Bellman-Ford line IS rescued!
     const allText = active.map((b) => b.contentMd).join('\n');
     expect(allText).not.toContain('Dijkstra không áp dụng');
     expect(allText).toContain('Bellman-Ford xử lý được trọng số âm');
-    scheduler.dispose();
+    harness.scheduler.dispose();
+
+    // Pure polarity-flip update with ZERO new lines and uncovered substantive transcript MUST NOT retract bookmark as silence!
+    const pureFlipNotices: number[] = [];
+    const pureFlipHarness = createRecoveryHarness({
+      blocks: [
+        makeBlock('h2_1', 'A', 'h2', 'Đường đi ngắn nhất', 0, 10_000),
+        makeBlock('p_dijk2', 'B', 'bullet', dijkstraText, 30_000, 45_000),
+        makeBlock('bm_flip_only', 'C', 'audio_bookmark', 'clip', 50_000, 70_000),
+      ],
+      onManualSilenceNotice: (_l, s) => pureFlipNotices.push(s),
+      synthesizeImpl: async () =>
+        hostedResp('Nhắc kỹ điều kiện giới hạn Bellman-Ford xử lý trọng số âm trên đồ thị có hướng.', [
+          {
+            type: 'update',
+            block: makeBlock('p_dijk2', 'B', 'bullet', flippedDijkstraText, 30_000, 68_000),
+          },
+        ]),
+    });
+    await enqueueAndRetryClip(pureFlipHarness, 'bm_flip_only', 50_000, 70_000);
+    const flipActive = pureFlipHarness.notebook.getBlocks(pureFlipHarness.lecture.id);
+    expect(flipActive.find((b) => b.id === 'p_dijk2')?.contentMd).toBe(dijkstraText);
+    expect(flipActive.some((b) => b.id === 'bm_flip_only')).toBe(true);
+    expect(pureFlipNotices).toHaveLength(0);
+    expect(pureFlipHarness.recoveryStore.getCachedMeta('bm_flip_only')?.state).toBe('queued');
+    expect(pureFlipHarness.recoveryStore.getCachedMeta('bm_flip_only')?.totalAttemptCount).toBe(1);
+    pureFlipHarness.scheduler.dispose();
   });
 
   it('[D5] rescues newly added lines from stale update even when rawCandidates is non-empty if target becomes user_locked mid-flight', async () => {
@@ -2121,81 +2061,56 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
     const synthGate = new Promise<void>((resolve) => {
       releaseSynth = resolve;
     });
-    const target = makeBlock(
-      'p_target',
-      'B',
-      'bullet',
-      '- Giao thức OSPF chạy thuật toán Dijkstra tìm đường ngắn nhất.',
-      20_000,
-      40_000,
-    );
-    const { timers, notebook, lecture, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'OSPF', 0, 10_000),
-        target,
+        makeBlock('p_target', 'B', 'bullet', '- Giao thức OSPF chạy thuật toán Dijkstra tìm đường ngắn nhất.', 20_000, 40_000),
         makeBlock('bm_d5', 'C', 'audio_bookmark', 'clip', 45_000, 65_000),
       ],
       synthesizeImpl: async () => {
         await synthGate;
-        return {
-          verbatimTranscript: 'OSPF phân vùng Area 0 và dùng gói Hello.',
-          deltas: [
-            {
-              type: 'update',
-              block: makeBlock(
-                'p_target',
-                'B',
-                'bullet',
-                '- Giao thức OSPF chạy thuật toán Dijkstra tìm đường ngắn nhất.\n- Mọi vùng OSPF phải kết nối trực tiếp về xương sống Area 0.',
-                20_000,
-                60_000,
-              ),
-            },
-            {
-              type: 'insert',
-              afterBlockId: null,
-              block: makeBlock('ins_1', '', 'bullet', '- Router gửi bản tin Hello định kỳ mỗi 10 giây.', 60_000, 65_000),
-            },
-          ],
-          model: 'gemini-3.1-flash-lite',
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-        };
+        return hostedResp('OSPF phân vùng Area 0 và dùng gói Hello.', [
+          {
+            type: 'update',
+            block: makeBlock(
+              'p_target',
+              'B',
+              'bullet',
+              '- Giao thức OSPF chạy thuật toán Dijkstra tìm đường ngắn nhất.\n- Mọi vùng OSPF phải kết nối trực tiếp về xương sống Area 0.',
+              20_000,
+              60_000,
+            ),
+          },
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: makeBlock('ins_1', '', 'bullet', '- Router gửi bản tin Hello định kỳ mỗi 10 giây.', 60_000, 65_000),
+          },
+        ]);
       },
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_d5',
-      lectureId: lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
+    await enqueueClip(harness, 'bm_d5', 45_000, 65_000);
+    const retryPromise = harness.scheduler.retryClip(harness.lecture.id, 'bm_d5');
+    await harness.timers.advance(10);
 
-    const retryPromise = scheduler.retryClip(lecture.id, 'bm_d5');
-    await timers.advance(10);
-
-    // User edits & locks p_target mid-flight!
-    notebook.applyUserEditBlock({
-      lectureId: lecture.id,
+    harness.notebook.applyUserEditBlock({
+      lectureId: harness.lecture.id,
       blockId: 'p_target',
       contentMd: '- Giao thức OSPF chạy thuật toán Dijkstra (ghi chú riêng của tôi).',
     });
     releaseSynth();
     await retryPromise;
-    await timers.advance(50);
+    await harness.timers.advance(50);
 
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
     const lockedTarget = active.find((b) => b.id === 'p_target')!;
     expect(lockedTarget.status).toBe('user_locked');
     expect(lockedTarget.contentMd).toBe('- Giao thức OSPF chạy thuật toán Dijkstra (ghi chú riêng của tôi).');
     const allText = active.map((b) => b.contentMd).join('\n');
     expect(allText).toContain('Area 0');
     expect(allText).toContain('bản tin Hello định kỳ mỗi 10 giây');
-    scheduler.dispose();
+    harness.scheduler.dispose();
   });
 
   it('[P1 + #421 + #422] quarantines mid-flight Private update + _p1 overflow with zero spillover and re-queues via retryable error even when transcript is empty', async () => {
@@ -2205,142 +2120,83 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       releaseSynth = resolve;
     });
     const manualNotices: number[] = [];
-    const target = makeBlock(
-      'p_secret_later',
-      'B',
-      'bullet',
-      '- Ghi chú ban đầu sẽ được chuyển sang riêng tư.',
-      20_000,
-      40_000,
-    );
-    const { timers, notebook, lecture, recoveryStore, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'Chương 1', 0, 10_000),
-        target,
+        makeBlock('p_secret_later', 'B', 'bullet', '- Ghi chú ban đầu sẽ được chuyển sang riêng tư.', 20_000, 40_000),
         makeBlock('bm_p1', 'C', 'audio_bookmark', 'clip', 45_000, 65_000),
       ],
       protectedIds: () => privateSet,
       onManualSilenceNotice: (_l, s) => manualNotices.push(s),
       synthesizeImpl: async () => {
         await synthGate;
-        return {
-          verbatimTranscript: '',
-          deltas: [
-            {
-              type: 'update',
-              block: makeBlock(
-                'p_secret_later',
-                'B',
-                'bullet',
-                '- Diễn đạt lại nội dung bí mật PRIVATE_EXFIL_LINE_1.',
-                20_000,
-                60_000,
-              ),
-            },
-            {
-              type: 'insert',
-              afterBlockId: 'p_secret_later',
-              block: makeBlock(
-                'p_secret_later_p1',
-                '',
-                'paragraph',
-                'PRIVATE_EXFIL_OVERFLOW_P1',
-                50_000,
-                62_000,
-              ),
-            },
-          ],
-          model: 'gemini-3.1-flash-lite',
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-        };
+        return hostedResp('', [
+          {
+            type: 'update',
+            block: makeBlock('p_secret_later', 'B', 'bullet', '- Diễn đạt lại nội dung bí mật PRIVATE_EXFIL_LINE_1.', 20_000, 60_000),
+          },
+          {
+            type: 'insert',
+            afterBlockId: 'p_secret_later',
+            block: makeBlock('p_secret_later_p1', '', 'paragraph', 'PRIVATE_EXFIL_OVERFLOW_P1', 50_000, 62_000),
+          },
+        ]);
       },
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_p1',
-      lectureId: lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
+    await enqueueClip(harness, 'bm_p1', 45_000, 65_000);
+    const retryPromise = harness.scheduler.retryClip(harness.lecture.id, 'bm_p1');
+    await harness.timers.advance(10);
 
-    const retryPromise = scheduler.retryClip(lecture.id, 'bm_p1');
-    await timers.advance(10);
-
-    // Flip target to Private mid-flight!
     privateSet.add('p_secret_later');
     releaseSynth();
     await retryPromise;
-    await timers.advance(50);
+    await harness.timers.advance(50);
 
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
     const allText = active.map((b) => b.contentMd).join('\n');
     expect(allText).not.toContain('PRIVATE_EXFIL_LINE_1');
     expect(allText).not.toContain('PRIVATE_EXFIL_OVERFLOW_P1');
-    // Bookmark MUST NOT be retracted as silence, and clip MUST transition retrying -> queued (not stuck retrying)!
     expect(active.some((b) => b.id === 'bm_p1')).toBe(true);
     expect(manualNotices).toHaveLength(0);
-    const meta = recoveryStore.getCachedMeta('bm_p1');
+    const meta = harness.recoveryStore.getCachedMeta('bm_p1');
     expect(meta?.state).toBe('queued');
     expect(meta?.totalAttemptCount).toBe(1);
     expect(meta?.nextAutoRetryAtMs).not.toBeNull();
-    scheduler.dispose();
+    harness.scheduler.dispose();
   });
 
   it('[#418 2.3 + #422] re-queues instead of retracting bookmark as silence when rogue-only update is rejected with substantive transcript', async () => {
     const manualNotices: number[] = [];
-    const target = makeBlock('p_prev', 'B', 'paragraph', 'Nội dung mạng căn bản về TCP.', 20_000, 40_000);
-    const { timers, notebook, lecture, recoveryStore, scheduler } = createHostedHarness({
+    const harness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'TCP', 0, 10_000),
-        target,
+        makeBlock('p_prev', 'B', 'paragraph', 'Nội dung mạng căn bản về TCP.', 20_000, 40_000),
         makeBlock('bm_rogue', 'C', 'audio_bookmark', 'clip', 45_000, 65_000),
       ],
       onManualSilenceNotice: (_l, s) => manualNotices.push(s),
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'Đây là đoạn giải thích chi tiết cơ chế kiểm soát tắc nghẽn TCP.',
-        deltas: [
+      synthesizeImpl: async () =>
+        hostedResp('Đây là đoạn giải thích chi tiết cơ chế kiểm soát tắc nghẽn TCP.', [
           {
             type: 'update',
             block: makeBlock('p_prev', 'B', 'paragraph', 'ROGUE MUTATION COMPLETELY UNRELATED', 20_000, 60_000),
           },
-        ],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+        ]),
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_rogue',
-      lectureId: lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
+    await enqueueAndRetryClip(harness, 'bm_rogue', 45_000, 65_000);
 
-    await scheduler.retryClip(lecture.id, 'bm_rogue');
-    await timers.advance(50);
-
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    const active = harness.notebook.getBlocks(harness.lecture.id).filter((b) => b.status !== 'retracted');
     expect(active.find((b) => b.id === 'p_prev')?.contentMd).toBe('Nội dung mạng căn bản về TCP.');
     expect(active.some((b) => b.id === 'bm_rogue')).toBe(true);
     expect(manualNotices).toHaveLength(0);
-    expect(recoveryStore.getCachedMeta('bm_rogue')?.state).toBe('queued');
-    scheduler.dispose();
+    expect(harness.recoveryStore.getCachedMeta('bm_rogue')?.state).toBe('queued');
+    harness.scheduler.dispose();
   });
 
   it('[P2] aborts fail-closed with 0 AI calls when getProtectedBlockIds throws in synthesizeBackfillClip and 0 commits when it throws mid-flight', async () => {
-    // 1. Throw inside synthesizeBackfillClip (after selectNextEligibleClip + entry check) -> 0 AI calls, state reverts to queued (not failure-counted)
     let calls = 0;
-    const preAiHarness = createHostedHarness({
+    const preAiHarness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'Bảo mật', 0, 10_000),
         makeBlock('p_prev', 'B', 'paragraph', 'Kiểm soát truy cập.', 20_000, 40_000),
@@ -2348,128 +2204,66 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       ],
       protectedIds: () => {
         calls += 1;
-        // Calls 1..3 are selectNextEligibleClip / executeSingleClipWithBudget entry; call 4 is synthesizeBackfillClip!
-        if (calls >= 4) {
-          throw new Error('Privacy store unavailable before AI');
-        }
+        if (calls >= 4) throw new Error('Privacy store unavailable before AI');
         return new Set();
       },
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'SHOULD NOT BE CALLED',
-        deltas: [],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+      synthesizeImpl: async () => hostedResp('SHOULD NOT BE CALLED', []),
     });
-    await preAiHarness.scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_p2_pre',
-      lectureId: preAiHarness.lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
-    await preAiHarness.scheduler.retryClip(preAiHarness.lecture.id, 'bm_p2_pre');
-    await preAiHarness.timers.advance(50);
+    await enqueueAndRetryClip(preAiHarness, 'bm_p2_pre', 45_000, 65_000);
     expect(preAiHarness.hostedBridge.synthesizeAudioChunk).toHaveBeenCalledTimes(0);
-    // Must abort cleanly without counting as a network failure attempt (totalAttemptCount stays 0)!
     expect(preAiHarness.recoveryStore.getCachedMeta('bm_p2_pre')?.totalAttemptCount).toBe(0);
     expect(preAiHarness.notebook.getBlocks(preAiHarness.lecture.id).some((b) => b.id === 'bm_p2_pre')).toBe(true);
     preAiHarness.scheduler.dispose();
 
-    // 2. Throw mid-flight at commit time -> 0 commits
     let throwPrivacy = false;
-    const { timers, notebook, lecture, hostedBridge, scheduler } = createHostedHarness({
+    const midHarness = createRecoveryHarness({
       blocks: [
         makeBlock('h2_1', 'A', 'h2', 'Bảo mật', 0, 10_000),
         makeBlock('p_prev', 'B', 'paragraph', 'Kiểm soát truy cập.', 20_000, 40_000),
         makeBlock('bm_p2', 'C', 'audio_bookmark', 'clip', 45_000, 65_000),
       ],
       protectedIds: () => {
-        if (throwPrivacy) {
-          throw new Error('Privacy store unavailable');
-        }
+        if (throwPrivacy) throw new Error('Privacy store unavailable');
         return new Set();
       },
       synthesizeImpl: async () => {
         throwPrivacy = true;
-        return {
-          verbatimTranscript: 'Nội dung mới không được commit khi privacy read lỗi.',
-          deltas: [
-            {
-              type: 'insert',
-              afterBlockId: null,
-              block: makeBlock('srv_p2', '', 'paragraph', 'SHOULD NOT COMMIT', 45_000, 65_000),
-            },
-          ],
-          model: 'gemini-3.1-flash-lite',
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-        };
+        return hostedResp('Nội dung mới không được commit khi privacy read lỗi.', [
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: makeBlock('srv_p2', '', 'paragraph', 'SHOULD NOT COMMIT', 45_000, 65_000),
+          },
+        ]);
       },
     });
 
-    await scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_p2',
-      lectureId: lecture.id,
-      startMs: 45_000,
-      endMs: 65_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
-
-    await scheduler.retryClip(lecture.id, 'bm_p2');
-    await timers.advance(50);
-
-    expect(hostedBridge.synthesizeAudioChunk).toHaveBeenCalledTimes(1);
-    const active = notebook.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    await enqueueAndRetryClip(midHarness, 'bm_p2', 45_000, 65_000);
+    expect(midHarness.hostedBridge.synthesizeAudioChunk).toHaveBeenCalledTimes(1);
+    const active = midHarness.notebook.getBlocks(midHarness.lecture.id).filter((b) => b.status !== 'retracted');
     expect(active.some((b) => b.contentMd.includes('SHOULD NOT COMMIT'))).toBe(false);
     expect(active.some((b) => b.id === 'bm_p2')).toBe(true);
-    scheduler.dispose();
+    midHarness.scheduler.dispose();
   });
 
   it('[P3] fences draft Private blocks during buildPositionalSpliceDeltas bounded and last-resort rebalance', () => {
-    // Exhausted interval: bm key is 'a0000001', right neighbor is 'a0000002' with maxKeyLength = 8
     const blocks: NoteBlock[] = [
       makeBlock('priv_left', 'a0000000', 'paragraph', 'Private draft left', 1_000, 2_000, 'draft'),
       makeBlock('bm_tight', 'a0000001', 'audio_bookmark', 'clip', 3_000, 4_000, 'draft'),
       makeBlock('priv_right', 'a0000002', 'paragraph', 'Private draft right', 5_000, 6_000, 'draft'),
     ];
-    const protectedSet = new Set(['priv_left', 'priv_right']);
-
     const splice = buildPositionalSpliceDeltas({
       allBlocks: blocks,
       bookmarkBlockId: 'bm_tight',
       candidates: [
-        {
-          type: 'paragraph',
-          contentMd: 'Candidate 1',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 3_000,
-          audioEndMs: 3_500,
-          status: 'stable',
-        },
-        {
-          type: 'paragraph',
-          contentMd: 'Candidate 2',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 3_500,
-          audioEndMs: 4_000,
-          status: 'stable',
-        },
+        { type: 'paragraph', contentMd: 'Candidate 1', codeLang: null, calloutKind: null, audioStartMs: 3_000, audioEndMs: 3_500, status: 'stable' },
+        { type: 'paragraph', contentMd: 'Candidate 2', codeLang: null, calloutKind: null, audioStartMs: 3_500, audioEndMs: 4_000, status: 'stable' },
       ],
       lectureId: 'lec_1',
       nextRevision: 5,
       nowMs: 100_000,
       maxKeyLength: 8,
-      protectedBlockIds: protectedSet,
+      protectedBlockIds: new Set(['priv_left', 'priv_right']),
     });
 
     expect(splice.aborted).toBe(false);
@@ -2481,7 +2275,6 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
   });
 
   it('aborts neighborUpdates when bookmark is deleted mid-flight, preserves user_locked bookmark with bookmarkRetracted=false, and stubs screen_capture snippets', async () => {
-    // 1. P4 screen capture stubbing in transcriptHint & BYOK context + exclusion from mutablePrecedingIds
     const captureBlock: NoteBlock = {
       ...makeBlock(
         'cap_1',
@@ -2494,11 +2287,7 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
       codeLang: 'screen_capture',
     };
     const capNeighbors = selectBackfillNeighbors(
-      [
-        makeBlock('h2_cap', 'A', 'h2', 'Slide', 0, 5_000),
-        captureBlock,
-        makeBlock('bm_cap', 'C', 'audio_bookmark', 'clip', 20_000, 30_000),
-      ],
+      [makeBlock('h2_cap', 'A', 'h2', 'Slide', 0, 5_000), captureBlock, makeBlock('bm_cap', 'C', 'audio_bookmark', 'clip', 20_000, 30_000)],
       'bm_cap',
     );
     expect(capNeighbors.mutablePrecedingIds.has('cap_1')).toBe(false);
@@ -2509,110 +2298,152 @@ describe('Audio-Recovery Semantic Dedup & Safety Hardening (Tier 2)', () => {
     expect(capByok).toContain('<visual preserved (screen_capture):');
     expect(capByok).not.toContain('SECRET_OCR_JSON');
 
-    // 2. Mid-flight bookmark deletion aborts neighborUpdates (0 mutations on p_prev!)
     let releaseDel!: () => void;
     const delGate = new Promise<void>((resolve) => {
       releaseDel = resolve;
     });
-    const delHarness = createHostedHarness({
+    const staticRouteBase = '- Định tuyến tĩnh do quản trị viên nhập thủ công.';
+    const staticRouteExtended = `${staticRouteBase}\n- Phù hợp mạng nhỏ ít thay đổi.`;
+    const delHarness = createRecoveryHarness({
       blocks: [
-        makeBlock('p_prev', 'B', 'bullet', '- Định tuyến tĩnh do quản trị viên nhập thủ công.', 10_000, 20_000),
+        makeBlock('p_prev', 'B', 'bullet', staticRouteBase, 10_000, 20_000),
         makeBlock('bm_del', 'C', 'audio_bookmark', 'clip', 25_000, 35_000),
       ],
       synthesizeImpl: async () => {
         await delGate;
-        return {
-          verbatimTranscript: 'Thêm thông tin quản trị.',
-          deltas: [
-            {
-              type: 'update',
-              block: makeBlock(
-                'p_prev',
-                'B',
-                'bullet',
-                '- Định tuyến tĩnh do quản trị viên nhập thủ công.\n- Phù hợp mạng nhỏ ít thay đổi.',
-                10_000,
-                35_000,
-              ),
-            },
-          ],
-          model: 'gemini-3.1-flash-lite',
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-        };
+        return hostedResp('Thêm thông tin quản trị.', [
+          { type: 'update', block: makeBlock('p_prev', 'B', 'bullet', staticRouteExtended, 10_000, 35_000) },
+        ]);
       },
     });
-    await delHarness.scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_del',
-      lectureId: delHarness.lecture.id,
-      startMs: 25_000,
-      endMs: 35_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
+    await enqueueClip(delHarness, 'bm_del', 25_000, 35_000);
     const delRetry = delHarness.scheduler.retryClip(delHarness.lecture.id, 'bm_del');
     await delHarness.timers.advance(10);
-    // Delete bookmark while synthesis is in-flight!
     delHarness.notebook.applyUserDeleteBlock(delHarness.lecture.id, 'bm_del');
     releaseDel();
     await delRetry;
     await delHarness.timers.advance(50);
-    expect(delHarness.notebook.getBlocks(delHarness.lecture.id).find((b) => b.id === 'p_prev')?.contentMd).toBe(
-      '- Định tuyến tĩnh do quản trị viên nhập thủ công.',
-    );
+    expect(delHarness.notebook.getBlocks(delHarness.lecture.id).find((b) => b.id === 'p_prev')?.contentMd).toBe(staticRouteBase);
     delHarness.scheduler.dispose();
 
-    // 3. user_locked bookmark preserved in store and emits bookmarkRetracted: false
     const lockedEvents: Array<{ bookmarkRetracted?: boolean; updatedCount: number }> = [];
-    const lockHarness = createHostedHarness({
+    const lockHarness = createRecoveryHarness({
       blocks: [
-        makeBlock('p_prev', 'B', 'bullet', '- Định tuyến tĩnh do quản trị viên nhập thủ công.', 10_000, 20_000),
+        makeBlock('p_prev', 'B', 'bullet', staticRouteBase, 10_000, 20_000),
         makeBlock('bm_locked', 'C', 'audio_bookmark', 'clip', 25_000, 35_000, 'user_locked'),
       ],
-      synthesizeImpl: async () => ({
-        verbatimTranscript: 'Phù hợp mạng nhỏ ít thay đổi.',
-        deltas: [
-          {
-            type: 'update',
-            block: makeBlock(
-              'p_prev',
-              'B',
-              'bullet',
-              '- Định tuyến tĩnh do quản trị viên nhập thủ công.\n- Phù hợp mạng nhỏ ít thay đổi.',
-              10_000,
-              35_000,
-            ),
-          },
-        ],
-        model: 'gemini-3.1-flash-lite',
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-      }),
+      synthesizeImpl: async () =>
+        hostedResp('Phù hợp mạng nhỏ ít thay đổi.', [
+          { type: 'update', block: makeBlock('p_prev', 'B', 'bullet', staticRouteExtended, 10_000, 35_000) },
+        ]),
     });
     lockHarness.scheduler.observeResolved((ev) => {
-      lockedEvents.push({
-        bookmarkRetracted: ev.bookmarkRetracted,
-        updatedCount: ev.updatedBlocks?.length ?? 0,
-      });
+      lockedEvents.push({ bookmarkRetracted: ev.bookmarkRetracted, updatedCount: ev.updatedBlocks?.length ?? 0 });
     });
-    await lockHarness.scheduler.recordDroppedChunk({
-      bookmarkBlockId: 'bm_locked',
-      lectureId: lockHarness.lecture.id,
-      startMs: 25_000,
-      endMs: 35_000,
-      wavBytes: makeValidWav(800),
-      classified: classifyPipelineError(new PcAiError('network', 'Offline', { retryable: true })),
-      configFingerprint: 'fp',
-      originServiceMode: 'hosted',
-    });
-    await lockHarness.scheduler.retryClip(lockHarness.lecture.id, 'bm_locked');
-    await lockHarness.timers.advance(50);
+    await enqueueAndRetryClip(lockHarness, 'bm_locked', 25_000, 35_000);
     const afterLock = lockHarness.notebook.getBlocks(lockHarness.lecture.id);
     expect(afterLock.some((b) => b.id === 'bm_locked' && b.status === 'user_locked')).toBe(true);
     expect(afterLock.find((b) => b.id === 'p_prev')?.contentMd).toContain('Phù hợp mạng nhỏ ít thay đổi');
     expect(lockedEvents).toEqual([{ bookmarkRetracted: false, updatedCount: 1 }]);
     lockHarness.scheduler.dispose();
+  });
+
+  it('[Review #427/#428] preserves user_locked bookmark on silence, prefers canonicalBlocks in compressed commit, keeps multiple same-target updates, and drops ignored non-mutable _p1 overflow', async () => {
+    const silenceEvents: Array<{ outcome: string; bookmarkRetracted?: boolean }> = [];
+    const silenceHarness = createRecoveryHarness({
+      blocks: [makeBlock('bm_sil_locked', 'B', 'audio_bookmark', 'clip', 10_000, 20_000, 'user_locked')],
+      synthesizeImpl: async () => hostedResp('', []),
+    });
+    silenceHarness.scheduler.observeResolved((ev) => {
+      silenceEvents.push({ outcome: ev.outcome, bookmarkRetracted: ev.bookmarkRetracted });
+    });
+    await enqueueAndRetryClip(silenceHarness, 'bm_sil_locked', 10_000, 20_000);
+    expect(silenceHarness.notebook.getBlocks(silenceHarness.lecture.id).some((b) => b.id === 'bm_sil_locked')).toBe(true);
+    expect(silenceEvents).toEqual([{ outcome: 'retracted_silence', bookmarkRetracted: false }]);
+    silenceHarness.scheduler.dispose();
+
+    const multiUpdHarness = createRecoveryHarness({
+      blocks: [
+        makeBlock('p_locked', 'A', 'bullet', '- Ghi chú đã khóa sẵn.', 5_000, 10_000, 'user_locked'),
+        makeBlock('p_mut', 'B', 'bullet', '- Thiết lập định tuyến tĩnh trên router.', 10_000, 20_000),
+        makeBlock('bm_multi', 'C', 'audio_bookmark', 'clip', 25_000, 45_000),
+      ],
+      synthesizeImpl: async () =>
+        hostedResp('Thêm Next-hop IP và Exit Interface.', [
+          { type: 'update', block: makeBlock('p_locked', 'A', 'bullet', 'ROGUE LOCKED EDIT', 5_000, 10_000) },
+          { type: 'insert', afterBlockId: 'p_locked', block: makeBlock('p_locked_p1', '', 'paragraph', 'LEAKED_OVERFLOW_FROM_LOCKED', 25_000, 35_000) },
+          {
+            type: 'update',
+            block: makeBlock('p_mut', 'B', 'bullet', '- Thiết lập định tuyến tĩnh trên router.\n- Chỉ định Next-hop IP cho chặng kế tiếp.', 10_000, 35_000),
+          },
+          { type: 'insert', afterBlockId: 'p_mut', block: makeBlock('p_mut_p1', '', 'paragraph', 'Ghi chú bổ sung cú pháp ip route.', 30_000, 40_000) },
+          {
+            type: 'update',
+            block: makeBlock(
+              'p_mut',
+              'B',
+              'bullet',
+              '- Thiết lập định tuyến tĩnh trên router.\n- Chỉ định Next-hop IP cho chặng kế tiếp.\n- Hoặc chỉ định cổng ra Exit Interface.',
+              10_000,
+              44_000,
+            ),
+          },
+        ]),
+    });
+    await enqueueAndRetryClip(multiUpdHarness, 'bm_multi', 25_000, 45_000);
+    const multiActive = multiUpdHarness.notebook.getBlocks(multiUpdHarness.lecture.id);
+    const multiAllText = multiActive.map((b) => b.contentMd).join('\n');
+    expect(multiAllText).not.toContain('LEAKED_OVERFLOW_FROM_LOCKED');
+    expect(multiActive.find((b) => b.id === 'p_mut')?.contentMd).toContain('Next-hop IP');
+    expect(multiActive.find((b) => b.id === 'p_mut')?.contentMd).toContain('Exit Interface');
+    expect(multiAllText).toContain('Ghi chú bổ sung cú pháp ip route');
+    multiUpdHarness.scheduler.dispose();
+
+    const resolvedBoth: Array<{ updatedIds: string[]; insertedSortKeys: string[] }> = [];
+    const bothHarness = createRecoveryHarness({
+      blocks: [
+        makeBlock('brief_only', 'A', 'callout', 'Tóm tắt Key Brief.', 0, 10_000),
+        makeBlock('bm_both', 'Z', 'audio_bookmark', 'clip', 40_000, 60_000),
+      ],
+      canonicalBlocks: [
+        makeBlock('h2_canon', 'A', 'h2', 'Định tuyến', 0, 5_000),
+        makeBlock('p_canon_prev', 'C', 'bullet', '- Định tuyến tĩnh cần cấu hình thủ công.', 10_000, 35_000),
+        makeBlock('bm_both', 'D', 'audio_bookmark', 'clip', 40_000, 60_000),
+        makeBlock('p_canon_next', 'H', 'paragraph', 'Đoạn sau gap.', 70_000, 90_000),
+      ],
+      synthesizeImpl: async () =>
+        hostedResp('Phù hợp mạng nhỏ và có thể đặt tuyến mặc định.', [
+          {
+            type: 'update',
+            block: makeBlock(
+              'p_canon_prev',
+              'C',
+              'bullet',
+              '- Định tuyến tĩnh cần cấu hình thủ công.\n- Phù hợp cho hệ thống mạng quy mô nhỏ.',
+              10_000,
+              55_000,
+            ),
+          },
+          {
+            type: 'insert',
+            afterBlockId: null,
+            block: makeBlock('ins_canon', '', 'paragraph', 'Tuyến mặc định sử dụng tiền tố 0.0.0.0/0.', 55_000, 60_000),
+          },
+        ]),
+    });
+    bothHarness.scheduler.setResolvedInterceptor(() => ({ handledByConsumer: true }));
+    bothHarness.scheduler.observeResolved((ev) => {
+      resolvedBoth.push({
+        updatedIds: (ev.updatedBlocks ?? []).map((b) => b.id),
+        insertedSortKeys: ev.insertedBlocks.map((b) => b.sortKey),
+      });
+    });
+
+    await enqueueAndRetryClip(bothHarness, 'bm_both', 40_000, 60_000);
+    expect(resolvedBoth).toHaveLength(1);
+    expect(resolvedBoth[0]!.updatedIds).toContain('p_canon_prev');
+    expect(resolvedBoth[0]!.insertedSortKeys[0]).toBe('D');
+    expect(bothHarness.notebook.getBlocks(bothHarness.lecture.id).map((b) => b.id)).toEqual(['brief_only']);
+    bothHarness.scheduler.dispose();
   });
 });

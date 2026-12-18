@@ -1636,23 +1636,119 @@ function hasSubstantiveRecoveredTranscript(verbatimTranscript: string): boolean 
   return words.length >= 3;
 }
 
+function extractOverflowBaseId(blockId: string): string | null {
+  const suffixIdx = blockId.lastIndexOf('_p');
+  if (suffixIdx > 0 && /^\d+$/.test(blockId.slice(suffixIdx + 2))) {
+    return blockId.slice(0, suffixIdx);
+  }
+  return null;
+}
+
+function isIgnoredOverflowInsert(
+  delta: Extract<BlockDelta, { type: 'insert' }>,
+  ignoredOverflowIds: ReadonlySet<string>,
+): boolean {
+  if (typeof delta.afterBlockId === 'string' && ignoredOverflowIds.has(delta.afterBlockId)) {
+    return true;
+  }
+  const baseId = extractOverflowBaseId(delta.block.id);
+  return baseId !== null && ignoredOverflowIds.has(baseId);
+}
+
 function resolveOverflowParentTargetId(
   delta: Extract<BlockDelta, { type: 'insert' }>,
   overflowChainParentByBlockId: ReadonlyMap<string, string>,
-  updatesByTargetId: ReadonlyMap<string, RawBackfillAiUpdate>,
+  latestUpdateByTargetId: ReadonlyMap<string, RawBackfillAiUpdate>,
 ): string | null {
   if (typeof delta.afterBlockId === 'string') {
     const chainParent = overflowChainParentByBlockId.get(delta.afterBlockId);
     if (chainParent) return chainParent;
   }
-  const suffixIdx = delta.block.id.lastIndexOf('_p');
-  if (suffixIdx > 0 && /^\d+$/.test(delta.block.id.slice(suffixIdx + 2))) {
-    const baseId = delta.block.id.slice(0, suffixIdx);
+  const baseId = extractOverflowBaseId(delta.block.id);
+  if (baseId !== null) {
     const parent = overflowChainParentByBlockId.get(baseId);
     if (parent) return parent;
-    if (updatesByTargetId.has(baseId)) return baseId;
+    if (latestUpdateByTargetId.has(baseId)) return baseId;
   }
   return null;
+}
+
+interface HostedBackfillPartitionState {
+  rawCandidates: RawBackfillCandidateInput[];
+  rawAiUpdates: RawBackfillAiUpdate[];
+  latestUpdateByTargetId: Map<string, RawBackfillAiUpdate>;
+  overflowChainParentByBlockId: Map<string, string>;
+  ignoredOverflowIds: Set<string>;
+}
+
+function createHostedUpdateEntry(
+  targetBlockId: string,
+  source: Pick<NoteBlock, 'type' | 'contentMd' | 'codeLang' | 'calloutKind' | 'audioEndMs'>,
+): RawBackfillAiUpdate {
+  return {
+    targetBlockId,
+    type: source.type,
+    contentMd: source.contentMd,
+    codeLang: source.codeLang,
+    calloutKind: source.calloutKind,
+    audioEndMs: source.audioEndMs,
+    overflowBlocks: [],
+  };
+}
+
+function handleHostedMutationDelta(
+  d: Extract<BlockDelta, { type: 'update' | 'replace' }>,
+  mutablePrecedingIds: ReadonlySet<string>,
+  state: HostedBackfillPartitionState,
+): void {
+  const targetId = d.type === 'update' ? d.block.id : d.retractedBlockId;
+  const sourceBlock = d.type === 'update' ? d.block : d.replacement;
+  if (!mutablePrecedingIds.has(targetId)) {
+    state.ignoredOverflowIds.add(targetId);
+    if (d.type === 'replace') {
+      state.ignoredOverflowIds.add(d.replacement.id);
+    }
+    return;
+  }
+  const entry = createHostedUpdateEntry(targetId, sourceBlock);
+  state.rawAiUpdates.push(entry);
+  state.latestUpdateByTargetId.set(targetId, entry);
+  state.overflowChainParentByBlockId.set(targetId, targetId);
+  if (d.type === 'replace') {
+    state.overflowChainParentByBlockId.set(d.replacement.id, targetId);
+  }
+}
+
+function handleHostedInsertDelta(
+  d: Extract<BlockDelta, { type: 'insert' }>,
+  defaultStatus: 'draft' | 'stable',
+  state: HostedBackfillPartitionState,
+): void {
+  if (isIgnoredOverflowInsert(d, state.ignoredOverflowIds)) {
+    state.ignoredOverflowIds.add(d.block.id);
+    return;
+  }
+  const candidateInput: RawBackfillCandidateInput = {
+    type: d.block.type,
+    contentMd: d.block.contentMd,
+    codeLang: d.block.codeLang,
+    calloutKind: d.block.calloutKind,
+    audioStartMs: d.block.audioStartMs,
+    audioEndMs: d.block.audioEndMs,
+    status: defaultStatus,
+  };
+  const parentTargetId = resolveOverflowParentTargetId(
+    d,
+    state.overflowChainParentByBlockId,
+    state.latestUpdateByTargetId,
+  );
+  const parentUpdate = parentTargetId ? state.latestUpdateByTargetId.get(parentTargetId) : undefined;
+  if (parentTargetId && parentUpdate) {
+    parentUpdate.overflowBlocks.push(candidateInput);
+    state.overflowChainParentByBlockId.set(d.block.id, parentTargetId);
+    return;
+  }
+  state.rawCandidates.push(candidateInput);
 }
 
 function partitionHostedBackfillDeltas(
@@ -1660,69 +1756,23 @@ function partitionHostedBackfillDeltas(
   mutablePrecedingIds: ReadonlySet<string>,
   defaultStatus: 'draft' | 'stable',
 ): { rawCandidates: RawBackfillCandidateInput[]; rawAiUpdates: RawBackfillAiUpdate[] } {
-  const rawCandidates: RawBackfillCandidateInput[] = [];
-  const updatesByTargetId = new Map<string, RawBackfillAiUpdate>();
-  const overflowChainParentByBlockId = new Map<string, string>();
+  const state: HostedBackfillPartitionState = {
+    rawCandidates: [],
+    rawAiUpdates: [],
+    latestUpdateByTargetId: new Map(),
+    overflowChainParentByBlockId: new Map(),
+    ignoredOverflowIds: new Set(),
+  };
 
   for (const d of deltas) {
-    if (d.type === 'update') {
-      if (!mutablePrecedingIds.has(d.block.id)) continue;
-      updatesByTargetId.set(d.block.id, {
-        targetBlockId: d.block.id,
-        type: d.block.type,
-        contentMd: d.block.contentMd,
-        codeLang: d.block.codeLang,
-        calloutKind: d.block.calloutKind,
-        audioEndMs: d.block.audioEndMs,
-        overflowBlocks: [],
-      });
-      overflowChainParentByBlockId.set(d.block.id, d.block.id);
-      continue;
+    if (d.type === 'update' || d.type === 'replace') {
+      handleHostedMutationDelta(d, mutablePrecedingIds, state);
+    } else if (d.type === 'insert') {
+      handleHostedInsertDelta(d, defaultStatus, state);
     }
-
-    if (d.type === 'replace') {
-      if (!mutablePrecedingIds.has(d.retractedBlockId)) continue;
-      updatesByTargetId.set(d.retractedBlockId, {
-        targetBlockId: d.retractedBlockId,
-        type: d.replacement.type,
-        contentMd: d.replacement.contentMd,
-        codeLang: d.replacement.codeLang,
-        calloutKind: d.replacement.calloutKind,
-        audioEndMs: d.replacement.audioEndMs,
-        overflowBlocks: [],
-      });
-      overflowChainParentByBlockId.set(d.retractedBlockId, d.retractedBlockId);
-      overflowChainParentByBlockId.set(d.replacement.id, d.retractedBlockId);
-      continue;
-    }
-
-    if (d.type !== 'insert') continue;
-    const candidateInput: RawBackfillCandidateInput = {
-      type: d.block.type,
-      contentMd: d.block.contentMd,
-      codeLang: d.block.codeLang,
-      calloutKind: d.block.calloutKind,
-      audioStartMs: d.block.audioStartMs,
-      audioEndMs: d.block.audioEndMs,
-      status: defaultStatus,
-    };
-    const parentTargetId = resolveOverflowParentTargetId(
-      d,
-      overflowChainParentByBlockId,
-      updatesByTargetId,
-    );
-    if (parentTargetId) {
-      const parentUpdate = updatesByTargetId.get(parentTargetId);
-      if (parentUpdate) {
-        parentUpdate.overflowBlocks.push(candidateInput);
-        overflowChainParentByBlockId.set(d.block.id, parentTargetId);
-        continue;
-      }
-    }
-    rawCandidates.push(candidateInput);
   }
 
-  return { rawCandidates, rawAiUpdates: Array.from(updatesByTargetId.values()) };
+  return { rawCandidates: state.rawCandidates, rawAiUpdates: state.rawAiUpdates };
 }
 
 function partitionByokBackfillOps(params: {
@@ -1827,6 +1877,167 @@ function partitionByokBackfillOps(params: {
   return { rawCandidates, rawAiUpdates };
 }
 
+function hasTargetChangedMidFlight(
+  freshTarget: NoteBlock | undefined,
+  snapshotTarget: NoteBlock | undefined,
+  mutablePrecedingIds: ReadonlySet<string>,
+): boolean {
+  if (!freshTarget || freshTarget.status === 'retracted') return true;
+  if (!mutablePrecedingIds.has(freshTarget.id)) return true;
+  if (!snapshotTarget) return false;
+  return (
+    freshTarget.revision !== snapshotTarget.revision ||
+    freshTarget.contentMd !== snapshotTarget.contentMd
+  );
+}
+
+function rescueRewriteLinesWithOverflows(
+  rawUpdate: RawBackfillAiUpdate,
+  referenceMd: string,
+  startMs: number,
+  endMs: number,
+  defaultStatus: 'draft' | 'stable',
+): RawBackfillCandidateInput[] {
+  const rescued = rescueNewLinesFromStaleUpdate(
+    rawUpdate.contentMd,
+    referenceMd,
+    rawUpdate.type,
+    startMs,
+    endMs,
+    defaultStatus,
+  );
+  for (const overflow of rawUpdate.overflowBlocks) {
+    rescued.push(
+      ...rescueNewLinesFromStaleUpdate(
+        overflow.contentMd,
+        referenceMd,
+        overflow.type,
+        overflow.audioStartMs ?? startMs,
+        overflow.audioEndMs ?? endMs,
+        overflow.status ?? defaultStatus,
+      ),
+    );
+  }
+  return rescued;
+}
+
+interface RawAiUpdateCommitState {
+  validatedAiUpdates: Map<string, BackfillNeighborUpdate>;
+  workingRawCandidates: RawBackfillCandidateInput[];
+  quarantinedPrivateUpdateCount: number;
+  rejectedUnsafeUpdateCount: number;
+}
+
+function processSingleRawAiUpdate(
+  rawUpdate: RawBackfillAiUpdate,
+  params: {
+    freshBlockById: ReadonlyMap<string, NoteBlock>;
+    snapshotTargetById: ReadonlyMap<string, NoteBlock>;
+    dedupCtx: BackfillDedupContext;
+    freshProtectedIds: ReadonlySet<string>;
+    startMs: number;
+    endMs: number;
+    defaultStatus: 'draft' | 'stable';
+  },
+  state: RawAiUpdateCommitState,
+): void {
+  const {
+    freshBlockById,
+    snapshotTargetById,
+    dedupCtx,
+    freshProtectedIds,
+    startMs,
+    endMs,
+    defaultStatus,
+  } = params;
+
+  // P1: Mid-flight Private quarantine (discard primary AND all overflowBlocks with zero spillover)
+  if (freshProtectedIds.has(rawUpdate.targetBlockId)) {
+    state.quarantinedPrivateUpdateCount += 1;
+    return;
+  }
+
+  const freshTarget = freshBlockById.get(rawUpdate.targetBlockId);
+  const snapshotTarget = snapshotTargetById.get(rawUpdate.targetBlockId);
+
+  // D5: Non-Private mid-flight lock/edit/delete -> never mutate target; rescue genuinely new lines
+  // EVEN when workingRawCandidates is non-empty!
+  if (hasTargetChangedMidFlight(freshTarget, snapshotTarget, dedupCtx.mutablePrecedingIds)) {
+    const refMd = snapshotTarget?.contentMd ?? freshTarget?.contentMd ?? '';
+    state.workingRawCandidates.push(
+      ...rescueNewLinesFromStaleUpdate(
+        rawUpdate.contentMd,
+        refMd,
+        rawUpdate.type,
+        startMs,
+        endMs,
+        defaultStatus,
+      ),
+      ...rawUpdate.overflowBlocks,
+    );
+    return;
+  }
+
+  const target = freshTarget!;
+  const existingAccumulated = state.validatedAiUpdates.get(target.id);
+  const comparisonTarget = existingAccumulated
+    ? {
+        type: existingAccumulated.type,
+        contentMd: existingAccumulated.contentMd,
+        calloutKind: existingAccumulated.calloutKind,
+      }
+    : target;
+
+  const outcome = validateBackfillAiUpdate(
+    comparisonTarget,
+    rawUpdate.type,
+    rawUpdate.contentMd,
+    rawUpdate.calloutKind,
+  );
+
+  if (outcome === 'valid') {
+    const clampedEnd = clampTimestamp(rawUpdate.audioEndMs, startMs, endMs, endMs);
+    state.validatedAiUpdates.set(target.id, {
+      targetBlockId: target.id,
+      type: rawUpdate.type,
+      contentMd: rawUpdate.contentMd.trim(),
+      codeLang: rawUpdate.codeLang ?? target.codeLang,
+      calloutKind: rawUpdate.calloutKind ?? target.calloutKind,
+      audioStartMs: target.audioStartMs,
+      audioEndMs: Math.max(
+        target.audioStartMs,
+        existingAccumulated?.audioEndMs ?? target.audioEndMs,
+        clampedEnd,
+      ),
+    });
+    state.workingRawCandidates.push(...rawUpdate.overflowBlocks);
+    return;
+  }
+
+  if (outcome === 'rogue') {
+    // Hard-reject primary + overflowBlocks with zero spillover
+    state.rejectedUnsafeUpdateCount += 1;
+    return;
+  }
+
+  // Rewrite/polarity/fact-mismatch (0.35 <= oldInNew < 0.78 or line flip):
+  // never mutate target; rescue ONLY genuinely new lines (< 0.60 overlap).
+  // Safety Edge #2: if 0 new lines were rescued (e.g. pure polarity flip), record as rejected
+  // unsafe update so we never silently retract the bookmark as empty/silence!
+  const rescued = rescueRewriteLinesWithOverflows(
+    rawUpdate,
+    comparisonTarget.contentMd,
+    startMs,
+    endMs,
+    defaultStatus,
+  );
+  if (rescued.length === 0) {
+    state.rejectedUnsafeUpdateCount += 1;
+    return;
+  }
+  state.workingRawCandidates.push(...rescued);
+}
+
 function processRawAiUpdatesForCommit(params: {
   rawAiUpdates: readonly RawBackfillAiUpdate[];
   rawCandidates: readonly RawBackfillCandidateInput[];
@@ -1837,137 +2048,19 @@ function processRawAiUpdatesForCommit(params: {
   startMs: number;
   endMs: number;
   defaultStatus: 'draft' | 'stable';
-}): {
-  validatedAiUpdates: Map<string, BackfillNeighborUpdate>;
-  workingRawCandidates: RawBackfillCandidateInput[];
-  quarantinedPrivateUpdateCount: number;
-  rejectedUnsafeUpdateCount: number;
-} {
-  const {
-    rawAiUpdates,
-    rawCandidates,
-    freshBlockById,
-    snapshotTargetById,
-    dedupCtx,
-    freshProtectedIds,
-    startMs,
-    endMs,
-    defaultStatus,
-  } = params;
+}): RawAiUpdateCommitState {
+  const state: RawAiUpdateCommitState = {
+    validatedAiUpdates: new Map(),
+    workingRawCandidates: [...params.rawCandidates],
+    quarantinedPrivateUpdateCount: 0,
+    rejectedUnsafeUpdateCount: 0,
+  };
 
-  const validatedAiUpdates = new Map<string, BackfillNeighborUpdate>();
-  const workingRawCandidates: RawBackfillCandidateInput[] = [...rawCandidates];
-  let quarantinedPrivateUpdateCount = 0;
-  let rejectedUnsafeUpdateCount = 0;
-
-  for (const rawUpdate of rawAiUpdates) {
-    // P1: Mid-flight Private quarantine (discard primary AND all overflowBlocks with zero spillover)
-    if (freshProtectedIds.has(rawUpdate.targetBlockId)) {
-      quarantinedPrivateUpdateCount += 1;
-      continue;
-    }
-
-    const freshTarget = freshBlockById.get(rawUpdate.targetBlockId);
-    const snapshotTarget = snapshotTargetById.get(rawUpdate.targetBlockId);
-    const targetChangedMidFlight =
-      !freshTarget ||
-      freshTarget.status === 'retracted' ||
-      !dedupCtx.mutablePrecedingIds.has(rawUpdate.targetBlockId) ||
-      (snapshotTarget !== undefined &&
-        (freshTarget.revision !== snapshotTarget.revision ||
-          freshTarget.contentMd !== snapshotTarget.contentMd));
-
-    // D5: Non-Private mid-flight lock/edit/delete -> never mutate target; rescue genuinely new lines
-    // EVEN when workingRawCandidates is non-empty!
-    if (targetChangedMidFlight) {
-      const refMd = snapshotTarget?.contentMd ?? freshTarget?.contentMd ?? '';
-      workingRawCandidates.push(
-        ...rescueNewLinesFromStaleUpdate(
-          rawUpdate.contentMd,
-          refMd,
-          rawUpdate.type,
-          startMs,
-          endMs,
-          defaultStatus,
-        ),
-        ...rawUpdate.overflowBlocks,
-      );
-      continue;
-    }
-
-    const existingAccumulated = validatedAiUpdates.get(freshTarget.id);
-    const comparisonTarget = existingAccumulated
-      ? {
-          type: existingAccumulated.type,
-          contentMd: existingAccumulated.contentMd,
-          calloutKind: existingAccumulated.calloutKind,
-        }
-      : freshTarget;
-
-    const outcome = validateBackfillAiUpdate(
-      comparisonTarget,
-      rawUpdate.type,
-      rawUpdate.contentMd,
-      rawUpdate.calloutKind,
-    );
-
-    if (outcome === 'valid') {
-      const clampedEnd = clampTimestamp(rawUpdate.audioEndMs, startMs, endMs, endMs);
-      validatedAiUpdates.set(freshTarget.id, {
-        targetBlockId: freshTarget.id,
-        type: rawUpdate.type,
-        contentMd: rawUpdate.contentMd.trim(),
-        codeLang: rawUpdate.codeLang ?? freshTarget.codeLang,
-        calloutKind: rawUpdate.calloutKind ?? freshTarget.calloutKind,
-        audioStartMs: freshTarget.audioStartMs,
-        audioEndMs: Math.max(
-          freshTarget.audioStartMs,
-          existingAccumulated?.audioEndMs ?? freshTarget.audioEndMs,
-          clampedEnd,
-        ),
-      });
-      workingRawCandidates.push(...rawUpdate.overflowBlocks);
-      continue;
-    }
-
-    if (outcome === 'rogue') {
-      // Hard-reject primary + overflowBlocks with zero spillover
-      rejectedUnsafeUpdateCount += 1;
-      continue;
-    }
-
-    // Rewrite/polarity/fact-mismatch (0.35 <= oldInNew < 0.78 or line flip):
-    // never mutate target; rescue ONLY genuinely new lines (< 0.60 overlap)
-    workingRawCandidates.push(
-      ...rescueNewLinesFromStaleUpdate(
-        rawUpdate.contentMd,
-        comparisonTarget.contentMd,
-        rawUpdate.type,
-        startMs,
-        endMs,
-        defaultStatus,
-      ),
-    );
-    for (const overflow of rawUpdate.overflowBlocks) {
-      workingRawCandidates.push(
-        ...rescueNewLinesFromStaleUpdate(
-          overflow.contentMd,
-          comparisonTarget.contentMd,
-          overflow.type,
-          overflow.audioStartMs ?? startMs,
-          overflow.audioEndMs ?? endMs,
-          overflow.status ?? defaultStatus,
-        ),
-      );
-    }
+  for (const rawUpdate of params.rawAiUpdates) {
+    processSingleRawAiUpdate(rawUpdate, params, state);
   }
 
-  return {
-    validatedAiUpdates,
-    workingRawCandidates,
-    quarantinedPrivateUpdateCount,
-    rejectedUnsafeUpdateCount,
-  };
+  return state;
 }
 
 function materializeNeighborUpdateBlocks(
@@ -1984,7 +2077,8 @@ function materializeNeighborUpdateBlocks(
       !freshTarget ||
       freshTarget.status === 'retracted' ||
       freshTarget.status === 'user_locked' ||
-      freshProtectedIds.has(freshTarget.id)
+      freshProtectedIds.has(freshTarget.id) ||
+      isScreenCaptureBlock(freshTarget)
     ) {
       continue;
     }
@@ -3418,8 +3512,12 @@ export class AudioRecoveryScheduler {
     }
 
     const freshBlocks = this.host.getBlocks(lectureId);
-    const bookmark = freshBlocks.find((b) => b.id === bookmarkBlockId);
-    if (bookmark && bookmark.status !== 'user_locked') {
+    const canonicalBlocks = this.host.getCanonicalBlocks?.(lectureId) ?? null;
+    const freshBookmark = freshBlocks.find((b) => b.id === bookmarkBlockId);
+    const targetBookmark =
+      canonicalBlocks?.find((b) => b.id === bookmarkBlockId) ?? freshBookmark;
+    const bookmarkRetracted = targetBookmark?.status !== 'user_locked';
+    if (freshBookmark && freshBookmark.status !== 'user_locked') {
       this.host.commitBlockDeltas(lectureId, [
         { type: 'retract', blockId: bookmarkBlockId, reason: 'audio_recovery_silence' },
       ]);
@@ -3429,7 +3527,7 @@ export class AudioRecoveryScheduler {
     if (this.disposed || this.runEpoch !== expectedEpoch) return;
     this.manualPriorityIds.delete(bookmarkBlockId);
     this.advanceBatchCompletion(lectureId, bookmarkBlockId);
-    this.notifySnapshotChanged();
+    this.cachedSnapshot = null;
 
     if (manual) {
       this.host.onManualSilenceNotice?.(lectureId, startMs);
@@ -3442,9 +3540,11 @@ export class AudioRecoveryScheduler {
       endMs,
       insertedBlockIds: [],
       insertedBlocks: [],
+      bookmarkRetracted,
       outcome: 'retracted_silence',
       manual,
     });
+    this.notifySnapshotChanged();
   }
 
   private async commitRecoveredCandidates(params: {
@@ -3537,7 +3637,6 @@ export class AudioRecoveryScheduler {
       normalized.neighborUpdates.length === 0 &&
       droppedDuplicateCount === 0 &&
       quarantinedPrivateUpdateCount === 0 &&
-      rejectedUnsafeUpdateCount === 0 &&
       isVerbatimTranscriptCoveredByNeighbors({
         verbatimTranscript,
         targetBlocks,
@@ -3653,8 +3752,11 @@ export class AudioRecoveryScheduler {
     if (this.disposed || this.runEpoch !== expectedEpoch) return false;
     this.manualPriorityIds.delete(bookmarkBlockId);
     this.advanceBatchCompletion(lectureId, bookmarkBlockId);
-    this.notifySnapshotChanged();
+    // Invalidate snapshot cache and emitResolved BEFORE notifySnapshotChanged so serialized
+    // post-recovery chains (recordLateAudioRecovery -> cleanup) always enqueue in exact order!
+    this.cachedSnapshot = null;
     this.emitResolved(event);
+    this.notifySnapshotChanged();
     return true;
   }
 
@@ -3663,9 +3765,6 @@ export class AudioRecoveryScheduler {
     canonicalBlocks: readonly NoteBlock[] | null,
     bookmarkBlockId: string,
   ): readonly NoteBlock[] {
-    if (freshBlocks.some((b) => b.id === bookmarkBlockId)) {
-      return freshBlocks;
-    }
     if (canonicalBlocks && canonicalBlocks.some((b) => b.id === bookmarkBlockId)) {
       return canonicalBlocks;
     }
