@@ -2394,4 +2394,102 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     });
     expect(rogueRes.mutations).toHaveLength(0);
   });
+
+  test('BACKFILL_GAP_* chunk_synthesis injects backfill anti-dup directive while keeping Delta & No Dupes, user_locked protection, and 0-diff live prompt', async () => {
+    const capturedSystems: string[] = [];
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          system_instruction?: { parts?: Array<{ text?: string }> };
+        };
+        capturedSystems.push(body.system_instruction?.parts?.[0]?.text ?? '');
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        verbatimTranscript: 'Default Gateway cần cùng subnet.',
+                        answerMd: null,
+                        citations: [],
+                        mutations: [
+                          {
+                            type: 'update',
+                            block: {
+                              id: 'blk_locked',
+                              type: 'paragraph',
+                              contentMd: 'Should be skipped',
+                            },
+                          },
+                          {
+                            type: 'update',
+                            block: {
+                              id: 'blk_mutable',
+                              type: 'bullet',
+                              contentMd: '- Yêu cầu Default Gateway:\n  - Cùng subnet nội bộ.',
+                            },
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const oggBase64 = bytesToBase64(buildValidOggOpusFixture());
+    const existingBlocks = [
+      { id: 'blk_locked', sortKey: 'a0', type: 'paragraph' as const, contentMd: 'Locked', status: 'user_locked' as const },
+      { id: 'blk_mutable', sortKey: 'a1', type: 'bullet' as const, contentMd: '- Yêu cầu Default Gateway', status: 'stable' as const },
+    ];
+
+    // 1. Normal live chunk_synthesis (no BACKFILL_GAP_ prefix) -> 0-diff live prompt, NO BACKFILL_GAP_RULE
+    await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-bf',
+      audioOggBase64: oggBase64,
+      transcriptHint: 'Normal live rolling tail hint',
+      existingBlocks,
+    });
+    const livePrompt = capturedSystems[0]!;
+    expect(livePrompt).toContain('Delta & No Dupes');
+    expect(livePrompt).not.toContain('BACKFILL_GAP_RULE');
+
+    // 2. New BACKFILL_GAP_MODE prefix -> injects BACKFILL_GAP_RULE, keeps Delta & No Dupes, enforces user_locked exclusion
+    const bfNew = await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-bf',
+      audioOggBase64: oggBase64,
+      transcriptHint: 'BACKFILL_GAP_MODE (01:00..01:20): fill gap between BEFORE_GAP and AFTER_GAP.',
+      existingBlocks,
+    });
+    const bfNewPrompt = capturedSystems[1]!;
+    expect(bfNewPrompt).toContain('Delta & No Dupes');
+    expect(bfNewPrompt).toContain('BACKFILL_GAP_RULE');
+    expect(bfNewPrompt).toContain('NEVER emit retract or replace');
+    expect(bfNewPrompt.startsWith(livePrompt.slice(0, livePrompt.indexOf('Delta & No Dupes')))).toBe(true);
+    expect(bfNew.skippedLockedBlockIds).toEqual(['blk_locked']);
+    expect(bfNew.mutations).toHaveLength(1);
+    expect(bfNew.mutations[0]?.type).toBe('update');
+
+    // 3. Legacy BACKFILL_GAP_BETWEEN_EXISTING_SECTIONS prefix -> also injects BACKFILL_GAP_RULE
+    await module.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-bf',
+      audioOggBase64: oggBase64,
+      transcriptHint: 'BACKFILL_GAP_BETWEEN_EXISTING_SECTIONS (01:00..01:20): legacy hint.',
+      existingBlocks,
+    });
+    const bfLegacyPrompt = capturedSystems[2]!;
+    expect(bfLegacyPrompt).toContain('Delta & No Dupes');
+    expect(bfLegacyPrompt).toContain('BACKFILL_GAP_RULE');
+  });
 });

@@ -1,5 +1,13 @@
+import { FractionalIndex } from '../../shared/fractionalIndex';
 import { isScreenCaptureBlock } from '../../shared/screenCapturePayload';
 import type { NoteBlock, NoteSummaryStyle } from '../types';
+import {
+  auditDocumentRedundancy,
+  buildDeterministicCleanupPlan,
+  buildRecoveryCleanupScope,
+  passesStrictRecoveryMonotonicGate,
+  type CleanupAction,
+} from './liveDedupEngine';
 import {
   buildScopedLectureDbName,
   ScopedLectureIdbStore,
@@ -41,6 +49,19 @@ export interface CanonicalSnapshotStoreOptions {
   useMemoryOnly?: boolean;
   openDatabase?: (dbName: string) => Promise<IDBDatabase | null>;
   clock?: () => number;
+}
+
+export interface ApplyCanonicalCleanupOptions {
+  readonly touchedBlockIds?: ReadonlySet<string>;
+  readonly appliedDeltas?: {
+    readonly updatedBlocks?: readonly NoteBlock[];
+    readonly insertedBlocks?: readonly NoteBlock[];
+    readonly retractedBlockIds?: readonly string[];
+  };
+  readonly readProtectedBlockIds: (blocks: readonly NoteBlock[]) => ReadonlySet<string> | null;
+  readonly transcriptSegmentCount?: number;
+  readonly noteLanguage?: string;
+  readonly customPrompt?: string;
 }
 
 export function isCompressedSummaryStyle(style: NoteSummaryStyle): boolean {
@@ -191,6 +212,129 @@ function validateSnapshotRecord(raw: unknown): LectureCanonicalSnapshotRecord | 
   return rec && typeof rec.lectureId === 'string' && Array.isArray(rec.canonicalBlocks)
     ? rec
     : null;
+}
+
+function isProtectedOrImmutableCanonicalBlock(
+  block: NoteBlock,
+  protectedIds: ReadonlySet<string>,
+): boolean {
+  return (
+    block.status === 'user_locked' ||
+    protectedIds.has(block.id) ||
+    isScreenCaptureBlock(block)
+  );
+}
+
+function compareBySortKey(a: NoteBlock, b: NoteBlock): number {
+  if (a.sortKey < b.sortKey) return -1;
+  return a.sortKey > b.sortKey ? 1 : 0;
+}
+
+function applyPrecomputedDeltasToCanonical(
+  existingBlocks: readonly NoteBlock[],
+  deltas: NonNullable<ApplyCanonicalCleanupOptions['appliedDeltas']>,
+  protectedIds: ReadonlySet<string>,
+): { blocks: NoteBlock[]; changed: boolean } {
+  const byId = new Map<string, NoteBlock>();
+  for (const b of existingBlocks) {
+    if (b.status !== 'retracted') {
+      byId.set(b.id, { ...b });
+    }
+  }
+  let changed = false;
+
+  for (const retractedId of deltas.retractedBlockIds ?? []) {
+    const target = byId.get(retractedId);
+    if (!target || isProtectedOrImmutableCanonicalBlock(target, protectedIds)) continue;
+    byId.delete(retractedId);
+    changed = true;
+  }
+
+  for (const upd of deltas.updatedBlocks ?? []) {
+    if (upd.status === 'retracted' || protectedIds.has(upd.id) || isScreenCaptureBlock(upd)) continue;
+    const prev = byId.get(upd.id);
+    if (prev && isProtectedOrImmutableCanonicalBlock(prev, protectedIds)) continue;
+    byId.set(upd.id, { ...upd });
+    changed = true;
+  }
+
+  for (const ins of deltas.insertedBlocks ?? []) {
+    if (ins.status === 'retracted' || protectedIds.has(ins.id) || isScreenCaptureBlock(ins)) continue;
+    byId.set(ins.id, { ...ins });
+    changed = true;
+  }
+
+  const sorted = [...byId.values()].sort(compareBySortKey);
+  return { blocks: sorted, changed };
+}
+
+function applyCleanupActionsToCanonical(
+  lectureId: string,
+  existingBlocks: readonly NoteBlock[],
+  plan: readonly CleanupAction[],
+  protectedIds: ReadonlySet<string>,
+  nowMs: number,
+): { blocks: NoteBlock[]; changed: boolean } {
+  const working = existingBlocks
+    .filter((b) => b.status !== 'retracted')
+    .map((b) => ({ ...b }));
+  const tempIdMap = new Map<string, string>();
+  let changed = false;
+  let insertSeq = 0;
+
+  for (const action of plan) {
+    if (action.kind === 'update') {
+      const target = working.find((b) => b.id === action.targetBlockId);
+      if (!target || isProtectedOrImmutableCanonicalBlock(target, protectedIds)) continue;
+      target.type = action.type;
+      target.contentMd = action.contentMd;
+      target.codeLang = action.codeLang;
+      target.calloutKind = action.calloutKind;
+      target.updatedAt = nowMs;
+      changed = true;
+      continue;
+    }
+
+    if (action.kind === 'retract') {
+      const idx = working.findIndex((b) => b.id === action.targetBlockId);
+      if (idx < 0 || isProtectedOrImmutableCanonicalBlock(working[idx]!, protectedIds)) continue;
+      working.splice(idx, 1);
+      changed = true;
+      continue;
+    }
+
+    const resolvedAfterId = tempIdMap.get(action.afterBlockId) ?? action.afterBlockId;
+    const afterIdx = working.findIndex((b) => b.id === resolvedAfterId);
+    if (afterIdx < 0) continue;
+    const prevKey = working[afterIdx]!.sortKey;
+    const nextKey = working[afterIdx + 1]?.sortKey ?? null;
+    const sortKey =
+      FractionalIndex.between(prevKey, nextKey) ??
+      FractionalIndex.between(prevKey, null) ??
+      prevKey;
+    insertSeq += 1;
+    const newId = `blk_canon_${nowMs}_${insertSeq}`;
+    if (action.tempId) tempIdMap.set(action.tempId, newId);
+    working.splice(afterIdx + 1, 0, {
+      id: newId,
+      lectureId,
+      sortKey,
+      type: action.type,
+      contentMd: action.contentMd,
+      codeLang: action.codeLang,
+      calloutKind: action.calloutKind,
+      audioStartMs: action.audioStartMs,
+      audioEndMs: action.audioEndMs,
+      status: 'stable',
+      supersededBy: null,
+      revision: (working[afterIdx]!.revision ?? 1) + 1,
+      updatedAt: nowMs,
+    });
+    changed = true;
+  }
+
+  working.sort(compareBySortKey);
+  return { blocks: working, changed };
 }
 
 /**
@@ -481,6 +625,92 @@ export class CanonicalSnapshotStore {
         styleViews: {},
         lateRecoveryRefresh: nextRefresh,
         updatedAt: this.clock(),
+      };
+      await this.idb.persistUnlocked(updated, epoch, gen);
+      return cloneSnapshotRecord(updated);
+    });
+  }
+
+  /**
+   * Atomically applies scoped post-recovery deterministic cleanup (or mirrors pre-applied
+   * chronological cleanup deltas) inside `idb.enqueueOp(lectureId, ...)` with fail-closed
+   * privacy reads and strict M1 zero-fact-loss enforcement.
+   * Preserves `lateRecoveryRefresh` while invalidating `styleViews: {}` and recomputing `sourceSignature`.
+   */
+  async applyCanonicalCleanup(
+    lectureId: string,
+    options: ApplyCanonicalCleanupOptions,
+  ): Promise<LectureCanonicalSnapshotRecord | null> {
+    const epoch = this.idb.getScopeEpoch();
+    const gen = this.idb.getGeneration(lectureId);
+    return this.idb.enqueueOp(lectureId, async () => {
+      const existing = await this.idb.loadUnlocked(lectureId, epoch);
+      if (!existing || existing.canonicalBlocks.length === 0) return null;
+
+      let protectedIds: ReadonlySet<string> | null;
+      try {
+        protectedIds = options.readProtectedBlockIds(existing.canonicalBlocks);
+      } catch {
+        return null;
+      }
+      if (protectedIds === null) return null;
+
+      const nowMs = this.clock();
+      let nextBlocks: NoteBlock[];
+      if (options.appliedDeltas) {
+        const applied = applyPrecomputedDeltasToCanonical(
+          existing.canonicalBlocks,
+          options.appliedDeltas,
+          protectedIds,
+        );
+        if (!applied.changed) return null;
+        nextBlocks = applied.blocks;
+      } else if (options.touchedBlockIds && options.touchedBlockIds.size > 0) {
+        const scopeIds = buildRecoveryCleanupScope(
+          existing.canonicalBlocks,
+          options.touchedBlockIds,
+          protectedIds,
+        );
+        if (scopeIds.size === 0) return null;
+        const plan = buildDeterministicCleanupPlan(
+          existing.canonicalBlocks,
+          protectedIds,
+          scopeIds,
+          { style: 'auto', enforceAntiSlop: false },
+        );
+        if (plan.length === 0) return null;
+        const applied = applyCleanupActionsToCanonical(
+          lectureId,
+          existing.canonicalBlocks,
+          plan,
+          protectedIds,
+          nowMs,
+        );
+        if (!applied.changed) return null;
+        const beforeAudit = auditDocumentRedundancy(existing.canonicalBlocks, protectedIds, {
+          style: 'auto',
+        });
+        const afterAudit = auditDocumentRedundancy(applied.blocks, protectedIds, {
+          style: 'auto',
+        });
+        if (!passesStrictRecoveryMonotonicGate(beforeAudit, afterAudit)) return null;
+        nextBlocks = applied.blocks;
+      } else {
+        return null;
+      }
+
+      const nextSig = computeCanonicalSourceSignature(nextBlocks, {
+        transcriptSegmentCount: options.transcriptSegmentCount,
+        noteLanguage: options.noteLanguage,
+        customPrompt: options.customPrompt,
+      });
+      const updated: LectureCanonicalSnapshotRecord = {
+        ...existing,
+        canonicalBlocks: nextBlocks,
+        sourceSignature: nextSig,
+        styleViews: {},
+        lateRecoveryRefresh: existing.lateRecoveryRefresh,
+        updatedAt: nowMs,
       };
       await this.idb.persistUnlocked(updated, epoch, gen);
       return cloneSnapshotRecord(updated);

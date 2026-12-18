@@ -143,6 +143,7 @@ function createControllerHarness(options: {
   consolidateDrafts?: ReturnType<typeof vi.fn>;
   hosted?: HostedSessionAdapter;
   clock?: () => number;
+  sleep?: (ms: number) => Promise<void>;
   summaryStyle?: NoteSummaryStyle;
   finalReviewDepth?: FinalReviewDepth;
 } = {}) {
@@ -178,6 +179,7 @@ function createControllerHarness(options: {
     },
     enableWebSpeechPreview: false,
     clock,
+    sleep: options.sleep,
     delegate: {
       getCaptureMode: () => 'mic',
       getCapturePreferences: () => ({
@@ -1180,5 +1182,388 @@ describe('CanonicalSnapshotStore, SessionTranscriptStore & Lossless Style Toggli
       else (globalThis as { window?: unknown }).window = prevWin;
       controller.dispose();
     }
+  });
+});
+
+describe('Post-Recovery Scoped Cleanup & Canonical Serialization (Tier 3)', () => {
+  const D1_IV =
+    'Khi gửi gói tin, hệ thống thực hiện so khớp địa chỉ đích với lớp mạng cục bộ:\n  - Nếu cùng **Subnet**, gói tin được chuyển tiếp trực tiếp (layer 2).\n  - Nếu khác **Subnet**, gói tin bắt buộc phải đi qua **Default Gateway** (router) để định tuyến sang phân đoạn mạng khác.';
+  const D1_J =
+    'Cơ chế xử lý khi khác **Subnet**:\n  - Nếu đích đến nằm ngoài phân đoạn mạng, hệ thống gửi toàn bộ gói tin tới **Default Gateway**.\n  - Địa chỉ này chính là IP trên cổng kết nối trực tiếp của **Router** với mạng nội bộ.';
+
+  function audioReply(
+    verbatimHeard: string,
+    type: 'paragraph' | 'bullet',
+    contentMd: string,
+    latencyMs = 10,
+  ) {
+    return {
+      rawContent: JSON.stringify({
+        verbatim_heard: verbatimHeard,
+        no_lecture_content: false,
+        ops: [{ op: 'append_block', type, content_md: contentMd }],
+      }),
+      latencyMs,
+    };
+  }
+
+  async function seedClips(
+    audioRecoveryStore: AudioRecoveryStore,
+    lectureId: string,
+    clips: ReadonlyArray<readonly [string, number, number]>,
+  ): Promise<void> {
+    const wav = makeToneWav(1);
+    for (const [bookmarkBlockId, startMs, endMs] of clips) {
+      await audioRecoveryStore.saveFailedClip(
+        {
+          bookmarkBlockId,
+          lectureId,
+          startMs,
+          endMs,
+          state: 'needs_attention',
+          failureCategory: 'network',
+          lastErrorMessage: 'Offline',
+          openSettingsSuggested: false,
+          autoAttemptCount: 1,
+          totalAttemptCount: 1,
+          nextAutoRetryAtMs: null,
+          configFingerprintAtFailure: 'fp',
+          originServiceMode: 'personal',
+          createdAtMs: 1_700_000_000_000,
+          updatedAtMs: 1_700_000_000_000,
+        },
+        wav,
+      );
+    }
+  }
+
+  function createCompletedLecture(store: PcNotebookStore, title: string) {
+    const course = store.saveCourse({ title: 'Net', colorHex: '#2563EB', glossaryHint: '' });
+    const lecture = store.createLecture(course.id, title);
+    store.updateLecture(lecture.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+    return { course, lecture };
+  }
+
+  it('defers post-recovery cleanup during multi-clip outage batch, merges forward-neighbor overlap on settle, and preserves user_locked and Private blocks', async () => {
+    let releaseClip2!: () => void;
+    const clip2Gate = new Promise<void>((resolve) => {
+      releaseClip2 = resolve;
+    });
+    let callCount = 0;
+
+    const completeAudioChunk = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return audioReply(
+          'Khái niệm tổng quan về phân đoạn mạng nội bộ.',
+          'paragraph',
+          'Tổng quan định tuyến liên mạng qua nhiều bộ định tuyến.',
+        );
+      }
+      await clip2Gate;
+      return audioReply('Gửi gói tin so khớp lớp mạng cục bộ cùng subnet và khác subnet.', 'bullet', D1_IV);
+    });
+
+    const { store, controller, audioRecoveryStore } = createControllerHarness({
+      completeAudioChunk,
+      sleep: async () => undefined,
+      summaryStyle: 'auto',
+    });
+    const { lecture } = createCompletedLecture(store, 'Outage Batch Cleanup');
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+      makeBlock({ id: 'bm_1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+      makeBlock({ id: 'bm_2', lectureId: lecture.id, sortKey: 'C', type: 'audio_bookmark', contentMd: 'clip 2', audioStartMs: 25_000, audioEndMs: 45_000 }),
+      makeBlock({ id: 'blk_after_j', lectureId: lecture.id, sortKey: 'D', type: 'bullet', contentMd: D1_J, audioStartMs: 50_000, audioEndMs: 70_000 }),
+      makeBlock({ id: 'blk_locked', lectureId: lecture.id, sortKey: 'E', type: 'bullet', contentMd: D1_J, status: 'user_locked', audioStartMs: 72_000, audioEndMs: 80_000 }),
+      makeBlock({ id: 'blk_priv', lectureId: lecture.id, sortKey: 'F', type: 'bullet', contentMd: D1_J, audioStartMs: 82_000, audioEndMs: 90_000 }),
+    ]);
+
+    const privacyMap = new Map<string, string>([
+      [lecture.id, JSON.stringify({ marked: ['blk_priv'], publicIds: [] })],
+    ]);
+    const prevWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      localStorage: makeMemStorage(),
+      __KEYLEAF_NOTE_PRIVACY__: { snapshots: privacyMap, save: vi.fn().mockResolvedValue(true) },
+    };
+
+    try {
+      await seedClips(audioRecoveryStore, lecture.id, [
+        ['bm_1', 10_000, 25_000],
+        ['bm_2', 25_000, 45_000],
+      ]);
+
+      const batchPromise = controller.audioRecoveryBridge.retryLectureClips(lecture.id);
+      await vi.waitFor(() => expect(callCount).toBe(2));
+      expect(store.getBlocks(lecture.id).some((b) => b.id === 'blk_after_j')).toBe(true);
+
+      releaseClip2();
+      await batchPromise;
+
+      await vi.waitFor(() => {
+        const active = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+        expect(active.some((b) => b.id === 'blk_after_j')).toBe(false);
+        expect(active.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+      });
+
+      const finalActive = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+      expect(finalActive.some((b) => b.id === 'blk_locked' && b.status === 'user_locked')).toBe(true);
+      expect(finalActive.some((b) => b.id === 'blk_priv')).toBe(true);
+    } finally {
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+      controller.dispose();
+    }
+  });
+
+  it('fences cleanup scope strictly at unrecovered audio_bookmark (zero cross-gap merge across bm_2)', async () => {
+    const { store, controller, audioRecoveryStore } = createControllerHarness({
+      completeAudioChunk: vi.fn(async () =>
+        audioReply('Gửi gói tin so khớp địa chỉ đích cùng subnet và khác subnet.', 'bullet', D1_IV),
+      ),
+      sleep: async () => undefined,
+      summaryStyle: 'auto',
+    });
+    const { lecture } = createCompletedLecture(store, 'Cross-Gap Fence');
+    store.setBlocks(lecture.id, [
+      makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+      makeBlock({ id: 'bm_1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+      makeBlock({ id: 'bm_2', lectureId: lecture.id, sortKey: 'C', type: 'audio_bookmark', contentMd: 'unrecovered gap 2', audioStartMs: 25_000, audioEndMs: 45_000 }),
+      makeBlock({ id: 'blk_after_gap', lectureId: lecture.id, sortKey: 'D', type: 'bullet', contentMd: D1_J, audioStartMs: 50_000, audioEndMs: 70_000 }),
+    ]);
+
+    await seedClips(audioRecoveryStore, lecture.id, [['bm_1', 10_000, 25_000]]);
+    await controller.audioRecoveryBridge.retryClip(lecture.id, 'bm_1');
+    await vi.waitFor(() => {
+      const active = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+      expect(active.some((b) => b.contentMd.includes('layer 2'))).toBe(true);
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const active = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+    expect(active.some((b) => b.id === 'bm_2')).toBe(true);
+    expect(active.some((b) => b.id === 'blk_after_gap')).toBe(true);
+    expect(active.find((b) => b.contentMd.includes('layer 2'))?.contentMd).not.toContain('**Router**');
+    controller.dispose();
+  });
+
+  it('serializes async recordLateAudioRecovery -> applyCanonicalCleanup with zero resurrection in canonicalBlocks', async () => {
+    const transcriptStore = new SessionTranscriptStore({ useMemoryOnly: true });
+    let releaseSlowGetSegments!: () => void;
+    let firstGetSegmentsBlocked = false;
+    const origGetSegments = transcriptStore.getSegments.bind(transcriptStore);
+    vi.spyOn(transcriptStore, 'getSegments').mockImplementation(async (lecId) => {
+      if (!firstGetSegmentsBlocked) {
+        firstGetSegmentsBlocked = true;
+        await new Promise<void>((resolve) => {
+          releaseSlowGetSegments = resolve;
+        });
+      }
+      return origGetSegments(lecId);
+    });
+
+    const { store, controller, audioRecoveryStore, snapshotStore } = createControllerHarness({
+      completeAudioChunk: vi.fn(async () =>
+        audioReply('Gửi gói tin so khớp lớp mạng cục bộ và Default Gateway.', 'bullet', D1_IV),
+      ),
+      transcriptStore,
+      summaryStyle: 'auto',
+    });
+    const { lecture } = createCompletedLecture(store, 'Zero Resurrection');
+    const initialBlocks = [
+      makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+      makeBlock({ id: 'bm_1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+      makeBlock({ id: 'blk_after_j', lectureId: lecture.id, sortKey: 'C', type: 'bullet', contentMd: D1_J, audioStartMs: 30_000, audioEndMs: 50_000 }),
+    ];
+    store.setBlocks(lecture.id, initialBlocks);
+    await snapshotStore.ensureCanonicalSnapshot(lecture.id, initialBlocks, { activeStyle: 'auto' });
+
+    await seedClips(audioRecoveryStore, lecture.id, [['bm_1', 10_000, 25_000]]);
+    await controller.audioRecoveryBridge.retryClip(lecture.id, 'bm_1');
+    await vi.waitFor(() => expect(firstGetSegmentsBlocked).toBe(true));
+
+    releaseSlowGetSegments();
+    await vi.waitFor(async () => {
+      const snap = await snapshotStore.getRecord(lecture.id);
+      expect(snap).not.toBeNull();
+      expect(snap!.canonicalBlocks.some((b) => b.id === 'bm_1')).toBe(false);
+      expect(snap!.canonicalBlocks.some((b) => b.id === 'blk_after_j')).toBe(false);
+      expect(snap!.canonicalBlocks.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+    });
+    controller.dispose();
+  });
+
+  it('[M1 + #422] cleans canonicalBlocks atomically in compressed concise view without mutating canvas, preserving lateRecoveryRefresh and resetting styleViews', async () => {
+    const { store, controller, audioRecoveryStore, snapshotStore } = createControllerHarness({
+      completeAudioChunk: vi.fn(async () =>
+        audioReply('Gửi gói tin so khớp địa chỉ đích lớp mạng cục bộ.', 'bullet', D1_IV),
+      ),
+      summaryStyle: 'concise',
+    });
+    const { lecture } = createCompletedLecture(store, 'Compressed Canonical Cleanup');
+
+    const briefBlocks = [
+      makeBlock({ id: 'brief_1', lectureId: lecture.id, sortKey: 'A', type: 'callout', calloutKind: 'note', contentMd: 'Tóm tắt Key Brief không được bị sửa.' }),
+    ];
+    const canonicalBlocks = [
+      makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+      makeBlock({ id: 'bm_c1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+      makeBlock({ id: 'canon_after_j', lectureId: lecture.id, sortKey: 'C', type: 'bullet', contentMd: D1_J, audioStartMs: 30_000, audioEndMs: 50_000 }),
+    ];
+    store.setBlocks(lecture.id, briefBlocks);
+    await snapshotStore.ensureCanonicalSnapshot(lecture.id, canonicalBlocks, { activeStyle: 'concise' });
+    const prevSig = (await snapshotStore.getRecord(lecture.id))!.sourceSignature;
+    await snapshotStore.saveStyleView(lecture.id, {
+      style: 'concise',
+      sourceSignature: prevSig,
+      blocks: briefBlocks,
+      userLockedPreservedCount: 0,
+    });
+
+    await seedClips(audioRecoveryStore, lecture.id, [['bm_c1', 10_000, 25_000]]);
+    await controller.audioRecoveryBridge.retryClip(lecture.id, 'bm_c1');
+
+    await vi.waitFor(async () => {
+      const snap = await snapshotStore.getRecord(lecture.id);
+      expect(snap).not.toBeNull();
+      expect(snap!.canonicalBlocks.some((b) => b.id === 'bm_c1')).toBe(false);
+      expect(snap!.canonicalBlocks.some((b) => b.id === 'canon_after_j')).toBe(false);
+      expect(snap!.canonicalBlocks.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+      expect(snap!.lateRecoveryRefresh?.count).toBe(1);
+      expect(snap!.styleViews).toEqual({});
+      expect(snap!.sourceSignature).not.toBe(prevSig);
+    });
+
+    expect(store.getBlocks(lecture.id).map((b) => b.id)).toEqual(['brief_1']);
+    expect(store.getBlocks(lecture.id)[0]!.contentMd).toBe('Tóm tắt Key Brief không được bị sửa.');
+
+    const beforeFailClosed = await snapshotStore.getRecord(lecture.id);
+    const abortedRes = await snapshotStore.applyCanonicalCleanup(lecture.id, {
+      touchedBlockIds: new Set(beforeFailClosed!.canonicalBlocks.map((b) => b.id)),
+      readProtectedBlockIds: () => null,
+    });
+    expect(abortedRes).toBeNull();
+    controller.dispose();
+  });
+
+  it('cleans contiguous <= 8 backward span after mid-batch page reload, enforces strict M1 in custom mode, and cleans original lecture across mid-batch lecture switch', async () => {
+    let releaseSwitchGate!: () => void;
+    const switchGate = new Promise<void>((resolve) => {
+      releaseSwitchGate = resolve;
+    });
+    const completeAudioChunk = vi.fn(async () => {
+      await switchGate;
+      return audioReply(
+        'Bổ sung thêm ý mới về kiểm tra đường đi định tuyến.',
+        'bullet',
+        '- Kiểm tra tuyến đường thực tế bằng lệnh traceroute trên máy trạm.',
+      );
+    });
+
+    const { store, controller, audioRecoveryStore } = createControllerHarness({
+      completeAudioChunk,
+      summaryStyle: 'custom',
+    });
+    const { course, lecture: lectureA } = createCompletedLecture(store, 'Reloaded Lecture A');
+    const lectureB = store.createLecture(course.id, 'Other Lecture B');
+    store.updateLecture(lectureB.id, { status: 'COMPLETED', endedAt: 1_700_000_100_000 });
+
+    store.setBlocks(lectureA.id, [
+      makeBlock({ id: 'h2_sec', lectureId: lectureA.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+      makeBlock({ id: 'blk_1', lectureId: lectureA.id, sortKey: 'B', type: 'bullet', contentMd: D1_IV, audioStartMs: 10_000, audioEndMs: 20_000 }),
+      makeBlock({ id: 'blk_2', lectureId: lectureA.id, sortKey: 'C', type: 'bullet', contentMd: D1_J, audioStartMs: 20_000, audioEndMs: 30_000 }),
+      makeBlock({ id: 'blk_3', lectureId: lectureA.id, sortKey: 'D', type: 'paragraph', contentMd: 'Mô hình OSI chia thành 7 tầng chức năng riêng biệt.', audioStartMs: 30_000, audioEndMs: 40_000 }),
+      makeBlock({ id: 'blk_4', lectureId: lectureA.id, sortKey: 'E', type: 'paragraph', contentMd: 'Giao thức ARP ánh xạ địa chỉ IP sang địa chỉ MAC.', audioStartMs: 40_000, audioEndMs: 50_000 }),
+      makeBlock({ id: 'blk_5', lectureId: lectureA.id, sortKey: 'F', type: 'paragraph', contentMd: 'Switch hoạt động ở tầng liên kết dữ liệu dựa trên bảng MAC.', audioStartMs: 50_000, audioEndMs: 60_000 }),
+      makeBlock({ id: 'blk_6', lectureId: lectureA.id, sortKey: 'G', type: 'paragraph', contentMd: 'TTL giảm đi 1 tại mỗi chặng router để tránh vòng lặp.', audioStartMs: 60_000, audioEndMs: 70_000 }),
+      makeBlock({ id: 'bm_7', lectureId: lectureA.id, sortKey: 'H', type: 'audio_bookmark', contentMd: 'clip 7', audioStartMs: 75_000, audioEndMs: 90_000 }),
+    ]);
+    store.setBlocks(lectureB.id, [
+      makeBlock({ id: 'b_only', lectureId: lectureB.id, sortKey: 'A', type: 'paragraph', contentMd: 'Bài giảng B hoàn toàn độc lập.' }),
+    ]);
+
+    await seedClips(audioRecoveryStore, lectureA.id, [['bm_7', 75_000, 90_000]]);
+    const retryP = controller.audioRecoveryBridge.retryClip(lectureA.id, 'bm_7');
+    await vi.waitFor(() => expect(completeAudioChunk).toHaveBeenCalledTimes(1));
+
+    store.selectLecture(lectureB.id);
+    releaseSwitchGate();
+    await retryP;
+
+    await vi.waitFor(() => {
+      const activeA = store.getBlocks(lectureA.id).filter((b) => b.status !== 'retracted');
+      expect(activeA.some((b) => b.id === 'bm_7')).toBe(false);
+      expect(activeA.some((b) => b.id === 'blk_2')).toBe(false);
+      const merged1 = activeA.find((b) => b.id === 'blk_1');
+      expect(merged1?.contentMd).toContain('layer 2');
+      expect(merged1?.contentMd).toContain('**Router**');
+    });
+
+    expect(store.getBlocks(lectureB.id)).toHaveLength(1);
+    expect(store.getBlocks(lectureB.id)[0]!.contentMd).toBe('Bài giảng B hoàn toàn độc lập.');
+    controller.dispose();
+  });
+
+  it('[Critic #1] fires emitResolved BEFORE notifySnapshotChanged so 2-clip batches never race cleanup in chronological or compressed canonicalBlocks', async () => {
+    const runTwoClipBatch = async (style: 'auto' | 'concise') => {
+      let clipIdx = 0;
+      const completeAudioChunk = vi.fn(async () => {
+        clipIdx += 1;
+        return clipIdx === 1
+          ? audioReply(
+              'Giới thiệu mở đầu về kiến trúc định tuyến gói tin.',
+              'paragraph',
+              'Mở đầu bài giảng về kiến trúc chuyển tiếp gói tin trên mạng doanh nghiệp.',
+              5,
+            )
+          : audioReply('Gửi gói tin so khớp địa chỉ đích với lớp mạng cục bộ và Default Gateway.', 'bullet', D1_IV, 5);
+      });
+
+      const { store, controller, audioRecoveryStore, snapshotStore } = createControllerHarness({
+        completeAudioChunk,
+        sleep: async () => undefined,
+        summaryStyle: style,
+      });
+      const { lecture } = createCompletedLecture(store, `2-Clip Race ${style}`);
+
+      const canonicalInit = [
+        makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+        makeBlock({ id: 'bm_1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+        makeBlock({ id: 'bm_2', lectureId: lecture.id, sortKey: 'C', type: 'audio_bookmark', contentMd: 'clip 2', audioStartMs: 25_000, audioEndMs: 45_000 }),
+        makeBlock({ id: 'blk_after_j', lectureId: lecture.id, sortKey: 'D', type: 'bullet', contentMd: D1_J, audioStartMs: 50_000, audioEndMs: 70_000 }),
+      ];
+      store.setBlocks(
+        lecture.id,
+        style === 'concise'
+          ? [makeBlock({ id: 'brief_top', lectureId: lecture.id, sortKey: 'A', type: 'callout', calloutKind: 'note', contentMd: 'Brief không đổi.' })]
+          : canonicalInit,
+      );
+      await snapshotStore.ensureCanonicalSnapshot(lecture.id, canonicalInit, { activeStyle: style });
+
+      await seedClips(audioRecoveryStore, lecture.id, [
+        ['bm_1', 10_000, 25_000],
+        ['bm_2', 25_000, 45_000],
+      ]);
+      await controller.audioRecoveryBridge.retryLectureClips(lecture.id);
+
+      await new Promise((r) => setTimeout(r, 60));
+      const snap = await snapshotStore.getRecord(lecture.id);
+      expect(snap).not.toBeNull();
+      expect(snap!.canonicalBlocks.some((b) => b.id === 'bm_1' || b.id === 'bm_2' || b.id === 'blk_after_j')).toBe(false);
+      expect(snap!.canonicalBlocks.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+
+      const liveActive = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+      if (style === 'auto') {
+        expect(liveActive.some((b) => b.id === 'bm_1' || b.id === 'bm_2' || b.id === 'blk_after_j')).toBe(false);
+        expect(liveActive.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+      } else {
+        expect(liveActive.map((b) => b.id)).toEqual(['brief_top']);
+      }
+      controller.dispose();
+    };
+
+    await runTwoClipBatch('auto');
+    await runTwoClipBatch('concise');
   });
 });

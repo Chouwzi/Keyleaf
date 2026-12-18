@@ -46,6 +46,8 @@ export interface AudioRecoveryResolvedEvent {
   readonly endMs: number;
   readonly insertedBlockIds: readonly string[];
   readonly insertedBlocks: readonly NoteBlock[];
+  readonly updatedBlocks?: readonly NoteBlock[];
+  readonly bookmarkRetracted?: boolean;
   readonly outcome: 'spliced' | 'retracted_silence';
   readonly manual: boolean;
   readonly verbatimTranscript?: string;

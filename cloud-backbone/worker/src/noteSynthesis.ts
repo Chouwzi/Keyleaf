@@ -1296,6 +1296,7 @@ function buildSystemInstruction(
   courseGlossary?: string,
   preferences?: Partial<StudioPreferences>,
   enableVisualCues: boolean = false,
+  isBackfillGap: boolean = false,
 ): string {
   const style = preferences?.summaryStyle ?? 'auto';
   const custom = style === 'custom' ? sanitizeCustomInstruction(preferences?.customSummaryPrompt) : '';
@@ -1344,10 +1345,14 @@ function buildSystemInstruction(
           : 'Reorganization & Idempotency: enforce 1 singleton h1 at top, consolidate 1-bullet orphan h2s and repeated headings into cohesive h2 chapters following Style below, use causal prose + 2-space indented sub-bullets, emit GFM tables ONLY for >=3 parallel items with concise cells, merge adjacent fragmented numbered blocks, deduplicate paraphrased blocks, and retract YouTube/housekeeping spam.';
     actionNote = `${reviewShape} Never insert rewrites without retracting superseded originals; if existingBlocks already match Style cleanly without redundancy, return mutations:[]. Also include optional "suggestedQuestions" with up to 2 short, concrete follow-up questions grounded in these notes (in the lecture language, plain text, max 85 chars each).`;
   } else {
-    actionNote =
+    const baseChunkNote =
       style === 'meeting'
         ? `Delta & Meeting Fidelity: emit ONLY new substantive facts not already covered in existingBlocks; ${WORKER_MEETING_HEDGE_RULE}`
         : 'Delta & No Dupes: emit ONLY new substantive facts not already covered in existingBlocks; never repeat a concept as both a list and a table; extend existing GFM tables via update instead of emitting duplicate tables.';
+    const backfillDirective = isBackfillGap
+      ? ' BACKFILL_GAP_RULE: existingBlocks are ordered chronologically around the missing gap; NEVER emit retract or replace targeting any existingBlocks entry; when this clip elaborates the same concept as a preceding non-readOnly block, prefer ONE monotonic update preserving all existing facts instead of inserting a duplicate block; if the clip is already covered by surrounding blocks, return mutations:[].'
+      : '';
+    actionNote = `${baseChunkNote}${backfillDirective}`;
   }
 
   const visualCuesNote =
@@ -3470,12 +3475,17 @@ export class NoteSynthesisModule {
     }
 
     const enableVisualCues = input.action === 'chunk_synthesis' && input.enableVisualCues === true;
+    const isBackfillGap =
+      input.action === 'chunk_synthesis' &&
+      typeof input.transcriptHint === 'string' &&
+      input.transcriptHint.startsWith('BACKFILL_GAP_');
     const systemInstruction = buildSystemInstruction(
       input.action,
       [...lockedBlockIds],
       input.courseGlossary,
       preferences,
       enableVisualCues,
+      isBackfillGap,
     );
 
     const { outline, blocksSinceHeading } = computeOutlineAndHeadingCadence(existingBlocks);

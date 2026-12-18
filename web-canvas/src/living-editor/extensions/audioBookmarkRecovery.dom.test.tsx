@@ -538,4 +538,188 @@ describe('AudioBookmark recovery UI, outage folding, and ScrollAnchor stability'
     ctrl.dispose();
     scrollEl.remove();
   });
+
+  it('[Blocker 2.1 + #422] executes off-screen above-viewport [update, retract(audio_recovery_merged)] synchronously under ONE viewport anchor lock', async () => {
+    vi.useFakeTimers();
+    try {
+      const bPrev: NoteBlock = {
+        id: 'blk_prev',
+        lectureId: 'lec_1',
+        sortKey: 'A',
+        type: 'bullet',
+        contentMd: '- Nếu khác **Subnet**, gói tin đi qua **Default Gateway**.',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 10_000,
+        audioEndMs: 25_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1_700_000_000_000,
+      };
+      const bmAbove = makeBookmark('bm_merged', 'B', 25_000, 45_000);
+      const bAnchor: NoteBlock = {
+        id: 'blk_visible_anchor',
+        lectureId: 'lec_1',
+        sortKey: 'C',
+        type: 'paragraph',
+        contentMd: 'Đoạn người dùng đang đọc trong khung nhìn.',
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 50_000,
+        audioEndMs: 70_000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1_700_000_000_000,
+      };
+
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      mountedContainer = container;
+      mountedRoot = createRoot(container);
+
+      const renderEditor = async (
+        blocks: NoteBlock[],
+        revision: number,
+        pendingPatch: { lectureId: string; revision: number; mutations: import('../../bridge-client/types').BlockDelta[] } | null,
+      ) => {
+        await act(async () => {
+          mountedRoot!.render(
+            <I18nProvider>
+              <ToastProvider>
+                <LivingEditor
+                  lectureId="lec_1"
+                  revision={revision}
+                  hydrateGeneration={1}
+                  blocks={blocks}
+                  pendingPatch={pendingPatch}
+                  mode="live"
+                  theme="light"
+                  activePlaybackMs={null}
+                  highlightedBlockId={null}
+                  onSeekAudio={vi.fn()}
+                  audioRecoveryByBlockId={{
+                    bm_merged: makeRecoveryView('bm_merged', 25_000, 45_000, { state: 'retrying' }),
+                  }}
+                  onRetryAudioClip={vi.fn()}
+                  onRetryLectureAudioClips={vi.fn()}
+                  onDismissAudioClip={vi.fn()}
+                  onOpenSettings={vi.fn()}
+                  onPatchConsumed={vi.fn()}
+                />
+              </ToastProvider>
+            </I18nProvider>,
+          );
+          await Promise.resolve();
+        });
+      };
+
+      await renderEditor([bPrev, bmAbove, bAnchor], 1, null);
+
+      const scrollHost = container.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+      expect(scrollHost).not.toBeNull();
+      let currentScrollTop = 260;
+      Object.defineProperty(scrollHost, 'scrollTop', {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: (v: number) => {
+          currentScrollTop = v;
+        },
+      });
+      Object.defineProperty(scrollHost, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(scrollHost, 'scrollHeight', { configurable: true, get: () => 1400 });
+      scrollHost.getBoundingClientRect = () =>
+        ({ top: 0, bottom: 500, left: 0, right: 800, width: 800, height: 500, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+      // Unpin scroll anchor by simulating user scrolling up to read bAnchor (leaving bPrev + bmAbove ABOVE viewport)
+      const prevEl = scrollHost.querySelector<HTMLElement>('[data-block-id="blk_prev"]')!;
+      const bmEl = scrollHost.querySelector<HTMLElement>('[data-block-id="bm_merged"]')!;
+      const anchorEl = scrollHost.querySelector<HTMLElement>('[data-block-id="blk_visible_anchor"]')!;
+      expect(prevEl).not.toBeNull();
+      expect(bmEl).not.toBeNull();
+      expect(anchorEl).not.toBeNull();
+
+      // Dynamic layout engine mock: computes exact live rects synchronously on every getBoundingClientRect()
+      // (matching real browser forced reflow during restoreViewportAnchor):
+      // scrollTop = 260 -> bPrev docY=0..60 (grows to 110 on update),
+      // bmAbove docY=60..130 (removed on retract),
+      // bAnchor docY=320..380 (top=60 inside viewport; net -20px shift above viewport!)
+      const attachDynamicRects = () => {
+        const readLayout = () => {
+          const hasBm = scrollHost.querySelector('[data-block-id="bm_merged"]') !== null;
+          const prevUpdated = (scrollHost.querySelector('[data-block-id="blk_prev"]')?.textContent ?? '').includes('Router');
+          const prevH = prevUpdated ? 110 : 60;
+          const bmH = hasBm ? 70 : 0;
+          const spacer = 190;
+          return { prevH, bmH, spacer };
+        };
+        const makeRect = (top: number, height: number): DOMRect =>
+          ({ top, bottom: top + height, left: 0, right: 800, width: 800, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+
+        const prevNode = scrollHost.querySelector<HTMLElement>('[data-block-id="blk_prev"]');
+        if (prevNode) {
+          prevNode.getBoundingClientRect = () => {
+            const { prevH } = readLayout();
+            return makeRect(0 - currentScrollTop, prevH);
+          };
+        }
+        const bmNode = scrollHost.querySelector<HTMLElement>('[data-block-id="bm_merged"]');
+        if (bmNode) {
+          bmNode.getBoundingClientRect = () => {
+            const { prevH, bmH } = readLayout();
+            return makeRect(prevH - currentScrollTop, bmH);
+          };
+        }
+        const anchorNode = scrollHost.querySelector<HTMLElement>('[data-block-id="blk_visible_anchor"]');
+        if (anchorNode) {
+          anchorNode.getBoundingClientRect = () => {
+            const { prevH, bmH, spacer } = readLayout();
+            return makeRect(prevH + bmH + spacer - currentScrollTop, 60);
+          };
+        }
+      };
+      attachDynamicRects();
+
+      // Trigger user scroll event so ScrollAnchorController transitions to unpinned
+      await act(async () => {
+        scrollHost.dispatchEvent(new Event('scroll'));
+        await Promise.resolve();
+      });
+
+      const anchorTopBefore = scrollHost
+        .querySelector<HTMLElement>('[data-block-id="blk_visible_anchor"]')!
+        .getBoundingClientRect().top;
+
+      const updatedPrev: NoteBlock = {
+        ...bPrev,
+        contentMd:
+          '- Nếu khác **Subnet**, gói tin đi qua **Default Gateway**.\n- Địa chỉ này chính là IP trên cổng của **Router**.',
+        revision: 2,
+      };
+
+      // Deliver [update(blk_prev), retract(bm_merged, reason: 'audio_recovery_merged')]
+      await renderEditor([updatedPrev, bAnchor], 2, {
+        lectureId: 'lec_1',
+        revision: 2,
+        mutations: [
+          { type: 'update', block: updatedPrev },
+          { type: 'retract', blockId: 'bm_merged', reason: 'audio_recovery_merged' },
+        ],
+      });
+
+      // CRITICAL: WITHOUT advancing any 200ms async retract timers, bm_merged MUST ALREADY be removed synchronously!
+      expect(scrollHost.querySelector('[data-block-id="bm_merged"]')).toBeNull();
+      expect(scrollHost.querySelector('[data-block-id="blk_prev"]')?.textContent).toContain('Router');
+
+      // And scrollTop MUST already be adjusted synchronously (-20px: +50 update - 70 retract) so visible anchor stayed locked!
+      expect(currentScrollTop).toBe(240);
+      const anchorTopAfter = scrollHost
+        .querySelector<HTMLElement>('[data-block-id="blk_visible_anchor"]')!
+        .getBoundingClientRect().top;
+      expect(anchorTopAfter).toBe(anchorTopBefore);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -1605,6 +1605,11 @@ export function LivingEditor({
       allowStaleComposition,
     );
 
+    const resolveFoldLead = (blockId: string): string | undefined => {
+      const entry = outageFoldMapRef.current.get(blockId);
+      return entry?.role === 'follower' ? entry.groupId : undefined;
+    };
+
     // For off-screen above-viewport audio recovery while unpinned, skip invisible retract/insert
     // animation timers and splice the entire recovery batch synchronously inside ONE
     // ViewportAnchor lock so lower reading blocks never shift.
@@ -1615,14 +1620,19 @@ export function LivingEditor({
     if (batchScrollAnchor && !batchScrollAnchor.isPinned()) {
       for (const m of mutations) {
         if (m.type === 'replace' && m.reason === 'audio_recovery') {
-          const foldEntry = outageFoldMapRef.current.get(m.retractedBlockId);
-          const fallbackLeadId = foldEntry?.role === 'follower' ? foldEntry.groupId : undefined;
-          if (batchScrollAnchor.isBlockAboveViewport(m.retractedBlockId, fallbackLeadId)) {
+          if (batchScrollAnchor.isBlockAboveViewport(m.retractedBlockId, resolveFoldLead(m.retractedBlockId))) {
             batchHasOffscreenRecovery = true;
             offscreenReplaceLeadIds.add(m.retractedBlockId);
             offscreenRecoveryIds.add(m.retractedBlockId);
             offscreenRecoveryIds.add(m.replacement.id);
           }
+        } else if (
+          m.type === 'retract' &&
+          (m.reason === 'audio_recovery_merged' || m.reason === 'audio_recovery_deduped') &&
+          batchScrollAnchor.isBlockAboveViewport(m.blockId, resolveFoldLead(m.blockId))
+        ) {
+          batchHasOffscreenRecovery = true;
+          offscreenRecoveryIds.add(m.blockId);
         } else if (
           m.type === 'insert' &&
           batchHasOffscreenRecovery &&
@@ -1630,6 +1640,13 @@ export function LivingEditor({
           offscreenRecoveryIds.has(m.afterBlockId)
         ) {
           offscreenRecoveryIds.add(m.block.id);
+        }
+      }
+      if (batchHasOffscreenRecovery) {
+        for (const m of mutations) {
+          if (m.type === 'update' && batchScrollAnchor.isBlockAboveViewport(m.block.id)) {
+            offscreenRecoveryIds.add(m.block.id);
+          }
         }
       }
     }
@@ -1740,8 +1757,10 @@ export function LivingEditor({
             }
             pendingIns.block = delta.block;
           } else if (!replacedDeferredRef.current.has(delta.block.id)) {
-            const updateExcludes = new Set<string>([delta.block.id]);
-            if (scrollAnchorRef.current) {
+            if (batchAnchorSnapshot && offscreenRecoveryIds.has(delta.block.id)) {
+              updateBlockInEditor(targetEditor, delta.block);
+            } else if (scrollAnchorRef.current) {
+              const updateExcludes = new Set<string>([delta.block.id]);
               scrollAnchorRef.current.runPreservingViewportAnchor(
                 () => updateBlockInEditor(targetEditor, delta.block),
                 updateExcludes,
@@ -1798,6 +1817,19 @@ export function LivingEditor({
               replacedDeferredRef.current.set(delta.blockId, resolved.prevBlockId);
             }
             pendingDeferredInsertsRef.current.delete(delta.blockId);
+            break;
+          }
+          if (batchAnchorSnapshot && offscreenRecoveryIds.has(delta.blockId)) {
+            const resolved = resolveRetractedPredecessor(
+              anchorState,
+              targetEditor.state.doc,
+              delta.blockId,
+            );
+            if (resolved.found && resolved.prevBlockId !== delta.blockId) {
+              replacedDeferredRef.current.set(delta.blockId, resolved.prevBlockId);
+            }
+            deleteBlockFromEditor(targetEditor, delta.blockId, { force: true });
+            scrollAnchorRef.current?.refreshObservedBlocks();
             break;
           }
           if (!queuedRetractIds.has(delta.blockId)) {
