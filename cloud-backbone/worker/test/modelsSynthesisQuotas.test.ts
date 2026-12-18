@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { generateEs256KeyPair, signEs256Jwt } from '../src/auth';
+import { clearModelsCatalogCache } from '../src/d1Storage';
 import { createCloudBackboneWorker } from '../src/index';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
 import { handleR2AudioUpload } from '../src/r2Audio';
@@ -145,6 +146,7 @@ describe('Model Catalog (/v1/models), WAV+OGG Streaming Synthesis, Rate Limits, 
            )`,
         )
         .run();
+      clearModelsCatalogCache(db);
 
       const disabledModelRes = await worker.fetch(
         new Request('https://api.keyleaf.dev/v1/synthesis/polish', {

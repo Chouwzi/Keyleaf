@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { createDefaultSystemConfig } from '../src/adminStore';
 import { D1AdminStore } from '../src/d1Storage';
 import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
@@ -7,10 +8,15 @@ import {
   MAX_WAV_AUDIO_BYTES,
   NoteSynthesisModule,
 } from '../src/noteSynthesis';
+import { enforceRateLimit } from '../src/rateLimit';
 import {
   base64ToBytes,
   bytesToBase64,
   CloudApiError,
+  type D1DatabaseLike,
+  type D1ExecResultLike,
+  type D1PreparedStatementLike,
+  type D1ResultLike,
   type ExecutionContextLike,
   type WorkerEnv,
 } from '../src/types';
@@ -1025,5 +1031,455 @@ describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () =>
     expect((caughtErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
     expect(aborted).toBe(true);
     expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+interface RecordedD1Roundtrip {
+  kind: 'first' | 'all' | 'run' | 'batch';
+  queries: string[];
+}
+
+/**
+ * Test-only D1 counting proxy wrapping a real `SqliteD1TestDatabase` to measure exact
+ * D1 network roundtrips (`first`, `all`, `run`, `batch`) without any test hooks in production code.
+ */
+class CountingD1Database implements D1DatabaseLike {
+  readonly ops: RecordedD1Roundtrip[] = [];
+  private readonly rawByProxy = new WeakMap<
+    D1PreparedStatementLike,
+    { raw: D1PreparedStatementLike; query: string }
+  >();
+
+  constructor(private readonly inner: SqliteD1TestDatabase) {}
+
+  resetOps(): void {
+    this.ops.length = 0;
+  }
+
+  private wrapStatement(raw: D1PreparedStatementLike, query: string): D1PreparedStatementLike {
+    const ops = this.ops;
+    const wrap = (nextRaw: D1PreparedStatementLike) => this.wrapStatement(nextRaw, query);
+    const proxy: D1PreparedStatementLike = {
+      bind: (...values: unknown[]) => wrap(raw.bind(...values)),
+      first: <T = Record<string, unknown>>(colName?: string) => {
+        ops.push({ kind: 'first', queries: [query] });
+        return raw.first<T>(colName);
+      },
+      run: <T = Record<string, unknown>>() => {
+        ops.push({ kind: 'run', queries: [query] });
+        return raw.run<T>();
+      },
+      all: <T = Record<string, unknown>>() => {
+        ops.push({ kind: 'all', queries: [query] });
+        return raw.all<T>();
+      },
+    };
+    this.rawByProxy.set(proxy, { raw, query });
+    return proxy;
+  }
+
+  prepare(query: string): D1PreparedStatementLike {
+    return this.wrapStatement(this.inner.prepare(query), query);
+  }
+
+  batch<T = Record<string, unknown>>(
+    statements: readonly D1PreparedStatementLike[],
+  ): Promise<D1ResultLike<T>[]> {
+    const rawStatements: D1PreparedStatementLike[] = [];
+    const queries: string[] = [];
+    for (const stmt of statements) {
+      const entry = this.rawByProxy.get(stmt);
+      if (entry) {
+        rawStatements.push(entry.raw);
+        queries.push(entry.query);
+      } else {
+        rawStatements.push(stmt);
+        queries.push('');
+      }
+    }
+    this.ops.push({ kind: 'batch', queries });
+    return this.inner.batch<T>(rawStatements);
+  }
+
+  exec(query: string): Promise<D1ExecResultLike> {
+    return this.inner.exec(query);
+  }
+}
+
+describe('P2: D1 Roundtrip Reduction — Batched Rate Limits & Isolate TTL Caches (6 -> 3 Roundtrips)', () => {
+  test('Layer 1: enforceRateLimit batches synthesis (2 specs) and vision (3 specs) into 1 single db.batch() call, enforces 429 + Retry-After, and never burns longer buckets on short-window 429', async () => {
+    const rawDb = await SqliteD1TestDatabase.createMigrated();
+    const countingDb = new CountingD1Database(rawDb);
+    const store = new D1AdminStore(countingDb, { clock: () => FIXED_NOW });
+    const baseLimits = createDefaultSystemConfig(FIXED_NOW).rateLimits;
+
+    try {
+      // 1. Synthesis (2 specs: 1m + 1d) -> MUST use 1 single db.batch() and 0 individual first() calls
+      countingDb.resetOps();
+      await enforceRateLimit({
+        group: 'synthesis',
+        userId: 'u-p2-syn',
+        clientIp: '203.0.113.10',
+        store,
+        rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+        nowMs: FIXED_NOW,
+      });
+      expect(countingDb.ops).toHaveLength(1);
+      expect(countingDb.ops[0]!.kind).toBe('batch');
+      expect(countingDb.ops[0]!.queries).toHaveLength(2);
+      expect(countingDb.ops.filter((op) => op.kind === 'first')).toHaveLength(0);
+
+      // 2nd synthesis call passes, 3rd hits 1m cap -> 429 RATE_LIMITED with retryAfterSeconds >= 1
+      await enforceRateLimit({
+        group: 'synthesis',
+        userId: 'u-p2-syn',
+        clientIp: '203.0.113.10',
+        store,
+        rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+        nowMs: FIXED_NOW,
+      });
+      countingDb.resetOps();
+      let synErr: unknown = null;
+      try {
+        await enforceRateLimit({
+          group: 'synthesis',
+          userId: 'u-p2-syn',
+          clientIp: '203.0.113.10',
+          store,
+          rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+          nowMs: FIXED_NOW,
+        });
+      } catch (err) {
+        synErr = err;
+      }
+      expect(synErr).toBeInstanceOf(CloudApiError);
+      expect((synErr as CloudApiError).status).toBe(429);
+      expect((synErr as CloudApiError).code).toBe('RATE_LIMITED');
+      expect((synErr as CloudApiError).retryAfterSeconds).toBeGreaterThanOrEqual(1);
+      expect(countingDb.ops).toHaveLength(1);
+      expect(countingDb.ops[0]!.kind).toBe('batch');
+
+      // 1d bucket MUST still be 2 (not 3!) after the 1m-blocked 3rd call
+      const synDayRow = await rawDb
+        .prepare(`SELECT request_count FROM rate_limit_buckets WHERE bucket_key = ?`)
+        .bind('rl:syn:1d:u:u-p2-syn')
+        .first<{ request_count: number }>();
+      expect(synDayRow?.request_count).toBe(2);
+
+      // Verify daily bucket enforcement independently in a later minute
+      for (let m = 1; m <= 3; m += 1) {
+        await enforceRateLimit({
+          group: 'synthesis',
+          userId: 'u-p2-syn',
+          clientIp: '203.0.113.10',
+          store,
+          rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+          nowMs: FIXED_NOW + m * 61_000,
+        });
+      }
+      let synDayErr: unknown = null;
+      try {
+        await enforceRateLimit({
+          group: 'synthesis',
+          userId: 'u-p2-syn',
+          clientIp: '203.0.113.10',
+          store,
+          rateLimits: { ...baseLimits, synthesisPerMin: 2, synthesisPerDay: 5 },
+          nowMs: FIXED_NOW + 4 * 61_000,
+        });
+      } catch (err) {
+        synDayErr = err;
+      }
+      expect(synDayErr).toBeInstanceOf(CloudApiError);
+      expect((synDayErr as CloudApiError).status).toBe(429);
+      expect((synDayErr as CloudApiError).retryAfterSeconds).toBeGreaterThan(60);
+
+      // 2. Vision (3 specs: 1m + 1h + 30d) -> MUST use 1 single db.batch() of 3 statements
+      countingDb.resetOps();
+      await enforceRateLimit({
+        group: 'vision',
+        userId: 'u-p2-vis',
+        clientIp: '203.0.113.11',
+        store,
+        rateLimits: baseLimits,
+        nowMs: FIXED_NOW,
+      });
+      expect(countingDb.ops).toHaveLength(1);
+      expect(countingDb.ops[0]!.kind).toBe('batch');
+      expect(countingDb.ops[0]!.queries).toHaveLength(3);
+      expect(countingDb.ops.filter((op) => op.kind === 'first')).toHaveLength(0);
+
+      const visRows = (
+        await rawDb
+          .prepare(`SELECT bucket_key, request_count FROM rate_limit_buckets WHERE bucket_key LIKE 'rl:vis:%:u:u-p2-vis'`)
+          .all<{ bucket_key: string; request_count: number }>()
+      ).results;
+      expect(visRows).toHaveLength(3);
+      expect(visRows.every((r) => r.request_count === 1)).toBe(true);
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  test('Layer 1: D1AdminStore caches listModels({includeUsageStats:false}) & listProviderKeys("gemini") for 30s with defensive cloning, mutation invalidation, and TTL expiry', async () => {
+    const rawDb = await SqliteD1TestDatabase.createMigrated();
+    const countingDb = new CountingD1Database(rawDb);
+    let nowMs = FIXED_NOW;
+    const makeStore = () => new D1AdminStore(countingDb, { clock: () => nowMs });
+
+    const countSelectsMatching = (table: string) =>
+      countingDb.ops.filter(
+        (op) =>
+          (op.kind === 'all' || op.kind === 'first') &&
+          op.queries.some((q) => /SELECT/i.test(q) && q.includes(table)),
+      ).length;
+
+    try {
+      // Warm seeding once via a first read
+      const initialModels = await makeStore().listModels({ includeUsageStats: false });
+      expect(initialModels.length).toBeGreaterThanOrEqual(1);
+
+      // 1. Two consecutive listModels({ includeUsageStats: false }) calls across fresh D1AdminStore instances
+      // within 30s execute 0 additional SELECT * FROM ai_models queries!
+      countingDb.resetOps();
+      const firstRead = await makeStore().listModels({ includeUsageStats: false });
+      const secondRead = await makeStore().listModels({ includeUsageStats: false });
+      expect(countSelectsMatching('ai_models')).toBe(0);
+      expect(secondRead).toEqual(firstRead);
+
+      // Defensive clone: mutating returned model & its roles array must NOT corrupt cached state
+      firstRead[0]!.displayName = 'MUTATED_BY_CALLER';
+      firstRead[0]!.roles.push('deep');
+      const thirdRead = await makeStore().listModels({ includeUsageStats: false });
+      expect(thirdRead[0]!.displayName).not.toBe('MUTATED_BY_CALLER');
+      expect(countSelectsMatching('ai_models')).toBe(0);
+
+      // createModel invalidates cache immediately
+      await makeStore().createModel({
+        id: 'gemini-p2-cache-test',
+        displayName: 'P2 Cache Test Model',
+        provider: 'gemini',
+        tier: 'balanced',
+        roles: ['fast'],
+        enabled: true,
+        supportsAudio: true,
+        supportsNativeOgg: true,
+        supportsStreaming: true,
+        priority: 50,
+        maxContextTokens: 1_000_000,
+        inputCostPer1mUsd: 0.2,
+        outputCostPer1mUsd: 0.8,
+        description: 'Cache invalidation test model',
+        setAsDefaultFast: false,
+        setAsDefaultDeep: false,
+      });
+      countingDb.resetOps();
+      const afterCreate = await makeStore().listModels({ includeUsageStats: false });
+      expect(afterCreate.some((m) => m.id === 'gemini-p2-cache-test')).toBe(true);
+      expect(countSelectsMatching('ai_models')).toBe(1);
+
+      // updateModel invalidates cache immediately
+      await makeStore().updateModel('gemini-p2-cache-test', { displayName: 'Updated P2 Model' });
+      const afterUpdate = await makeStore().listModels({ includeUsageStats: false });
+      expect(afterUpdate.find((m) => m.id === 'gemini-p2-cache-test')?.displayName).toBe('Updated P2 Model');
+
+      // setDefaultModel invalidates cache immediately
+      await makeStore().setDefaultModel('gemini-p2-cache-test', 'fast');
+      const afterDefault = await makeStore().listModels({ includeUsageStats: false });
+      expect(afterDefault.find((m) => m.id === 'gemini-p2-cache-test')?.isDefaultFast).toBe(true);
+
+      // Switch default back & deleteModel invalidates cache immediately
+      await makeStore().setDefaultModel(initialModels[0]!.id, 'fast');
+      await makeStore().deleteModel('gemini-p2-cache-test');
+      const afterDelete = await makeStore().listModels({ includeUsageStats: false });
+      expect(afterDelete.some((m) => m.id === 'gemini-p2-cache-test')).toBe(false);
+
+      // TTL expiry: advancing clock by 30_001ms forces a fresh D1 read
+      countingDb.resetOps();
+      await makeStore().listModels({ includeUsageStats: false });
+      expect(countSelectsMatching('ai_models')).toBe(0);
+      nowMs += 30_001;
+      await makeStore().listModels({ includeUsageStats: false });
+      expect(countSelectsMatching('ai_models')).toBe(1);
+
+      // 2. Provider keys cache: 2 reads within 30s execute only 1 SELECT FROM provider_api_keys
+      countingDb.resetOps();
+      const keys1 = await makeStore().listProviderKeys('gemini');
+      const keys2 = await makeStore().listProviderKeys('gemini');
+      expect(keys1).toEqual([]);
+      expect(keys2).toEqual([]);
+      expect(countSelectsMatching('provider_api_keys')).toBe(1);
+
+      // createProviderKey invalidates cache immediately
+      await makeStore().createProviderKey({
+        id: 'gkey_p2_cache_1',
+        provider: 'gemini',
+        label: 'P2 Key 1',
+        maskedHint: 'AIza...p201',
+        keyFingerprint: 'a'.repeat(64),
+        encryptedSecret: 'v1:AAAAAAAAAAAAAAAA:BBBBBBBBBBBBBBBBBBBBBBBB',
+        enabled: true,
+        weight: 1,
+        status: 'healthy',
+        createdAt: nowMs,
+        updatedAt: nowMs,
+      });
+      countingDb.resetOps();
+      const afterKeyCreate = await makeStore().listProviderKeys('gemini');
+      expect(afterKeyCreate).toHaveLength(1);
+      expect(afterKeyCreate[0]!.label).toBe('P2 Key 1');
+      expect(countSelectsMatching('provider_api_keys')).toBe(1);
+
+      // Defensive clone on listProviderKeys
+      countingDb.resetOps();
+      afterKeyCreate[0]!.label = 'MUTATED_KEY';
+      const clonedKeyRead = await makeStore().listProviderKeys('gemini');
+      expect(clonedKeyRead[0]!.label).toBe('P2 Key 1');
+      expect(countSelectsMatching('provider_api_keys')).toBe(0);
+
+      // updateProviderKey invalidates cache immediately
+      await makeStore().updateProviderKey('gkey_p2_cache_1', {
+        label: 'Renamed P2 Key',
+        updatedAt: nowMs + 10,
+      });
+      const afterKeyUpdate = await makeStore().listProviderKeys('gemini');
+      expect(afterKeyUpdate[0]!.label).toBe('Renamed P2 Key');
+
+      // Failure stat update (cooldown / errorsDelta > 0) invalidates cache immediately
+      await makeStore().updateProviderKeyStats('gkey_p2_cache_1', {
+        status: 'cooldown',
+        cooldownUntil: nowMs + 15_000,
+        consecutiveErrors: 1,
+        lastErrorCode: 'HTTP_504',
+        lastUsedAt: nowMs + 20,
+        requestsDelta: 0,
+        errorsDelta: 1,
+        updatedAt: nowMs + 20,
+      });
+      countingDb.resetOps();
+      const afterKeyFail = await makeStore().listProviderKeys('gemini');
+      expect(afterKeyFail[0]!.status).toBe('cooldown');
+      expect(afterKeyFail[0]!.lastErrorCode).toBe('HTTP_504');
+      expect(countSelectsMatching('provider_api_keys')).toBe(1);
+
+      // TTL expiry for provider_api_keys (30_001ms)
+      countingDb.resetOps();
+      await makeStore().listProviderKeys('gemini');
+      expect(countSelectsMatching('provider_api_keys')).toBe(0);
+      nowMs += 30_001;
+      await makeStore().listProviderKeys('gemini');
+      expect(countSelectsMatching('provider_api_keys')).toBe(1);
+
+      // deleteProviderKey invalidates cache immediately
+      await makeStore().deleteProviderKey('gkey_p2_cache_1');
+      const afterKeyDelete = await makeStore().listProviderKeys('gemini');
+      expect(afterKeyDelete).toHaveLength(0);
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  test('Layer 2: warm POST /v1/synthesis/chunk_synthesis cuts pre-Gemini D1 roundtrips from 6 to <= 3 (0 ai_models, 0 provider_api_keys, 0 system_config, 1 rate_limit batch)', async () => {
+    const rawDb = await SqliteD1TestDatabase.createMigrated();
+    const countingDb = new CountingD1Database(rawDb);
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('p2-e2e-kid');
+    let nowMs = FIXED_NOW;
+    const env: WorkerEnv = {
+      DB: countingDb,
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ALLOWED_ORIGINS: 'https://app.keyleaf.dev',
+      KEY_ENCRYPTION_SECRET: 'p2-vault-master-secret-32-chars-ok',
+    };
+
+    try {
+      // Seed 1 encrypted DB Gemini key so provider_api_keys path is genuinely exercised
+      const seedPool = new GeminiKeyPool({
+        store: new D1AdminStore(countingDb, { env, clock: () => nowMs }),
+        env,
+        runtime: new GeminiKeyPoolRuntime(),
+        clock: () => nowMs,
+      });
+      await seedPool.addKeys([{ apiKey: 'AIzaTestP2WarmRoundtripKey1234567890', label: 'Warm Key' }]);
+
+      let preGeminiOpsSnapshot: RecordedD1Roundtrip[] = [];
+      const worker = createCloudBackboneWorker({
+        clock: () => nowMs,
+        logSink: () => {},
+        fetchFn: (async () => {
+          preGeminiOpsSnapshot = [...countingDb.ops];
+          return makeGeminiOkResponse('Warm D1 synthesis response');
+        }) as typeof fetch,
+      });
+
+      const pendingBg: Promise<unknown>[] = [];
+      const ctx: ExecutionContextLike = {
+        waitUntil: (p) => {
+          pendingBg.push(p);
+        },
+      };
+
+      const regRes = await worker.fetch(
+        new Request('https://api.keyleaf.dev/v1/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'p2-warm@keyleaf.dev',
+            password: 'P2WarmPassword!2026',
+          }),
+        }),
+        env,
+        ctx,
+      );
+      expect(regRes.status).toBe(201);
+      const { accessToken } = (await regRes.json()) as { accessToken: string };
+      await Promise.all(pendingBg.splice(0));
+
+      const makeSynthesisReq = (lectureId: string) =>
+        new Request('https://api.keyleaf.dev/v1/synthesis/chunk_synthesis', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            lectureId,
+            transcriptHint: 'Warm synthesis chunk',
+            existingBlocks: [],
+          }),
+        });
+
+      // Request 1 (warms isolate caches: system_config, ai_models, provider_api_keys)
+      const res1 = await worker.fetch(makeSynthesisReq('lec-p2-1'), env, ctx);
+      expect(res1.status).toBe(200);
+      await Promise.all(pendingBg.splice(0));
+
+      // Request 2 (warm cache, 1 second later — within 10s system_config TTL & 30s catalog/keys TTL)
+      nowMs += 1_000;
+      countingDb.resetOps();
+      preGeminiOpsSnapshot = [];
+
+      const res2 = await worker.fetch(makeSynthesisReq('lec-p2-2'), env, ctx);
+      expect(res2.status).toBe(200);
+      await Promise.all(pendingBg.splice(0));
+
+      const opsMentioning = (table: string) =>
+        preGeminiOpsSnapshot.filter((op) => op.queries.some((q) => q.includes(table)));
+
+      // ZERO cached control-plane SELECTs on warm request
+      expect(opsMentioning('ai_models')).toHaveLength(0);
+      expect(opsMentioning('provider_api_keys')).toHaveLength(0);
+      expect(opsMentioning('system_config')).toHaveLength(0);
+
+      // Rate-limit buckets MUST execute in 1 single db.batch() (0 individual first() calls)
+      const rlOps = opsMentioning('rate_limit_buckets');
+      expect(rlOps).toHaveLength(1);
+      expect(rlOps[0]!.kind).toBe('batch');
+
+      // Total pre-Gemini D1 roundtrips cut from 6 -> 3 (users SELECT + rate_limit batch + reserve UPDATE)
+      expect(preGeminiOpsSnapshot.length).toBeLessThanOrEqual(3);
+    } finally {
+      rawDb.close();
+    }
   });
 });

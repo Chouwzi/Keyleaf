@@ -149,12 +149,34 @@ export async function enforceRateLimit(params: {
     cfRateLimiter: params.cfRateLimiter,
   });
 
-  const specs = buildLimitSpecs(params.group, subjectKey, params.rateLimits);
-  for (const spec of specs) {
-    if (spec.limit <= 0) {
-      continue;
-    }
-    const bucket = await params.store.incrementRateLimitBucket(spec.key, spec.windowMs, nowMs);
+  const activeSpecs = buildLimitSpecs(params.group, subjectKey, params.rateLimits).filter(
+    (spec) => spec.limit > 0,
+  );
+  if (activeSpecs.length === 0) {
+    return;
+  }
+
+  const buckets =
+    activeSpecs.length === 1
+      ? [
+          await params.store.incrementRateLimitBucket(
+            activeSpecs[0]!.key,
+            activeSpecs[0]!.windowMs,
+            nowMs,
+          ),
+        ]
+      : await params.store.incrementRateLimitBucketsBatch(
+          activeSpecs.map((spec) => ({
+            bucketKey: spec.key,
+            windowMs: spec.windowMs,
+            limit: spec.limit,
+          })),
+          nowMs,
+        );
+
+  for (let i = 0; i < activeSpecs.length; i += 1) {
+    const spec = activeSpecs[i]!;
+    const bucket = buckets[i]!;
     if (bucket.count > spec.limit) {
       const elapsedMs = Math.max(0, nowMs - bucket.windowStartMs);
       const retryAfterSeconds = Math.max(1, Math.ceil((spec.windowMs - elapsedMs) / 1000));
