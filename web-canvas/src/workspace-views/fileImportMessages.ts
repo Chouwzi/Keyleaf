@@ -10,6 +10,7 @@ for (const key of [
   'fileImport.extractorUnavailable', 'fileImport.splitVideo', 'fileImport.notReadable',
   'fileImport.busy', 'fileImport.timedOut', 'fileImport.courseMissing', 'fileImport.sessionMissing',
   'fileImport.finishRecording', 'fileImport.geminiDenied', 'fileImport.geminiFileLimit',
+  'fileImport.openLocalSummary', 'fileImport.waitForNoteReview',
 ] as const) {
   errorKeys.set(translate('en', key), key);
 }
@@ -41,6 +42,11 @@ export function localizeFileImportError(
   if (language === 'en') return message || t(fallback);
   const key = errorKeys.get(message);
   if (key) return t(key);
+  const retry = /^Gemini has reached its usage limit for file summaries\. Try again in about (\d+) (min|hr)\.$/.exec(message);
+  if (retry) {
+    const time = t(retry[2] === 'hr' ? 'fileImport.retryHours' : 'fileImport.retryMinutes', { count: retry[1]! });
+    return t('fileImport.geminiQuotaRetry', { time });
+  }
   if (/^Gemini could not accept this .+ at its current size\.$/.test(message)) {
     return t('fileImport.geminiFileLimit');
   }

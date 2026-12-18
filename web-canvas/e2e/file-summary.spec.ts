@@ -45,8 +45,12 @@ test('imports into the chosen course in Vietnamese from Home and Course Detail',
   const mobile = (page.viewportSize()?.width ?? 0) < 960;
   await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1280, height: 800 });
   await seedSession(page, true);
-  await page.route('**/__file_summary', (route) =>
-    route.fulfill({ json: { overview: 'Nội dung mẫu', points: [] } }));
+  let rateLimited = false;
+  await page.route('**/__file_summary', (route) => rateLimited
+    ? route.fulfill({ status: 429, json: {
+      error: 'Gemini has reached its usage limit for file summaries. Try again in about 2 hr.',
+    } })
+    : route.fulfill({ json: { overview: 'Nội dung mẫu', points: [] } }));
   const importButton = page.getByRole('button', { name: 'Nhập tệp', exact: true }).filter({ visible: true });
   const dialog = page.getByRole('dialog', { name: 'Nhập tệp và video' });
   const fileInput = dialog.locator('input[type=file]');
@@ -83,6 +87,12 @@ test('imports into the chosen course in Vietnamese from Home and Course Detail',
   await expect(dialog.getByRole('combobox', { name: 'Môn học đích' })).toHaveCount(0);
   await expect(dialog.getByText('Tạo một buổi học mới trong môn Course cho mỗi tệp.')).toBeVisible();
   await fileInput.setInputFiles({ ...files[0]!, name: 'Course handout.docx' });
+  rateLimited = true;
+  await dialog.getByRole('button', { name: 'Nhập tệp', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'Gemini đã đạt giới hạn sử dụng để tóm tắt tệp. Hãy thử lại sau khoảng 2 giờ.',
+  );
+  rateLimited = false;
   await dialog.getByRole('button', { name: 'Nhập tệp', exact: true }).click();
   await expect(dialog.getByText('Đã nhập 1 tệp.', { exact: true })).toBeVisible();
   await assertCourse('Course handout', 'course');

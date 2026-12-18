@@ -89,6 +89,19 @@ export async function extractVideoAudio(
   onProgress: (percent: number | null) => void,
   tools: VideoAudioTools = {},
 ): Promise<{ audio: Buffer; durationMs: number }> {
+  return withExtractedVideoAudio(source, signal, onProgress, tools, async ({ path, durationMs }) => ({
+    audio: await readFile(path, { signal }),
+    durationMs,
+  }));
+}
+
+export async function withExtractedVideoAudio<T>(
+  source: AsyncIterable<Buffer>,
+  signal: AbortSignal,
+  onProgress: (percent: number | null) => void,
+  tools: VideoAudioTools,
+  useAudio: (audio: { path: string; size: number; durationMs: number }) => Promise<T>,
+): Promise<T> {
   const directory = await mkdtemp(join(tmpdir(), 'keyleaf-video-'));
   const input = join(directory, 'source');
   const output = join(directory, 'audio.mp3');
@@ -131,10 +144,10 @@ export async function extractVideoAudio(
     if (size > MAX_EXTRACTED_VIDEO_AUDIO_BYTES) {
       throw new VideoAudioError(422, 'The video audio is too long to process in one file. Try splitting the video.');
     }
-    const audio = await readFile(output, { signal });
+    signal.throwIfAborted();
     onProgress(100);
     const durationMs = Math.round(endTimeUs > 0 ? endTimeUs / 1000 : hasDuration ? duration * 1000 : 0);
-    return { audio, durationMs };
+    return await useAudio({ path: output, size, durationMs });
   } finally {
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
   }

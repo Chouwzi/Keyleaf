@@ -67,6 +67,10 @@ const fileImportMessages = {
     en: 'Open the local Keyleaf web app to import this file.',
     vi: 'Mở bản web Keyleaf chạy trên máy này để nhập tệp.',
   },
+  openLocalSummary: {
+    en: 'Open Keyleaf on this computer to summarize files.',
+    vi: 'Mở Keyleaf trên máy này để tóm tắt tệp.',
+  },
   connectGemini: {
     en: 'Connect Gemini on the local Keyleaf server to summarize files.',
     vi: 'Kết nối Gemini trên máy chủ Keyleaf cục bộ để tóm tắt tệp.',
@@ -99,6 +103,16 @@ const fileImportMessages = {
     en: 'Finish recording before importing files.',
     vi: 'Hãy kết thúc ghi âm trước khi nhập tệp.',
   },
+  waitForNoteReview: {
+    en: 'Wait until note review finishes before summarizing files.',
+    vi: 'Hãy đợi quá trình rà soát ghi chú hoàn tất trước khi tóm tắt tệp.',
+  },
+  geminiQuotaRetry: {
+    en: 'Gemini has reached its usage limit for file summaries. Try again in about {time}.',
+    vi: 'Gemini đã đạt giới hạn sử dụng để tóm tắt tệp. Hãy thử lại sau khoảng {time}.',
+  },
+  retryMinutes: { en: '{count} min', vi: '{count} phút' },
+  retryHours: { en: '{count} hr', vi: '{count} giờ' },
   geminiDenied: {
     en: 'Gemini access was denied. Check your local server settings.',
     vi: 'Gemini từ chối kết nối. Hãy kiểm tra cài đặt máy chủ cục bộ.',

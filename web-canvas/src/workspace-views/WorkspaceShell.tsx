@@ -3113,6 +3113,7 @@ function WorkspaceShellInner() {
     exportModalOpen ||
     confirmDialog !== null ||
     fileSummaryLecture !== null ||
+    fileImportCourse !== undefined ||
     sidebarOpen ||
     studioControlsOpen ||
     studioRailSheetOpen ||

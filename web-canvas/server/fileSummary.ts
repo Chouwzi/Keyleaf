@@ -1,3 +1,5 @@
+import { openAsBlob } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { addAbortSignal } from 'node:stream';
 import {
@@ -16,10 +18,11 @@ import { createGeminiFileSummarizer, GeminiFileSummaryError, type GeminiSummaryI
 import { readVisualTask, visualFormat, visualPage } from '../src/shared/lectureVisuals.ts';
 import { GeminiUploadedFileError, withGeminiUploadedFile } from './geminiUploadedFile.ts';
 import { isLocalAiRequest } from './localAiRequest.ts';
-import { extractVideoAudio, VideoAudioError, type VideoAudioTools } from './videoAudio.ts';
+import { extractVideoAudio, VideoAudioError, withExtractedVideoAudio, type VideoAudioTools } from './videoAudio.ts';
 
 const MAX_ACTIVE_SUMMARIES = 2;
-export const MAX_INLINE_SUMMARY_BYTES = 50 * 1024 * 1024;
+// Leave room for base64 and the JSON envelope within a 20 MB inline audio request.
+export const MAX_INLINE_SUMMARY_BYTES = 14 * 1024 * 1024;
 
 class SummaryError extends Error {
   constructor(readonly status: number, message: string) {
@@ -166,10 +169,10 @@ export function createFileSummaryMiddleware(
     const response = summaryResponse(req, res);
     const isVideo = media.type === 'video';
     const isPdf = media.mimeType === 'application/pdf';
+    const mimeType = isVideo ? 'audio/mp3' : media.mimeType;
     const size = Number(req.headers['content-length']);
-    const unknownSize = !Number.isSafeInteger(size);
-    const useFileUpload = (media.word || media.type === 'audio') && (unknownSize || size > MAX_INLINE_SUMMARY_BYTES)
-      || (isPdf && (unknownSize || size > 14 * 1024 * 1024));
+    const useFileUpload = (isPdf || media.word || media.type === 'audio')
+      && (!Number.isSafeInteger(size) || size > MAX_INLINE_SUMMARY_BYTES);
     const preparationTimeout = AbortSignal.timeout(30 * 60_000);
     const preparationSignal = AbortSignal.any([disconnect.signal, preparationTimeout]);
     let summaryTimeout: AbortSignal | undefined;
@@ -178,7 +181,6 @@ export function createFileSummaryMiddleware(
       summaryTimeout = AbortSignal.timeout(180_000);
       const signal = AbortSignal.any([preparationSignal, summaryTimeout]);
       const type = media.type === 'video' ? 'audio' : media.type;
-      const mimeType = isVideo ? 'audio/mp3' : media.mimeType;
       response.progress({ stage: 'summarizing' });
       const result = await summarize!({ type, mimeType }, input, signal,
         () => response.progress({ stage: 'switchingModel' }), task ? { task, ...(page ? { page } : {}) } : undefined);
@@ -203,17 +205,21 @@ export function createFileSummaryMiddleware(
         }
         let summary: FileSummary;
         const upload = (input: AsyncIterable<Buffer> | Blob) => withGeminiUploadedFile({
-          source: input, mimeType: media.mimeType, apiKey: key!, signal: preparationSignal, fetchImpl,
+          source: input, mimeType, apiKey: key!, signal: preparationSignal, fetchImpl,
           onUpload: () => response.progress({ stage: 'preparing' }),
           label: isPdf ? 'PDF' : media.word ? 'Word file' : 'audio file',
         }, (uri) => generateSummary({ uri }));
         if (useFileUpload) {
           summary = await upload(source);
+        } else if (isVideo) {
+          summary = await withExtractedVideoAudio(source, preparationSignal, (percent) =>
+            response.progress({ stage: 'extracting', percent }), mediaTools, async ({ path, size: audioSize }) => {
+            if (audioSize > MAX_INLINE_SUMMARY_BYTES) return upload(await openAsBlob(path));
+            const audio = await readFile(path, { signal: preparationSignal });
+            return generateSummary({ data: audio.toString('base64') });
+          });
         } else {
-          const data = isVideo
-            ? (await extractVideoAudio(source, preparationSignal, (percent) =>
-              response.progress({ stage: 'extracting', percent }), mediaTools)).audio
-            : await bufferUpload(source);
+          const data = await bufferUpload(source);
           summary = await generateSummary({ data: data.toString('base64') });
         }
         disconnect.signal.throwIfAborted();
