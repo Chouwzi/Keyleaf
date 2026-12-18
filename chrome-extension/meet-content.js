@@ -2,9 +2,7 @@
   'use strict';
 
   const ROOT_ID = 'vn-meet-companion-root';
-  const POS_STORAGE_KEY = 'voicenote_meet_pill_pos_v1';
   const SVG_NS = 'http://www.w3.org/2000/svg';
-
   const MEET_CODE_REGEX = /^\/([a-z]{3}-[a-z]{4}-[a-z]{3})(?:[/?#]|$)/i;
   const CAPTION_REGION_SELECTORS = [
     '[role="region"][aria-label*="caption" i]',
@@ -29,6 +27,19 @@
     '.iTTPOb',
     '.ygicle',
   ];
+
+  const LEAVE_CALL_SELECTOR = ['Leave call', 'Leave meeting', 'Rời khỏi cuộc gọi', '通話から退出'].flatMap((label) => [
+    `button[aria-label*="${label}" i]`, `button[data-tooltip*="${label}" i]`,
+  ]).join(', ');
+
+  function hasJoinedCall(doc, captionEvidence) {
+    if (captionEvidence) return true;
+    const controls = doc.querySelectorAll(LEAVE_CALL_SELECTOR);
+    if (Array.from(controls).some((button) => button.getClientRects().length)) return true;
+    const icons = doc.querySelectorAll('button i, button .google-symbols, button .material-icons');
+    return Array.from(icons).some((icon) => icon.textContent.trim() === 'call_end' &&
+      icon.closest('button')?.getClientRects().length);
+  }
 
   function normalizeWhitespace(value) {
     if (typeof value !== 'string') return '';
@@ -232,15 +243,21 @@
     );
   }
 
-  function buildVoiceBarsIcon(size = 15) {
-    return createSvgIcon(
-      [
-        { tag: 'path', attrs: { d: 'M7 9v6' } },
-        { tag: 'path', attrs: { d: 'M12 5v14' } },
-        { tag: 'path', attrs: { d: 'M17 8v8' } },
-      ],
-      size,
-    );
+  const KEYLEAF_MARK_PATH =
+    'M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z';
+
+  function buildKeyleafMarkIcon(size = 18) {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', String(size));
+    svg.setAttribute('height', String(size));
+    svg.setAttribute('viewBox', '0 0 512 512');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const pathEl = document.createElementNS(SVG_NS, 'path');
+    pathEl.setAttribute('d', KEYLEAF_MARK_PATH);
+    pathEl.setAttribute('fill', 'currentColor');
+    svg.appendChild(pathEl);
+    return svg;
   }
 
   function buildMinimizeIcon() {
@@ -249,7 +266,9 @@
 
   function startMeetCompanion() {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (document.getElementById(ROOT_ID)) return;
+    if (globalThis.__KeyleafMeetMounted) return;
+    globalThis.__KeyleafMeetMounted = true;
+    document.getElementById(ROOT_ID)?.remove();
 
     const chromeApi = globalThis.chrome;
     const turnIdMap = new WeakMap();
@@ -258,14 +277,26 @@
 
     let panelOpenedInSession = false;
     let captionsActive = false;
+    let captionEvidence = false;
+    let joinedCall = false;
     let minimized = false;
     let posTop = 16;
     let posRight = 16;
     let statusHintTimer = null;
+    let lastStageSignature = '';
+
+    const stageController = globalThis.__KeyleafStageCapture?.createStageCaptureController({
+      provider: 'meet',
+      chromeApi,
+      doc: document,
+      win: window,
+      getCallCode: () => extractMeetCallCode(window.location.pathname, document),
+      onStageStatusChange: () => syncSessionVisibility(),
+    }) ?? null;
 
     const root = document.createElement('aside');
     root.id = ROOT_ID;
-    root.setAttribute('aria-label', 'Lecture Notes companion');
+    root.setAttribute('aria-label', 'Keyleaf for Google Meet');
     root.hidden = true;
 
     const pill = document.createElement('div');
@@ -274,8 +305,8 @@
     const dragBtn = document.createElement('button');
     dragBtn.type = 'button';
     dragBtn.className = 'vn-meet-icon-btn vn-meet-drag-btn';
-    dragBtn.setAttribute('aria-label', 'Move Lecture Notes bar');
-    dragBtn.title = 'Move Lecture Notes bar';
+    dragBtn.setAttribute('aria-label', 'Move Keyleaf bar');
+    dragBtn.title = 'Move Keyleaf bar';
     dragBtn.appendChild(buildGripIcon());
 
     const brand = document.createElement('div');
@@ -283,14 +314,14 @@
 
     const brandMark = document.createElement('span');
     brandMark.className = 'vn-meet-brand-mark';
-    brandMark.appendChild(buildVoiceBarsIcon(15));
+    brandMark.appendChild(buildKeyleafMarkIcon(18));
 
     const statusStack = document.createElement('div');
     statusStack.className = 'vn-meet-status-stack';
 
     const titleEl = document.createElement('span');
     titleEl.className = 'vn-meet-title';
-    titleEl.textContent = 'Lecture Notes';
+    titleEl.textContent = 'Keyleaf';
 
     const substatusEl = document.createElement('span');
     substatusEl.className = 'vn-meet-substatus';
@@ -308,12 +339,12 @@
     openBtn.type = 'button';
     openBtn.className = 'vn-meet-primary-btn';
     openBtn.textContent = 'Take Notes';
-    openBtn.setAttribute('aria-label', 'Take Notes in side panel');
+    openBtn.setAttribute('aria-label', 'Take notes in Keyleaf side panel');
 
     const minimizeBtn = document.createElement('button');
     minimizeBtn.type = 'button';
     minimizeBtn.className = 'vn-meet-icon-btn';
-    minimizeBtn.setAttribute('aria-label', 'Minimize Lecture Notes bar');
+    minimizeBtn.setAttribute('aria-label', 'Minimize Keyleaf bar');
     minimizeBtn.title = 'Minimize';
     minimizeBtn.appendChild(buildMinimizeIcon());
 
@@ -323,13 +354,13 @@
     launcherBtn.type = 'button';
     launcherBtn.className = 'vn-meet-launcher';
     launcherBtn.hidden = true;
-    launcherBtn.setAttribute('aria-label', 'Show Lecture Notes bar');
-    launcherBtn.title = 'Show Lecture Notes';
+    launcherBtn.setAttribute('aria-label', 'Show Keyleaf bar');
+    launcherBtn.title = 'Show Keyleaf';
     const launcherMark = document.createElement('span');
     launcherMark.className = 'vn-meet-brand-mark';
-    launcherMark.appendChild(buildVoiceBarsIcon(14));
+    launcherMark.appendChild(buildKeyleafMarkIcon(18));
     const launcherLabel = document.createElement('span');
-    launcherLabel.textContent = 'Notes';
+    launcherLabel.textContent = 'Keyleaf';
     launcherBtn.append(launcherMark, launcherLabel);
 
     root.append(pill, launcherBtn);
@@ -353,32 +384,15 @@
     }
 
     function savePosition() {
-      if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
-        try {
-          const p = chromeApi.storage.local.set({
-            [POS_STORAGE_KEY]: { top: posTop, right: posRight },
-          });
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        } catch {
-          // Ignore storage error.
-        }
-      }
+      sendRuntimeMessage({ type: 'SET_MEET_PILL_POSITION', position: { top: posTop, right: posRight } });
     }
 
-    if (chromeApi && chromeApi.storage && chromeApi.storage.local) {
-      try {
-        Promise.resolve(chromeApi.storage.local.get(POS_STORAGE_KEY))
-          .then((res) => {
-            const saved = res && res[POS_STORAGE_KEY];
-            if (saved && typeof saved.top === 'number' && typeof saved.right === 'number') {
-              applyPosition(saved.top, saved.right);
-            }
-          })
-          .catch(() => {});
-      } catch {
-        // Ignore storage error.
+    sendRuntimeMessage({ type: 'GET_MEET_PILL_POSITION' }, (response) => {
+      const saved = response?.position;
+      if (Number.isFinite(saved?.top) && Number.isFinite(saved?.right)) {
+        applyPosition(saved.top, saved.right);
       }
-    }
+    });
 
     function renderSubstatus(tempMessage) {
       if (tempMessage) {
@@ -428,20 +442,30 @@
     openBtn.addEventListener('click', () => {
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      const inCallNow = hasJoinedCall(document, captionsActive && captionEvidence);
+      const stageState = inCallNow && stageController
+        ? stageController.pollStatusNow()
+        : { presenting: false, adPlaying: false, stageSource: 'none', stageDimensions: null };
       sendRuntimeMessage(
         {
           type: 'OPEN_SIDE_PANEL',
+          provider: 'meet',
+          inCall: inCallNow,
           callCode,
           callTitle,
+          presenting: stageState.presenting,
+          adPlaying: false,
+          stageSource: stageState.stageSource,
+          stageDimensions: stageState.stageDimensions,
         },
         (res) => {
           if (res && res.ok) {
             panelOpenedInSession = true;
-            openBtn.textContent = 'Open Notes';
-            openBtn.setAttribute('aria-label', 'Open Notes in side panel');
+            openBtn.textContent = 'Open Keyleaf';
+            openBtn.setAttribute('aria-label', 'Open Keyleaf in side panel');
             renderSubstatus();
           } else {
-            showTemporaryHint('Select Lecture Notes in toolbar');
+            showTemporaryHint('Select Keyleaf in toolbar');
           }
         },
       );
@@ -535,20 +559,38 @@
       }
       const callCode = extractMeetCallCode(window.location.pathname, document);
       const callTitle = normalizeWhitespace(document.title.replace(/\s*-\s*Google Meet.*$/i, ''));
+      const wasJoinedCall = joinedCall;
+      joinedCall = active && hasJoinedCall(document, captionsActive && captionEvidence);
+      if (wasJoinedCall && !joinedCall) {
+        stageController?.bumpEpochAndPurge('session_ended', 90_000, { includeProbe: false });
+      }
+      stageController?.setInCall(joinedCall, { videoId: callCode });
+      const stageState = joinedCall && stageController
+        ? stageController.pollStatusNow()
+        : { presenting: false, adPlaying: false, stageSource: 'none', stageDimensions: null };
+      lastStageSignature = JSON.stringify(stageState);
       sendRuntimeMessage(
         {
           type: 'MEET_CALL_STATUS',
-          inCall: active,
+          provider: 'meet',
+          inCall: joinedCall,
           captionsEnabled: captionsActive,
           callCode,
           callTitle,
+          presenting: stageState.presenting,
+          adPlaying: false,
+          stageSource: stageState.stageSource,
+          stageDimensions: stageState.stageDimensions,
         },
         (res) => {
           if (res && res.panelOpened && !panelOpenedInSession) {
             panelOpenedInSession = true;
-            openBtn.textContent = 'Open Notes';
-            openBtn.setAttribute('aria-label', 'Open Notes in side panel');
+            openBtn.textContent = 'Open Keyleaf';
+            openBtn.setAttribute('aria-label', 'Open Keyleaf in side panel');
             renderSubstatus();
+          }
+          if (typeof res?.stageCaptureEnabled === 'boolean') {
+            stageController?.setEnabled(res.stageCaptureEnabled);
           }
         },
       );
@@ -558,9 +600,14 @@
       if (root.hidden) return;
       const result = extractCaptionTurnsFromRoot(document, turnIdMap, nextIdCounter);
       const nextActive = result.regionsFound;
-      if (nextActive !== captionsActive) {
+      const captionsChanged = nextActive !== captionsActive;
+      captionEvidence = nextActive && (captionEvidence || result.turns.length > 0);
+      if (captionsChanged) {
         captionsActive = nextActive;
         renderSubstatus();
+      }
+      if (captionsChanged || joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
+        syncSessionVisibility();
       }
       if (result.turns.length === 0) return;
 
@@ -618,25 +665,48 @@
     setInterval(() => {
       if (window.location.href !== lastHref) {
         lastHref = window.location.href;
+        captionsActive = false;
+        captionEvidence = false;
         syncSessionVisibility();
       } else if (root.hidden && isActiveMeetSession(window.location, document)) {
         syncSessionVisibility();
+      } else if (!root.hidden && joinedCall !== hasJoinedCall(document, captionsActive && captionEvidence)) {
+        syncSessionVisibility();
+      } else if (joinedCall && stageController) {
+        const nextStageSig = JSON.stringify(stageController.pollStatusNow());
+        if (nextStageSig !== lastStageSignature) {
+          syncSessionVisibility();
+        }
       }
     }, 1200);
 
     window.addEventListener('popstate', syncSessionVisibility);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) syncSessionVisibility(); });
+    window.addEventListener('pagehide', (event) => {
+      if (event.persisted) return;
+      stageController?.destroy();
+    });
+    chromeApi?.runtime?.onMessage?.addListener((message, sender) => {
+      if (sender?.id !== chromeApi?.runtime?.id || sender?.tab) return;
+      if (message?.type === 'REFRESH_MEET_CALL_STATUS') {
+        syncSessionVisibility();
+      } else if (message?.type === 'STAGE_CAPTURE_CONTROL') {
+        stageController?.setEnabled(message.enabled === true);
+      }
+    });
     applyPosition(posTop, posRight);
     syncSessionVisibility();
     scanCaptionsNow();
   }
 
   if (typeof globalThis !== 'undefined') {
-    globalThis.__VoiceNoteMeetContentInternals = {
+    globalThis.__KeyleafMeetContentInternals = {
       extractMeetCallCode,
+    hasJoinedCall,
       isActiveMeetSession,
       extractCaptionTurnsFromRoot,
     };
-    if (!globalThis.__VoiceNoteDisableAutoMount && typeof document !== 'undefined') {
+    if (!globalThis.__KeyleafDisableAutoMount && typeof document !== 'undefined') {
       startMeetCompanion();
     }
   }

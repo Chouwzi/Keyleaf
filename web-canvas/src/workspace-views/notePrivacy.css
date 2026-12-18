@@ -1,0 +1,17 @@
+.vn-private-notes [data-private-note] {
+  background-color: var(--bg-rail);
+  border: 1px dashed var(--accent-surface-border);
+  border-radius: 10px;
+}
+
+.vn-private-notes [data-private-note] button[aria-label^="Copy " i] {
+  display: none;
+}
+
+@media print {
+  .vn-private-notes [data-private-note],
+  .vn-private-note-surface,
+  .vn-private-notes [data-private-note-controls] {
+    display: none !important;
+  }
+}

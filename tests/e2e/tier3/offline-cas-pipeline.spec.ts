@@ -2,22 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptionTelemetry,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
-  makeLiveTranscript,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { AiTestClient } from '../helpers/ai-client';
 import { BridgeDriver } from '../helpers/bridge-driver';
 import { E2E_ROOT } from '../helpers/env';
 import { assertPageZeroEmojis, assertPageZeroJargon } from '../helpers/ui-audit';
-import {
-  makeAudioStatusEnvelope,
-  runGradleSerialized,
-} from '../tier4/workload-helpers';
+import { runGradleSerialized } from '../tier4/workload-helpers';
 
 const AUDIO_DIR = path.join(E2E_ROOT, 'fixtures', 'audio');
 
@@ -69,22 +69,28 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
       status: 'draft',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 6,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 95_000,
+        pendingChunks: 6,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [d1, d2, d3],
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 95_000,
-          pendingChunks: 6,
-        }),
       }),
-    );
+    ]);
 
     const syncPill = page
       .locator('header, [role="status"]')
@@ -95,31 +101,41 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
 
     const consolidatedText =
       'Quorum rule $W + R > N$ ensures every read overlaps with the latest write.';
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrames([
+      makeNotebookDelta(
         {
-          type: 'update',
-          block: {
-            ...d1,
-            type: 'callout',
-            calloutKind: 'definition',
-            contentMd: consolidatedText,
-            status: 'stable',
-            revision: 2,
-          },
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'update',
+              block: {
+                ...d1,
+                type: 'callout',
+                calloutKind: 'definition',
+                contentMd: consolidatedText,
+                status: 'stable',
+                revision: 2,
+              },
+            },
+            { type: 'retract', blockId: d2.id, reason: 'Merged into quorum rule' },
+            { type: 'retract', blockId: d3.id, reason: 'Merged into quorum rule' },
+          ],
         },
-        { type: 'retract', blockId: d2.id, reason: 'Merged into quorum rule' },
-        { type: 'retract', blockId: d3.id, reason: 'Merged into quorum rule' },
-      ]),
-    );
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+        { revision: 2 },
+      ),
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 102_000,
         pendingChunks: 0,
       }),
-    );
+    ]);
 
     await expect(
       page.locator('header, [role="status"]').filter({ hasText: /^Connected$/i }).first(),
@@ -175,23 +191,33 @@ test.describe('Tier 3: Offline Coalescing, VAD & CAS Pipeline (T3-02, T3-13, T3-
       status: 'RECORDING',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 12_500,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 12_500,
-        }),
+        blocks: [],
       }),
-    );
+    ]);
 
     const liveText =
       'Binary search halves the remaining search interval on every comparison step and guarantees logarithmic time complexity.';
-    await driver.injectEnvelope(makeLiveTranscript(lecture.id, liveText, 12_500));
+    await driver.injectFrame(
+      makeCaptionTelemetry(lecture.id, liveText, {
+        timestampMs: 12_500,
+      }),
+    );
 
     const strip = page.getByTestId('live-transcript-text');
     await expect(strip).toBeVisible();

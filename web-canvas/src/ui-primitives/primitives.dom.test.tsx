@@ -3,6 +3,7 @@ import { StrictMode, act, useRef, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ColorPicker,
   CustomAlertDialog,
   CustomButton,
   CustomDialog,
@@ -12,8 +13,11 @@ import {
   CustomSwitch,
   CustomTextarea,
   Icon,
+  KEYLEAF_MARK_PATH,
+  KeyleafLogo,
   Popover,
   SegmentedControl,
+  Tooltip,
 } from './index';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -43,6 +47,7 @@ afterEach(() => {
     container = null;
   }
   document.body.innerHTML = '';
+  vi.restoreAllMocks();
 });
 
 describe('ui-primitives', () => {
@@ -76,6 +81,39 @@ describe('ui-primitives', () => {
     expect(svg).not.toBeNull();
     expect(svg?.getAttribute('stroke-width')).toBe('1.5');
     expect(svg?.getAttribute('aria-hidden')).toBe('true');
+  });
+
+  it('KeyleafLogo renders the exact Golden Keyleaf path with accessible wordmark and mark-only modes', () => {
+    const el = mount(
+      <div>
+        <KeyleafLogo size={22} />
+        <KeyleafLogo size={32} showWordmark={false} />
+        <KeyleafLogo size={18} showWordmark={false} tone="monochrome" decorative />
+      </div>,
+    );
+
+    const logos = el.querySelectorAll('[data-brand-logo="keyleaf"]');
+    expect(logos).toHaveLength(3);
+
+    // 1. Horizontal lockup: decorative SVG mark + Title Case Keyleaf wordmark + brand token fill
+    const lockupSvg = logos[0]?.querySelector('svg');
+    const lockupPath = lockupSvg?.querySelector('path');
+    expect(lockupSvg?.getAttribute('viewBox')).toBe('0 0 512 512');
+    expect(lockupSvg?.getAttribute('aria-hidden')).toBe('true');
+    expect(lockupPath?.getAttribute('d')).toBe(KEYLEAF_MARK_PATH);
+    expect(lockupPath?.getAttribute('fill')).toBe('var(--accent-text)');
+    expect(logos[0]?.textContent).toBe('Keyleaf');
+
+    // 2. Mark-only non-decorative mode: accessible role="img" and aria-label="Keyleaf"
+    const markOnlySvg = logos[1]?.querySelector('svg');
+    expect(markOnlySvg?.getAttribute('role')).toBe('img');
+    expect(markOnlySvg?.getAttribute('aria-label')).toBe('Keyleaf');
+    expect(markOnlySvg?.getAttribute('aria-hidden')).toBeNull();
+
+    // 3. Monochrome decorative mode: currentColor fill and aria-hidden
+    const monoSvg = logos[2]?.querySelector('svg');
+    expect(monoSvg?.getAttribute('aria-hidden')).toBe('true');
+    expect(monoSvg?.querySelector('path')?.getAttribute('fill')).toBe('currentColor');
   });
 
   it('CustomInput and CustomTextarea associate labels, errors, allow paste, and toggle reveal', () => {
@@ -364,6 +402,49 @@ describe('ui-primitives', () => {
     expect(document.activeElement?.textContent).toBe('Keep Recording');
   });
 
+  it('centers an aligned Popover over its trigger and supports focusing its first action', () => {
+    const toRect = (left: number, top: number, width: number, height: number) => ({
+      x: left,
+      y: top,
+      left,
+      top,
+      right: left + width,
+      bottom: top + height,
+      width,
+      height,
+      toJSON: () => ({}),
+    }) as DOMRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('data-testid') === 'popover-anchor') return toRect(173, 200, 44, 44);
+      if (this.getAttribute('role') === 'dialog') return toRect(0, 0, 220, 160);
+      return toRect(0, 0, 0, 0);
+    });
+
+    function CenteredPopoverHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <>
+          <button ref={anchorRef} data-testid="popover-anchor" type="button">Quick mark</button>
+          <Popover
+            open
+            onClose={vi.fn()}
+            anchorRef={anchorRef}
+            ariaLabel="Quick marks"
+            align="center"
+            focusFirst
+            className="w-[220px]"
+          >
+            <button type="button">Key Point</button>
+          </Popover>
+        </>
+      );
+    }
+
+    mount(<CenteredPopoverHarness />);
+    expect(document.body.querySelector('[role="dialog"]')?.getAttribute('style')).toContain('left: 85px');
+    expect(document.activeElement?.textContent).toBe('Key Point');
+  });
+
   it('CustomSelect inside Popover does not dismiss Popover when selecting an option', () => {
     function NestedHarness() {
       const anchorRef = useRef<HTMLButtonElement | null>(null);
@@ -405,6 +486,34 @@ describe('ui-primitives', () => {
 
     expect(document.body.querySelector('[role="dialog"][aria-label="Edit Code"]')).not.toBeNull();
     expect(combo.textContent).toContain('Python');
+  });
+
+  it('Popover with showArrow renders a non-rotated SVG arrow that cannot host a stray text caret', () => {
+    function ArrowHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <div>
+          <button ref={anchorRef} type="button">
+            Anchor
+          </button>
+          <Popover
+            open
+            onClose={() => {}}
+            anchorRef={anchorRef}
+            ariaLabel="Arrow Popover"
+            showArrow
+          >
+            <div>Body</div>
+          </Popover>
+        </div>
+      );
+    }
+
+    mount(<ArrowHarness />);
+    const dialog = document.body.querySelector('[role="dialog"][aria-label="Arrow Popover"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+    expect(dialog.querySelector('.rotate-45')).toBeNull();
   });
 
   it('CustomSelect inside CustomDialog elevates listbox z-index above --z-modal', () => {
@@ -583,5 +692,343 @@ describe('ui-primitives', () => {
     expect(document.activeElement).not.toBe(openerBtn);
     expect(alertDialog.contains(document.activeElement)).toBe(true);
     expect(document.activeElement?.textContent?.trim()).toBe('Keep Recording');
+  });
+
+  it('Tooltip renders a custom portal tooltip on hover/focus and dismisses on mouseleave or Escape', async () => {
+    vi.useFakeTimers();
+    try {
+      const el = mount(
+        <Tooltip content="Green highlight" delayMs={100}>
+          <button type="button" data-testid="tt-btn">
+            Swatch
+          </button>
+        </Tooltip>,
+      );
+      const trigger = el.querySelector('[data-testid="tt-btn"]') as HTMLButtonElement;
+      expect(trigger.getAttribute('title')).toBeNull();
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.parentElement!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(110);
+      });
+      const bubble = document.body.querySelector('[role="tooltip"]') as HTMLElement;
+      expect(bubble).not.toBeNull();
+      expect(bubble.textContent).toBe('Green highlight');
+      expect(bubble.className).toContain('kl-tooltip');
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Green highlight');
+
+      act(() => {
+        trigger.blur();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Tooltip preserves child DOM node identity and immediately hides when disabled or content toggles', () => {
+    function ToggleTooltipHarness() {
+      const [disabled, setDisabled] = useState(false);
+      const [content, setContent] = useState<string | null>('Highlight color');
+      return (
+        <div>
+          <Tooltip content={content} disabled={disabled} delayMs={0}>
+            <button type="button" data-testid="stable-child" onClick={() => setDisabled((v) => !v)}>
+              Toggle
+            </button>
+          </Tooltip>
+          <button type="button" data-testid="clear-content" onClick={() => setContent(null)}>
+            Clear
+          </button>
+        </div>
+      );
+    }
+
+    const el = mount(<ToggleTooltipHarness />);
+    const childBefore = el.querySelector('[data-testid="stable-child"]') as HTMLButtonElement;
+    const clearBtn = el.querySelector('[data-testid="clear-content"]') as HTMLButtonElement;
+
+    act(() => {
+      childBefore.focus();
+    });
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Highlight color');
+
+    // Toggling disabled hides tooltip immediately without unmounting child
+    act(() => {
+      childBefore.click();
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+
+    // Re-enabling and clearing content also preserves child DOM identity
+    act(() => {
+      childBefore.click();
+    });
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+
+    act(() => {
+      clearBtn.click();
+    });
+    expect(el.querySelector('[data-testid="stable-child"]')).toBe(childBefore);
+  });
+
+  it('Tooltip suppresses flicker on pointerdown -> focus -> click and while aria-expanded="true", while restoring keyboard Tab focus', () => {
+    vi.useFakeTimers();
+    try {
+      function MenuTriggerHarness() {
+        const [expanded, setExpanded] = useState(false);
+        return (
+          <Tooltip content="Switch course" delayMs={100}>
+            <button
+              type="button"
+              data-testid="menu-trigger"
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+            >
+              Courses
+            </button>
+          </Tooltip>
+        );
+      }
+
+      const el = mount(<MenuTriggerHarness />);
+      const trigger = el.querySelector<HTMLButtonElement>('[data-testid="menu-trigger"]')!;
+      const wrapper = trigger.parentElement!;
+
+      // Hover opens tooltip after delay
+      act(() => {
+        wrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(120);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Switch course');
+
+      // Real browser click sequence: pointerdown -> focus -> click -> MUST stay hidden with zero flicker
+      act(() => {
+        trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      act(() => {
+        trigger.click();
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      // Hovering / focusing while aria-expanded="true" also stays suppressed
+      act(() => {
+        wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+        wrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        vi.advanceTimersByTime(150);
+      });
+      expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+      // Close menu, commit aria-expanded="false", leave pointer, switch to keyboard modality (Tab) -> focus shows tooltip cleanly
+      act(() => {
+        trigger.click();
+        trigger.blur();
+        wrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+      });
+      expect(trigger.getAttribute('aria-expanded')).toBe('false');
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+        trigger.focus();
+      });
+      expect(document.body.querySelector('[role="tooltip"]')?.textContent).toBe('Switch course');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Popover respects minTopPx, maxHeight, and overflowY overrides for bounded side popovers', () => {
+    function BoundedPopoverHarness() {
+      const anchorRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <div>
+          <button ref={anchorRef} type="button">
+            Anchor
+          </button>
+          <Popover
+            open
+            onClose={() => {}}
+            anchorRef={anchorRef}
+            placement="left"
+            minTopPx={64}
+            maxHeight="min(560px, calc(var(--vn-viewport-height, 100dvh) - 140px))"
+            overflowY="hidden"
+            ariaLabel="Bounded side popover"
+          >
+            <div>Scrollable content</div>
+          </Popover>
+        </div>
+      );
+    }
+
+    mount(<BoundedPopoverHarness />);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"][aria-label="Bounded side popover"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.style.maxHeight).toContain('560px');
+    expect(dialog!.style.overflowY).toBe('hidden');
+    expect(Number.parseFloat(dialog!.style.top)).toBeGreaterThanOrEqual(64);
+  });
+
+  it('ColorPicker updates color via HEX, RGB inputs, hue slider, and opacity slider', () => {
+    const onChange = vi.fn();
+    const el = mount(<ColorPicker value="#5823CD" onChange={onChange} showAlpha />);
+
+    const hexInput = el.querySelector('input[aria-label="Hex color"]') as HTMLInputElement;
+    const redInput = el.querySelector('input[aria-label="Red"]') as HTMLInputElement;
+    const greenInput = el.querySelector('input[aria-label="Green"]') as HTMLInputElement;
+    const blueInput = el.querySelector('input[aria-label="Blue"]') as HTMLInputElement;
+    const opacitySlider = el.querySelector('[role="slider"][aria-label="Opacity"]') as HTMLElement;
+
+    expect(hexInput.value).toBe('#5823CD');
+    expect(redInput.value).toBe('88');
+    expect(greenInput.value).toBe('35');
+    expect(blueInput.value).toBe('205');
+    expect(opacitySlider.getAttribute('aria-valuenow')).toBe('100');
+
+    // Edit HEX input -> updates RGB and invokes onChange
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(hexInput, '#10B981');
+      hexInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(onChange).toHaveBeenLastCalledWith('#10B981');
+    expect(redInput.value).toBe('16');
+    expect(greenInput.value).toBe('185');
+    expect(blueInput.value).toBe('129');
+
+    // Adjust opacity slider via ArrowLeft -> includes alpha suffix in hex
+    act(() => {
+      opacitySlider.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(opacitySlider.getAttribute('aria-valuenow')).toBe('95');
+    const lastEmitted = onChange.mock.calls.at(-1)?.[0] as string;
+    expect(lastEmitted).toMatch(/^#10B981[0-9A-F]{2}$/);
+
+    // Pointer down focuses Hue, SV disc, and Opacity sliders and clears drag on lostpointercapture/blur
+    const hueSlider = el.querySelector('[role="slider"][aria-label="Hue"]') as HTMLElement;
+    const svSlider = el.querySelector('[data-testid="color-picker-sv-disc"]') as HTMLElement;
+    act(() => {
+      hueSlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: 50, clientY: 10, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(hueSlider);
+    act(() => {
+      hueSlider.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 1, bubbles: true }));
+    });
+    act(() => {
+      svSlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 2, clientX: 40, clientY: 40, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(svSlider);
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    act(() => {
+      opacitySlider.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 3, clientX: 20, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(opacitySlider);
+    act(() => {
+      opacitySlider.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 3, bubbles: true }));
+    });
+
+    // Inputs keep >=44px touch targets and spacious compact widths below 960px (mobile & portrait tablet safe)
+    expect(hexInput.className).toContain('min-h-[44px]');
+    expect(hexInput.className).toContain('min-w-[96px]');
+    expect(hexInput.className).toContain('min-[960px]:min-h-[36px]');
+    expect(redInput.className).toContain('min-h-[44px]');
+    expect(redInput.className).toContain('min-w-[44px]');
+    expect(redInput.className).toContain('min-[960px]:min-h-[36px]');
+  });
+
+  it('CustomDialog yields Tab focus trapping to an open floating Popover (e.g. ColorPicker) and Escape closes only the Popover', () => {
+    function ModalColorPickerHarness() {
+      const [dialogOpen, setDialogOpen] = useState(true);
+      const [pickerOpen, setPickerOpen] = useState(false);
+      const [color, setColor] = useState('#2563EB');
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <CustomDialog open={dialogOpen} onClose={() => setDialogOpen(false)} title="New Course">
+          <button
+            ref={triggerRef}
+            type="button"
+            aria-label="Custom course color"
+            onClick={() => setPickerOpen((prev) => !prev)}
+          >
+            Custom color
+          </button>
+          <Popover
+            open={dialogOpen && pickerOpen}
+            onClose={() => setPickerOpen(false)}
+            anchorRef={triggerRef}
+            ariaLabel="Course Color Picker"
+            focusFirst
+            floating
+          >
+            <ColorPicker value={color} onChange={setColor} showAlpha={false} />
+          </Popover>
+        </CustomDialog>
+      );
+    }
+
+    mount(<ModalColorPickerHarness />);
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[aria-label="Custom course color"]')!;
+    act(() => {
+      trigger.click();
+    });
+
+    const pickerDialog = document.body.querySelector<HTMLElement>('[data-vn-floating="true"][role="dialog"]')!;
+    expect(pickerDialog).not.toBeNull();
+    const hueSlider = pickerDialog.querySelector<HTMLElement>('[role="slider"][aria-label="Hue"]')!;
+    const blueInput = pickerDialog.querySelector<HTMLInputElement>('input[aria-label="Blue"]')!;
+
+    // focusFirst lands on the Hue slider inside the floating popover
+    expect(document.activeElement).toBe(hueSlider);
+
+    // Shift+Tab from first control in floating popover wraps to last control inside the popover (not CustomDialog)
+    act(() => {
+      const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+      hueSlider.dispatchEvent(shiftTab);
+    });
+    expect(pickerDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(blueInput);
+
+    // Tab from last control in floating popover wraps back to Hue slider
+    act(() => {
+      const tabFromLast = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      blueInput.dispatchEvent(tabFromLast);
+    });
+    expect(document.activeElement).toBe(hueSlider);
+
+    // Tab from Hue slider does NOT preventDefault (lets browser advance to SV disc inside the popover)
+    let tabCancelled = false;
+    act(() => {
+      const tabFromFirst = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+      hueSlider.dispatchEvent(tabFromFirst);
+      tabCancelled = tabFromFirst.defaultPrevented;
+    });
+    expect(tabCancelled).toBe(false);
+
+    // Escape closes only the floating popover and returns focus to trigger while keeping CustomDialog open
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-vn-floating="true"][role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')).not.toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 });

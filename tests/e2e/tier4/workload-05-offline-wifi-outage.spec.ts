@@ -1,18 +1,18 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { BridgeDriver } from '../helpers/bridge-driver';
 import { assertPageZeroJargon } from '../helpers/ui-audit';
-import {
-  makeAudioStatusEnvelope,
-  runGradleSerialized,
-} from './workload-helpers';
+import { runGradleSerialized } from './workload-helpers';
 
 test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', () => {
   test('Tier 4 Workload 5: Basement hall Wi-Fi outage queues >4 offline chunks, shows Offline — Saved locally, drains <=30s coalesced Ogg stream on reconnect, and passes CAS consolidation', async ({
@@ -44,42 +44,58 @@ test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', (
       status: 'stable',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 40_000,
+        pendingChunks: 0,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: [initialBlock],
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 40_000,
-          pendingChunks: 0,
-        }),
       }),
-    );
+    ]);
 
     // Wi-Fi drops: pending audio backlog climbs past 4 clips -> triggers <=30s coalescer
     await page.context().setOffline(true);
     try {
-      await driver.injectEnvelope(
-        makeAudioStatusEnvelope({
+      await driver.injectFrames([
+        makeCaptureDelta({
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          pendingChunks: 3,
+        }),
+        makeCaptureTelemetry({
           lectureId: lecture.id,
           captureState: 'RECORDING',
           elapsedMs: 65_000,
           pendingChunks: 3,
         }),
-      );
-      await driver.injectEnvelope(
-        makeAudioStatusEnvelope({
+      ]);
+      await driver.injectFrames([
+        makeCaptureDelta({
+          lectureId: lecture.id,
+          captureState: 'RECORDING',
+          pendingChunks: 6,
+        }),
+        makeCaptureTelemetry({
           lectureId: lecture.id,
           captureState: 'RECORDING',
           elapsedMs: 110_000,
           pendingChunks: 6,
         }),
-      );
+      ]);
 
       await expect(
         page
@@ -94,14 +110,19 @@ test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', (
     }
 
     // Signal returns: draining coalesced backlog
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 2,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 120_000,
         pendingChunks: 2,
       }),
-    );
+    ]);
     await expect(
       page
         .locator('header, [role="status"]')
@@ -109,35 +130,45 @@ test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', (
         .first(),
     ).toBeVisible();
 
-    await driver.injectEnvelope(
-      makeApplyPatchOps(lecture.id, 2, [
+    await driver.injectFrames([
+      makeNotebookDelta(
         {
-          type: 'insert',
-          afterBlockId: initialBlock.id,
-          block: makeNoteBlock({
-            id: 'blk_w5_coalesced',
-            lectureId: lecture.id,
-            sortKey: 'a0001',
-            type: 'callout',
-            calloutKind: 'definition',
-            contentMd:
-              'A page table maps virtual page numbers to physical frame numbers in memory.',
-            audioStartMs: 45_000,
-            audioEndMs: 75_000,
-            status: 'stable',
-            revision: 2,
-          }),
+          lectureId: lecture.id,
+          revision: 2,
+          mutations: [
+            {
+              type: 'insert',
+              afterBlockId: initialBlock.id,
+              block: makeNoteBlock({
+                id: 'blk_w5_coalesced',
+                lectureId: lecture.id,
+                sortKey: 'a0001',
+                type: 'callout',
+                calloutKind: 'definition',
+                contentMd:
+                  'A page table maps virtual page numbers to physical frame numbers in memory.',
+                audioStartMs: 45_000,
+                audioEndMs: 75_000,
+                status: 'stable',
+                revision: 2,
+              }),
+            },
+          ],
         },
-      ]),
-    );
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+        { revision: 2 },
+      ),
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 0,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 126_000,
         pendingChunks: 0,
       }),
-    );
+    ]);
 
     await expect(page.locator('.ProseMirror')).toContainText(
       'maps virtual page numbers to physical frame numbers',
@@ -147,7 +178,7 @@ test.describe('Tier 4 Workload 5: Offline Basement Wi-Fi Outage & Coalescing', (
     ).toBeVisible();
 
     await driver.endLectureUi(true);
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
 
     const gradleRes = await runGradleSerialized([

@@ -1,0 +1,35 @@
+# Copy to `.dev.vars` for local `wrangler dev` only. NEVER commit `.dev.vars`.
+# In production, provision secrets via `wrangler secret put <NAME>`.
+
+GEMINI_API_KEY=REPLACE_WITH_LOCAL_GEMINI_KEY
+# Optional comma/newline-separated or JSON array of Gemini access keys for multi-key rotation.
+GEMINI_API_KEYS=
+# Optional dedicated encryption master secret (>= 16 chars) for DB-stored provider keys.
+# Falls back to AUTH_JWT_PRIVATE_JWK when unset; rotating the active master secret requires re-adding/re-encrypting stored keys.
+KEY_ENCRYPTION_SECRET=
+OPENAI_API_KEY=REPLACE_WITH_LOCAL_OPENAI_KEY
+
+# Optional Worker-native ES256 P-256 private JWK JSON for self-hosted D1 auth (NEVER commit real keys).
+AUTH_JWT_PRIVATE_JWK=
+
+# Optional initial admin bootstrap credentials for local/live D1 setup (provision via wrangler secret put in prod).
+ADMIN_BOOTSTRAP_EMAIL=
+ADMIN_BOOTSTRAP_PASSWORD=
+ADMIN_BOOTSTRAP_SECRET=
+
+# Optional Supabase PostgREST credentials (when using Supabase instead of D1).
+SUPABASE_URL=
+SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+
+# Optional local-dev inline JWKS JSON override (public verification keys only; never private keys).
+SUPABASE_JWKS_JSON=
+
+# Optional Plug-and-Play Social OAuth credentials (provision via `wrangler secret put` in prod).
+# Each provider activates automatically on GET /v1/auth/providers once both ID & Secret are set.
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+FACEBOOK_APP_ID=
+FACEBOOK_APP_SECRET=
+GITHUB_CLIENT_ID=
+GITHUB_CLIENT_SECRET=

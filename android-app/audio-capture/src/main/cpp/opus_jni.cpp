@@ -39,7 +39,7 @@ void throwIllegalArg(JNIEnv* env, const char* msg) {
 extern "C" {
 
 JNIEXPORT jlong JNICALL
-Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeCreate(
+Java_com_keyleaf_audiocapture_opus_OpusNativeBridge_nativeCreate(
         JNIEnv* env,
         jobject /* thiz */,
         jint sampleRate,
@@ -113,7 +113,7 @@ Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeCreate(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeGetPreSkip48k(
+Java_com_keyleaf_audiocapture_opus_OpusNativeBridge_nativeGetPreSkip48k(
         JNIEnv* env,
         jobject /* thiz */,
         jlong handle) {
@@ -126,7 +126,7 @@ Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeGetPreSkip48k(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeEncodeFrame(
+Java_com_keyleaf_audiocapture_opus_OpusNativeBridge_nativeEncodeFrame(
         JNIEnv* env,
         jobject /* thiz */,
         jlong handle,
@@ -175,7 +175,7 @@ Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeEncodeFrame(
 }
 
 JNIEXPORT void JNICALL
-Java_com_voicenote_audiocapture_opus_OpusNativeBridge_nativeDestroy(
+Java_com_keyleaf_audiocapture_opus_OpusNativeBridge_nativeDestroy(
         JNIEnv* /* env */,
         jobject /* thiz */,
         jlong handle) {

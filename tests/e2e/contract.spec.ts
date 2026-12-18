@@ -6,17 +6,33 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  parseHostLinkFrame,
+  parseHostToWebFrame,
+} from '../../web-canvas/src/bridge-client/hostLink';
+import {
+  makeAbnormalTermination,
+  makeCaptionTelemetry,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeExportResult,
-  makeHydrateState,
+  makeEndpointConfig,
+  makeEndpointHealthResult,
+  makeExportResultData,
+  makeIntentReplyError,
+  makeIntentReplyOk,
+  makeIntentRequest,
   makeLecture,
-  makeLiveTranscript,
   makeNoteBlock,
-  makePlaybackProgress,
-  makeSearchResults,
-  makeTestConnectionResult,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePlaybackDelta,
+  makePlaybackReset,
+  makePlaybackTelemetry,
+  makeStudioPreferences,
+  makeVaultDelta,
+  makeVaultReset,
+  type HostLinkFrame,
 } from './fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from './fixtures/lexicon/ux-rules';
 import {
@@ -27,10 +43,11 @@ import {
   validateG4Payload,
 } from './helpers/ai-client';
 import {
-  extractKotlinDataClassFields,
   inspectApkArtifacts,
+  resolveGradleCommand,
   runGradleTask,
   scanAndroidStringsForUx,
+  validateHostLinkFrame,
   verifyBridgeSchemaParity,
 } from './helpers/android-runner';
 import { BridgeDriver } from './helpers/bridge-driver';
@@ -207,13 +224,20 @@ test.describe('@contract M1 Baseline & Infrastructure', () => {
     await assertTouchTargets(page);
     await assertZeroLayoutAnimations(page);
 
-    // Toggle theme via BridgeDriver (setTheme + toggleThemeUi) and re-verify dark mode DOM hygiene
+    // Toggle theme via BridgeDriver (setTheme + toggleThemeUi) and verify 4-frame vault.setTheme intent + dark mode DOM hygiene
+    await driver.drainIntents();
     await driver.setTheme('dark');
     expect(await driver.getTheme()).toBe('dark');
+    const darkIntent = await driver.waitForIntent('vault.setTheme');
+    expect(darkIntent.frame).toBe('intent_req');
+    expect(darkIntent.domain).toBe('vault');
+    expect(darkIntent.payload.theme).toBe('dark');
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
     await assertTouchTargets(page);
     expect(await driver.toggleThemeUi()).toBe('light');
+    const lightIntent = await driver.waitForIntent('vault.setTheme');
+    expect(lightIntent.payload.theme).toBe('light');
   });
 
   test('@contract static source scan enforces UX-1 zero-jargon, UX-2 zero-emoji, UX-3 zero-native-controls across web-canvas and android-app', async () => {
@@ -371,7 +395,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
 
       const androidRoot = path.join(tmpDir, 'android');
       const resValues = path.join(androidRoot, 'app/src/main/res/values');
-      const ktDir = path.join(androidRoot, 'app/src/main/kotlin/com/voicenote/app');
+      const ktDir = path.join(androidRoot, 'app/src/main/kotlin/com/keyleaf/app');
       fs.mkdirSync(resValues, { recursive: true });
       fs.mkdirSync(ktDir, { recursive: true });
 
@@ -379,7 +403,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
         path.join(resValues, 'strings.xml'),
         `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-  <string name="app_name">Lecture Notes</string>
+  <string name="app_name">Keyleaf</string>
   <string name="multiline">
     <b>FTS5</b> chunk pending
   </string>
@@ -389,7 +413,7 @@ export const CleanPropDefaults = forwardRef<HTMLButtonElement, { size?: 'sm' | '
       );
       fs.writeFileSync(
         path.join(ktDir, 'FakeSvc.kt'),
-        `package com.voicenote.app
+        `package com.keyleaf.app
 
 class FakeSvc {
     fun notify(b: Any) {
@@ -465,8 +489,8 @@ class FakeSvc {
         'android.permission.RECORD_AUDIO',
         'android.permission.FOREGROUND_SERVICE',
         'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+        'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
         'android.permission.POST_NOTIFICATIONS',
-        'android.permission.WAKE_LOCK',
       ]);
 
       const zipBuf = buildSyntheticZip([
@@ -498,7 +522,7 @@ class FakeSvc {
     }
   });
 
-  test('@contract wire-schema: Kotlin :core-model enums, BlockDelta, and 8+23 BridgeMessageType match web-canvas types.ts', async () => {
+  test('@contract wire-schema: 4-frame HostLink v2 schemas, golden vectors, Kotlin :core-model parity, and sample frame builders match contracts/seam', async () => {
     const cfg = readE2eConfig();
     const report = await verifyBridgeSchemaParity({
       androidRoot: cfg.androidRoot,
@@ -508,46 +532,239 @@ class FakeSvc {
     expect(report.mismatches, JSON.stringify(report.mismatches, null, 2)).toEqual([]);
     expect(report.ok).toBe(true);
     expect(report.checkedCounts.kotlinToWeb).toBe(8);
-    expect(report.checkedCounts.webToKotlin).toBe(23);
+    expect(report.checkedCounts.webToKotlin).toBe(24);
     expect(report.checkedCounts.blockTypes).toBe(11);
     expect(report.checkedCounts.blockStatuses).toBe(4);
     expect(report.checkedCounts.calloutKinds).toBe(4);
     expect(report.checkedCounts.blockDeltaVariants).toBe(4);
     expect(report.checkedCounts.sanitizedMutations).toBe(5);
     expect(report.checkedCounts.modelsChecked).toBe(14);
+    expect(report.checkedCounts.hostLinkValidFrames).toBeGreaterThanOrEqual(12);
+    expect(report.checkedCounts.hostLinkInvalidFrames).toBeGreaterThanOrEqual(6);
 
-    expect(
-      extractKotlinDataClassFields(
-        'data class Sample(val items: List<String> = emptyList(), val count: Int = 0)',
-        'Sample',
-      ),
-    ).toEqual(['items', 'count']);
+    // Cross-platform GradleRunner invocation checks (POSIX ./gradlew vs Windows gradlew.bat)
+    const linuxSpec = resolveGradleCommand({
+      androidRoot: '/workspace/android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'linux',
+    });
+    expect(linuxSpec.command).toBe('/workspace/android-app/gradlew');
+    expect(linuxSpec.args).toEqual([':core-model:test', '--no-daemon']);
+    expect(linuxSpec.usesShellWrapper).toBe(false);
 
-    // Verify sample-envelopes builders produce structurally valid envelopes
+    const darwinSpec = resolveGradleCommand({
+      androidRoot: '/Users/dev/Keyleaf/android-app',
+      tasks: ['--stop'],
+      platform: 'darwin',
+    });
+    expect(darwinSpec.command).toBe('/Users/dev/Keyleaf/android-app/gradlew');
+    expect(darwinSpec.usesShellWrapper).toBe(false);
+
+    const winDirectSpec = resolveGradleCommand({
+      androidRoot: 'C:\\my repo\\android-app',
+      tasks: [':core-model:test', '--no-daemon'],
+      platform: 'win32',
+      envSetupPath: null,
+    });
+    expect(winDirectSpec.command).toBe('cmd.exe');
+    expect(winDirectSpec.windowsVerbatimArguments).toBe(true);
+    expect(winDirectSpec.args).toEqual([
+      '/d',
+      '/s',
+      '/c',
+      '""C:\\my repo\\android-app\\gradlew.bat" ":core-model:test" "--no-daemon""',
+    ]);
+
+    // Reject BatBadBut cmd.exe metacharacters, newlines, and PowerShell Unicode smart quotes
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: [':core-model:test&echo INJECTED'],
+        platform: 'win32',
+        envSetupPath: null,
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: 'C:\\repo\\android-app',
+        tasks: ['x\u2019; Write-Output INJECTED; \u2019'],
+        platform: 'win32',
+        envSetupPath: 'C:\\repo\\scripts\\env-setup.ps1',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+    expect(() =>
+      resolveGradleCommand({
+        androidRoot: '/workspace/android-app',
+        tasks: [':core-model:test\nrm -rf /'],
+        platform: 'linux',
+      }),
+    ).toThrow(/Unsafe shell or control character/);
+
+    // Live Windows space-in-path execution verification when running on win32
+    if (process.platform === 'win32') {
+      const spaceTmp = fs.mkdtempSync(path.join(E2E_ROOT, '.tmp-gradle space-'));
+      try {
+        fs.writeFileSync(
+          path.join(spaceTmp, 'gradlew.bat'),
+          '@echo off\r\necho GRADLE_OK %*\r\n',
+          'utf8',
+        );
+        const spaceSpec = resolveGradleCommand({
+          androidRoot: spaceTmp,
+          tasks: [':core-model:test', '--no-daemon'],
+          platform: 'win32',
+          envSetupPath: null,
+        });
+        const execOut = await execFileAsync(spaceSpec.command, spaceSpec.args, {
+          cwd: spaceTmp,
+          windowsVerbatimArguments: Boolean(spaceSpec.windowsVerbatimArguments),
+        });
+        expect(execOut.stdout).toContain('GRADLE_OK');
+        expect(execOut.stdout).toContain(':core-model:test');
+      } finally {
+        fs.rmSync(spaceTmp, { recursive: true, force: true });
+      }
+    }
+
+    // Validate canonical 4-frame HostLink v2 golden vectors against both JSON Schema and TS runtime parser
+    const hostLinkVectorsPath = path.resolve(
+      cfg.appRoot,
+      '../contracts/golden-vectors/host-link-v2.json',
+    );
+    const hostLinkVectors = JSON.parse(fs.readFileSync(hostLinkVectorsPath, 'utf8')) as {
+      schemaVersion: number;
+      validFrames: Array<{ id: string; frameType: string; domain: string; frame: unknown }>;
+      invalidFrames: Array<{ id: string; reason: string; frame: unknown }>;
+    };
+    expect(hostLinkVectors.schemaVersion).toBe(2);
+
+    const seenFrameTypes = new Set<string>();
+    const seenDomains = new Set<string>();
+    for (const entry of hostLinkVectors.validFrames) {
+      seenFrameTypes.add(entry.frameType);
+      seenDomains.add(entry.domain);
+
+      const schemaCheck = validateHostLinkFrame(entry.frame);
+      expect(
+        schemaCheck.ok,
+        `Valid HostLink v2 vector "${entry.id}" failed schema: ${schemaCheck.errors.join('; ')}`,
+      ).toBe(true);
+
+      const serialized = JSON.stringify(entry.frame);
+      const parsed = parseHostLinkFrame(serialized);
+      expect(parsed, `parseHostLinkFrame rejected valid vector "${entry.id}"`).not.toBeNull();
+      expect(parsed).toEqual(entry.frame);
+
+      if (entry.frameType === 'intent_req') {
+        expect(parseHostToWebFrame(serialized)).toBeNull();
+      } else {
+        expect(parseHostToWebFrame(serialized)).toEqual(entry.frame);
+      }
+    }
+    expect([...seenFrameTypes].sort()).toEqual([
+      'intent_req',
+      'intent_res',
+      'state_patch',
+      'telemetry',
+    ]);
+    expect([...seenDomains].sort()).toEqual(['capture', 'notebook', 'playback', 'vault']);
+
+    for (const entry of hostLinkVectors.invalidFrames) {
+      const schemaCheck = validateHostLinkFrame(entry.frame);
+      expect(
+        schemaCheck.ok,
+        `Invalid HostLink v2 vector "${entry.id}" (${entry.reason}) unexpectedly passed schema`,
+      ).toBe(false);
+      expect(
+        parseHostLinkFrame(entry.frame),
+        `parseHostLinkFrame failed to reject invalid vector "${entry.id}" (${entry.reason})`,
+      ).toBeNull();
+    }
+
+    // Direct HostLink v2 JSON schema & runtime validator reject raw secret leaks
+    const leakedSecretFrame = {
+      frame: 'state_patch',
+      kind: 'delta',
+      generation: 1,
+      domain: 'vault',
+      patch: { apiKey: 'raw-secret-must-fail', hasApiKey: true },
+    };
+    expect(validateHostLinkFrame(leakedSecretFrame).ok).toBe(false);
+    expect(parseHostLinkFrame(leakedSecretFrame)).toBeNull();
+
+    // Verify all canonical 4-frame sample-envelopes builders produce strictly valid HostLink v2 frames
     const course = makeCourse();
     const lecture = makeLecture({ courseId: course.id });
     const block = makeNoteBlock({ lectureId: lecture.id });
-    const hydrate = makeHydrateState({
-      courses: [course],
-      activeCourseId: course.id,
-      lectures: [lecture],
-      activeLectureId: lecture.id,
-      blocks: [block],
-      revision: 1,
-    });
-    expect(hydrate.type).toBe('HydrateState');
-    expect(hydrate.payload.blocks).toHaveLength(1);
-    expect(
-      makeApplyPatchOps(lecture.id, 2, [{ type: 'insert', block }]).payload.mutations,
-    ).toHaveLength(1);
-    expect(makeLiveTranscript(lecture.id, 'Binary search runs in O(log n)').type).toBe(
-      'LiveTranscript',
-    );
-    expect(makeAudioStatus().captureState).toBe('RECORDING');
-    expect(makePlaybackProgress().speed).toBe(1.0);
-    expect(makeSearchResults('binary', []).type).toBe('SearchResults');
-    expect(makeTestConnectionResult().payload.ok).toBe(true);
-    expect(makeExportResult().payload.mode).toBe('clipboard');
+    const sampleFrames: HostLinkFrame[] = [
+      makeNotebookReset({
+        courses: [course],
+        activeCourseId: course.id,
+        lectures: [lecture],
+        activeLectureId: lecture.id,
+        blocks: [block],
+        revision: 1,
+      }),
+      makeNotebookDelta({
+        lectureId: lecture.id,
+        revision: 2,
+        mutations: [{ type: 'insert', block }],
+        searchQuery: 'binary',
+        searchHits: [],
+      }),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        lastAbnormalTermination: makeAbnormalTermination({ lectureId: lecture.id }),
+      }),
+      makeCaptureDelta({ captureState: 'PAUSED', pendingChunks: 2, isSilenced: false }),
+      makeCaptureTelemetry({ lectureId: lecture.id, captureState: 'RECORDING', elapsedMs: 12_000 }),
+      makeCaptionTelemetry(lecture.id, 'Binary search runs in O(log n)', { timestampMs: 12_000 }),
+      makeCaptionTelemetry(lecture.id, 'Eigenvalues satisfy Av = lambda v.', {
+        source: 'meet_caption',
+        speaker: 'Prof. Tran',
+        lineId: 'turn-1',
+        timestampMs: 12_500,
+      }),
+      makePlaybackReset({
+        lectureId: lecture.id,
+        durationMs: 120_000,
+        isPlaying: true,
+        speed: 1.0,
+        available: true,
+      }),
+      makePlaybackDelta({ speed: 1.5, isPlaying: false }),
+      makePlaybackTelemetry({
+        lectureId: lecture.id,
+        positionMs: 15_000,
+        durationMs: 120_000,
+        isPlaying: true,
+        speed: 1.5,
+      }),
+      makeVaultReset({
+        theme: 'dark',
+        endpoint: makeEndpointConfig(),
+        preferences: makeStudioPreferences(),
+      }),
+      makeVaultDelta({ theme: 'light', hasApiKey: false, vaultStatus: 'corrupted' }),
+      makeIntentReplyOk('op_test_1', makeEndpointHealthResult()),
+      makeIntentReplyOk('op_export_1', makeExportResultData({ mode: 'clipboard', message: 'Copied' })),
+      makeIntentReplyError('op_fail_1', 'NETWORK_ERROR', 'Could not reach server.'),
+      makeIntentRequest('notebook.ready', { anchorBlockId: null }),
+      makeIntentRequest('capture.start', { courseId: course.id, sourceId: 'mic_default' }),
+      makeIntentRequest('playback.seek', { lectureId: lecture.id, positionMs: 12_000 }),
+      makeIntentRequest('vault.setTheme', { theme: 'dark' }),
+    ];
+
+    for (const frame of sampleFrames) {
+      const schemaCheck = validateHostLinkFrame(frame);
+      expect(
+        schemaCheck.ok,
+        `Sample builder frame failed schema (${JSON.stringify(frame)}): ${schemaCheck.errors.join('; ')}`,
+      ).toBe(true);
+      const parsed = parseHostLinkFrame(JSON.stringify(frame));
+      expect(parsed, `parseHostLinkFrame rejected sample frame: ${JSON.stringify(frame)}`).not.toBeNull();
+    }
   });
 
   test('@contract android-core: :core-model JVM unit tests pass via Gradle --no-daemon and stop daemons', async () => {
@@ -571,10 +788,19 @@ class FakeSvc {
       'android.permission.RECORD_AUDIO',
       'android.permission.FOREGROUND_SERVICE',
       'android.permission.FOREGROUND_SERVICE_MICROPHONE',
+      'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
       'android.permission.POST_NOTIFICATIONS',
-      'android.permission.WAKE_LOCK',
     ]) {
       expect(xml, `Missing ${perm} in AndroidManifest.xml`).toContain(perm);
+    }
+    for (const forbiddenPerm of [
+      'android.permission.WAKE_LOCK',
+      'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+    ]) {
+      expect(
+        xml,
+        `Play Vitals compliance forbids ${forbiddenPerm} in AndroidManifest.xml`,
+      ).not.toContain(forbiddenPerm);
     }
   });
 

@@ -12,16 +12,19 @@ import { Icon } from './Icon';
 export interface SelectOption {
   value: string;
   label: string;
+  description?: string;
 }
 
 export interface CustomSelectProps {
   id: string;
   label?: string;
+  helperText?: string;
   ariaLabel?: string;
   value: string;
   options: ReadonlyArray<SelectOption>;
   onChange: (value: string) => void;
   placeholder?: string;
+  variant?: 'default' | 'ghost';
   disabled?: boolean;
   className?: string;
 }
@@ -29,11 +32,13 @@ export interface CustomSelectProps {
 export function CustomSelect({
   id,
   label,
+  helperText,
   ariaLabel,
   value,
   options,
   onChange,
   placeholder = 'Select',
+  variant = 'default',
   disabled = false,
   className,
 }: CustomSelectProps) {
@@ -57,6 +62,7 @@ export function CustomSelect({
   const listboxRef = useRef<HTMLDivElement | null>(null);
   const listboxId = `${id}-listbox`;
   const labelId = label ? `${id}-label` : undefined;
+  const helperId = helperText ? `${id}-helper` : undefined;
 
   const selectedOption = options.find((o) => o.value === value);
 
@@ -86,7 +92,7 @@ export function CustomSelect({
     if (!open || !triggerRef.current) return;
     const rect = triggerRef.current.getBoundingClientRect();
     const minWidth = Math.max(rect.width, 136);
-    const maxHeight = 260;
+    const maxHeight = 304;
     const margin = 8;
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
@@ -130,6 +136,14 @@ export function CustomSelect({
       window.removeEventListener('pointerdown', handlePointerDown);
     };
   }, [open]);
+
+  useEffect(() => {
+    if (!open || !listboxRef.current) return;
+    const activeOption = document.getElementById(`${id}-opt-${activeIndex}`);
+    if (activeOption && listboxRef.current.contains(activeOption)) {
+      activeOption.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeIndex, id, open]);
 
   const handleTriggerKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (disabled) return;
@@ -202,17 +216,28 @@ export function CustomSelect({
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-controls={listboxId}
+        aria-controls={open ? listboxId : undefined}
         aria-labelledby={labelId}
+        aria-describedby={helperId}
         aria-label={label ? undefined : ariaLabel}
         onClick={() => (open ? closeMenu(true) : openMenu())}
         onKeyDown={handleTriggerKeyDown}
-        className="inline-flex min-h-[44px] min-w-[44px] items-center justify-between gap-2 rounded-lg px-3 text-[14px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed"
-        style={{
-          backgroundColor: 'var(--bg-elevated)',
-          color: selectedOption ? 'var(--text-primary)' : 'var(--text-muted)',
-          border: '1px solid var(--border-strong)',
-        }}
+        className={cn(
+          variant === 'ghost'
+            ? 'group -my-1.5 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-between gap-1.5 border-0 bg-transparent px-1 text-[12.5px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed'
+            : 'inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center justify-between gap-2 rounded-[8px] px-3 text-[13.5px] font-medium transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed',
+        )}
+        style={
+          variant === 'ghost'
+            ? {
+                color: selectedOption ? 'var(--text-secondary)' : 'var(--text-muted)',
+              }
+            : {
+                backgroundColor: 'var(--bg-canvas)',
+                color: selectedOption ? 'var(--text-primary)' : 'var(--text-muted)',
+                border: '1px solid var(--border-control)',
+              }
+        }
       >
         <span className="truncate">{selectedOption ? selectedOption.label : placeholder}</span>
         <span
@@ -222,7 +247,7 @@ export function CustomSelect({
             transform: open ? 'rotate(180deg)' : 'rotate(0deg)',
           }}
         >
-          <Icon name="chevron-down" size={16} />
+          <Icon name="chevron-down" size={variant === 'ghost' ? 14 : 16} />
         </span>
       </button>
 
@@ -238,14 +263,14 @@ export function CustomSelect({
               aria-label={label ? undefined : ariaLabel}
               aria-activedescendant={`${id}-opt-${activeIndex}`}
               onKeyDown={handleListboxKeyDown}
-              className="fixed max-h-[260px] overflow-y-auto rounded-lg p-1 outline-none"
+              className="kl-scroll-subtle fixed max-h-[304px] overflow-y-auto overscroll-contain rounded-lg p-1 outline-none"
               style={{
                 top: `${position.top}px`,
                 left: `${position.left}px`,
                 minWidth: `${position.width}px`,
                 zIndex: position.inDialog ? 'calc(var(--z-modal) + 1)' : 'var(--z-popover)',
                 backgroundColor: 'var(--bg-elevated)',
-                border: '1px solid var(--border-hairline)',
+                border: '1px solid var(--border-control)',
                 boxShadow: 'var(--shadow-popover)',
               }}
             >
@@ -258,18 +283,31 @@ export function CustomSelect({
                     id={`${id}-opt-${idx}`}
                     type="button"
                     role="option"
+                    tabIndex={-1}
                     aria-selected={isSelected}
                     onMouseEnter={() => setActiveIndex(idx)}
                     onClick={() => commitIndex(idx)}
-                    className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md px-3 text-left text-[14px] font-medium"
+                    className="flex min-h-[44px] w-full items-center justify-between gap-3 rounded-md px-3 py-1.5 text-left"
                     style={{
                       backgroundColor: isActive ? 'var(--bg-subtle)' : 'transparent',
                       color: 'var(--text-primary)',
                     }}
                   >
-                    <span className="truncate">{opt.label}</span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate text-[13.5px] font-medium leading-[1.35]">
+                        {opt.label}
+                      </span>
+                      {opt.description ? (
+                        <span
+                          className="truncate text-[11.5px] font-normal leading-[1.35]"
+                          style={{ color: 'var(--text-secondary)' }}
+                        >
+                          {opt.description}
+                        </span>
+                      ) : null}
+                    </span>
                     {isSelected ? (
-                      <span style={{ color: 'var(--accent-text)' }}>
+                      <span className="shrink-0" style={{ color: 'var(--accent-text)' }}>
                         <Icon name="check" size={16} />
                       </span>
                     ) : null}
@@ -280,6 +318,15 @@ export function CustomSelect({
             document.body,
           )
         : null}
+      {helperText ? (
+        <span
+          id={helperId}
+          className="text-[12px] leading-[1.4]"
+          style={{ color: 'var(--text-secondary)' }}
+        >
+          {helperText}
+        </span>
+      ) : null}
     </div>
   );
 }

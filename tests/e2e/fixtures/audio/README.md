@@ -15,7 +15,7 @@ All audio fixtures in this directory are deterministic `16 kHz` mono recordings 
 
 ## Regeneration
 
-Run from repo root (uses `scripts/env-setup.ps1` and cleans `E:\AI_Hub\temp\voicenote_audio_gen` automatically):
+Run from repo root (uses `scripts/env-setup.ps1` and cleans `$env:TEMP\keyleaf_audio_gen` automatically):
 
 ```powershell
 pwsh -NoProfile -File "tests/e2e/fixtures/audio/generate-fixtures.ps1"

@@ -8,13 +8,16 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..\..")).Path
 $envSetup = Join-Path $repoRoot "scripts\env-setup.ps1"
 if (-not (Test-Path $envSetup)) {
-    $envSetup = "e:\Projects\VoiceNote\scripts\env-setup.ps1"
+    $envSetup = Join-Path $PSScriptRoot "..\..\..\..\scripts\env-setup.ps1"
+}
+if (-not (Test-Path $envSetup)) {
+    throw "Unable to locate scripts\env-setup.ps1 relative to $PSScriptRoot"
 }
 . $envSetup | Out-Null
 
 $outDir = $PSScriptRoot
-$tempRoot = if ($env:TEMP) { $env:TEMP } else { "E:\AI_Hub\temp" }
-$workDir = Join-Path $tempRoot "voicenote_audio_gen"
+$tempRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$workDir = Join-Path $tempRoot "keyleaf_audio_gen"
 
 if (Test-Path $workDir) {
     Remove-Item -Recurse -Force $workDir

@@ -6,6 +6,10 @@ import {
   sanitizeAiOps, stitchOverlappingTranscript,
 } from './pcAiPipeline';
 import { analyzeSpeechFrame, normalizeSpeechSamples, slicePcmIntoOverlappingSpeechChunks } from './pcAudioDsp';
+import {
+  FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE,
+  SAFARI_TAB_AUDIO_UNSUPPORTED_MESSAGE,
+} from '../../shared/browserCaptureSupport';
 import { createRealBrowserAudioSession, VadChunkSegmenter } from './pcAudioEngine';
 import { attachAudioCaptureNode } from './pcAudioWorklet';
 import { PcNotebookStore } from './pcStorage';
@@ -223,6 +227,135 @@ describe('Google Meet & Online Class Dual-Source Audio Capture (captureMode: mee
     expect(onMicError).toHaveBeenCalledWith('Share a browser tab with audio enabled to capture your meeting.');
     expect(tabVideo.stop).toHaveBeenCalledTimes(1);
     expect(getUserMedia).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('emits clear screen-selection cancellation guidance when getDisplayMedia is dismissed', async () => {
+    installFakeWebAudioWindow();
+    const getDisplayMedia = vi
+      .fn()
+      .mockRejectedValue(new DOMException('Permission denied', 'NotAllowedError'));
+    const getUserMedia = vi.fn();
+    vi.stubGlobal('navigator', { webdriver: true, mediaDevices: { getDisplayMedia, getUserMedia } });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await expect(session.start()).rejects.toThrow();
+    expect(onMicError).toHaveBeenCalledWith(
+      'No screen was selected. Choose a browser tab or screen with audio enabled to record your meeting.',
+    );
+    expect(getUserMedia).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('emits Firefox-specific plain-language guidance and stops video tracks when Firefox getDisplayMedia returns 0 audio tracks', async () => {
+    installFakeWebAudioWindow();
+    const tabVideo = makeFakeTrack('video');
+    const getDisplayMedia = vi.fn().mockResolvedValue(makeFakeStream([], [tabVideo]));
+    const getUserMedia = vi.fn();
+    vi.stubGlobal('navigator', {
+      webdriver: true,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0',
+      mediaDevices: { getDisplayMedia, getUserMedia },
+    });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await expect(session.start()).rejects.toThrow();
+    expect(onMicError).toHaveBeenCalledWith(FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE);
+    expect(tabVideo.stop).toHaveBeenCalledTimes(1);
+    expect(getUserMedia).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('emits Safari-specific guidance when Safari getDisplayMedia returns only ended or missing audio tracks', async () => {
+    installFakeWebAudioWindow();
+    const tabVideo = makeFakeTrack('video');
+    const endedAudio = { kind: 'audio', readyState: 'ended', stop: vi.fn() };
+    const getDisplayMedia = vi.fn().mockResolvedValue(makeFakeStream([endedAudio], [tabVideo]));
+    const getUserMedia = vi.fn();
+    vi.stubGlobal('navigator', {
+      webdriver: true,
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15',
+      mediaDevices: { getDisplayMedia, getUserMedia },
+    });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await expect(session.start()).rejects.toThrow();
+    expect(onMicError).toHaveBeenCalledWith(SAFARI_TAB_AUDIO_UNSUPPORTED_MESSAGE);
+    expect(tabVideo.stop).toHaveBeenCalledTimes(1);
+    expect(endedAudio.stop).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('allows meeting audio capture to succeed if a Firefox build provides a live display audio track', async () => {
+    const { connectedSources } = installFakeWebAudioWindow();
+    const tabVideo = makeFakeTrack('video');
+    const tabAudio = makeFakeTrack('audio');
+    const getDisplayMedia = vi.fn().mockResolvedValue(makeFakeStream([tabAudio], [tabVideo]));
+    const getUserMedia = vi.fn().mockRejectedValue(new Error('NotAllowedError'));
+    vi.stubGlobal('navigator', {
+      webdriver: true,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:145.0) Gecko/20100101 Firefox/145.0',
+      mediaDevices: { getDisplayMedia, getUserMedia },
+    });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await session.start();
+    expect(connectedSources.length).toBe(1);
+    expect(onMicError).not.toHaveBeenCalled();
+    await session.stop();
+    vi.unstubAllGlobals();
+  });
+
+  it('emits browser unsupported guidance when getDisplayMedia throws NotSupportedError on Firefox', async () => {
+    installFakeWebAudioWindow();
+    const getDisplayMedia = vi
+      .fn()
+      .mockRejectedValue(new DOMException('Audio capture unsupported', 'NotSupportedError'));
+    vi.stubGlobal('navigator', {
+      webdriver: true,
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0',
+      mediaDevices: { getDisplayMedia, getUserMedia: vi.fn() },
+    });
+
+    const onMicError = vi.fn();
+    const session = createRealBrowserAudioSession({
+      captureMode: 'meeting',
+      onLevel: vi.fn(),
+      onSpeechChunk: vi.fn(),
+      onIdleSilence: vi.fn(),
+      onMicError,
+    });
+    await expect(session.start()).rejects.toThrow();
+    expect(onMicError).toHaveBeenCalledWith(FIREFOX_TAB_AUDIO_UNSUPPORTED_MESSAGE);
     vi.unstubAllGlobals();
   });
 });
@@ -492,7 +625,7 @@ describe('Round-2 Fast-First-Chunk Endpointing, OM-LSA/Dereverb DSP & Off-Main-T
     let lastBlob: Blob | null = null;
     const createObjSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj) => {
       lastBlob = obj as Blob;
-      return 'blob:voicenote-test-worklet';
+      return 'blob:keyleaf-test-worklet';
     });
     const revokeObjSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
 
@@ -537,7 +670,7 @@ describe('Round-2 Fast-First-Chunk Endpointing, OM-LSA/Dereverb DSP & Off-Main-T
     await session.start();
     expect(createObjSpy).toHaveBeenCalledTimes(1);
     expect(addModuleSpy).toHaveBeenCalledTimes(1);
-    expect(revokeObjSpy).toHaveBeenCalledWith('blob:voicenote-test-worklet');
+    expect(revokeObjSpy).toHaveBeenCalledWith('blob:keyleaf-test-worklet');
     expect(scriptProcCalls).toBe(0);
 
     const qSpeech = new Float32Array(128).fill(0.06);

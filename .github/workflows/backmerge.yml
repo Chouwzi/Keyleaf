@@ -1,4 +1,4 @@
-name: Gitflow Backmerge (main -> develop)
+name: Keyleaf Gitflow Backmerge (main -> develop)
 
 on:
   pull_request:
@@ -19,15 +19,21 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      # Configure secrets.BACKMERGE_TOKEN (GitHub App installation token or fine-grained PAT with
+      # contents:write + pull-requests:write) to avoid GitHub's GITHUB_TOKEN anti-loop policy that
+      # leaves auto-opened/updated backmerge PRs stuck awaiting manual CI approval.
+      # Passing the same resolved token to BOTH actions/checkout and GH_TOKEN ensures both
+      # PR creation (opened) and branch force-with-lease updates (synchronize) trigger CI Gate.
       - name: Checkout repository with full history
         uses: actions/checkout@v4
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.BACKMERGE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Create backmerge PR from main into develop if diverged
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.BACKMERGE_TOKEN || secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -62,5 +68,5 @@ jobs:
               --base develop \
               --head "$BRANCH" \
               --title "chore(release): backmerge main (${SHORT_SHA}) into develop" \
-              --body "Automated Gitflow backmerge keeping \`develop\` synchronized with \`main\` (\`${SHORT_SHA}\`). Please merge using **Create a merge commit** (do NOT squash)."
+              --body "Automated Gitflow backmerge keeping \`develop\` synchronized with \`main\` (\`${SHORT_SHA}\`). Please merge using **Create a merge commit** (do NOT squash). If \`CI Gate\` does not start automatically (GitHub \`GITHUB_TOKEN\` anti-loop policy), click **Close -> Reopen** on this PR to trigger checks."
           fi

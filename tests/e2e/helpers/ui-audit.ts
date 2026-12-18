@@ -739,6 +739,7 @@ const INTERNAL_CALL_NAMES = new Set([
   'removeEventListener',
   'createElement',
   'getElementById',
+  'highlightCodeSync',
   'Error',
   'TypeError',
 ]);

@@ -3,6 +3,7 @@ import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { LANGUAGE_STORAGE_KEY } from './i18n';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -11,6 +12,8 @@ let root: Root | null = null;
 
 describe('App under React.StrictMode', () => {
   beforeEach(() => {
+    // Pin the interface language to English so the suite stays deterministic across storage state.
+    window.localStorage.setItem(LANGUAGE_STORAGE_KEY, 'en');
     window.history.replaceState({}, '', '/?demo=1');
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
@@ -40,11 +43,12 @@ describe('App under React.StrictMode', () => {
     }
     document.body.innerHTML = '';
     window.history.replaceState({}, '', '/');
-    delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+    window.localStorage.removeItem(LANGUAGE_STORAGE_KEY);
+    delete (window as unknown as Record<string, unknown>).__keyleafMock;
     vi.restoreAllMocks();
   });
 
-  it('keeps NativeBridge and BrowserMockAdapter active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
+  it('keeps HostRuntime and InMemoryHostLink active after StrictMode double-mount so Start Lecture and pushKotlinMessage work', async () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -61,7 +65,7 @@ describe('App under React.StrictMode', () => {
     // Demo dataset should be hydrated
     expect(container.textContent).toContain('Balanced Search Trees & Shortest Paths');
 
-    // Start Lecture button MUST work under StrictMode
+    // Start Lecture button opens setup dialog and starts cleanly under StrictMode
     const startBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Start Lecture'),
     );
@@ -70,17 +74,23 @@ describe('App under React.StrictMode', () => {
       startBtn!.click();
       await Promise.resolve();
     });
+    const micChoice = document.body.querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]');
+    expect(micChoice).not.toBeNull();
+    await act(async () => {
+      micChoice!.click();
+      await Promise.resolve();
+    });
 
     expect(
       Array.from(container.querySelectorAll('button')).some((b) => b.textContent?.includes('Pause')),
     ).toBe(true);
 
-    // window.__voiceNoteMock.pushKotlinMessage MUST also hydrate live state
+    // window.__keyleafMock.pushKotlinMessage MUST also hydrate live state
     const hook = (
       window as unknown as {
-        __voiceNoteMock?: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock?: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
     expect(hook).toBeDefined();
 
     await act(async () => {

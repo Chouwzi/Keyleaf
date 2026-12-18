@@ -6,11 +6,19 @@ export interface ScrollAnchorOptions {
   onSaveAnchor?: (blockId: string | null) => void;
 }
 
+export interface ViewportAnchorSnapshot {
+  readonly anchorBlockId: string;
+  readonly prevTop: number;
+}
+
+const SCROLLEND_FALLBACK_IDLE_MS = 180;
+
 export class ScrollAnchorController {
   private readonly scrollEl: HTMLElement;
   private readonly contentEl: HTMLElement | null;
   private readonly onPinnedChange: (pinned: boolean) => void;
   private readonly onSaveAnchor?: (blockId: string | null) => void;
+  private readonly supportsScrollEnd: boolean;
   private liveMode: boolean;
   private pinned = true;
   private followingBottom = false;
@@ -18,6 +26,8 @@ export class ScrollAnchorController {
   private lastSmoothScrollTop = 0;
   private lastSmoothRetargetAt = 0;
   private smoothScrollTimerId: ReturnType<typeof setTimeout> | null = null;
+  private scrollEndFallbackTimerId: ReturnType<typeof setTimeout> | null = null;
+  private postPortalAnchorRafId: number | null = null;
   private programmaticScrollTarget: number | null = null;
   private programmaticRafId: number | null = null;
   private programmaticTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -34,6 +44,7 @@ export class ScrollAnchorController {
     this.liveMode = options.liveMode ?? true;
     this.onPinnedChange = options.onPinnedChange;
     this.onSaveAnchor = options.onSaveAnchor;
+    this.supportsScrollEnd = typeof window !== 'undefined' && 'onscrollend' in window;
     this.scrollEl.addEventListener('scroll', this.handleScroll, { passive: true });
     this.scrollEl.addEventListener('scrollend', this.handleScrollEnd, { passive: true });
     this.scrollEl.addEventListener('wheel', this.handleWheel, { passive: true });
@@ -108,6 +119,10 @@ export class ScrollAnchorController {
     if (!target) return false;
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.followingBottom = false;
     target.scrollIntoView({ behavior, block: 'center' });
     const distFromBottom =
@@ -123,6 +138,10 @@ export class ScrollAnchorController {
   restoreAnchor(blockId: string, onDone?: () => void): void {
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.clearRestoreTimers();
     this.followingBottom = false;
 
@@ -167,6 +186,97 @@ export class ScrollAnchorController {
     }
   }
 
+  /**
+   * Captures the top-most visible block element below any mutating slot so unpinned
+   * readers stay pixel-locked when blocks above the viewport expand (replaces missing
+   * CSS `overflow-anchor` in Safari/WebKit).
+   */
+  captureViewportAnchor(excludeBlockIds?: ReadonlySet<string>): ViewportAnchorSnapshot | null {
+    if (this.pinned) return null;
+    const containerRect = this.scrollEl.getBoundingClientRect();
+    const blocks = this.scrollEl.querySelectorAll<HTMLElement>('[data-block-id]');
+    for (const el of blocks) {
+      const id = el.getAttribute('data-block-id');
+      if (!id || excludeBlockIds?.has(id)) continue;
+      if (el.getAttribute('data-outage-folded') === 'true') continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0 && rect.width <= 0) continue;
+      if (rect.bottom > containerRect.top + 4 && rect.top < containerRect.bottom) {
+        return { anchorBlockId: id, prevTop: rect.top };
+      }
+    }
+    return null;
+  }
+
+  restoreViewportAnchor(snapshot: ViewportAnchorSnapshot | null): boolean {
+    if (!snapshot || this.pinned) return false;
+    const anchorEl = this.scrollEl.querySelector<HTMLElement>(
+      `[data-block-id="${CSS.escape(snapshot.anchorBlockId)}"]`,
+    );
+    if (!anchorEl) return false;
+    const nextTop = anchorEl.getBoundingClientRect().top;
+    const deltaY = nextTop - snapshot.prevTop;
+    if (Math.abs(deltaY) < 0.5) return false;
+    const nextScrollTop = Math.max(0, this.scrollEl.scrollTop + deltaY);
+    this.setProgrammaticScrollTarget(nextScrollTop);
+    this.scrollEl.scrollTop = nextScrollTop;
+    return true;
+  }
+
+  /**
+   * Runs one deferred animation-frame anchor check after a synchronous restore so
+   * asynchronously mounted TipTap ReactNodeView portals (e.g. code/math/table/audio cards)
+   * above the viewport cannot shift an unpinned reader once their portals commit.
+   * Aborts immediately if the user manually scrolls before the frame fires.
+   */
+  schedulePostPortalAnchorRestore(snapshot: ViewportAnchorSnapshot | null): void {
+    if (!snapshot || this.pinned || typeof window === 'undefined') return;
+    if (this.postPortalAnchorRafId !== null) {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
+    const expectedScrollTop = this.scrollEl.scrollTop;
+    this.postPortalAnchorRafId = window.requestAnimationFrame(() => {
+      this.postPortalAnchorRafId = null;
+      if (this.pinned) return;
+      if (Math.abs(this.scrollEl.scrollTop - expectedScrollTop) > 1.5) return;
+      this.restoreViewportAnchor(snapshot);
+    });
+  }
+
+  runPreservingViewportAnchor<T>(
+    mutate: () => T,
+    excludeBlockIds?: ReadonlySet<string>,
+  ): T {
+    const snapshot = this.captureViewportAnchor(excludeBlockIds);
+    const result = mutate();
+    if (snapshot) {
+      this.restoreViewportAnchor(snapshot);
+    }
+    return result;
+  }
+
+  isBlockAboveViewport(blockId: string, fallbackLeadBlockId?: string): boolean {
+    const resolveVisibleElement = (id: string): HTMLElement | null => {
+      const el = this.scrollEl.querySelector<HTMLElement>(
+        `[data-block-id="${CSS.escape(id)}"]`,
+      );
+      if (!el) return null;
+      if (el.getAttribute('data-outage-folded') === 'true') return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.height <= 0 && rect.width <= 0) return null;
+      return el;
+    };
+
+    const targetEl =
+      resolveVisibleElement(blockId) ??
+      (fallbackLeadBlockId ? resolveVisibleElement(fallbackLeadBlockId) : null);
+    if (!targetEl) return false;
+    const containerRect = this.scrollEl.getBoundingClientRect();
+    const rect = targetEl.getBoundingClientRect();
+    return rect.bottom <= containerRect.top + 8;
+  }
+
   refreshObservedBlocks(): void {
     if (!this.observer) return;
     this.observer.disconnect();
@@ -184,6 +294,10 @@ export class ScrollAnchorController {
     this.scrollEl.removeEventListener('touchstart', this.handleTouchStart);
     this.clearSmoothScroll();
     this.clearProgrammaticScrollTimers();
+    if (this.postPortalAnchorRafId !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(this.postPortalAnchorRafId);
+      this.postPortalAnchorRafId = null;
+    }
     this.clearRestoreTimers();
     this.programmaticScrollTarget = null;
     if (this.anchorTimer) {
@@ -227,10 +341,14 @@ export class ScrollAnchorController {
         return;
       }
       this.lastSmoothScrollTop = Math.max(this.lastSmoothScrollTop, currentTop);
+      this.scheduleScrollEndFallback();
       return;
     }
     if (this.programmaticScrollTarget !== null) {
-      if (Math.abs(this.scrollEl.scrollTop - this.programmaticScrollTarget) <= 2) {
+      if (
+        Math.abs(this.scrollEl.scrollTop - this.programmaticScrollTarget) <= 2 ||
+        (this.followingBottom && this.scrollEl.scrollTop >= this.programmaticScrollTarget - 2)
+      ) {
         return;
       }
       this.clearProgrammaticScrollTimers();
@@ -311,7 +429,7 @@ export class ScrollAnchorController {
     this.smoothScrollTimerId = setTimeout(() => {
       this.smoothScrollTimerId = null;
       if (!this.smoothScrollingToBottom) return;
-      this.smoothScrollingToBottom = false;
+      this.clearSmoothScroll();
       if (!this.liveMode) return;
       const distFromBottom =
         this.scrollEl.scrollHeight - this.scrollEl.scrollTop - this.scrollEl.clientHeight;
@@ -322,11 +440,29 @@ export class ScrollAnchorController {
         this.onPinnedChange(nextPinned);
       }
     }, 1500);
+    this.scheduleScrollEndFallback();
+  }
+
+  private scheduleScrollEndFallback(): void {
+    if (this.supportsScrollEnd || !this.smoothScrollingToBottom) return;
+    this.clearScrollEndFallbackTimer();
+    this.scrollEndFallbackTimerId = setTimeout(() => {
+      this.scrollEndFallbackTimerId = null;
+      this.handleScrollEnd();
+    }, SCROLLEND_FALLBACK_IDLE_MS);
+  }
+
+  private clearScrollEndFallbackTimer(): void {
+    if (this.scrollEndFallbackTimerId !== null) {
+      clearTimeout(this.scrollEndFallbackTimerId);
+      this.scrollEndFallbackTimerId = null;
+    }
   }
 
   private clearSmoothScroll(): void {
     this.smoothScrollingToBottom = false;
     this.clearSmoothScrollTimer();
+    this.clearScrollEndFallbackTimer();
   }
 
   private clearSmoothScrollTimer(): void {

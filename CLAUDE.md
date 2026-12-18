@@ -1,14 +1,8 @@
-# Claude Code Instructions — VoiceNote
+@AGENTS.md
 
-Read and follow `AGENTS.md` at the repository root as the **single source of truth** for all architecture boundaries, Gitflow rules, multi-developer vibe-coding guardrails, and verification commands.
+# Keyleaf — Claude Code Quick Pointers
 
-Before editing files inside a surface directory, also read its scoped guide:
-- `web-canvas/AGENTS.md`
-- `android-app/AGENTS.md`
-- `chrome-extension/AGENTS.md`
-- `tests/e2e/AGENTS.md`
-
-Before committing or claiming work is complete, run:
-```bash
-node scripts/verify.mjs
-```
+- Load workspace runbooks on demand from `.agents/skills/` (`gitflow-team-workflow`, `keyleaf-verify-harness`, `vibe-safe-collaboration`).
+- Consult `docs/architecture/repo-map.md` for surface topology, hot-file boundaries, and quality gates.
+- Read the scoped guide (`web-canvas/AGENTS.md`, `android-app/AGENTS.md`, `chrome-extension/AGENTS.md`, `tests/e2e/AGENTS.md`) before editing any surface.
+- Run `node scripts/verify.mjs` and inspect fresh output before committing or opening a pull request.

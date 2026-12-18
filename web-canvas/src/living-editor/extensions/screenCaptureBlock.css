@@ -1,0 +1,225 @@
+/* Inline Screen Capture Block Node (dedicated stylesheet - keeps hot editor.css untouched) */
+.vn-sc-card {
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background-color: var(--bg-elevated);
+  overflow: hidden;
+  margin: 8px 0;
+}
+
+.vn-sc-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 48px;
+  padding: 6px 8px 6px 12px;
+  background-color: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.vn-sc-title-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.vn-sc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  flex-shrink: 0;
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-hairline);
+}
+
+.vn-sc-redacted-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  flex-shrink: 0;
+  background-color: var(--warning-bg);
+  color: var(--warning-text);
+  border: 1px solid var(--border-hairline);
+}
+
+.vn-sc-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.vn-sc-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.vn-sc-tablist {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+}
+
+.vn-sc-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  margin: -6px 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.vn-sc-tab-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.vn-sc-tab:hover .vn-sc-tab-pill {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.vn-sc-tab[aria-selected="true"] .vn-sc-tab-pill {
+  background-color: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.vn-sc-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.vn-sc-figure {
+  margin: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.vn-sc-image {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  max-height: 460px;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-sidebar);
+}
+
+.vn-sc-summary {
+  margin: 0;
+  width: 100%;
+  padding-top: 4px;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.vn-sc-placeholder,
+.vn-sc-private-mask {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 104px;
+  padding: 16px;
+  border-radius: 6px;
+  background-color: var(--bg-sidebar);
+  border: 1px dashed var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+  text-align: center;
+}
+
+.vn-sc-error {
+  margin: 8px 0 0;
+  width: 100%;
+  font-size: 0.8rem;
+  color: var(--danger-text);
+}
+
+.vn-sc-lightbox-viewport {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: auto;
+  max-height: calc(var(--vn-viewport-height, 100dvh) * 0.68);
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+  background-color: var(--bg-sidebar);
+  padding: 12px;
+}
+
+.vn-sc-lightbox-image {
+  display: block;
+  max-width: 100%;
+  max-height: calc(var(--vn-viewport-height, 100dvh) * 0.62);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 6px;
+}
+
+[data-theme="dark"] .vn-sc-card {
+  border-color: var(--border-hairline);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vn-sc-tab-pill {
+    transition: none !important;
+  }
+}
+
+@media print {
+  .vn-sc-actions {
+    display: none !important;
+  }
+}

@@ -11,6 +11,7 @@ export interface CustomSliderProps {
   ariaValueText: string;
   onChange: (value: number) => void;
   onCommit?: (value: number) => void;
+  onCancel?: () => void;
   disabled?: boolean;
   className?: string;
 }
@@ -25,6 +26,7 @@ export function CustomSlider({
   ariaValueText,
   onChange,
   onCommit,
+  onCancel,
   disabled = false,
   className,
 }: CustomSliderProps) {
@@ -112,6 +114,7 @@ export function CustomSlider({
       onPointerUp={handlePointerUp}
       onPointerCancel={() => {
         draggingRef.current = false;
+        onCancel?.();
       }}
       onKeyDown={handleKeyDown}
       className={cn(
@@ -123,14 +126,13 @@ export function CustomSlider({
     >
       <div ref={trackRef} className="relative flex w-full items-center">
         <div
-          className="relative h-1 w-full overflow-hidden rounded-full"
+          className="relative h-[6px] w-full overflow-hidden rounded-full"
           style={{
             backgroundColor: 'var(--bg-subtle)',
-            border: '1px solid var(--border-hairline)',
           }}
         >
           <div
-            className="h-full w-full origin-left"
+            className="h-full w-full origin-left rounded-full"
             style={{
               backgroundColor: 'var(--accent)',
               transform: `scaleX(${ratio})`,
@@ -145,10 +147,11 @@ export function CustomSlider({
           }}
         >
           <div
-            className="absolute top-1/2 -left-[7px] size-3.5 -translate-y-1/2 rounded-full"
+            className="absolute top-1/2 -left-2 size-4 -translate-y-1/2 rounded-full transition-transform duration-150 ease-out"
             style={{
               backgroundColor: 'var(--accent)',
-              border: '2px solid var(--bg-elevated)',
+              border: '2px solid var(--bg-card)',
+              boxShadow: '0 1px 4px rgba(15, 23, 42, 0.22)',
             }}
           />
         </div>

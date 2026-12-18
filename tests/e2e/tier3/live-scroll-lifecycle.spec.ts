@@ -1,11 +1,14 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptureDelta,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import { BridgeDriver } from '../helpers/bridge-driver';
@@ -17,7 +20,6 @@ import {
   assertZeroScrollJump,
 } from '../helpers/ui-audit';
 import {
-  makeAudioStatusEnvelope,
   makeLectureOverflowBlocks,
   resolveScrollContainerSelector,
   runGradleSerialized,
@@ -50,21 +52,26 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
     expect(afterAnchor).toBeDefined();
     expect(tailAnchor).toBeDefined();
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 185_000,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
         activeLectureId: lecture.id,
         blocks: initialBlocks,
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 185_000,
-        }),
       }),
-    );
+    ]);
 
     const proseMirror = page.locator('.ProseMirror');
     await expect(proseMirror).toBeVisible();
@@ -75,40 +82,47 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
     const tailInsertText = 'Appended summary: logarithmic height stays bounded.';
 
     await assertZeroScrollJump(page, scrollSelector, async () => {
-      await driver.injectEnvelope(
-        makeApplyPatchOps(lecture.id, 2, [
+      await driver.injectFrame(
+        makeNotebookDelta(
           {
-            type: 'insert',
-            afterBlockId: afterAnchor!.id,
-            block: makeNoteBlock({
-              id: 'blk_mid_insert',
-              lectureId: lecture.id,
-              sortKey: 'a0001b',
-              type: 'paragraph',
-              contentMd: midInsertText,
-              status: 'draft',
-              revision: 2,
-            }),
+            lectureId: lecture.id,
+            revision: 2,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: afterAnchor!.id,
+                block: makeNoteBlock({
+                  id: 'blk_mid_insert',
+                  lectureId: lecture.id,
+                  sortKey: 'a0001b',
+                  type: 'paragraph',
+                  contentMd: midInsertText,
+                  status: 'draft',
+                  revision: 2,
+                }),
+              },
+              {
+                type: 'retract',
+                blockId: targetRetract!.id,
+                reason: 'Misstated bound',
+              },
+              {
+                type: 'insert',
+                afterBlockId: tailAnchor!.id,
+                block: makeNoteBlock({
+                  id: 'blk_tail_insert',
+                  lectureId: lecture.id,
+                  sortKey: 'a0018',
+                  type: 'paragraph',
+                  contentMd: tailInsertText,
+                  status: 'draft',
+                  revision: 2,
+                }),
+              },
+            ],
           },
-          {
-            type: 'retract',
-            blockId: targetRetract!.id,
-            reason: 'Misstated bound',
-          },
-          {
-            type: 'insert',
-            afterBlockId: tailAnchor!.id,
-            block: makeNoteBlock({
-              id: 'blk_tail_insert',
-              lectureId: lecture.id,
-              sortKey: 'a0018',
-              type: 'paragraph',
-              contentMd: tailInsertText,
-              status: 'draft',
-              revision: 2,
-            }),
-          },
-        ]),
+          { revision: 2 },
+        ),
       );
     });
 
@@ -159,8 +173,20 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
       status: 'RECORDING',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
+    await driver.injectFrames([
+      makeVaultReset(),
+      makeCaptureReset({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 2,
+      }),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 42_000,
+        pendingChunks: 2,
+      }),
+      makeNotebookReset({
         courses: [course],
         activeCourseId: course.id,
         lectures: [lecture],
@@ -175,45 +201,49 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
           }),
         ],
         revision: 1,
-        audioStatus: makeAudioStatus({
-          lectureId: lecture.id,
-          captureState: 'RECORDING',
-          elapsedMs: 42_000,
-          pendingChunks: 2,
-        }),
       }),
-    );
+    ]);
 
     await assertTouchTargets(page);
 
     await driver.pauseLectureUi();
-    const pauseMsg = await driver.waitForOutbound('PauseLecture');
+    const pauseMsg = await driver.waitForIntent('capture.pause');
     expect(pauseMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'PAUSED',
+        pendingChunks: 2,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'PAUSED',
         elapsedMs: 43_000,
         pendingChunks: 2,
       }),
-    );
+    ]);
     await expect(
       page.getByRole('button', { name: APPROVED_CONTROL_TEXT.resume }),
     ).toBeVisible();
 
     await driver.resumeLectureUi();
-    const resumeMsg = await driver.waitForOutbound('ResumeLecture');
+    const resumeMsg = await driver.waitForIntent('capture.resume');
     expect(resumeMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeAudioStatusEnvelope({
+    await driver.injectFrames([
+      makeCaptureDelta({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        pendingChunks: 2,
+      }),
+      makeCaptureTelemetry({
         lectureId: lecture.id,
         captureState: 'RECORDING',
         elapsedMs: 45_000,
         pendingChunks: 2,
       }),
-    );
+    ]);
 
     const endBtn = page.getByRole('button', { name: APPROVED_CONTROL_TEXT.end }).first();
     await expect(endBtn).toBeVisible();
@@ -237,33 +267,44 @@ test.describe('Tier 3: Live Scroll & Recording Lifecycle (T3-01, T3-11)', () => 
       .click();
     await expect(alertDialog).toBeHidden();
 
-    const stopMsg = await driver.waitForOutbound('StopLecture');
+    const stopMsg = await driver.waitForIntent('capture.stop');
     expect(stopMsg.payload.lectureId).toBe(lecture.id);
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 46_000 }],
-        activeLectureId: lecture.id,
-        blocks: [
-          makeNoteBlock({
-            id: 'blk_t3_11_1',
-            lectureId: lecture.id,
-            type: 'h1',
-            contentMd: 'CPU Scheduling Basics',
-            status: 'stable',
-          }),
-        ],
-        revision: 2,
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: lecture.id,
           captureState: 'IDLE',
-          elapsedMs: 46_000,
           pendingChunks: 2,
-        }),
+        },
+        { generation: 2 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'IDLE',
+        elapsedMs: 46_000,
+        pendingChunks: 2,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [{ ...lecture, status: 'COMPLETED', durationMs: 46_000 }],
+          activeLectureId: lecture.id,
+          blocks: [
+            makeNoteBlock({
+              id: 'blk_t3_11_1',
+              lectureId: lecture.id,
+              type: 'h1',
+              contentMd: 'CPU Scheduling Basics',
+              status: 'stable',
+            }),
+          ],
+          revision: 2,
+        },
+        { generation: 2 },
+      ),
+    ]);
 
     await expect(
       page.locator('header, [role="status"]').filter({

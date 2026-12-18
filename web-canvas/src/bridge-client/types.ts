@@ -21,7 +21,81 @@ export type CalloutKind = 'definition' | 'warning' | 'exam_tip' | 'note';
 
 export type CaptureState = 'IDLE' | 'RECORDING' | 'PAUSED';
 
+export type HostCaptureState = 'IDLE' | 'RECORDING' | 'PAUSED' | 'FINALIZING';
+
 export type AppTheme = 'light' | 'dark';
+
+export type VaultStatus = 'ok' | 'corrupted';
+
+export type NoteSummaryStyle = 'auto' | 'study' | 'meeting' | 'concise' | 'custom';
+
+export type FinalReviewDepth = 'thorough' | 'standard' | 'off';
+
+export type CapturePace = 'balanced' | 'fast';
+
+export type CaptureSourceKind = 'mic' | 'meeting' | 'system' | 'app';
+
+export type HostDomain = 'notebook' | 'capture' | 'playback' | 'vault';
+
+export type HostErrorCode =
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'VALIDATION_ERROR'
+  | 'CONFLICT'
+  | 'VAULT_CORRUPTED'
+  | 'PERMISSION_DENIED'
+  | 'NOT_FOUND'
+  | 'NETWORK_ERROR'
+  | 'INTERNAL_ERROR';
+
+export interface HostError {
+  code: HostErrorCode;
+  userMessage: string;
+}
+
+export interface StudioPreferences {
+  summaryStyle: NoteSummaryStyle;
+  customSummaryPrompt: string;
+  finalReviewDepth: FinalReviewDepth;
+  capturePace: CapturePace;
+  micSensitivity: number;
+  noiseSuppression: boolean;
+  autoRecordMeetings: boolean;
+  saveLocalAudioBackup: boolean;
+}
+
+export const DEFAULT_AI_MODEL = 'gemini-flash-lite-latest';
+export const DEFAULT_LIVE_MODEL = DEFAULT_AI_MODEL;
+export const DEFAULT_CONSOLIDATOR_MODEL = DEFAULT_AI_MODEL;
+
+export const DEFAULT_STUDIO_PREFERENCES: StudioPreferences = {
+  summaryStyle: 'auto',
+  customSummaryPrompt: '',
+  finalReviewDepth: 'thorough',
+  capturePace: 'balanced',
+  micSensitivity: 75,
+  noiseSuppression: true,
+  autoRecordMeetings: true,
+  saveLocalAudioBackup: false,
+};
+
+export interface CaptureSourceOption {
+  id: string;
+  label: string;
+  kind: CaptureSourceKind;
+}
+
+export interface AbnormalTerminationInfo {
+  occurredAtMs: number;
+  lectureId?: string | null;
+  reason: string;
+  oemGuidanceAvailable: boolean;
+}
+
+export interface HostCapabilities {
+  cloudSync: boolean;
+  byokMode: boolean;
+  assistantAvailable: boolean;
+}
 
 export type ExportMode = 'clipboard' | 'file';
 
@@ -65,6 +139,13 @@ export interface NoteBlock {
   updatedAt: number;
 }
 
+export const TASK_BLOCK_TYPES: ReadonlySet<BlockType> = new Set(['paragraph', 'bullet', 'callout']);
+
+/** Task search returns full Markdown in each hit's snippet so line offsets stay intact. */
+export interface TaskSearchResults {
+  hits: SearchHit[];
+}
+
 export interface SearchHit {
   blockId: string;
   lectureId: string;
@@ -85,7 +166,17 @@ export interface AppSettings {
   cfAccessClientId: string;
   cfAccessClientSecret: string;
   theme: AppTheme;
+  thinkingEffortMode?: ThinkingEffortMode;
+  customThinkingEffort?: string;
+  hasApiKey?: boolean;
+  hasCfAccess?: boolean;
+  vaultStatus?: VaultStatus;
+  clearApiKey?: boolean;
+  clearCfAccessSecret?: boolean;
+  preferences?: StudioPreferences;
 }
+
+export type ThinkingEffortMode = 'model-default' | 'low' | 'medium' | 'high' | 'custom';
 
 export interface PermissionStatus {
   microphoneGranted: boolean;
@@ -222,6 +313,7 @@ export interface WebPayloadMap {
   DeleteCourse: { courseId: string };
   SelectLecture: { lectureId: string };
   DeleteLecture: { lectureId: string };
+  RenameLecture: { lectureId: string; title: string };
   StartLecture: { courseId: string; title?: string | null };
   PauseLecture: { lectureId: string };
   ResumeLecture: { lectureId: string };
@@ -280,6 +372,7 @@ export const WEB_MESSAGE_TYPES = [
   'DeleteCourse',
   'SelectLecture',
   'DeleteLecture',
+  'RenameLecture',
   'StartLecture',
   'PauseLecture',
   'ResumeLecture',
@@ -338,7 +431,24 @@ const CAPTURE_STATE_SET: ReadonlySet<string> = new Set([
   'PAUSED',
 ]);
 const APP_THEME_SET: ReadonlySet<string> = new Set(['light', 'dark']);
+const THINKING_EFFORT_MODE_SET: ReadonlySet<string> = new Set([
+  'model-default',
+  'low',
+  'medium',
+  'high',
+  'custom',
+]);
+const VAULT_STATUS_SET: ReadonlySet<string> = new Set(['ok', 'corrupted']);
 const EXPORT_MODE_SET: ReadonlySet<string> = new Set(['clipboard', 'file']);
+const NOTE_SUMMARY_STYLE_SET: ReadonlySet<string> = new Set([
+  'auto',
+  'study',
+  'meeting',
+  'concise',
+  'custom',
+]);
+const FINAL_REVIEW_DEPTH_SET: ReadonlySet<string> = new Set(['thorough', 'standard', 'off']);
+const CAPTURE_PACE_SET: ReadonlySet<string> = new Set(['balanced', 'fast']);
 
 function isString(value: unknown): value is string {
   return typeof value === 'string';
@@ -350,6 +460,10 @@ function isNonBlankString(value: unknown): value is string {
 
 function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
+}
+
+function isOptionalBoolean(value: unknown): value is boolean | undefined {
+  return value === undefined || typeof value === 'boolean';
 }
 
 function isFiniteNumber(value: unknown): value is number {
@@ -433,6 +547,24 @@ function isSearchHit(value: unknown): value is SearchHit {
   );
 }
 
+function isStudioPreferencesValue(value: unknown): value is StudioPreferences {
+  if (!isPlainObject(value)) return false;
+  return (
+    isOneOf<NoteSummaryStyle>(value.summaryStyle, NOTE_SUMMARY_STYLE_SET) &&
+    isString(value.customSummaryPrompt) &&
+    value.customSummaryPrompt.length <= 600 &&
+    isOneOf<FinalReviewDepth>(value.finalReviewDepth, FINAL_REVIEW_DEPTH_SET) &&
+    isOneOf<CapturePace>(value.capturePace, CAPTURE_PACE_SET) &&
+    typeof value.micSensitivity === 'number' &&
+    Number.isInteger(value.micSensitivity) &&
+    value.micSensitivity >= 0 &&
+    value.micSensitivity <= 100 &&
+    isBoolean(value.noiseSuppression) &&
+    isBoolean(value.autoRecordMeetings) &&
+    isBoolean(value.saveLocalAudioBackup)
+  );
+}
+
 function isAppSettings(value: unknown): value is AppSettings {
   if (!isPlainObject(value)) return false;
   return (
@@ -442,7 +574,16 @@ function isAppSettings(value: unknown): value is AppSettings {
     isString(value.consolidatorModel) &&
     isString(value.cfAccessClientId) &&
     isString(value.cfAccessClientSecret) &&
-    isOneOf<AppTheme>(value.theme, APP_THEME_SET)
+    (value.thinkingEffortMode === undefined ||
+      isOneOf<ThinkingEffortMode>(value.thinkingEffortMode, THINKING_EFFORT_MODE_SET)) &&
+    (value.customThinkingEffort === undefined || isString(value.customThinkingEffort)) &&
+    isOneOf<AppTheme>(value.theme, APP_THEME_SET) &&
+    isOptionalBoolean(value.hasApiKey) &&
+    isOptionalBoolean(value.hasCfAccess) &&
+    (value.vaultStatus === undefined || isOneOf<VaultStatus>(value.vaultStatus, VAULT_STATUS_SET)) &&
+    isOptionalBoolean(value.clearApiKey) &&
+    isOptionalBoolean(value.clearCfAccessSecret) &&
+    (value.preferences === undefined || isStudioPreferencesValue(value.preferences))
   );
 }
 

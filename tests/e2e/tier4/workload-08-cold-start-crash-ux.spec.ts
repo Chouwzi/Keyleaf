@@ -1,11 +1,14 @@
 import { expect, test } from '@playwright/test';
 import {
-  makeApplyPatchOps,
-  makeAudioStatus,
+  makeCaptureReset,
+  makeCaptureTelemetry,
   makeCourse,
-  makeHydrateState,
   makeLecture,
   makeNoteBlock,
+  makeNotebookDelta,
+  makeNotebookReset,
+  makePermissionStatus,
+  makeVaultReset,
 } from '../fixtures/bridge/sample-envelopes';
 import { APPROVED_CONTROL_TEXT } from '../fixtures/lexicon/ux-rules';
 import {
@@ -40,23 +43,41 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
     const driver = new BridgeDriver(page);
     await driver.open('/');
 
-    const readyMsg = await driver.waitForOutbound('Ready');
-    expect(readyMsg.type).toBe('Ready');
+    const readyMsg = await driver.waitForIntent('notebook.ready');
+    expect(readyMsg.op).toBe('notebook.ready');
 
     // Cold-start empty state with missing microphone permission pill
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [],
-        activeCourseId: null,
-        lectures: [],
-        activeLectureId: null,
-        permissions: {
-          microphoneGranted: false,
-          notificationsGranted: true,
-          batteryUnrestricted: true,
+    await driver.injectFrames([
+      makeVaultReset({ theme: 'light' }, { generation: 1 }),
+      makeCaptureReset(
+        {
+          lectureId: null,
+          captureState: 'IDLE',
+          permissions: makePermissionStatus({
+            microphoneGranted: false,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          }),
         },
+        { generation: 1 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: null,
+        captureState: 'IDLE',
+        elapsedMs: 0,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [],
+          activeCourseId: null,
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+          revision: 0,
+        },
+        { generation: 1 },
+      ),
+    ]);
 
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptyHeadline)).toBeVisible();
     await expect(page.getByText(APPROVED_CONTROL_TEXT.emptySubtitle)).toBeVisible();
@@ -72,7 +93,7 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
       colorLabel: 'Blue',
       topicKeywords: 'mutex, deadlock, semaphore',
     });
-    const saveCourseMsg = await driver.waitForOutbound('SaveCourse');
+    const saveCourseMsg = await driver.waitForIntent('notebook.saveCourse');
     expect(saveCourseMsg.payload.title).toBe('Operating Systems');
     expect(saveCourseMsg.payload.glossaryHint).toBe('mutex, deadlock, semaphore');
 
@@ -83,23 +104,35 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
       glossaryHint: saveCourseMsg.payload.glossaryHint ?? '',
     });
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [],
-        activeLectureId: null,
-        permissions: {
-          microphoneGranted: true,
-          notificationsGranted: true,
-          batteryUnrestricted: true,
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
+          lectureId: null,
+          captureState: 'IDLE',
+          permissions: makePermissionStatus({
+            microphoneGranted: true,
+            notificationsGranted: true,
+            batteryUnrestricted: true,
+          }),
         },
-      }),
-    );
+        { generation: 2 },
+      ),
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [],
+          activeLectureId: null,
+          blocks: [],
+          revision: 0,
+        },
+        { generation: 2 },
+      ),
+    ]);
 
     // Tap 1: Start Lecture
     await driver.startLectureUi();
-    const startMsg = await driver.waitForOutbound('StartLecture');
+    const startMsg = await driver.waitForIntent('capture.start');
     expect(startMsg.payload.courseId).toBe(course.id);
 
     const lecture = makeLecture({
@@ -112,21 +145,31 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
     const midAnchor = blocks[7];
     expect(midAnchor).toBeDefined();
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        blocks,
-        revision: 1,
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeCaptureReset(
+        {
           lectureId: lecture.id,
           captureState: 'RECORDING',
-          elapsedMs: 120_000,
-        }),
+        },
+        { generation: 3 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 120_000,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+          blocks,
+          revision: 1,
+        },
+        { generation: 3 },
+      ),
+    ]);
 
     const scrollSelector = await resolveScrollContainerSelector(page);
 
@@ -141,16 +184,23 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
     });
 
     // Scroll up, verify zero scroll jump during live patches, and verify Jump to live
-    await driver.drainOutbound();
+    await driver.drainIntents();
     await assertZeroScrollJump(page, scrollSelector, async () => {
-      await driver.injectEnvelope(
-        makeApplyPatchOps(lecture.id, 2, [
+      await driver.injectFrame(
+        makeNotebookDelta(
           {
-            type: 'insert',
-            afterBlockId: blocks[17]!.id,
-            block: liveTailBlock,
+            lectureId: lecture.id,
+            revision: 2,
+            mutations: [
+              {
+                type: 'insert',
+                afterBlockId: blocks[17]!.id,
+                block: liveTailBlock,
+              },
+            ],
           },
-        ]),
+          { generation: 3, revision: 2 },
+        ),
       );
     });
 
@@ -174,7 +224,7 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
       .first();
     await expect(midAnchorLocator).toBeAttached();
     await page.waitForTimeout(700);
-    await driver.drainOutbound();
+    await driver.drainIntents();
 
     await page.evaluate(
       ({ sel, blockId }) => {
@@ -206,14 +256,14 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
       { sel: scrollSelector, blockId: midAnchor!.id },
     );
 
-    const anchorMsg = await driver.waitForOutbound('SaveAnchor', 3_000);
+    const anchorMsg = await driver.waitForIntent('notebook.saveAnchor', 3_000);
     expect(anchorMsg.payload.lectureId).toBe(lecture.id);
     expect(anchorMsg.payload.blockId).toBe(midAnchor!.id);
 
     // Simulate WebView renderer restart (onRenderProcessGone) re-hydrating at saved anchor
     await driver.open('/');
-    const rehydrateReady = await driver.waitForOutbound('Ready');
-    expect(rehydrateReady.type).toBe('Ready');
+    const rehydrateReady = await driver.waitForIntent('notebook.ready');
+    expect(rehydrateReady.op).toBe('notebook.ready');
     if (
       rehydrateReady.payload.anchorBlockId !== undefined &&
       rehydrateReady.payload.anchorBlockId !== null
@@ -221,22 +271,32 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
       expect(rehydrateReady.payload.anchorBlockId).toBe(anchorMsg.payload.blockId);
     }
 
-    await driver.injectEnvelope(
-      makeHydrateState({
-        courses: [course],
-        activeCourseId: course.id,
-        lectures: [lecture],
-        activeLectureId: lecture.id,
-        blocks: [...blocks, liveTailBlock],
-        revision: 2,
-        theme: 'light',
-        audioStatus: makeAudioStatus({
+    await driver.injectFrames([
+      makeVaultReset({ theme: 'light' }, { generation: 1 }),
+      makeCaptureReset(
+        {
           lectureId: lecture.id,
           captureState: 'RECORDING',
-          elapsedMs: 125_000,
-        }),
+        },
+        { generation: 1 },
+      ),
+      makeCaptureTelemetry({
+        lectureId: lecture.id,
+        captureState: 'RECORDING',
+        elapsedMs: 125_000,
       }),
-    );
+      makeNotebookReset(
+        {
+          courses: [course],
+          activeCourseId: course.id,
+          lectures: [lecture],
+          activeLectureId: lecture.id,
+          blocks: [...blocks, liveTailBlock],
+          revision: 2,
+        },
+        { generation: 1 },
+      ),
+    ]);
 
     const restoredAnchorLocator = page
       .locator(`[data-block-id="${midAnchor!.id}"], [data-id="${midAnchor!.id}"]`)
@@ -288,7 +348,7 @@ test.describe('Tier 4 Workload 8: Cold Start, Crash Recovery, Full UX Audit & AP
 
     // Full UX-1..UX-8 + Light/Dark sync + Modal focus traps
     await driver.setTheme('dark');
-    const darkMsg = await driver.waitForOutbound('SetTheme');
+    const darkMsg = await driver.waitForIntent('vault.setTheme');
     expect(darkMsg.payload.theme).toBe('dark');
 
     await assertLightDarkContrast(page, { toggleThemes: true });

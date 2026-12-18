@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Keyleaf">
+  <title>Keyleaf</title>
+  <style>
+    .keyleaf-mark { fill: #2563EB; }
+    @media (prefers-color-scheme: dark) {
+      .keyleaf-mark { fill: #60A5FA; }
+    }
+  </style>
+  <path class="keyleaf-mark" d="M 44.197 306 A 261.803 261.803 0 0 1 306 44.197 L 429.607 44.197 A 38.197 38.197 0 0 1 467.803 82.393 L 467.803 206 A 261.803 261.803 0 0 1 206 467.803 L 112.805 467.803 A 14.59 14.59 0 0 1 102.488 442.897 L 255.911 289.474 A 61.803 61.803 0 1 0 222.526 256.089 L 69.103 409.512 A 14.59 14.59 0 0 1 44.197 399.195 Z" />
+</svg>

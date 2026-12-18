@@ -2,24 +2,56 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.serialization)
 }
 
 android {
-    namespace = "com.voicenote.app"
+    namespace = "com.keyleaf.app"
     compileSdk = 36
-    buildToolsVersion = "35.0.0"
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.voicenote.app"
+        applicationId = "com.keyleaf.app"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 6
-        versionName = "1.5.0"
+        targetSdk = 36
+        versionCode = 7
+        versionName = "2.0.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    val releaseKeystorePath = (
+        System.getenv("KEYLEAF_KEYSTORE_PATH")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: System.getenv("VOICENOTE_KEYSTORE_PATH")?.trim()
+        ).orEmpty()
+
+    signingConfigs {
+        create("release") {
+            if (releaseKeystorePath.isNotEmpty()) {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("KEYLEAF_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEYSTORE_PASSWORD").orEmpty()
+                keyAlias = System.getenv("KEYLEAF_KEY_ALIAS")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEY_ALIAS").orEmpty()
+                keyPassword = System.getenv("KEYLEAF_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+                    ?: System.getenv("VOICENOTE_KEY_PASSWORD").orEmpty()
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            if (releaseKeystorePath.isNotEmpty()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -32,16 +64,16 @@ android {
         targetCompatibility = JavaVersion.VERSION_21
     }
 
-    kotlin {
-        compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_21)
-        }
-    }
-
     testOptions {
         unitTests {
             isReturnDefaultValues = true
         }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_21)
     }
 }
 
@@ -59,10 +91,13 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.webkit)
+    implementation(libs.androidx.browser)
     implementation(libs.androidx.work.runtime.ktx)
+    implementation(libs.androidx.media3.session)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.okhttp)
 
+    testImplementation(testFixtures(project(":core-model")))
     testImplementation(libs.junit)
     testImplementation(libs.kotlin.test.junit)
     testImplementation(libs.kotlinx.coroutines.test)

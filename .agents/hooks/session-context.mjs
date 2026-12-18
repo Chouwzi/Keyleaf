@@ -51,7 +51,7 @@ function main() {
       ? `WARNING: You are on protected branch '${branch}'. Create a Gitflow branch (e.g. 'git checkout -b feature/<slug> origin/develop') BEFORE editing files or committing.`
       : `Branch '${branch}' active. Remember to read AGENTS.md + scoped surface AGENTS.md, keep PRs focused, and run 'node scripts/verify.mjs' before claiming completion.`;
 
-  const message = `[VoiceNote Harness] branch=${branch} | dirtyFiles=${dirtyCount} | ${syncInfo}\n${warning}`;
+  const message = `[Keyleaf Harness] branch=${branch} | dirtyFiles=${dirtyCount} | ${syncInfo}\n${warning}`;
 
   process.stdout.write(
     JSON.stringify({

@@ -70,7 +70,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         }
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: 'OK' } }],
           }),
@@ -92,7 +92,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
       await route.fulfill({
         status: 200,
-        headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         body: JSON.stringify({
           choices: [
             {
@@ -122,18 +122,23 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
     await page.goto('/?live=1');
 
-    // 1. Must NOT install mock hook and must show clean first-run empty state
-    const hasMockHook = await page.evaluate(
-      () => typeof (window as unknown as { __voiceNoteBridge?: unknown }).__voiceNoteBridge !== 'undefined',
-    );
-    expect(hasMockHook).toBe(false);
+    // 1. Must NOT install Android/E2E HostLink or InMemoryHostLink mock hook and must show clean first-run empty state
+    const hasNonLiveHook = await page.evaluate(() => {
+      const w = window as unknown as Record<string, unknown>;
+      return (
+        typeof w.__keyleafHostLink !== 'undefined' ||
+        typeof w.__e2eHostLink !== 'undefined' ||
+        typeof w.__keyleafMock !== 'undefined'
+      );
+    });
+    expect(hasNonLiveHook).toBe(false);
     await expect(page.getByRole('heading', { name: 'Ready for your first lecture' })).toBeVisible();
 
     // 2. Test Connection via Settings -> Vite /__ai_proxy
     await page.getByRole('button', { name: 'Settings' }).first().click();
     await page.getByRole('button', { name: 'Test Connection' }).click();
     await expect(page.getByText(/Connected \(/)).toBeVisible({ timeout: 15_000 });
-    await page.getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
 
     // 3. Create a real course
     await page.getByRole('button', { name: 'New Course' }).first().click();
@@ -141,8 +146,9 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await page.getByRole('button', { name: 'Create Course' }).click();
     await expect(page.getByRole('heading', { name: 'No lectures yet' })).toBeVisible();
 
-    // 4. Start real PC lecture -> WebAudio captures 5.25s speech + pause -> flushes 16kHz RIFF WAVE -> renders blocks
+    // 4. Start real PC lecture -> setup dialog -> Microphone -> WebAudio captures 5.25s speech + pause -> flushes 16kHz RIFF WAVE -> renders blocks
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    await page.getByTestId('new-lecture-mode-mic').click();
     await expect(
       page.locator('.ProseMirror').getByText('Định lý Cơ bản của Giải tích'),
     ).toBeVisible({ timeout: 15_000 });
@@ -229,11 +235,11 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         osc1.frequency.value = 240;
         osc2.frequency.value = 480;
 
-        // 5.25s speech burst -> 600ms natural pause (flushes chunk 1) -> gentle live energy for visualizer
+        // 6.2s speech burst -> 2.6s natural pause (guarantees balanced fast-first or short-utterance flush even under worker CPU jitter) -> gentle live energy for visualizer
         const now = ctx.currentTime;
         gain.gain.setValueAtTime(0.22, now);
-        gain.gain.setValueAtTime(0.00001, now + 5.25);
-        gain.gain.setValueAtTime(0.14, now + 5.85);
+        gain.gain.setValueAtTime(0.00001, now + 6.2);
+        gain.gain.setValueAtTime(0.14, now + 8.8);
 
         osc1.connect(gain);
         osc2.connect(gain);
@@ -259,7 +265,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
         const gain = ctx.createGain();
         osc.frequency.value = 310;
         gain.gain.setValueAtTime(0.05, ctx.currentTime);
-        gain.gain.setValueAtTime(0.00001, ctx.currentTime + 5.25);
+        gain.gain.setValueAtTime(0.00001, ctx.currentTime + 6.2);
         osc.connect(gain);
         gain.connect(dest);
         osc.start();
@@ -269,6 +275,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
     let audioChunkCount = 0;
     let qaSystemPromptCaptured = '';
+    let qaUserPromptCaptured = '';
 
     await page.route('**/__ai_proxy', async (route) => {
       const wrapper = JSON.parse(route.request().postData() ?? '{}') as {
@@ -333,7 +340,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: JSON.stringify(bodyPayload) } }],
           }),
@@ -344,6 +351,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
       // 2. In-Session & Post-Session Q&A assistant turn
       if (systemText.includes('study assistant')) {
         qaSystemPromptCaptured = systemText;
+        qaUserPromptCaptured = typeof userMsg?.content === 'string' ? userMsg.content : '';
         const answerMd = [
           'By **Pigeonhole Principle** at [00:00], any two majority quorums $Q_1, Q_2$ in a cluster of $N = 2f + 1$ nodes overlap in at least one honest replica:',
           '',
@@ -355,7 +363,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: answerMd } }],
           }),
@@ -367,7 +375,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
       if (systemText.includes('consolidating')) {
         await route.fulfill({
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
           body: JSON.stringify({
             choices: [{ message: { content: '{"ops":[]}' } }],
           }),
@@ -377,7 +385,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
 
       await route.fulfill({
         status: 200,
-        headers: { 'Content-Type': 'application/json', 'X-VoiceNote-Proxy': '1' },
+        headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         body: JSON.stringify({
           choices: [{ message: { content: 'OK' } }],
         }),
@@ -406,8 +414,9 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
       audioSourceGroup.getByRole('radio', { name: 'Online meeting' }),
     ).toHaveAttribute('aria-checked', 'true');
 
-    // Start Online meeting session -> mixes getDisplayMedia + getUserMedia & shows "Listening to meeting"
+    // Start Online meeting session -> setup dialog -> Online meeting -> mixes getDisplayMedia + getUserMedia & shows "Listening to meeting"
     await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    await page.getByTestId('new-lecture-mode-meeting').click();
 
     const overviewRail = page.locator('aside[aria-label="Lecture overview"]');
     await expect(overviewRail).toBeVisible();
@@ -430,21 +439,22 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     // Switch DesktopStudioRail to Ask WHILE recording is actively running (In-Session Q&A)
     const studioViewGroup = overviewRail.getByRole('radiogroup', { name: 'Studio view' });
     await studioViewGroup.getByRole('radio', { name: 'Ask' }).click();
-    await expect(overviewRail.getByText('Ask anything about this session')).toBeVisible();
     await expect(
-      overviewRail.getByText('Recording continues uninterrupted while you ask.'),
+      overviewRail.getByPlaceholder('Ask a question about this session...'),
     ).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Explain key points' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Check formulas' })).toBeVisible();
-    await expect(overviewRail.getByRole('button', { name: 'Practice questions' })).toBeVisible();
+    await expect(overviewRail.getByText('Ask anything about this session')).toHaveCount(0);
+    await expect(overviewRail.getByTestId('ask-dynamic-suggestion')).toHaveCount(0);
 
     await assertPageZeroJargon(page);
     await assertPageZeroEmojis(page);
     await assertCustomControlsOnly(page);
     await assertTouchTargets(page);
 
-    // Trigger 1-click starter question during active recording -> renders KaTeX math + citation without pausing
-    await overviewRail.getByRole('button', { name: 'Check formulas' }).click();
+    // Submit question during active recording -> renders KaTeX math + citation without pausing
+    await overviewRail
+      .getByPlaceholder('Ask a question about this session...')
+      .fill('Check formulas');
+    await overviewRail.getByRole('button', { name: 'Send question' }).click();
     await expect(overviewRail.locator('.katex').first()).toBeVisible({ timeout: 10_000 });
     await expect(overviewRail.locator('.katex-error')).toHaveCount(0);
     await expect(overviewRail.getByRole('button', { name: /Jump to 00:00/i })).toBeVisible();
@@ -453,7 +463,7 @@ test.describe('Tier 5: PC Live Browser Mode (/?live=1 + /__ai_proxy)', () => {
     await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
 
     expect(qaSystemPromptCaptured).toContain('Distributed Systems');
-    expect(qaSystemPromptCaptured).toContain('Quorum intersection guarantees');
+    expect(qaUserPromptCaptured).toContain('Quorum intersection guarantees');
 
     const screenshotDir = process.env.E2E_SCREENSHOT_DIR?.trim();
     if (screenshotDir) {

@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.VoiceNote" parent="Theme.AppCompat.DayNight.NoActionBar" />
+    <style name="Theme.Keyleaf" parent="Theme.AppCompat.DayNight.NoActionBar" />
 </resources>

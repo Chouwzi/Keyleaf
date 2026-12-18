@@ -1,50 +1,26 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Page } from '@playwright/test';
 
-const BANNED_UI_TERMS = [
-  /\bVAD\b/i,
-  /\bSilero\b/i,
-  /\bFTS5\b/i,
-  /\bSQLite\b/i,
-  /\bOutbox\b/i,
-  /\bFIFO\b/,
-  /\bDrainer\b/i,
-  /\bExpected Revision\b/i,
-  /\bOpus\b/i,
-  /\bOgg\b/i,
-  /\bCodec\b/i,
-  /\bBitrate\b/i,
-  /\bdBFS\b/i,
-  /\bWebMessage/i,
-  /\bRenderProcessGone\b/i,
-  /\bIdle Consolidator\b/i,
-  /\bSingle Live Writer\b/i,
-  /\bPrompt Hint\b/i,
-  /\bGlossary Hint\b/i,
-  /\bSystem Prompt\b/i,
-  /\bContext Window\b/i,
-  /\bProseMirror\b/i,
-  /\bTipTap\b/i,
-  /\bNodeView\b/i,
-  /\bRaw TeX\b/i,
-  /\bBase URL\b/i,
-  /\bAPI Key\b/i,
-  /\bBearer\b/i,
-  /\bLatency\b/i,
-  /\bStacktrace\b/i,
-  /\bRing Buffer\b/i,
-  /\bFsync\b/i,
-  /\bMuxer\b/i,
-  /\bCloudflare Access\b/i,
-  /\bCF-Access\b/i,
-  /\bDead-letter\b/i,
-  /\bisClientSilenced\b/i,
-  /\bWake Lock\b/i,
-  /\bForeground Service\b/i,
-  /\bLive Model\b/i,
-  /\bConsolidator Model\b/i,
-];
+interface CanonicalUxRules {
+  bannedJargon: Array<{ term: string; source: string; flags: string; category: string }>;
+  bannedEmoji: { source: string; flags: string };
+}
 
-const EMOJI_REGEX = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]|[▶↓🎙🔴✅⚠️]/u;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UX_RULES_PATH = path.resolve(HERE, '../../contracts/lexicon/ux-rules.json');
+const uxRules = JSON.parse(fs.readFileSync(UX_RULES_PATH, 'utf8')) as CanonicalUxRules;
+
+const BANNED_UI_TERMS = uxRules.bannedJargon.map((entry) => ({
+  term: entry.term,
+  pattern: new RegExp(entry.source, entry.flags.replace(/g/g, '')),
+}));
+
+const EMOJI_REGEX = new RegExp(
+  uxRules.bannedEmoji.source,
+  uxRules.bannedEmoji.flags.replace(/g/g, ''),
+);
 
 async function auditCurrentSurface(page: Page, checkContentForJargon = true): Promise<void> {
   // UX-2: Zero emojis
@@ -71,9 +47,9 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   }
   const jargonViolations: string[] = [];
   for (const text of chromeStrings) {
-    for (const pat of BANNED_UI_TERMS) {
-      if (pat.test(text)) {
-        jargonViolations.push(`Banned jargon ${pat} in "${text.slice(0, 120)}"`);
+    for (const rule of BANNED_UI_TERMS) {
+      if (rule.pattern.test(text)) {
+        jargonViolations.push(`Banned jargon "${rule.term}" (${rule.pattern}) in "${text.slice(0, 120)}"`);
       }
     }
   }
@@ -127,10 +103,30 @@ async function auditCurrentSurface(page: Page, checkContentForJargon = true): Pr
   expect(undersized, `Undersized touch targets: ${JSON.stringify(undersized)}`).toEqual([]);
 }
 
+async function switchTheme(page: Page, target: 'dark' | 'light'): Promise<void> {
+  const directBtn = page
+    .getByRole('button', { name: target === 'dark' ? 'Switch to dark mode' : 'Switch to light mode' })
+    .first();
+  if (await directBtn.isVisible().catch(() => false)) {
+    await directBtn.click();
+    return;
+  }
+  await page.getByRole('button', { name: 'Studio controls' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Studio Controls' });
+  await expect(sheet).toBeVisible();
+  await sheet
+    .getByRole('radiogroup', { name: 'Theme' })
+    .getByRole('radio', { name: target === 'dark' ? 'Dark' : 'Light' })
+    .click();
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+}
+
 test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', () => {
   test('audits Empty state, Demo workspace, Live Recording, Settings, and AlertDialog in Light & Dark', async ({
     page,
   }) => {
+    expect(BANNED_UI_TERMS.length).toBeGreaterThanOrEqual(94);
     const externalRequests: string[] = [];
     page.on('request', (req) => {
       const url = req.url();
@@ -153,7 +149,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
 
     // Seed demo workspace and check Light + Dark themes
     await page.evaluate(() => {
-      (window as unknown as { __voiceNoteMock: { seedDemoWorkspace: () => void } }).__voiceNoteMock.seedDemoWorkspace();
+      (window as unknown as { __keyleafMock: { seedDemoWorkspace: () => void } }).__keyleafMock.seedDemoWorkspace();
     });
     await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
     await auditCurrentSurface(page, false);
@@ -211,39 +207,42 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     expect(lightContrasts.tipContrast).toBeGreaterThanOrEqual(4.5);
 
     // Switch to Edit mode and verify InlineMathView buttons >= 44x44px
-    await page.getByRole('radio', { name: 'Edit' }).click();
+    await page.getByRole('button', { name: 'Edit notes' }).click();
     await expect(page.getByRole('button', { name: 'Edit math formula' }).first()).toBeVisible();
     await auditCurrentSurface(page, false);
-    await page.getByRole('radio', { name: 'Read' }).click();
+    await page.getByRole('button', { name: 'Done editing' }).click();
 
-    // Compact (<960px) drawer: verify dialog a11y, Tab trap, and Escape focus restore to Show sidebar
+    // Compact (<960px) drawer: verify 1-tap back-to-course + Studio controls -> Show sidebar dialog a11y & Tab trap
     if (width < 960) {
+      await expect(page.getByTestId('mobile-back-to-course')).toBeVisible();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
       const showBtn = page.getByRole('button', { name: 'Show sidebar' });
+      await expect(showBtn).toBeVisible();
       await showBtn.click();
-      const drawerDialog = page.getByRole('dialog', { name: 'Lecture Notes' });
+      const drawerDialog = page.getByRole('dialog', { name: 'Keyleaf' });
       await expect(drawerDialog).toBeVisible();
       await expect(drawerDialog).toHaveAttribute('aria-modal', 'true');
       await page.keyboard.press('Tab');
       const focusInside = await page.evaluate(() =>
-        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Lecture Notes"]')),
+        Boolean(document.activeElement?.closest('[role="dialog"][aria-label="Keyleaf"]')),
       );
       expect(focusInside).toBe(true);
       await page.keyboard.press('Escape');
       await expect(drawerDialog).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Show sidebar' })).toBeFocused();
+      await expect(page.getByRole('button', { name: 'Studio controls' })).toBeFocused();
     }
 
     // Toggle Dark mode and verify colors change cleanly
     const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
-    await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
     expect(darkBg).not.toBe(lightBg);
     await auditCurrentSurface(page, false);
 
-    // Open Settings dialog (via Show sidebar if compact, or directly)
+    // Open Settings dialog (via Studio controls if compact, or directly)
     if (width < 960) {
-      await page.getByRole('button', { name: 'Show sidebar' }).click();
+      await page.getByRole('button', { name: 'Studio controls' }).click();
     }
     await page.getByRole('button', { name: 'Settings' }).first().click();
     await expect(page.getByRole('dialog', { name: 'Settings' })).toBeVisible();
@@ -259,8 +258,12 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
       }
     }
 
-    // Start Lecture & verify Pause / End spacing >= 12px and End confirmation dialog
-    await page.getByRole('button', { name: 'Start Lecture' }).click();
+    // Start Lecture -> audit setup dialog -> start Microphone & verify Pause / End spacing >= 12px
+    await page.getByRole('button', { name: 'Start Lecture' }).first().click();
+    const micModeBtn = page.getByTestId('new-lecture-mode-mic');
+    await expect(micModeBtn).toBeVisible();
+    await auditCurrentSurface(page, true);
+    await micModeBtn.click();
     const pauseBtn = page.getByRole('button', { name: 'Pause' });
     const endBtn = page.getByRole('button', { name: 'End' });
     await expect(pauseBtn).toBeVisible();
@@ -340,7 +343,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 2. Toggle Light -> Dark
-    await page.getByRole('button', { name: 'Switch to dark mode' }).first().click();
+    await switchTheme(page, 'dark');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-dark/);
 
@@ -354,7 +357,7 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     }
 
     // 3. Toggle Dark -> Light
-    await page.getByRole('button', { name: 'Switch to light mode' }).first().click();
+    await switchTheme(page, 'light');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(page.locator('[data-block-id="blk_8"] pre.shiki')).toHaveClass(/github-light/);
 
@@ -363,5 +366,121 @@ test.describe('UX-1 through UX-6 audit across viewports and Light/Dark modes', (
     for (const tok of backLight.tokens) {
       expect(tok.ratio, `Restored light token "${tok.text}" (${tok.color}) on ${backLight.cardBg}`).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  test('DesktopStudioRail resize handle never overlaps .vn-canvas-scroll scrollbar while staying draggable', async ({
+    page,
+  }) => {
+    const viewport = page.viewportSize();
+    test.skip((viewport?.width ?? 0) < 960, 'DesktopStudioRail resizer only renders on desktop viewports (>= 960px)');
+
+    await page.goto('/?demo=1');
+    await expect(page.getByRole('heading', { name: 'Balanced Search Trees & Shortest Paths' })).toBeVisible();
+
+    const canvas = page.locator('.vn-canvas-scroll');
+    const rail = page.locator('aside[aria-label="Lecture overview"]');
+    const resizer = page.locator('[data-testid="studio-rail-resizer"]');
+    await expect(canvas).toBeVisible();
+    await expect(rail).toBeVisible();
+    await expect(resizer).toBeVisible();
+
+    const geometry = await page.evaluate(() => {
+      const scroller = document.querySelector<HTMLElement>('.vn-canvas-scroll')!;
+      const railEl = document.querySelector<HTMLElement>('aside[aria-label="Lecture overview"]')!;
+      const sepEl = document.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]')!;
+      const cRect = scroller.getBoundingClientRect();
+      const rRect = railEl.getBoundingClientRect();
+      const sRect = sepEl.getBoundingClientRect();
+      const midY = Math.round(cRect.top + cRect.height / 2);
+
+      const describeHit = (x: number, y: number) => {
+        const hit = document.elementFromPoint(x, y) as HTMLElement | null;
+        return {
+          isSeparator: Boolean(hit?.closest('[role="separator"]')),
+          isInsideCanvas: Boolean(hit?.closest('.vn-canvas-scroll')),
+          cursor: hit ? getComputedStyle(hit).cursor : null,
+        };
+      };
+
+      return {
+        scrollable: scroller.scrollHeight > scroller.clientHeight,
+        canvasRight: cRect.right,
+        railLeft: rRect.left,
+        railWidth: rRect.width,
+        resizerLeft: sRect.left,
+        resizerWidth: sRect.width,
+        midY,
+        hitScrollbarCenter: describeHit(cRect.right - 5, midY),
+        hitScrollbarEdge: describeHit(cRect.right - 2, midY),
+        hitResizerInner: describeHit(rRect.left + 4, midY),
+      };
+    });
+
+    expect(geometry.scrollable).toBe(true);
+    expect(geometry.resizerLeft).toBeGreaterThanOrEqual(geometry.canvasRight);
+    expect(geometry.resizerWidth).toBeLessThanOrEqual(12);
+
+    // Canvas scrollbar track hits .vn-canvas-scroll, never [role="separator"]
+    expect(geometry.hitScrollbarCenter.isSeparator).toBe(false);
+    expect(geometry.hitScrollbarCenter.isInsideCanvas).toBe(true);
+    expect(geometry.hitScrollbarEdge.isSeparator).toBe(false);
+    expect(geometry.hitScrollbarEdge.isInsideCanvas).toBe(true);
+
+    // Rail left gutter (railLeft + 4) hits the resize handle with col-resize cursor
+    expect(geometry.hitResizerInner.isSeparator).toBe(true);
+    expect(geometry.hitResizerInner.cursor).toBe('col-resize');
+
+    // Pointer down on canvas scrollbar center must NOT initiate rail resize
+    await page.mouse.move(geometry.canvasRight - 5, geometry.midY);
+    await page.mouse.down();
+    const resizingOnScrollbar = await page.evaluate(() => document.documentElement.dataset.railResizing ?? null);
+    await page.mouse.up();
+    expect(resizingOnScrollbar).toBeNull();
+
+    // Dragging the resize handle at railLeft + 4 widens the rail cleanly, and double-click resets it
+    const handleX = geometry.railLeft + 4;
+    await page.mouse.move(handleX, geometry.midY);
+    await page.mouse.down();
+    await page.mouse.move(handleX - 60, geometry.midY, { steps: 6 });
+    await page.mouse.up();
+
+    const widenedWidth = await rail.evaluate((el) => Math.round(el.getBoundingClientRect().width));
+    expect(widenedWidth).toBeGreaterThan(geometry.railWidth + 30);
+
+    const updatedRailBox = await rail.boundingBox();
+    expect(updatedRailBox).not.toBeNull();
+    await page.mouse.dblclick(updatedRailBox!.x + 4, geometry.midY);
+    await expect
+      .poll(async () => Math.round((await rail.boundingBox())?.width ?? 0))
+      .toBeCloseTo(Math.round(geometry.railWidth), -1);
+
+    // CourseDetailView: clicking directly on trailing chevron opens lecture, and ☆ / 🗑 / › share even pitch
+    await page.locator('[data-testid="nav-crumb-course"]').click();
+    await expect(page.locator('[data-view="course"]')).toBeVisible();
+    const firstRow = page.locator('[data-course-lecture]').first();
+    await expect(firstRow).toBeVisible();
+    await firstRow.hover();
+
+    const spacing = await firstRow.evaluate((row) => {
+      const star = row.querySelector<HTMLElement>('button[aria-label*="Star"], button[aria-label*="Remove star"]')!;
+      const del = row.querySelector<HTMLElement>('button[aria-label^="Delete "]')!;
+      const chev = row.querySelector<HTMLElement>('[data-testid="course-lecture-chevron"]')!;
+      const cx = (el: HTMLElement) => {
+        const r = el.getBoundingClientRect();
+        return r.left + r.width / 2;
+      };
+      const cr = chev.getBoundingClientRect();
+      return {
+        gapStarToDelete: cx(del) - cx(star),
+        gapDeleteToChevron: cx(chev) - cx(del),
+        chevronClickX: cr.left + cr.width / 2,
+        chevronClickY: cr.top + cr.height / 2,
+      };
+    });
+    expect(Math.abs(spacing.gapStarToDelete - spacing.gapDeleteToChevron)).toBeLessThanOrEqual(2);
+
+    // Clicking directly at the rendered chevron coordinates opens the lecture canvas
+    await page.mouse.click(spacing.chevronClickX, spacing.chevronClickY);
+    await expect(page.locator('.vn-canvas-scroll')).toBeVisible();
   });
 });

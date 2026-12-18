@@ -2,29 +2,60 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
-import { sanitizePlainError, WorkspaceShell } from './index';
+import {
+  createHostRuntime,
+  HostRuntimeProvider,
+  INITIAL_CAPTURE_PROJECTION,
+  INITIAL_DOCUMENT_PROJECTION,
+  INITIAL_VAULT_PROJECTION,
+  InMemoryHostLink,
+  type HostLink,
+  type HostRuntime,
+  type HostToWebFrame,
+  type IntentRequest,
+  type NoteBlock,
+  type SearchHit,
+} from '../bridge-client';
+import { ColorPicker, CustomSelect, ToastProvider } from '../ui-primitives';
+import { CourseDialog } from './CourseDialog';
+import { DesktopStudioRail } from './DesktopStudioRail';
+import { MobileFloatingDock, sanitizePlainError, SettingsDialog, WorkspaceShell } from './index';
+import { NotePrivacyControls } from './NotePrivacyControls';
+import { TaskOverview } from './TaskOverview';
+import { TranscriptStrip } from './TranscriptStrip';
+import { WelcomeSignInView } from './WelcomeSignInView';
+import {
+  ANCHOR_STORAGE_KEY,
+  LEGACY_ANCHOR_STORAGE_KEY,
+  readSavedAnchor,
+  useScrollAnchorSession,
+  writeSavedAnchor,
+} from './useScrollAnchorSession';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let bridge: NativeBridge | null = null;
+let runtime: HostRuntime | null = null;
 
-function mountShell(seedDemo = false): { el: HTMLElement; bridge: NativeBridge } {
-  const adapter = new BrowserMockAdapter({
+function mountShell(seedDemo = false): { el: HTMLElement; runtime: HostRuntime; link: InMemoryHostLink } {
+  const link = new InMemoryHostLink({
     targetWindow: window,
     autoInstallHook: true,
     seedDemo,
   });
-  bridge = new NativeBridge(adapter);
+  runtime = createHostRuntime(link);
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={bridge!} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime!}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
-  return { el: container, bridge };
+  return { el: container, runtime, link };
 }
 
 afterEach(() => {
@@ -34,15 +65,16 @@ afterEach(() => {
     });
     root = null;
   }
-  bridge?.dispose();
-  bridge = null;
+  runtime?.dispose();
+  runtime = null;
   if (container) {
     container.remove();
     container = null;
   }
   document.body.innerHTML = '';
+  sessionStorage.clear();
   vi.useRealTimers();
-  delete (window as unknown as Record<string, unknown>).__voiceNoteMock;
+  delete (window as unknown as Record<string, unknown>).__keyleafMock;
 });
 
 describe('workspace-views Flows A–F & UX safeguards', () => {
@@ -60,6 +92,62 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
         dispatchEvent: vi.fn(),
       })),
     });
+  });
+
+  it('keeps the newest all-note task search result when requests resolve out of order', async () => {
+    const { el, link } = mountShell(true);
+    const pendingSearches: Extract<IntentRequest, { op: 'notebook.searchTasks' }>[] = [];
+    const send = link.send.bind(link);
+    link.send = (frame) => {
+      if (frame.op === 'notebook.searchTasks') pendingSearches.push(frame);
+      else send(frame);
+    };
+    const makeHit = (blockId: string, task: string): SearchHit => ({
+      blockId,
+      lectureId: `lecture-${blockId}`,
+      courseId: 'course-1',
+      lectureTitle: 'Previous lecture',
+      courseTitle: 'Course',
+      blockType: 'paragraph',
+      snippet: `- [ ] ${task}`,
+      audioStartMs: 0,
+      rank: 1,
+    });
+    let responseHits: SearchHit[] = [];
+    link.store.searchTasks = () => responseHits;
+    const clickButton = (label: string) => {
+      const button = [...el.querySelectorAll<HTMLButtonElement>('button')]
+        .find((candidate) => candidate.textContent?.trim() === label);
+      if (!button) throw new Error(`Missing button: ${label}`);
+      act(() => button.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    };
+
+    const tasksTab = el.querySelector<HTMLButtonElement>(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Tasks"]',
+    );
+    if (!tasksTab) throw new Error('Missing Tasks studio rail tab');
+    act(() => tasksTab.click());
+
+    clickButton('All notes');
+    clickButton('All notes');
+    clickButton('All notes');
+    expect(pendingSearches).toHaveLength(2);
+
+    await act(async () => {
+      responseHits = [makeHit('newest', 'Newest result')];
+      send(pendingSearches[1]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      responseHits = [makeHit('stale', 'Stale result')];
+      send(pendingSearches[0]!);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(el.textContent).toContain('Newest result');
+    expect(el.textContent).not.toContain('Stale result');
   });
 
   it('Flow A & B: launches into clean empty state, validates New Course, and starts lecture in <= 2 taps', () => {
@@ -106,13 +194,20 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(el.textContent).toContain('No lectures yet');
 
-    // Tap 1: Start Lecture
+    // Tap 1: Start Lecture -> opens setup dialog -> Tap 2: Microphone starts recording
     const startBtn = Array.from(el.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Start Lecture'),
     );
     expect(startBtn).toBeDefined();
     act(() => {
       startBtn!.click();
+    });
+    const micChoice = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="new-lecture-mode-mic"]',
+    );
+    expect(micChoice).not.toBeNull();
+    act(() => {
+      micChoice!.click();
     });
 
     expect(el.textContent).toContain('Listening quietly...');
@@ -129,15 +224,20 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     act(() => {
       startBtn!.click();
     });
+    act(() => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
+    });
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: {
+        __keyleafMock: {
           setOfflineQueue: (pending: number, online?: boolean) => void;
           setMicSilenced: (silenced: boolean) => void;
         };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     // Syncing queue online
     act(() => {
@@ -190,9 +290,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
   });
 
-  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, () => {
+  it('Flow F & Settings: supports Vietnamese diacritic search, Settings Private Access, and plainErrors sanitization', { timeout: 15_000 }, async () => {
     vi.useFakeTimers();
-    const { el } = mountShell(true);
+    const { el, link } = mountShell(true);
 
     const searchInput = el.querySelector('#sidebar-search') as HTMLInputElement;
     act(() => {
@@ -225,8 +325,37 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(dialog.textContent).toContain('Access Key');
     expect(dialog.textContent).toContain('Fast Note Mode');
     expect(dialog.textContent).toContain('Deep Summary Mode');
+    expect(dialog.textContent).toContain('AI thinking');
+    expect(dialog.textContent).toContain('Automatic');
+    const thinkingSelect = dialog.querySelector('#settings-thinking-effort') as HTMLButtonElement;
+    act(() => {
+      thinkingSelect.click();
+    });
+    const thinkingOptions = document.body.querySelector('[role="listbox"]') as HTMLElement;
+    expect(thinkingOptions.textContent).toContain('Fast');
+    expect(thinkingOptions.textContent).toContain('Balanced');
+    expect(thinkingOptions.textContent).toContain('Deep');
+    const customOption = Array.from(thinkingOptions.querySelectorAll('[role="option"]')).find(
+      (option) => option.textContent?.includes('Custom'),
+    ) as HTMLButtonElement;
+    act(() => {
+      customOption.click();
+    });
+    expect(dialog.textContent).toContain('Custom thinking level');
+    const customThinkingInput = dialog.querySelector('#settings-custom-thinking-effort') as HTMLInputElement;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(customThinkingInput, 'xhigh');
+      customThinkingInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const saveButton = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent?.trim() === 'Save') as HTMLButtonElement;
+    await act(async () => { saveButton.click(); });
+    expect(link.store.getInternalSettings()).toMatchObject({ thinkingEffortMode: 'custom', customThinkingEffort: 'xhigh' });
+    act(() => { settingsBtn.click(); });
+    expect((document.body.querySelector('#settings-custom-thinking-effort') as HTMLInputElement).value).toBe('xhigh');
+    const reopenedDialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
 
-    const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+    const privateBtn = Array.from(reopenedDialog.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('Private Access'),
     );
     expect(privateBtn?.getAttribute('aria-expanded')).toBe('false');
@@ -234,8 +363,8 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       privateBtn!.click();
     });
     expect(privateBtn?.getAttribute('aria-expanded')).toBe('true');
-    expect(dialog.textContent).toContain('Service ID');
-    expect(dialog.textContent).toContain('Service Secret');
+    expect(reopenedDialog.textContent).toContain('Service ID');
+    expect(reopenedDialog.textContent).toContain('Service Secret');
 
     // Plain error mapping
     expect(sanitizePlainError('HTTP 401 Unauthorized: invalid bearer token')).toBe(
@@ -261,7 +390,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     );
     expect(
       sanitizePlainError(
-        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.voicenote.Main.run(Main.kt:10)',
+        'java.lang.OutOfMemoryError: Failed to allocate 16MB\n\tat com.keyleaf.Main.run(Main.kt:10)',
       ),
     ).toBe('Could not reach server. Check the address or Wi-Fi.');
     expect(sanitizePlainError('Unexpected EOF from upstream server')).toBe(
@@ -291,17 +420,17 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       } as unknown as Animation;
     });
 
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const current = b.getSnapshot();
+    const current = rt.read().document;
     const lecId = current.activeLectureId!;
     const rev = current.revision;
 
@@ -388,7 +517,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       })),
     });
 
-    const { el } = mountShell(true);
+    const { el } = mountShell(false);
     const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
 
@@ -399,7 +528,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const drawerDialog = el.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
     expect(drawerDialog).not.toBeNull();
-    expect(drawerDialog.getAttribute('aria-label')).toBe('Lecture Notes');
+    expect(drawerDialog.getAttribute('aria-label')).toBe('Keyleaf');
     expect(drawerDialog.querySelector('button[aria-label="New course"]')).not.toBeNull();
 
     // Tab wraps within drawer dialog
@@ -438,18 +567,18 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
     ] as unknown as DOMRectList);
 
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const snap = b.getSnapshot();
+    const snap = rt.read().document;
     const lecId = snap.activeLectureId!;
     const targetId = snap.blocks[1]!.id;
 
@@ -496,7 +625,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -554,9 +689,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -685,9 +820,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const mkBlock = (lectureId: string, id: string, sortKey: string, contentMd: string) => ({
       id,
@@ -867,9 +1002,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const pushState = (
       lectureId: string,
@@ -953,6 +1088,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       await Promise.resolve();
     });
     expect(el.textContent).toContain('Listening for speech...');
+    expect(el.querySelector('[data-testid="edit-notes-toggle"]')).toBeNull();
 
     // First insert b1 hides Listening for speech... and leaves 0 empty <p>
     await act(async () => {
@@ -989,6 +1125,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(el.textContent).not.toContain('Listening for speech...');
     expect(Array.from(el.querySelectorAll('[data-block-id]')).map((n) => n.getAttribute('data-block-id'))).toEqual(['b1']);
+    const editNotesButton = el.querySelector('[data-testid="edit-notes-toggle"]') as HTMLButtonElement;
+    expect(editNotesButton).not.toBeNull();
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('true');
+    expect(el.querySelector('.ProseMirror')?.getAttribute('contenteditable')).toBe('true');
+    act(() => editNotesButton.click());
+    expect(editNotesButton.getAttribute('aria-pressed')).toBe('false');
     const emptyPs = Array.from(el.querySelectorAll('.ProseMirror p')).filter(
       (p) => !p.closest('[data-block-id]') && (p.textContent ?? '').trim() === '',
     );
@@ -1051,9 +1194,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1092,7 +1235,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
 
     const { el } = mountShell(true);
-    const showBtn = el.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    const controlsBtn = el.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    act(() => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    expect(showBtn).not.toBeNull();
     act(() => {
       showBtn.click();
     });
@@ -1140,9 +1289,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     await act(async () => {
       hook.pushKotlinMessage({
@@ -1244,16 +1393,35 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     expect(el.querySelector('[aria-label="Live audio text"]')).toBeNull();
   });
 
-  it('does not emit SearchQuery on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
+  it('does not emit notebook.search on whitespace-only sidebar search input and renders failed file ExportResult message verbatim', async () => {
     vi.useFakeTimers();
-    const sent: unknown[] = [];
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
+    const sent: IntentRequest[] = [];
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
         setTimeout(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...INITIAL_DOCUMENT_PROJECTION,
               courses: [
                 {
                   id: 'c_1',
@@ -1280,34 +1448,13 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
               activeLectureId: 'l_1',
               blocks: [],
               revision: 1,
-              theme: 'light',
-              settings: {
-                baseUrl: 'http://127.0.0.1:8045/v1',
-                apiKey: 'sk-test',
-                liveModel: 'gemini-4-hydrogen-low',
-                consolidatorModel: 'gemini-4-hydrogen-medium',
-                cfAccessClientId: '',
-                cfAccessClientSecret: '',
-                theme: 'light',
-              },
-              audioStatus: {
-                lectureId: null,
-                captureState: 'IDLE',
-                elapsedMs: 0,
-                rmsDb: -60,
-                pendingChunks: 0,
-                isSilenced: false,
-              },
-              permissions: {
-                microphoneGranted: true,
-                notificationsGranted: true,
-                batteryUnrestricted: true,
-              },
             },
           });
           listener({
-            type: 'ExportResult',
-            payload: {
+            frame: 'intent_res',
+            intentId: 'exp_file_fail',
+            ok: true,
+            data: {
               ok: false,
               mode: 'file',
               message: 'Could not save note file. Please try again.',
@@ -1318,12 +1465,16 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
     await act(async () => {
       vi.advanceTimersByTime(10);
@@ -1340,22 +1491,41 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       vi.advanceTimersByTime(250);
     });
 
-    expect(sent.some((m) => (m as { type?: string }).type === 'SearchQuery')).toBe(false);
-    customBridge.dispose();
+    expect(sent.some((m) => m.op === 'notebook.search')).toBe(false);
+    customRuntime.dispose();
   });
 
-  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale SearchResults("b") arrives', async () => {
+  it('does not clobber #sidebar-search back to "b" when typing "b " then clearing to "" inside 180ms debounce as stale search delta ("b") arrives', async () => {
     vi.useFakeTimers();
-    const sent: unknown[] = [];
-    let emitKotlin: ((msg: unknown) => void) | null = null;
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
-        emitKotlin = listener;
+    const sent: IntentRequest[] = [];
+    let emitFrame: ((frame: HostToWebFrame) => void) | null = null;
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
+        emitFrame = listener;
         setTimeout(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...INITIAL_DOCUMENT_PROJECTION,
               courses: [
                 {
                   id: 'c_1',
@@ -1382,29 +1552,6 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
               activeLectureId: 'l_1',
               blocks: [],
               revision: 1,
-              theme: 'light',
-              settings: {
-                baseUrl: 'http://127.0.0.1:8045/v1',
-                apiKey: 'sk-test',
-                liveModel: 'gemini-4-hydrogen-low',
-                consolidatorModel: 'gemini-4-hydrogen-medium',
-                cfAccessClientId: '',
-                cfAccessClientSecret: '',
-                theme: 'light',
-              },
-              audioStatus: {
-                lectureId: null,
-                captureState: 'IDLE',
-                elapsedMs: 0,
-                rmsDb: -60,
-                pendingChunks: 0,
-                isSilenced: false,
-              },
-              permissions: {
-                microphoneGranted: true,
-                notificationsGranted: true,
-                batteryUnrestricted: true,
-              },
             },
           });
         }, 0);
@@ -1412,12 +1559,16 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     act(() => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
     });
     await act(async () => {
       vi.advanceTimersByTime(10);
@@ -1438,15 +1589,22 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       courseId: 'c_1',
       lectureTitle: 'Lec 1',
       courseTitle: 'Algorithms',
-      blockType: 'paragraph',
+      blockType: 'paragraph' as const,
       snippet: 'Binary search tree',
       audioStartMs: 1000,
       rank: -1,
     };
     await act(async () => {
-      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        patch: { searchQuery: 'b', searchHits: [hit] },
+      });
     });
-    expect(container.textContent).toContain('Binary search tree');
+    const searchPortal = document.body.querySelector('[role="region"][aria-label="Search results"]');
+    expect(searchPortal?.textContent).toContain('Binary search tree');
 
     // 2. User types 'b ' then immediately clears to '' inside 180ms debounce
     await act(async () => {
@@ -1457,17 +1615,23 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       searchInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    // Stale SearchResults({ query: 'b', hits: [hit] }) arrives
+    // Stale search delta ({ searchQuery: 'b', searchHits: [hit] }) arrives
     await act(async () => {
-      emitKotlin?.({ type: 'SearchResults', payload: { query: 'b', hits: [hit] } });
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'delta',
+        generation: 1,
+        domain: 'notebook',
+        patch: { searchQuery: 'b', searchHits: [hit] },
+      });
       vi.advanceTimersByTime(250);
     });
 
     expect(searchInput.value).toBe('');
-    expect(customBridge.getSnapshot().searchQuery).toBe('');
-    expect(customBridge.getSnapshot().searchHits).toEqual([]);
+    expect(customRuntime.read().document.searchQuery).toBe('');
+    expect(customRuntime.read().document.searchHits).toEqual([]);
     expect(container.textContent).toContain('Algorithms');
-    customBridge.dispose();
+    customRuntime.dispose();
   });
 
   it('compact (<960px) sidebar auto-closes when selecting an empty course so Start Lecture is clickable in 2 taps, but stays open for a course with lectures', async () => {
@@ -1485,8 +1649,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       })),
     });
 
-    const sent: unknown[] = [];
-    let emitKotlin: ((msg: unknown) => void) | null = null;
+    const sent: IntentRequest[] = [];
+    let emitFrame: ((frame: HostToWebFrame) => void) | null = null;
+    let docGen = 0;
     const cWithLec = {
       id: 'c_with_lec',
       title: 'Data Structures',
@@ -1513,45 +1678,41 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       audioPath: '',
       status: 'COMPLETED' as const,
     };
-    const basePayload = {
+    const baseDoc = {
+      ...INITIAL_DOCUMENT_PROJECTION,
       courses: [cWithLec, cEmpty],
       lectures: [lec1],
       blocks: [],
       revision: 1,
-      theme: 'light' as const,
-      settings: {
-        baseUrl: 'http://127.0.0.1:8045/v1',
-        apiKey: 'sk-test',
-        liveModel: 'gemini-4-hydrogen-low',
-        consolidatorModel: 'gemini-4-hydrogen-medium',
-        cfAccessClientId: '',
-        cfAccessClientSecret: '',
-        theme: 'light' as const,
-      },
-      audioStatus: {
-        lectureId: null,
-        captureState: 'IDLE' as const,
-        elapsedMs: 0,
-        rmsDb: -60,
-        pendingChunks: 0,
-        isSilenced: false,
-      },
-      permissions: {
-        microphoneGranted: true,
-        notificationsGranted: true,
-        batteryUnrestricted: true,
-      },
     };
 
-    const transport = {
-      send: (msg: unknown) => sent.push(msg),
-      subscribe: (listener: (msg: unknown) => void) => {
-        emitKotlin = listener;
+    const customLink: HostLink = {
+      send: (frame: IntentRequest) => sent.push(frame),
+      subscribe: (listener: (frame: HostToWebFrame) => void) => {
+        emitFrame = listener;
         queueMicrotask(() => {
           listener({
-            type: 'HydrateState',
-            payload: {
-              ...basePayload,
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'vault',
+            patch: { ...INITIAL_VAULT_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: 1,
+            domain: 'capture',
+            patch: { ...INITIAL_CAPTURE_PROJECTION },
+          });
+          listener({
+            frame: 'state_patch',
+            kind: 'reset',
+            generation: ++docGen,
+            domain: 'notebook',
+            revision: 1,
+            patch: {
+              ...baseDoc,
               activeCourseId: cEmpty.id,
               activeLectureId: null,
             },
@@ -1561,17 +1722,26 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       },
     };
 
-    const customBridge = new NativeBridge(transport as never);
+    const customRuntime = createHostRuntime(customLink);
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root!.render(<WorkspaceShell bridge={customBridge} />);
+      root!.render(
+        <HostRuntimeProvider runtime={customRuntime}>
+          <WorkspaceShell />
+        </HostRuntimeProvider>,
+      );
       await Promise.resolve();
     });
 
-    // 1. Open drawer and select course WITH lectures -> drawer MUST stay open for lecture picking
-    const showBtn = container.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
+    // 1. Open drawer (via Studio controls -> All courses & settings) and select course WITH lectures -> drawer MUST stay open
+    const controlsBtn = container.querySelector('button[aria-label="Studio controls"]') as HTMLButtonElement;
+    expect(controlsBtn).not.toBeNull();
+    await act(async () => {
+      controlsBtn.click();
+    });
+    const showBtn = document.body.querySelector('button[aria-label="Show sidebar"]') as HTMLButtonElement;
     expect(showBtn).not.toBeNull();
     await act(async () => {
       showBtn.click();
@@ -1583,10 +1753,14 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     ) as HTMLButtonElement;
     await act(async () => {
       courseWithLecBtn.click();
-      emitKotlin?.({
-        type: 'HydrateState',
-        payload: {
-          ...basePayload,
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: ++docGen,
+        domain: 'notebook',
+        revision: 1,
+        patch: {
+          ...baseDoc,
           activeCourseId: cWithLec.id,
           activeLectureId: lec1.id,
         },
@@ -1600,10 +1774,14 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     ) as HTMLButtonElement;
     await act(async () => {
       emptyCourseBtn.click();
-      emitKotlin?.({
-        type: 'HydrateState',
-        payload: {
-          ...basePayload,
+      emitFrame?.({
+        frame: 'state_patch',
+        kind: 'reset',
+        generation: ++docGen,
+        domain: 'notebook',
+        revision: 1,
+        patch: {
+          ...baseDoc,
           activeCourseId: cEmpty.id,
           activeLectureId: null,
         },
@@ -1620,27 +1798,29 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     });
     expect(sent).toContainEqual(
       expect.objectContaining({
-        type: 'StartLecture',
+        frame: 'intent_req',
+        domain: 'capture',
+        op: 'capture.start',
         payload: expect.objectContaining({ courseId: cEmpty.id }),
       }),
     );
 
-    customBridge.dispose();
+    customRuntime.dispose();
   });
 
   it('shows AudioPlayerBar and hides TranscriptStrip when PlaybackProgress arrives during active RECORDING', async () => {
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
-    const snap = b.getSnapshot();
+    const snap = rt.read().document;
     const lecId = snap.activeLectureId!;
 
     await act(async () => {
@@ -1695,7 +1875,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
   it('closes AudioPlayerBar and reveals TranscriptStrip immediately when StartLecture is triggered while playing back an existing lecture', async () => {
     vi.useFakeTimers();
-    const { el, bridge: b } = mountShell(true);
+    const { el, runtime: rt } = mountShell(true);
     await act(async () => {
       await Promise.resolve();
     });
@@ -1706,7 +1886,7 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       tsBtn.click();
     });
 
-    expect(b.getSnapshot().playback.lectureId).toBe('lec_avl');
+    expect(rt.read().playback.lectureId).toBe('lec_avl');
     expect(el.querySelector('[aria-label="Audio player"]')).not.toBeNull();
 
     const startBtn = Array.from(el.querySelectorAll('button')).find((btn) =>
@@ -1717,11 +1897,98 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
     act(() => {
       startBtn.click();
     });
+    act(() => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
+    });
 
-    expect(b.getSnapshot().audioStatus.captureState).toBe('RECORDING');
-    expect(b.getSnapshot().playback.lectureId).toBeNull();
+    expect(rt.read().capture.captureState).toBe('RECORDING');
+    expect(rt.read().playback.lectureId).toBeNull();
     expect(el.querySelector('[aria-label="Audio player"]')).toBeNull();
     expect(el.querySelector('[aria-label="Live audio text"]')).not.toBeNull();
+  });
+
+  it('timestamps quick marks only from the active capture and handles an empty selected course', async () => {
+    vi.useFakeTimers();
+    const { el, runtime: rt, link } = mountShell(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const startButton = Array.from(el.querySelectorAll('button')).find((button) =>
+      button.textContent?.includes('Start Lecture'),
+    ) as HTMLButtonElement;
+    await act(async () => {
+      startButton.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      document.body
+        .querySelector<HTMLButtonElement>('[data-testid="new-lecture-mode-mic"]')!
+        .click();
+      await Promise.resolve();
+    });
+    const recordingLectureId = rt.read().capture.lectureId!;
+    (link as unknown as { emit: (frame: HostToWebFrame) => void }).emit({
+      frame: 'telemetry',
+      kind: 'capture',
+      payload: {
+        lectureId: 'previous-lecture',
+        captureState: 'RECORDING',
+        elapsedMs: 120_000,
+        rmsDb: -20,
+        pendingChunks: 0,
+        isSilenced: false,
+      },
+    });
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(rt.read().document.blocks.some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd === 'Key Point · 00:00',
+    )).toBe(true);
+
+    let emptyCourseId = '';
+    await act(async () => {
+      const saved = await rt.submit('notebook.saveCourse', {
+        title: 'Empty course',
+        colorHex: '#2563EB',
+      });
+      if (!saved.ok) throw new Error('Expected the empty test course to save.');
+      emptyCourseId = (saved.data as { courseId: string }).courseId;
+      await rt.submit('notebook.selectCourse', { courseId: emptyCourseId });
+    });
+    expect(rt.read().document.activeLectureId).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', code: 'Digit2', altKey: true, bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const recordingBlocks = () =>
+      (link as unknown as { store: { getBlocks: (lectureId: string) => NoteBlock[] } }).store.getBlocks(recordingLectureId);
+    expect(recordingBlocks().some((block) =>
+      block.lectureId === recordingLectureId && block.contentMd.startsWith('Need Review ·'),
+    )).toBe(true);
+    expect(el.textContent).toContain('Marker added to the recording. Current notes stay open.');
+
+    const markerCount = recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    ).length;
+    await act(async () => {
+      await rt.submit('capture.stop', { lectureId: recordingLectureId });
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', code: 'Digit3', altKey: true, bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(recordingBlocks().filter((block) =>
+      block.lectureId === recordingLectureId && block.type === 'callout',
+    )).toHaveLength(markerCount);
   });
 
   it('cross-lecture SearchHit click scrolls target offscreen block into view once async HydrateState renders it', async () => {
@@ -1735,9 +2002,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     const hook = (
       window as unknown as {
-        __voiceNoteMock: { pushKotlinMessage: (m: unknown) => boolean };
+        __keyleafMock: { pushKotlinMessage: (m: unknown) => boolean };
       }
-    ).__voiceNoteMock;
+    ).__keyleafMock;
 
     const targetBlocks = Array.from({ length: 35 }, (_, idx) => ({
       id: `blk_target_${idx}`,
@@ -1879,7 +2146,9 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
 
     scrollIntoViewMock.mockClear();
 
-    const hitBtn = Array.from(el.querySelectorAll('aside button')).find((btn) =>
+    const hitBtn = Array.from(
+      document.body.querySelectorAll('[role="region"][aria-label="Search results"] button, aside button'),
+    ).find((btn) =>
       btn.textContent?.includes('Dijkstra'),
     ) as HTMLButtonElement;
     expect(hitBtn).toBeDefined();
@@ -1963,5 +2232,920 @@ describe('workspace-views Flows A–F & UX safeguards', () => {
       (inst) => (inst as HTMLElement)?.getAttribute?.('data-block-id') === 'blk_target_30',
     );
     expect(scrolledToTarget).toBe(true);
+  });
+
+  it('SettingsDialog displays saved-key state, partial-secret clear flags, and corrupted vault recovery cleanly', () => {
+    const onSave = vi.fn();
+    const onTest = vi.fn();
+    const onClose = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const redactedSettings = {
+      baseUrl: 'https://notes.example.edu/v1',
+      apiKey: '',
+      liveModel: 'gemini-4-hydrogen-low',
+      consolidatorModel: 'gemini-4-hydrogen-medium',
+      cfAccessClientId: 'svc-id-1',
+      cfAccessClientSecret: '',
+      theme: 'light' as const,
+      hasApiKey: true,
+      hasCfAccess: true,
+      vaultStatus: 'ok' as const,
+    };
+
+    const renderDialog = (settings: typeof redactedSettings | (Omit<typeof redactedSettings, 'vaultStatus'> & { vaultStatus: 'corrupted' })) => {
+      act(() => {
+        root!.render(
+          <SettingsDialog
+            open
+            settings={settings}
+            theme="light"
+            permissions={{
+              microphoneGranted: true,
+              notificationsGranted: true,
+              batteryUnrestricted: true,
+            }}
+            testConnectionResult={null}
+            onClose={onClose}
+            onSave={onSave}
+            onTestConnection={onTest}
+            onSetTheme={vi.fn()}
+            onRequestPermission={vi.fn()}
+          />,
+        );
+      });
+    };
+
+    // 1. Healthy redacted vault shows jargon-free saved state and preserves key when left blank
+    renderDialog(redactedSettings);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).not.toBeNull();
+    expect(dialog.textContent).toContain('Saved securely on this device');
+    expect(dialog.textContent).toContain('Leave blank to keep saved key');
+    const keyInput = dialog.querySelector('#settings-access-key') as HTMLInputElement;
+    expect(keyInput.value).toBe('');
+
+    const saveBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Save',
+    );
+    act(() => {
+      saveBtn!.click();
+    });
+    expect(onSave).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://notes.example.edu/v1',
+        apiKey: '',
+      }),
+    );
+    expect(onSave.mock.calls.at(-1)?.[0].clearApiKey).toBeUndefined();
+    expect(onSave.mock.calls.at(-1)?.[0].clearCfAccessSecret).toBeUndefined();
+
+    // 2. Clicking Clear on Access Key and Service Secret emits write-only clear flags on Save/Test
+    const clearKeyBtn = dialog.querySelector(
+      'button[aria-label="Clear saved access key"]',
+    ) as HTMLButtonElement;
+    expect(clearKeyBtn).not.toBeNull();
+    act(() => {
+      clearKeyBtn.click();
+    });
+    expect(dialog.textContent).toContain('Will be removed when you save');
+
+    const privateBtn = Array.from(dialog.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Private Access'),
+    );
+    act(() => {
+      privateBtn!.click();
+    });
+    const clearSecretBtn = dialog.querySelector(
+      'button[aria-label="Clear saved service secret"]',
+    ) as HTMLButtonElement;
+    expect(clearSecretBtn).not.toBeNull();
+    act(() => {
+      clearSecretBtn.click();
+    });
+
+    const testBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Test Connection',
+    );
+    act(() => {
+      testBtn!.click();
+    });
+    expect(onTest).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        apiKey: '',
+        cfAccessClientSecret: '',
+        clearApiKey: true,
+        clearCfAccessSecret: true,
+      }),
+    );
+
+    // 3. Corrupted vault renders alert warning and Reset saved keys action
+    onSave.mockClear();
+    renderDialog({
+      ...redactedSettings,
+      hasApiKey: false,
+      hasCfAccess: false,
+      vaultStatus: 'corrupted',
+    });
+    const alertBanner = dialog.querySelector('[role="alert"]') as HTMLElement;
+    expect(alertBanner).not.toBeNull();
+    expect(alertBanner.textContent).toContain('Could not unlock saved keys');
+
+    const resetBtn = Array.from(dialog.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Reset saved keys',
+    );
+    expect(resetBtn).toBeDefined();
+    act(() => {
+      resetBtn!.click();
+    });
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        baseUrl: 'https://notes.example.edu/v1',
+        apiKey: '',
+        cfAccessClientSecret: '',
+        clearApiKey: true,
+        clearCfAccessSecret: true,
+      }),
+    );
+  });
+
+  it('useScrollAnchorSession debounces notebook.saveAnchor at 300ms, persists across reload, cancels on stop/delete/course/empty, and migrates legacy anchor key', () => {
+    vi.useFakeTimers();
+    sessionStorage.clear();
+
+    // 1. Legacy key migration on first read
+    sessionStorage.setItem(
+      LEGACY_ANCHOR_STORAGE_KEY,
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(readSavedAnchor()).toEqual({ lectureId: 'l_legacy', blockId: 'b_legacy' });
+    expect(sessionStorage.getItem(ANCHOR_STORAGE_KEY)).toBe(
+      JSON.stringify({ lectureId: 'l_legacy', blockId: 'b_legacy' }),
+    );
+    expect(sessionStorage.getItem(LEGACY_ANCHOR_STORAGE_KEY)).toBeNull();
+    sessionStorage.clear();
+
+    const makeAnchorBlock = (id: string, lectureId = 'l_1'): NoteBlock => ({
+      id,
+      lectureId,
+      sortKey: 'a0',
+      type: 'paragraph',
+      contentMd: `Block ${id}`,
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    });
+
+    const mountAnchorHarness = (opts: {
+      link: HostLink;
+      hydrated: boolean;
+      generation: number;
+      activeLectureId: string | null;
+      blocks: NoteBlock[];
+    }) => {
+      const rt = createHostRuntime(opts.link);
+      let latest!: ReturnType<typeof useScrollAnchorSession>;
+      function Harness(props: {
+        hydrated: boolean;
+        generation: number;
+        activeLectureId: string | null;
+        blocks: NoteBlock[];
+      }) {
+        latest = useScrollAnchorSession({
+          runtime: rt,
+          hydrated: props.hydrated,
+          generation: props.generation,
+          activeLectureId: props.activeLectureId,
+          blocks: props.blocks,
+        });
+        return null;
+      }
+      const el = document.createElement('div');
+      document.body.appendChild(el);
+      const r = createRoot(el);
+      const renderHarness = (next: {
+        hydrated: boolean;
+        generation: number;
+        activeLectureId: string | null;
+        blocks: NoteBlock[];
+      }) => {
+        act(() => {
+          r.render(<Harness {...next} />);
+        });
+      };
+      renderHarness(opts);
+      return {
+        runtime: rt,
+        getApi: () => latest,
+        renderHarness,
+        unmount: () => {
+          act(() => r.unmount());
+          el.remove();
+          rt.dispose();
+        },
+      };
+    };
+
+    const makeRecordingLink = () => {
+      const sent: IntentRequest[] = [];
+      const link: HostLink = {
+        send: (frame) => sent.push(frame),
+        subscribe: () => () => {},
+      };
+      return { link, sent };
+    };
+
+    // 2. Debounces saveAnchor at 300ms, persists in sessionStorage, sends anchorBlockId on reload, and restores
+    const rec1 = makeRecordingLink();
+    const h1 = mountAnchorHarness({
+      link: rec1.link,
+      hydrated: true,
+      generation: 1,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_1'), makeAnchorBlock('b_2')],
+    });
+    h1.runtime.start(h1.getApi().prepareStartAnchor());
+    expect(rec1.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: null } });
+
+    h1.getApi().handleSaveAnchor('l_1', 'b_1');
+    h1.getApi().handleSaveAnchor('l_1', 'b_2');
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+    vi.advanceTimersByTime(300);
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(1);
+    expect(rec1.sent.filter((m) => m.op === 'notebook.saveAnchor')[0]?.payload).toEqual({
+      lectureId: 'l_1',
+      blockId: 'b_2',
+    });
+    h1.unmount();
+
+    // Simulate reload with fresh runtime -> sends anchorBlockId='b_2' and surfaces restoreAnchorBlockId
+    const rec2 = makeRecordingLink();
+    const h2 = mountAnchorHarness({
+      link: rec2.link,
+      hydrated: false,
+      generation: 0,
+      activeLectureId: null,
+      blocks: [],
+    });
+    h2.runtime.start(h2.getApi().prepareStartAnchor());
+    expect(rec2.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: 'b_2' } });
+    h2.renderHarness({
+      hydrated: true,
+      generation: 1,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_1'), makeAnchorBlock('b_2')],
+    });
+    expect(h2.getApi().restoreAnchorBlockId).toBe('b_2');
+    act(() => {
+      h2.getApi().handleAnchorRestored();
+    });
+    expect(h2.getApi().restoreAnchorBlockId).toBeNull();
+
+    // 3. clearAnchorForLecture (stop/delete) cancels pending 300ms timer and clears saved anchor
+    h2.getApi().handleSaveAnchor('l_1', 'b_1');
+    vi.advanceTimersByTime(50);
+    h2.getApi().clearAnchorForLecture('l_1');
+    vi.advanceTimersByTime(350);
+    expect(readSavedAnchor()).toBeNull();
+    expect(rec2.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+
+    // 4. clearAnchorsForCourse cancels pending timer and clears saved anchor
+    writeSavedAnchor('l_1', 'b_2');
+    h2.getApi().handleSaveAnchor('l_1', 'b_2');
+    vi.advanceTimersByTime(50);
+    h2.getApi().clearAnchorsForCourse('c_1', 'c_1', [
+      {
+        id: 'l_1',
+        courseId: 'c_1',
+        title: 'Lec 1',
+        startedAt: 1,
+        endedAt: 2,
+        durationMs: 1000,
+        audioPath: '',
+        status: 'COMPLETED',
+      },
+    ]);
+    vi.advanceTimersByTime(350);
+    expect(readSavedAnchor()).toBeNull();
+    expect(rec2.sent.filter((m) => m.op === 'notebook.saveAnchor')).toHaveLength(0);
+    h2.unmount();
+
+    // 5. Hydrating with activeLectureId === null clears pendingRestoreAnchor & savedAnchor so later hydration does not restore it
+    writeSavedAnchor('l_1', 'b_2');
+    const rec3 = makeRecordingLink();
+    const h3 = mountAnchorHarness({
+      link: rec3.link,
+      hydrated: false,
+      generation: 0,
+      activeLectureId: null,
+      blocks: [],
+    });
+    h3.runtime.start(h3.getApi().prepareStartAnchor());
+    expect(rec3.sent[0]).toMatchObject({ op: 'notebook.ready', payload: { anchorBlockId: 'b_2' } });
+    h3.renderHarness({
+      hydrated: true,
+      generation: 1,
+      activeLectureId: null,
+      blocks: [],
+    });
+    expect(readSavedAnchor()).toBeNull();
+    h3.renderHarness({
+      hydrated: true,
+      generation: 2,
+      activeLectureId: 'l_1',
+      blocks: [makeAnchorBlock('b_2')],
+    });
+    expect(h3.getApi().restoreAnchorBlockId).toBeNull();
+    h3.unmount();
+  });
+
+  it('enforces roving focus on SegmentedControl, valid ARIA links, skip link, clean privacy previews, and clickable CustomSwitch rows', () => {
+    const { el } = mountShell(true);
+
+    // 1. Skip link targets #main-content
+    const skipLink = el.querySelector<HTMLAnchorElement>('a.kl-skip-link');
+    expect(skipLink?.getAttribute('href')).toBe('#main-content');
+    expect(el.querySelector('#main-content')).not.toBeNull();
+
+    // 2. SegmentedControl roving tabIndex + ArrowRight transfers DOM focus
+    const radios = Array.from(
+      el.querySelectorAll<HTMLButtonElement>('[role="radiogroup"][aria-label="Studio view"] [role="radio"]'),
+    );
+    expect(radios.length).toBe(3);
+    expect(radios[0]?.tabIndex).toBe(0);
+    expect(radios[1]?.tabIndex).toBe(-1);
+    expect(radios[2]?.tabIndex).toBe(-1);
+    act(() => {
+      radios[0]!.focus();
+      radios[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(radios[1]);
+    expect(radios[1]?.getAttribute('aria-checked')).toBe('true');
+    expect(radios[1]?.tabIndex).toBe(0);
+    expect(radios[0]?.tabIndex).toBe(-1);
+
+    // 3. Zero dangling aria-labelledby or aria-controls references
+    for (const attr of ['aria-labelledby', 'aria-controls'] as const) {
+      for (const node of Array.from(el.querySelectorAll(`[${attr}]`))) {
+        const ids = (node.getAttribute(attr) ?? '').trim().split(/\s+/).filter(Boolean);
+        for (const id of ids) {
+          expect(document.getElementById(id), `Dangling ${attr}="${id}"`).not.toBeNull();
+        }
+      }
+    }
+
+    // 4. NotePrivacyControls conditional aria-controls, gutter alignment, Escape focus restore & LaTeX-free previews
+    const privacyBtn = el.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]');
+    expect(privacyBtn).not.toBeNull();
+    expect(privacyBtn?.getAttribute('aria-controls')).toBeNull();
+    act(() => privacyBtn!.click());
+    const panelId = privacyBtn?.getAttribute('aria-controls');
+    expect(panelId).toBeTruthy();
+    const privacyPanel = document.getElementById(panelId!);
+    expect(privacyPanel).not.toBeNull();
+    expect(privacyPanel?.textContent ?? '').not.toContain('\\{');
+
+    // Escape inside Private Notes restores focus to toggle button; ignores Escape when a dialog is open
+    const makePrivateBtn = privacyPanel?.querySelector<HTMLButtonElement>('button');
+    expect(makePrivateBtn).not.toBeNull();
+    act(() => makePrivateBtn!.focus());
+    const fakeDialog = document.createElement('div');
+    fakeDialog.setAttribute('role', 'dialog');
+    document.body.appendChild(fakeDialog);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(privacyBtn?.getAttribute('aria-expanded')).toBe('true');
+    fakeDialog.remove();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(privacyBtn?.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(privacyBtn);
+
+    // 5. Settings CustomSwitch description linked via aria-describedby & native label toggles switch
+    const settingsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Settings"]');
+    expect(settingsBtn).not.toBeNull();
+    act(() => settingsBtn!.click());
+    const noiseSwitch = document.getElementById('settings-noise-suppression') as HTMLButtonElement | null;
+    expect(noiseSwitch).not.toBeNull();
+    const descId = noiseSwitch?.getAttribute('aria-describedby');
+    expect(descId).toBeTruthy();
+    const descEl = document.getElementById(descId!);
+    expect(descEl?.textContent).toContain('Filter classroom ambient noise');
+    const beforeChecked = noiseSwitch?.getAttribute('aria-checked');
+    act(() => descEl!.click());
+    expect(noiseSwitch?.getAttribute('aria-checked')).not.toBe(beforeChecked);
+
+    // 6. DesktopStudioRail resize handle: pointer focus, lostpointercapture/blur cleanup, Home/End, storage persistence
+    localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    const rail = el.querySelector<HTMLElement>('aside[aria-label="Lecture overview"]');
+    const resizer = el.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]');
+    expect(rail).not.toBeNull();
+    expect(resizer?.getAttribute('role')).toBe('separator');
+    expect(resizer?.getAttribute('aria-orientation')).toBe('vertical');
+    const initialWidth = Number(resizer?.getAttribute('aria-valuenow'));
+    expect(initialWidth).toBeGreaterThanOrEqual(300);
+
+    // Pointer down focuses separator and sets html data-rail-resizing; blur clears it cleanly
+    act(() => {
+      resizer!.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 1, clientX: 900, bubbles: true }));
+    });
+    expect(document.activeElement).toBe(resizer);
+    expect(document.documentElement.dataset.railResizing).toBe('true');
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    expect(document.documentElement.dataset.railResizing).toBeUndefined();
+
+    // LostPointerCapture also terminates active drag cleanly
+    act(() => {
+      resizer!.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 2, clientX: 900, bubbles: true }));
+      resizer!.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: 2, bubbles: true }));
+    });
+    expect(document.documentElement.dataset.railResizing).toBeUndefined();
+
+    // Keyboard ArrowLeft, End, and Home (reduced-motion ensures deterministic immediate jump)
+    const matchMediaSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('prefers-reduced-motion'),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true, bubbles: true }));
+      });
+      const widened = Number(resizer?.getAttribute('aria-valuenow'));
+      expect(widened).toBeGreaterThan(initialWidth);
+      expect(rail?.style.width).toBe(`${widened}px`);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(widened));
+
+      const maxWidth = Number(resizer?.getAttribute('aria-valuemax'));
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      });
+      expect(Number(resizer?.getAttribute('aria-valuenow'))).toBe(maxWidth);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(maxWidth));
+
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+      });
+      expect(Number(resizer?.getAttribute('aria-valuenow'))).toBe(initialWidth);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBeNull();
+    } finally {
+      matchMediaSpy.mockRestore();
+      localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    }
+
+    // ArrowRight cancels an in-flight End rAF animation so keyboard width & localStorage win
+    const rafQueue = new Map<number, FrameRequestCallback>();
+    let nextRafId = 1;
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    });
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      rafQueue.delete(id);
+    });
+    const noReduceSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+      });
+      expect(rafQueue.size).toBeGreaterThan(0);
+      act(() => {
+        resizer!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      });
+      expect(cancelRafSpy).toHaveBeenCalled();
+      expect(rafQueue.size).toBe(0);
+      const narrowed = Number(resizer?.getAttribute('aria-valuenow'));
+      expect(narrowed).toBe(initialWidth - 20);
+      expect(localStorage.getItem('keyleaf_studio_rail_width_v1')).toBe(String(narrowed));
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+      noReduceSpy.mockRestore();
+      localStorage.removeItem('keyleaf_studio_rail_width_v1');
+    }
+  });
+
+  it('cleans up DesktopStudioRail drag state if rail hides mid-drag, handles TaskOverview collapsible edge cases, and wires CourseDialog ColorPicker keyboard focus', () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const localRoot = createRoot(host);
+    const onColorChange = vi.fn();
+    const onSelectChange = vi.fn();
+    const taskBlock: NoteBlock = {
+      id: 'blk_task_1',
+      lectureId: 'lec-1',
+      sortKey: 'a0',
+      type: 'bullet',
+      contentMd: '- [ ] Review AVL rotations',
+      codeLang: null,
+      calloutKind: null,
+      audioStartMs: 0,
+      audioEndMs: 1000,
+      status: 'stable',
+      supersededBy: null,
+      revision: 1,
+      updatedAt: 1,
+    };
+
+    const renderTaskSuite = (props: {
+      lectureId: string;
+      blocks: NoteBlock[];
+      railVisible: boolean;
+      courseDialogOpen: boolean;
+    }) => {
+      act(() => {
+        localRoot.render(
+          <div>
+            <DesktopStudioRail
+              theme="light"
+              activeLecture={
+                props.railVisible
+                  ? {
+                      id: 'l1',
+                      courseId: 'c1',
+                      title: 'L1',
+                      startedAt: 1,
+                      endedAt: null,
+                      durationMs: 0,
+                      audioPath: '',
+                      status: 'COMPLETED',
+                    }
+                  : null
+              }
+              blocks={[]}
+              audioStatus={{
+                lectureId: 'l1',
+                captureState: 'IDLE',
+                elapsedMs: 0,
+                rmsDb: -60,
+                pendingChunks: 0,
+                isSilenced: false,
+              }}
+              playback={{ lectureId: null, isPlaying: false, positionMs: 0, durationMs: 0, speed: 1 }}
+              liveTranscript=""
+              highlightedBlockId={null}
+              onStartLecture={vi.fn()}
+              onPauseLecture={vi.fn()}
+              onResumeLecture={vi.fn()}
+              onRequestStopLecture={vi.fn()}
+              onSelectHeading={vi.fn()}
+            />
+            <button type="button" data-testid="outside-focus-target">
+              Outside
+            </button>
+            <TaskOverview
+              variant="collapsible"
+              blocks={props.blocks}
+              allNoteSearch={{ status: 'idle' }}
+              activeLectureId={props.lectureId}
+              hasOtherLectures
+              onLoadAllNotes={vi.fn()}
+              onCancelAllNotes={vi.fn()}
+              onToggle={() => {
+                renderTaskSuite({
+                  ...props,
+                  blocks: [{ ...taskBlock, contentMd: '- [x] Review AVL rotations' }],
+                });
+              }}
+              onToggleRemote={vi.fn()}
+            />
+            <ColorPicker value="#2563eb" onChange={onColorChange} />
+            <CustomSelect
+              id="helper-select"
+              label="Mode"
+              helperText="Applies to live notes"
+              value="a"
+              options={[{ value: 'a', label: 'Alpha' }, { value: 'b', label: 'Beta' }]}
+              onChange={onSelectChange}
+            />
+            <MobileFloatingDock
+              activeCourse={{ id: 'c1', title: 'CS', colorHex: '#2563eb', glossaryHint: '', createdAt: 1, updatedAt: 1 }}
+              activeLecture={{ id: 'l1', courseId: 'c1', title: 'L1', startedAt: 1, endedAt: null, durationMs: 0, audioPath: '', status: 'RECORDING' }}
+              audioStatus={{ lectureId: 'l1', captureState: 'RECORDING', elapsedMs: 1000, rmsDb: -30, pendingChunks: 0, isSilenced: false }}
+              exportResult={null}
+              supportsLectureQa
+              transcriptSlot={<TranscriptStrip visible variant="pill" text="Live test phrase" />}
+              onOpenOutline={vi.fn()}
+              onOpenAsk={vi.fn()}
+              onStartLecture={vi.fn()}
+              onPauseLecture={vi.fn()}
+              onResumeLecture={vi.fn()}
+              onRequestStopLecture={vi.fn()}
+              onExport={vi.fn()}
+            />
+            <CourseDialog
+              open={props.courseDialogOpen}
+              editingCourse={null}
+              onClose={vi.fn()}
+              onSave={vi.fn()}
+            />
+          </div>,
+        );
+      });
+    };
+
+    renderTaskSuite({ lectureId: 'lec-1', blocks: [taskBlock], railVisible: true, courseDialogOpen: false });
+
+    // DesktopStudioRail hides mid-drag -> clears data-rail-resizing cleanly
+    const standaloneResizer = host.querySelector<HTMLElement>('[data-testid="studio-rail-resizer"]')!;
+    act(() => {
+      standaloneResizer.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 7, clientX: 800, bubbles: true }));
+    });
+    expect(document.documentElement.dataset.railResizing).toBe('true');
+    renderTaskSuite({ lectureId: 'lec-1', blocks: [taskBlock], railVisible: false, courseDialogOpen: false });
+    expect(document.documentElement.dataset.railResizing).toBeUndefined();
+
+    // TaskOverview collapsible: ignores Escape when a dialog is open, closes on outside focusin
+    const taskToggle = host.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!;
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    const taskPanelId = taskToggle.getAttribute('aria-controls')!;
+    const completeBtn = document.getElementById(taskPanelId)!.querySelector<HTMLButtonElement>('button[aria-label="Complete task"]')!;
+    act(() => completeBtn.focus());
+
+    const blockingDialog = document.createElement('div');
+    blockingDialog.setAttribute('role', 'dialog');
+    document.body.appendChild(blockingDialog);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    blockingDialog.remove();
+
+    // Completing the last open task retains focus inside TaskOverview so Escape restores focus to toggle button
+    act(() => completeBtn.click());
+    const taskSection = host.querySelector<HTMLElement>('section[aria-label="Open tasks"]')!;
+    expect(taskSection.contains(document.activeElement)).toBe(true);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(document.activeElement).toBe(taskToggle);
+
+    // Outside focusin closes TaskOverview collapsible overlay
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    const outsideBtn = host.querySelector<HTMLButtonElement>('[data-testid="outside-focus-target"]')!;
+    act(() => {
+      outsideBtn.focus();
+      outsideBtn.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+
+    // Switching activeLectureId resets expanded state to false
+    act(() => taskToggle.click());
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('true');
+    renderTaskSuite({ lectureId: 'lec-2', blocks: [taskBlock], railVisible: false, courseDialogOpen: false });
+    expect(taskToggle.getAttribute('aria-expanded')).toBe('false');
+
+    // Empty/hidden TaskOverview resets expanded and releases global Escape handler
+    const emptyHost = document.createElement('div');
+    document.body.appendChild(emptyHost);
+    const emptyRoot = createRoot(emptyHost);
+    const renderHiddenReset = (opts: { lectureId: string | null; blocks: NoteBlock[]; hasOther: boolean }) => {
+      act(() => {
+        emptyRoot.render(
+          <ToastProvider>
+            <TaskOverview
+              variant="collapsible"
+              blocks={opts.blocks}
+              allNoteSearch={{ status: 'idle' }}
+              activeLectureId={opts.lectureId}
+              hasOtherLectures={opts.hasOther}
+              onLoadAllNotes={vi.fn()}
+              onCancelAllNotes={vi.fn()}
+              onToggle={vi.fn()}
+              onToggleRemote={vi.fn()}
+            />
+            <NotePrivacyControls lectureId={opts.lectureId} blocks={opts.blocks}>
+              <div>Canvas</div>
+            </NotePrivacyControls>
+          </ToastProvider>,
+        );
+      });
+    };
+    renderHiddenReset({ lectureId: 'lec-a', blocks: [taskBlock], hasOther: false });
+    const resetTaskBtn = emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!;
+    const resetPrivacyBtn = emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')!;
+    act(() => {
+      resetTaskBtn.click();
+      resetPrivacyBtn.click();
+    });
+    expect(resetTaskBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(resetPrivacyBtn.getAttribute('aria-expanded')).toBe('true');
+
+    // Switching lecture resets NotePrivacyControls expanded state
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [taskBlock], hasOther: false });
+    expect(emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+
+    // Re-open both then clear blocks -> both unmount and Escape is NOT intercepted
+    act(() => {
+      emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')!.click();
+      emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')!.click();
+    });
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [], hasOther: false });
+    const escWhileHidden = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    act(() => {
+      window.dispatchEvent(escWhileHidden);
+    });
+    expect(escWhileHidden.defaultPrevented).toBe(false);
+    // Re-mounting blocks starts cleanly collapsed
+    renderHiddenReset({ lectureId: 'lec-b', blocks: [taskBlock], hasOther: false });
+    expect(emptyHost.querySelector<HTMLButtonElement>('section[aria-label="Open tasks"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(emptyHost.querySelector<HTMLButtonElement>('[data-private-note-controls] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+    act(() => emptyRoot.unmount());
+    emptyHost.remove();
+
+    // WelcomeSignInView keyboard roving tabs + validation aria-invalid/aria-describedby/focus-first-error
+    const authHost = document.createElement('div');
+    document.body.appendChild(authHost);
+    const authRoot = createRoot(authHost);
+    act(() => {
+      authRoot.render(
+        <ToastProvider>
+          <WelcomeSignInView
+            isCompact={false}
+            theme="light"
+            currentProfile={{ name: 'Guest', email: '', initials: 'G', plan: 'Academic', provider: 'guest', signedInAt: 0 }}
+            onCompleteAuth={vi.fn()}
+            onContinueGuest={vi.fn()}
+            onToggleTheme={vi.fn()}
+          />
+        </ToastProvider>,
+      );
+    });
+    const authTabs = Array.from(authHost.querySelectorAll<HTMLButtonElement>('[role="tablist"][aria-label="Authentication mode"] [role="tab"]'));
+    expect(authTabs).toHaveLength(2);
+    expect(authTabs[0]?.tabIndex).toBe(0);
+    expect(authTabs[1]?.tabIndex).toBe(-1);
+    act(() => {
+      authTabs[0]!.focus();
+      authTabs[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(authTabs[1]);
+    expect(authTabs[1]?.getAttribute('aria-selected')).toBe('true');
+    expect(authTabs[1]?.tabIndex).toBe(0);
+    expect(authTabs[0]?.tabIndex).toBe(-1);
+    act(() => {
+      authTabs[1]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    });
+    expect(document.activeElement).toBe(authTabs[0]);
+    expect(authTabs[0]?.getAttribute('aria-selected')).toBe('true');
+    const authForm = authHost.querySelector<HTMLFormElement>('form')!;
+    act(() => {
+      authForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    const emailInput = authHost.querySelector<HTMLInputElement>('#welcome-email-input')!;
+    expect(emailInput.getAttribute('aria-invalid')).toBe('true');
+    const errId = emailInput.getAttribute('aria-describedby');
+    expect(errId).toBeTruthy();
+    expect(document.getElementById(errId!)?.getAttribute('role')).toBe('alert');
+    expect(document.activeElement).toBe(emailInput);
+    act(() => authRoot.unmount());
+    authHost.remove();
+
+    // ColorPicker: Hue and SV sliders are siblings (never nested) and SV responds to 2D arrow keys
+    const hueSlider = host.querySelector<HTMLElement>('[role="slider"][aria-label="Hue"]');
+    const svSlider = host.querySelector<HTMLElement>('[data-testid="color-picker-sv-disc"]');
+    expect(hueSlider).not.toBeNull();
+    expect(svSlider).not.toBeNull();
+    expect(hueSlider!.contains(svSlider!)).toBe(false);
+    expect(svSlider!.contains(hueSlider!)).toBe(false);
+    act(() => {
+      svSlider!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+      svSlider!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(onColorChange).toHaveBeenCalled();
+
+    // CustomSelect: helperText linked via aria-describedby & conditional aria-controls
+    const combo = host.querySelector<HTMLButtonElement>('#helper-select');
+    expect(combo?.getAttribute('aria-controls')).toBeNull();
+    const helperId = combo?.getAttribute('aria-describedby');
+    expect(helperId).toBe('helper-select-helper');
+    expect(document.getElementById(helperId!)?.textContent).toBe('Applies to live notes');
+
+    // MobileFloatingDock pill transcript rendered cleanly above nav
+    expect(host.querySelector('[data-testid="live-transcript-text"]')?.textContent).toBe('Live test phrase');
+    expect(host.querySelectorAll('.kl-floating-dock [data-testid="live-transcript-text"]')).toHaveLength(0);
+
+    // CourseDialog Custom course color popover links aria-controls, focuses Hue slider, and supports Tab trapping
+    renderTaskSuite({ lectureId: 'lec-2', blocks: [taskBlock], railVisible: false, courseDialogOpen: true });
+    const customColorBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="Custom course color"]')!;
+    expect(customColorBtn.getAttribute('aria-controls')).toBeNull();
+    act(() => customColorBtn.click());
+    const colorPopoverId = customColorBtn.getAttribute('aria-controls');
+    expect(colorPopoverId).toBeTruthy();
+    const colorPopover = document.getElementById(colorPopoverId!)!;
+    expect(colorPopover).not.toBeNull();
+    expect(document.activeElement).toBe(colorPopover.querySelector('[role="slider"][aria-label="Hue"]'));
+
+    act(() => localRoot.unmount());
+    host.remove();
+  });
+
+  it('preserves compact (<960px) QuickMarkBar during recording and Export & share access', async () => {
+    const prevMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    try {
+      const { el, runtime: rt } = mountShell(true);
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Open the Studio controls sheet on mobile and verify Export & share opens ExportShareModal
+      const controlsBtn = el.querySelector<HTMLButtonElement>('button[aria-label="Studio controls"]');
+      expect(controlsBtn).not.toBeNull();
+      act(() => controlsBtn!.click());
+      const exportFromSheet = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Export & share'));
+      expect(exportFromSheet).toBeDefined();
+      act(() => exportFromSheet!.click());
+      expect(document.body.querySelector('[role="dialog"][aria-modal="true"]')?.textContent).toContain('Export');
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+
+      // Start a live recording on compact viewport and verify QuickMarkBar is rendered above RecorderPill
+      const courseId = rt.read().document.courses[0]!.id;
+      await act(async () => {
+        await rt.submit('capture.start', { courseId });
+      });
+
+      const quickMarkSlot = el.querySelector('[data-testid="mobile-quick-mark-controls"]');
+      expect(quickMarkSlot).not.toBeNull();
+      const primaryMarkBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-primary"]',
+      );
+      expect(primaryMarkBtn).not.toBeNull();
+
+      // 1-tap instant zero-classification mark adds a callout block immediately
+      const blocksBefore = rt.read().document.blocks.length;
+      await act(async () => {
+        primaryMarkBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBefore);
+
+      // Optional chevron opens typed-tag popover
+      const tagMenuBtn = quickMarkSlot?.querySelector<HTMLButtonElement>(
+        '[data-testid="quick-mark-tag-menu"]',
+      );
+      expect(tagMenuBtn).not.toBeNull();
+      act(() => tagMenuBtn!.click());
+      const needReviewBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
+        .find((b) => b.textContent?.includes('Need Review'));
+      expect(needReviewBtn).toBeDefined();
+      const blocksBeforeTag = rt.read().document.blocks.length;
+      await act(async () => {
+        needReviewBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(rt.read().document.blocks.length).toBeGreaterThan(blocksBeforeTag);
+    } finally {
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: prevMatchMedia });
+    }
   });
 });

@@ -20,7 +20,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "VoiceNote"
+rootProject.name = "Keyleaf"
 include(
     ":core-model",
     ":notebook-store",

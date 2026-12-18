@@ -3,41 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Page } from '@playwright/test';
 import {
-  makeAudioStatus,
   makeNoteBlock,
-  makePlaybackProgress,
-  type AudioStatusPayload,
   type BlockDelta,
   type BlockType,
-  type BridgeEnvelope,
   type CalloutKind,
   type NoteBlock,
-  type PlaybackProgress,
 } from '../fixtures/bridge/sample-envelopes';
-
-export function makeAudioStatusEnvelope(
-  overrides: Partial<AudioStatusPayload> = {},
-): BridgeEnvelope<'AudioStatus', AudioStatusPayload> {
-  return {
-    type: 'AudioStatus',
-    requestId: null,
-    payload: makeAudioStatus(overrides),
-  };
-}
-
-export function makePlaybackProgressEnvelope(
-  overrides: Partial<PlaybackProgress> = {},
-): BridgeEnvelope<'PlaybackProgress', PlaybackProgress> {
-  return {
-    type: 'PlaybackProgress',
-    requestId: null,
-    payload: makePlaybackProgress(overrides),
-  };
-}
 import type { G4PatchOp } from '../helpers/ai-client';
 import { runGradleTask, type GradleRunResult } from '../helpers/android-runner';
 
-const GRADLE_LOCK_FILE = path.join(os.tmpdir(), 'voicenote-e2e-gradle.lock');
+const GRADLE_LOCK_FILE = path.join(os.tmpdir(), 'keyleaf-e2e-gradle.lock');
 const STALE_LOCK_MS = 5 * 60 * 1000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 10 * 60 * 1000;
 const LOCK_POLL_MS = 250;

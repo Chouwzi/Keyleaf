@@ -1,12 +1,12 @@
-name: Agent-First Task Spec
-description: Define a scoped vertical slice ready for a human + AI agent to implement cleanly in Gitflow.
+name: Keyleaf Agent-First Task Spec
+description: Define a scoped vertical slice ready for a Keyleaf human + AI agent to implement cleanly in Gitflow.
 title: "[Task] "
 labels: ["agent-ready"]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this template to hand a clear, collision-free vertical slice to any teammate or AI agent.
+        Use this template to hand a clear, collision-free Keyleaf vertical slice to any teammate or AI agent.
   - type: textarea
     id: goal
     attributes:
@@ -25,6 +25,7 @@ body:
         - label: android-app/
         - label: chrome-extension/
         - label: tests/e2e/
+        - label: contracts/
         - label: docs/ & harness/CI
   - type: textarea
     id: non_goals
@@ -32,7 +33,8 @@ body:
       label: Off-Limits Files & Non-Goals
       description: List hot files or subsystems the agent MUST NOT touch.
       value: |
-        - Do NOT edit `web-canvas/src/bridge-client/types.ts` or `android-app/core-model/` unless explicitly checked above.
+        - Do NOT edit `contracts/`, `web-canvas/src/bridge-client/types.ts`, or `android-app/core-model/` unless explicitly checked above.
+        - Do NOT hand-edit version strings individually across the 5 version files (use `node scripts/bump-version.mjs <X.Y.Z>`).
         - Do NOT add new runtime npm/Gradle dependencies.
   - type: textarea
     id: acceptance
@@ -41,7 +43,7 @@ body:
       description: Concrete observable criteria + tests to add.
       placeholder: |
         - [ ] Unit/DOM test covering the new behavior
-        - [ ] `node scripts/verify.mjs` passes with 0 failures
+        - [ ] ADR-001 seam gates respected and `node scripts/verify.mjs` passes with 0 failures
         - [ ] PR targets `develop` with <= 25 files changed
     validations:
       required: true

@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Keyleaf</string>
+    <key>CFBundleDisplayName</key>
+    <string>Keyleaf</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.keyleaf.desktop</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.2</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Keyleaf uses your microphone to record lectures and turn them into structured notes.</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Keyleaf captures system audio so lectures and online classes can be recorded into your notes.</string>
+</dict>
+</plist>

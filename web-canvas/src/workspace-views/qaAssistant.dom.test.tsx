@@ -2,8 +2,14 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BrowserMockAdapter, NativeBridge } from '../bridge-client';
-import { BrowserLiveAdapter } from '../bridge-client/live-browser/browserLiveAdapter';
+import {
+  BrowserLiveHostLink,
+  createHostRuntime,
+  HostRuntimeProvider,
+  InMemoryHostLink,
+  type HostRuntime,
+  type QaTurn,
+} from '../bridge-client';
 import { PcAiClient } from '../bridge-client/live-browser/pcAiClient';
 import { PcNotebookStore } from '../bridge-client/live-browser/pcStorage';
 import {
@@ -18,7 +24,7 @@ import { WorkspaceShell } from './WorkspaceShell';
 
 let container: HTMLElement | null = null;
 let root: Root | null = null;
-let activeBridge: NativeBridge | null = null;
+let activeRuntime: HostRuntime | null = null;
 
 function createMemoryStorage(): Storage {
   const map = new Map<string, string>();
@@ -58,13 +64,17 @@ function mockViewportWidth(widthPx: number): void {
   });
 }
 
-function mountWithBridge(bridge: NativeBridge): HTMLElement {
-  activeBridge = bridge;
+function mountWithRuntime(runtime: HostRuntime): HTMLElement {
+  activeRuntime = runtime;
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
-    root!.render(<WorkspaceShell bridge={bridge} />);
+    root!.render(
+      <HostRuntimeProvider runtime={runtime}>
+        <WorkspaceShell />
+      </HostRuntimeProvider>,
+    );
   });
   return container;
 }
@@ -76,8 +86,8 @@ afterEach(() => {
     });
     root = null;
   }
-  activeBridge?.dispose();
-  activeBridge = null;
+  activeRuntime?.dispose();
+  activeRuntime = null;
   container?.remove();
   container = null;
   document.body.innerHTML = '';
@@ -147,13 +157,13 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
 
     expect(messages[0]!.role).toBe('system');
     expect(messages[0]!.content).toContain('Data Structures & Algorithms');
-    expect(messages[0]!.content).toContain('AVL tree, rotation, balance factor');
+    expect(messages[0]!.content).toContain('Use entries only to preserve spelling and accents.');
+    expect(messages[0]!.content).toContain(JSON.stringify(['AVL tree', 'rotation', 'balance factor']));
     expect(messages[0]!.content).toContain('[01:08]');
-    expect(messages[0]!.content).toContain('Right rotation restores height balance');
-    expect(messages.at(-1)).toEqual({
-      role: 'user',
-      content: 'Why is search logarithmic?',
-    });
+    expect(messages[0]!.content).not.toContain('Right rotation restores height balance');
+    expect(messages.at(-1)!.role).toBe('user');
+    expect(messages.at(-1)!.content).toContain('Right rotation restores height balance');
+    expect(messages.at(-1)!.content).toContain('Why is search logarithmic?');
   });
 
   it('extracts timestamp citations matched to note blocks and parses math, code, and bullet segments', () => {
@@ -195,7 +205,7 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
         }),
         {
           status: 200,
-          headers: { 'Content-Type': 'application/json', 'x-voicenote-proxy': '1' },
+          headers: { 'Content-Type': 'application/json', 'x-keyleaf-proxy': '1' },
         },
       );
     }) as unknown as typeof fetch;
@@ -222,7 +232,7 @@ describe('pcTutorChat & PcAiClient.askLectureQuestion', () => {
   });
 });
 
-describe('BrowserLiveAdapter — non-blocking live Q&A, chat persistence & meeting capture mode', () => {
+describe('BrowserLiveHostLink — non-blocking live Q&A, chat persistence & meeting capture mode', () => {
   it('answers Q&A while recording is actively running without pausing audio or blocking live block patches, and persists turns', async () => {
     const storage = createMemoryStorage();
     const store = new PcNotebookStore({ storage });
@@ -230,10 +240,12 @@ describe('BrowserLiveAdapter — non-blocking live Q&A, chat persistence & meeti
     let pauseCalled = false;
     let emitSpeechChunk: ((wav: Uint8Array, startMs: number, endMs: number) => void) | null = null;
 
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store,
       targetWindow: {
         location: { search: '?live=1&meet=1' },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
       } as unknown as Window,
       audioSessionFactory: (cb) => {
         capturedMode = (cb as { captureMode?: string }).captureMode;
@@ -272,96 +284,116 @@ describe('BrowserLiveAdapter — non-blocking live Q&A, chat persistence & meeti
       },
     });
 
-    const bridge = new NativeBridge(adapter);
-    bridge.start();
+    const runtime = createHostRuntime(link);
+    runtime.start();
 
-    expect(bridge.supportsMeetingAudio()).toBe(true);
-    expect(bridge.supportsLectureQa()).toBe(true);
-    expect(bridge.getSnapshot().captureMode).toBe('meeting');
+    expect(runtime.read().capture.captureSources.some((s) => s.kind === 'meeting')).toBe(true);
+    expect(runtime.read().vault.capabilities.assistantAvailable).toBe(true);
+    expect(runtime.read().capture.activeSourceId).toBe('meeting_tab');
 
-    bridge.saveCourse({ title: 'Calculus', colorHex: '#2563EB', glossaryHint: 'chain rule' });
-    const courseId = bridge.getSnapshot().courses[0]!.id;
-    bridge.startLecture(courseId, 'Chain Rule Session');
+    await runtime.submit('notebook.saveCourse', {
+      title: 'Calculus',
+      colorHex: '#2563EB',
+      glossaryHint: 'chain rule',
+    });
+    const courseId = runtime.read().document.courses[0]!.id;
+    void runtime.submit('capture.start', { courseId, title: 'Chain Rule Session' });
 
     await vi.waitFor(() => expect(emitSpeechChunk).not.toBeNull());
     expect(capturedMode).toBe('meeting');
-    expect(bridge.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
 
     emitSpeechChunk!(new Uint8Array([1, 2, 3, 4]), 0, 4500);
-    await vi.waitFor(() => expect(bridge.getSnapshot().blocks).toHaveLength(1));
+    await vi.waitFor(() => expect(runtime.read().document.blocks).toHaveLength(1));
 
-    const lectureId = bridge.getSnapshot().activeLectureId!;
-    const turns = await bridge.askLectureQuestion(lectureId, 'Nhắc lại quy tắc đạo hàm hàm hợp?');
+    const lectureId = runtime.read().document.activeLectureId!;
+    const reply = await runtime.submit<'notebook.runAssistant', { qaTurns?: QaTurn[] }>(
+      'notebook.runAssistant',
+      {
+        action: 'ask',
+        lectureId,
+        question: 'Nhắc lại quy tắc đạo hàm hàm hợp?',
+      },
+    );
+    expect(reply.ok).toBe(true);
+    const turns = reply.ok ? (reply.data?.qaTurns ?? []) : [];
 
     expect(pauseCalled).toBe(false);
-    expect(bridge.getSnapshot().audioStatus.captureState).toBe('RECORDING');
+    expect(runtime.read().capture.captureState).toBe('RECORDING');
     expect(turns).toHaveLength(2);
     expect(turns[1]!.role).toBe('assistant');
     expect(turns[1]!.contentMd).toContain("f'(g(x))");
-    expect(bridge.getSnapshot().qaTurns).toHaveLength(2);
+    expect(runtime.read().document.qaTurns).toHaveLength(2);
 
     // Reload store from storage -> chat turns persist!
     const reloadedStore = new PcNotebookStore({ storage });
     expect(reloadedStore.getQaTurns(lectureId)).toHaveLength(2);
 
-    bridge.clearLectureQa(lectureId);
-    expect(bridge.getSnapshot().qaTurns).toHaveLength(0);
+    await runtime.submit('notebook.runAssistant', { action: 'clearQa', lectureId });
+    expect(runtime.read().document.qaTurns).toHaveLength(0);
     expect(new PcNotebookStore({ storage }).getQaTurns(lectureId)).toHaveLength(0);
 
-    bridge.dispose();
+    runtime.dispose();
   });
 });
 
 describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and Audio source selector', () => {
   it('switches between Outline and Ask in DesktopStudioRail (>=1280px), renders KaTeX math answers, and jumps on citation click', async () => {
     mockViewportWidth(1920);
-    const adapter = new BrowserMockAdapter({
+    const link = new InMemoryHostLink({
       targetWindow: window,
       autoInstallHook: false,
       seedDemo: true,
     });
-    const bridge = new NativeBridge(adapter);
-    const el = mountWithBridge(bridge);
+    const runtime = createHostRuntime(link);
+    const el = mountWithRuntime(runtime);
 
     const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(rail).not.toBeNull();
     expect(rail.textContent).toContain('Outline');
-
-    // Audio source selector is visible in LectureHeader with Microphone | Online meeting
+    expect(rail.textContent).toContain('Outline');
+    // Audio source selector is visible in DesktopStudioRail Card 1 with Microphone | Meeting (aria-label="Online meeting")
     const audioSourceGroup = el.querySelector('[role="radiogroup"][aria-label="Audio source"]') as HTMLElement;
     expect(audioSourceGroup).not.toBeNull();
-    const meetingRadio = Array.from(audioSourceGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Online meeting',
+    const meetingRadio = audioSourceGroup.querySelector<HTMLButtonElement>(
+      '[role="radio"][aria-label="Online meeting"]',
     );
-    expect(meetingRadio).toBeDefined();
+    expect(meetingRadio).not.toBeNull();
     act(() => {
       meetingRadio!.click();
     });
-    expect(bridge.getSnapshot().captureMode).toBe('meeting');
+    expect(runtime.read().capture.activeSourceId).toBe('meeting_tab');
 
-    // Switch Studio view SegmentedControl to Ask
-    const studioGroup = rail.querySelector('[role="radiogroup"][aria-label="Studio view"]') as HTMLElement;
-    expect(studioGroup).not.toBeNull();
-    const askTab = Array.from(studioGroup.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
-    expect(askTab).toBeDefined();
+    // Switch Studio view segmented control to Ask AI (accessible name "Ask")
+    const studioTabs = rail.querySelector('[role="radiogroup"][aria-label="Studio view"]') as HTMLElement;
+    expect(studioTabs).not.toBeNull();
+    const askTab = studioTabs.querySelector<HTMLButtonElement>('[role="radio"][aria-label="Ask"]');
+    expect(askTab).not.toBeNull();
     act(() => {
       askTab!.click();
     });
 
-    expect(rail.textContent).toContain('Ask anything about this session');
-    expect(rail.textContent).toContain('Explain key points');
-    expect(rail.textContent).toContain('Check formulas');
-    expect(rail.textContent).toContain('Practice questions');
+    // Clean Ask empty state: no redundant intro heading/subtitle and zero hardcoded starter chips
+    expect(rail.textContent).not.toContain('Ask anything about this session');
+    expect(rail.textContent).not.toContain('Explain key points');
+    expect(rail.textContent).not.toContain('Check formulas');
+    expect(rail.textContent).not.toContain('Practice questions');
+    expect(rail.querySelectorAll('[data-testid="ask-dynamic-suggestion"]')).toHaveLength(0);
 
-    // Click 1-click starter question "Check formulas"
-    const checkFormulasBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Check formulas',
+    // Submit custom question "Check formulas" through Ask input
+    const askInput = rail.querySelector<HTMLInputElement>(
+      'input[placeholder="Ask a question about this session..."]',
     );
-    expect(checkFormulasBtn).toBeDefined();
+    expect(askInput).not.toBeNull();
+    const sendBtn = rail.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(askInput!, 'Check formulas');
+      askInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     await act(async () => {
-      checkFormulasBtn!.click();
+      sendBtn!.click();
     });
 
     await vi.waitFor(() => {
@@ -380,8 +412,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     act(() => {
       jumpBtn!.click();
     });
-    expect(bridge.getSnapshot().playback.isPlaying).toBe(true);
-    expect(bridge.getSnapshot().playback.positionMs).toBe(68_000);
+    expect(runtime.read().playback.isPlaying).toBe(true);
+    expect(runtime.getLatestTelemetry('playback')?.positionMs).toBe(68_000);
 
     // Clear chat clears conversation
     const clearBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
@@ -391,16 +423,21 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     act(() => {
       clearBtn!.click();
     });
-    expect(rail.textContent).toContain('Ask anything about this session');
+    expect(rail.querySelectorAll('[data-lecture-content="true"]')).toHaveLength(0);
+    expect(rail.querySelector('input[placeholder="Ask a question about this session..."]')).not.toBeNull();
   });
 
   it('shows Listening to meeting while recording in meeting mode and sanitizes errors while preserving input text', async () => {
     mockViewportWidth(1920);
     const storage = createMemoryStorage();
     const store = new PcNotebookStore({ storage });
-    const adapter = new BrowserLiveAdapter({
+    const link = new BrowserLiveHostLink({
       store,
-      targetWindow: { location: { search: '?live=1&meet=1' } } as unknown as Window,
+      targetWindow: {
+        location: { search: '?live=1&meet=1' },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      } as unknown as Window,
       audioSessionFactory: () => ({
         start: vi.fn().mockResolvedValue(undefined),
         pause: vi.fn(),
@@ -416,26 +453,30 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
           .mockRejectedValueOnce(new Error('HTTP 401 Unauthorized: invalid bearer token')),
       },
     });
-    const bridge = new NativeBridge(adapter);
-    const el = mountWithBridge(bridge);
+    const runtime = createHostRuntime(link);
+    const el = mountWithRuntime(runtime);
 
     await act(async () => {
-      bridge.saveCourse({ title: 'Physics', colorHex: '#0F766E', glossaryHint: 'momentum' });
-      const courseId = bridge.getSnapshot().courses[0]!.id;
-      bridge.startLecture(courseId, 'Online Seminar');
-      await Promise.resolve();
+      await runtime.submit('notebook.saveCourse', {
+        title: 'Physics',
+        colorHex: '#0F766E',
+        glossaryHint: 'momentum',
+      });
+      const courseId = runtime.read().document.courses[0]!.id;
+      await runtime.submit('capture.start', { courseId, title: 'Online Seminar' });
     });
 
     const rail = el.querySelector('aside[aria-label="Lecture overview"]') as HTMLElement;
     expect(rail.textContent).toContain('Listening to meeting');
 
-    const askTab = Array.from(rail.querySelectorAll<HTMLButtonElement>('[role="radio"]')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
+    const askTab = rail.querySelector(
+      '[role="radiogroup"][aria-label="Studio view"] [role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement | null;
+    expect(askTab).not.toBeNull();
     act(() => {
       askTab!.click();
     });
-    expect(rail.textContent).toContain('Recording continues uninterrupted while you ask.');
+    expect(rail.textContent).not.toContain('Recording continues uninterrupted while you ask.');
 
     const input = rail.querySelector(
       'input[placeholder="Ask a question about this session..."]',
@@ -446,9 +487,7 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const sendBtn = Array.from(rail.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Send',
-    )!;
+    const sendBtn = rail.querySelector<HTMLButtonElement>('button[aria-label="Send question"]')!;
     await act(async () => {
       sendBtn.click();
     });
@@ -459,46 +498,57 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     expect(input.value).toBe('Explain conservation of momentum');
   });
 
-  it('opens Ask CustomDialog from LectureHeader on compact/tablet (<1280px) and submits custom question', async () => {
-    mockViewportWidth(980);
-    const adapter = new BrowserMockAdapter({
+  it('opens the studio rail Ask tab from the compact header (<960px) and submits a custom question', async () => {
+    mockViewportWidth(768);
+    const link = new InMemoryHostLink({
       targetWindow: window,
       autoInstallHook: false,
       seedDemo: true,
     });
-    const bridge = new NativeBridge(adapter);
-    const el = mountWithBridge(bridge);
+    const runtime = createHostRuntime(link);
+    const el = mountWithRuntime(runtime);
 
-    // Desktop rail is hidden < 1280px, Ask button is visible in LectureHeader
+    // Desktop rail is hidden < 960px; Ask lives in the mobile studio rail sheet.
     expect(el.querySelector('aside[aria-label="Lecture overview"]')).toBeNull();
-    const askHeaderBtn = Array.from(el.querySelectorAll<HTMLButtonElement>('header button')).find(
-      (btn) => btn.textContent?.trim() === 'Ask',
-    );
-    expect(askHeaderBtn).toBeDefined();
+    const openRailBtn = el.querySelector(
+      '[data-testid="mobile-open-studio-rail"]',
+    ) as HTMLButtonElement | null;
+    expect(openRailBtn).not.toBeNull();
 
     act(() => {
-      askHeaderBtn!.click();
+      openRailBtn!.click();
     });
 
-    const dialog = document.body.querySelector('[role="dialog"][aria-modal="true"]') as HTMLElement;
-    expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain('Ask about this session');
+    const sheet = document.body.querySelector(
+      '[data-testid="mobile-studio-rail-sheet"]',
+    ) as HTMLElement | null;
+    expect(sheet).not.toBeNull();
 
-    const input = dialog.querySelector(
+    const askTab = sheet!.querySelector(
+      '[role="radio"][aria-label="Ask"]',
+    ) as HTMLButtonElement | null;
+    expect(askTab).not.toBeNull();
+
+    act(() => {
+      askTab!.click();
+    });
+
+    const panel = sheet!.querySelector('#inspector-panel-ask') as HTMLElement | null;
+    expect(panel).not.toBeNull();
+
+    const input = panel!.querySelector(
       'input[placeholder="Ask a question about this session..."]',
-    ) as HTMLInputElement;
+    ) as HTMLInputElement | null;
     expect(input).not.toBeNull();
 
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
       setter?.call(input, 'How do AVL rotations fix height imbalance?');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
-    const sendBtn = Array.from(dialog.querySelectorAll<HTMLButtonElement>('button')).find(
-      (btn) => btn.textContent?.trim() === 'Send',
-    );
-    expect(sendBtn).toBeDefined();
+    const sendBtn = panel!.querySelector<HTMLButtonElement>('button[aria-label="Send question"]');
+    expect(sendBtn).not.toBeNull();
     expect(sendBtn!.disabled).toBe(false);
 
     await act(async () => {
@@ -506,8 +556,8 @@ describe('WorkspaceShell UI — Desktop Studio Ask tab, Compact Ask dialog, and 
     });
 
     await vi.waitFor(() => {
-      expect(dialog.querySelector('.katex')).not.toBeNull();
+      expect(panel!.querySelector('.katex')).not.toBeNull();
     });
-    expect(dialog.textContent).toContain('How do AVL rotations fix height imbalance?');
+    expect(panel!.textContent).toContain('How do AVL rotations fix height imbalance?');
   });
 });

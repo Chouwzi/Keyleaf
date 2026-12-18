@@ -1,4 +1,4 @@
-# VoiceNote Code Ownership (4-Developer Vibe-Coding Team)
+# Keyleaf Code Ownership (4-Developer Vibe-Coding Team)
 # Collaborators currently on repo: @Chouwzi, @ThienNguyen0210, @Baong123 (+4th teammate when added).
 # Update surface lines below as the team splits feature ownership.
 
@@ -8,12 +8,16 @@
 # Core architecture, Gitflow governance, CI/CD, and Agent-First rules
 /AGENTS.md @Chouwzi
 /CLAUDE.md @Chouwzi
+/GLOSSARY.md @Chouwzi
 /.agents/ @Chouwzi
+/.cursor/ @Chouwzi
 /.githooks/ @Chouwzi
 /.github/ @Chouwzi
+/docs/ @Chouwzi
 /scripts/ @Chouwzi
 
-# Shared wire contract (requires cross-surface review)
+# Shared contracts and wire models (requires cross-surface review)
+/contracts/ @Chouwzi
 /web-canvas/src/bridge-client/types.ts @Chouwzi
 /android-app/core-model/ @Chouwzi
 /tests/e2e/fixtures/lexicon/ux-rules.ts @Chouwzi

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultTransport } from '../nativeBridge';
+import { createDefaultHostLink } from '../hostRuntime';
 import type { KotlinToWebMessage, NoteBlock } from '../types';
 import { BrowserLiveAdapter } from './browserLiveAdapter';
 import {
@@ -222,7 +222,7 @@ describe('pcAiPipeline — JSON repair, open-construct coalescing & Jaccard anti
   });
 });
 
-describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flow', () => {
+describe('BrowserLiveAdapter & createDefaultHostLink — end-to-end live PC flow', () => {
   it('persists courses/lectures/blocks, folds Vietnamese search, and streams live AI patches from mic chunks', async () => {
     const memoryMap = new Map<string, string>();
     const storageLike: Storage = {
@@ -330,7 +330,7 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
     expect(reloadedStore.getBlocks(savedLec.id)).toHaveLength(2);
   });
 
-  it('selects BrowserLiveAdapter for normal PC browser and BrowserMockAdapter for ?demo=1 or webdriver', () => {
+  it('selects BrowserLiveHostLink for normal PC browser and InMemoryHostLink for ?demo=1 or webdriver', () => {
     const realPcWin = {
       location: { search: '' },
       navigator: { webdriver: false },
@@ -344,12 +344,12 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
       navigator: { webdriver: true },
     } as unknown as Window;
 
-    expect(createDefaultTransport(realPcWin).constructor.name).toBe('BrowserLiveAdapter');
-    expect(createDefaultTransport(demoWin).constructor.name).toBe('BrowserMockAdapter');
-    expect(createDefaultTransport(playwrightWin).constructor.name).toBe('BrowserMockAdapter');
+    expect(createDefaultHostLink(realPcWin).constructor.name).toBe('BrowserLiveHostLink');
+    expect(createDefaultHostLink(demoWin).constructor.name).toBe('InMemoryHostLink');
+    expect(createDefaultHostLink(playwrightWin).constructor.name).toBe('InMemoryHostLink');
   });
 
-  it('prompts AI to capture conversational speech and falls back to draft block if AI returns empty ops on spoken sentences', async () => {
+  it('prompts AI to capture conversational speech, suppresses no_lecture_content:true filler, and rescues no_lecture_content:false empty ops', async () => {
     const prompt = buildLiveSystemPrompt('');
     expect(prompt).not.toContain('non-lecture chatter');
     expect(prompt).toContain('conversational');
@@ -395,9 +395,17 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
           })
           .mockResolvedValueOnce({
             rawContent: JSON.stringify({
+              verbatim_heard: 'Thì đấy là cái phần nói chuyện ngoài lề một chút thôi nhé.',
+              no_lecture_content: true,
+              ops: [],
+            }),
+            latencyMs: 140,
+          })
+          .mockResolvedValueOnce({
+            rawContent: JSON.stringify({
               verbatim_heard:
                 'Tiếng Anh giỏi ghê. Dạy nói chuyện hơi bị cuốn. Mà có điều là cô thích dạy mấy chương hồi...',
-              no_lecture_content: true,
+              no_lecture_content: false,
               ops: [],
             }),
             latencyMs: 180,
@@ -429,8 +437,15 @@ describe('BrowserLiveAdapter & createDefaultTransport — end-to-end live PC flo
     );
     expect(messages.filter((m) => m.type === 'ApplyPatchOps')).toHaveLength(0);
 
-    // Meaningful spoken sentence where AI mistakenly set no_lecture_content: true -> MUST still create a draft block!
-    emitSimChunk!(new Uint8Array([1, 2, 3, 4]), 1500, 6500);
+    // >= 5-word filler with explicit no_lecture_content: true -> must STILL emit 0 blocks!
+    emitSimChunk!(new Uint8Array([1, 2, 3]), 1500, 4500);
+    await vi.waitFor(() =>
+      expect(messages.filter((m) => m.type === 'LiveTranscript').length).toBeGreaterThanOrEqual(2),
+    );
+    expect(messages.filter((m) => m.type === 'ApplyPatchOps')).toHaveLength(0);
+
+    // Substantive spoken sentence with no_lecture_content: false and empty ops -> rescues into a draft paragraph!
+    emitSimChunk!(new Uint8Array([1, 2, 3, 4]), 4500, 9500);
     await vi.waitFor(() => {
       const patches = messages.filter((m) => m.type === 'ApplyPatchOps');
       expect(patches.length).toBe(1);
