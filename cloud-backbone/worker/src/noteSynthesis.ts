@@ -63,6 +63,22 @@ export const MAX_VISUAL_FRAMES = 3;
 export const MAX_VISUAL_ACTIVE_ENTITIES = 8;
 export const SCREEN_CAPTURE_CODE_LANG = 'screen_capture';
 const MAX_VISUAL_CUES = 6;
+const DEFAULT_FAST_UPSTREAM_TIMEOUT_MS = 25_000;
+const DEFAULT_DEEP_UPSTREAM_TIMEOUT_MS = 55_000;
+
+class UpstreamTimeoutError extends Error {
+  readonly timeoutMs: number;
+  constructor(timeoutMs: number) {
+    super(`Upstream response timed out after ${timeoutMs}ms`);
+    this.name = 'TimeoutError';
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export interface UpstreamTimeoutOptions {
+  fastAttemptMs?: number;
+  deepAttemptMs?: number;
+}
 
 const PROVIDER_PINNED_HOSTS: Record<SynthesisProvider, readonly string[]> = {
   gemini: [GEMINI_AI_STUDIO_HOST, GEMINI_VERTEX_EXPRESS_HOST],
@@ -224,6 +240,7 @@ interface NoteSynthesisModuleConfig {
   fetchFn?: typeof fetch;
   oggToWavTranscoder?: OggToWavTranscoder;
   clock?: () => number;
+  upstreamTimeouts?: UpstreamTimeoutOptions;
 }
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
@@ -3057,6 +3074,8 @@ export class NoteSynthesisModule {
   private readonly fetchFn: typeof fetch;
   private readonly oggToWavTranscoder?: OggToWavTranscoder;
   private readonly clock: () => number;
+  private readonly fastAttemptTimeoutMs: number;
+  private readonly deepAttemptTimeoutMs: number;
   private singleKeyGeminiSurface?: GeminiApiSurface;
 
   constructor(config: NoteSynthesisModuleConfig = {}) {
@@ -3071,6 +3090,77 @@ export class NoteSynthesisModule {
     this.fetchFn = bindDefaultFetch(config.fetchFn);
     this.oggToWavTranscoder = config.oggToWavTranscoder;
     this.clock = config.clock ?? (() => Date.now());
+    const fastMs = config.upstreamTimeouts?.fastAttemptMs;
+    const deepMs = config.upstreamTimeouts?.deepAttemptMs;
+    this.fastAttemptTimeoutMs =
+      typeof fastMs === 'number' && Number.isFinite(fastMs) && fastMs > 0
+        ? Math.floor(fastMs)
+        : DEFAULT_FAST_UPSTREAM_TIMEOUT_MS;
+    this.deepAttemptTimeoutMs =
+      typeof deepMs === 'number' && Number.isFinite(deepMs) && deepMs > 0
+        ? Math.floor(deepMs)
+        : DEFAULT_DEEP_UPSTREAM_TIMEOUT_MS;
+  }
+
+  private resolveAttemptTimeoutMs(action: SynthesisAction | 'visual_grounding' | 'probe'): number {
+    if (
+      action === 'chunk_synthesis' ||
+      action === 'ask' ||
+      action === 'visual_grounding' ||
+      action === 'probe'
+    ) {
+      return this.fastAttemptTimeoutMs;
+    }
+    return this.deepAttemptTimeoutMs;
+  }
+
+  /**
+   * Aborts an upstream fetch if response headers do not arrive within `timeoutMs`.
+   * Clears the timer immediately once headers resolve so slow SSE streaming bodies
+   * are never aborted mid-stream.
+   */
+  private async fetchWithHeaderTimeout(
+    url: string,
+    init: RequestInit,
+    timeoutMs: number,
+  ): Promise<Response> {
+    const effectiveMs = Math.max(1, Math.floor(timeoutMs));
+    const controller = new AbortController();
+    let timedOut = false;
+    const externalSignal = init.signal;
+
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new UpstreamTimeoutError(effectiveMs));
+    }, effectiveMs);
+
+    try {
+      return await this.fetchFn(url, {
+        ...init,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new UpstreamTimeoutError(effectiveMs);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
   }
 
   private resolveDefaultModel(provider: SynthesisProvider): string {
@@ -3163,6 +3253,7 @@ export class NoteSynthesisModule {
     preferredSurface?: GeminiApiSurface;
     onSurfaceWin?: (surface: GeminiApiSurface) => void;
     overrideUrl?: URL;
+    timeoutMs?: number;
     buildRequest: (surface: GeminiApiSurface) => { url: URL; init: RequestInit };
   }): Promise<
     | { ok: true; response: Response }
@@ -3173,13 +3264,36 @@ export class NoteSynthesisModule {
         diagnostic?: GeminiErrorDiagnostic;
       }
   > {
+    const attemptTimeoutMs = params.timeoutMs ?? this.fastAttemptTimeoutMs;
+
     if (params.overrideUrl) {
       const overrideSurface: GeminiApiSurface =
         params.overrideUrl.hostname.toLowerCase() === GEMINI_VERTEX_EXPRESS_HOST
           ? 'vertex_express'
           : 'ai_studio';
       const built = params.buildRequest(overrideSurface);
-      const res = await this.fetchFn(params.overrideUrl.toString(), built.init);
+      let res: Response;
+      try {
+        res = await this.fetchWithHeaderTimeout(
+          params.overrideUrl.toString(),
+          built.init,
+          attemptTimeoutMs,
+        );
+      } catch (err) {
+        if (err instanceof UpstreamTimeoutError) {
+          return {
+            ok: false,
+            status: 504,
+            retryAfterHeader: null,
+            diagnostic: {
+              surface: overrideSurface,
+              httpStatus: 504,
+              hint: 'upstream_timeout',
+            },
+          };
+        }
+        throw err;
+      }
       if (res.ok) {
         return { ok: true, response: res };
       }
@@ -3207,7 +3321,26 @@ export class NoteSynthesisModule {
     for (let i = 0; i < surfaces.length; i += 1) {
       const surface = surfaces[i]!;
       const built = params.buildRequest(surface);
-      const res = await this.fetchFn(built.url.toString(), built.init);
+      let res: Response;
+      try {
+        res = await this.fetchWithHeaderTimeout(built.url.toString(), built.init, attemptTimeoutMs);
+      } catch (err) {
+        if (err instanceof UpstreamTimeoutError) {
+          // Break surface loop immediately on timeout so key pool rotates to a healthy key
+          // instead of spending another full timeout window on the same hung key.
+          return {
+            ok: false,
+            status: 504,
+            retryAfterHeader: null,
+            diagnostic: {
+              surface,
+              httpStatus: 504,
+              hint: 'upstream_timeout',
+            },
+          };
+        }
+        throw err;
+      }
       if (res.ok) {
         params.onSurfaceWin?.(surface);
         return { ok: true, response: res };
@@ -3560,6 +3693,7 @@ export class NoteSynthesisModule {
         model,
         stream: false,
         overrideUrl: prep.hasExplicitUpstreamUrl ? upstreamUrl : undefined,
+        timeoutMs: this.resolveAttemptTimeoutMs(input.action),
         init: {
           method: 'POST',
           headers: {
@@ -3610,11 +3744,15 @@ export class NoteSynthesisModule {
         headers['Authorization'] = `Bearer ${this.openaiApiKey}`;
       }
 
-      const response = await this.safeUpstreamFetch(upstreamUrl, {
-        method: 'POST',
-        headers,
-        body: form,
-      });
+      const response = await this.safeUpstreamFetch(
+        upstreamUrl,
+        {
+          method: 'POST',
+          headers,
+          body: form,
+        },
+        this.resolveAttemptTimeoutMs(input.action),
+      );
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         text?: string;
@@ -3687,18 +3825,22 @@ export class NoteSynthesisModule {
         headers['Authorization'] = `Bearer ${this.openaiApiKey}`;
       }
 
-      const response = await this.safeUpstreamFetch(upstreamUrl, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemInstruction },
-            { role: 'user', content: userContent },
-          ],
-          response_format: { type: 'json_object' },
-        }),
-      });
+      const response = await this.safeUpstreamFetch(
+        upstreamUrl,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userContent },
+            ],
+            response_format: { type: 'json_object' },
+          }),
+        },
+        this.resolveAttemptTimeoutMs(input.action),
+      );
 
       const body = (await this.readBoundedUpstreamJson(response)) as {
         choices?: Array<{ message?: { content?: string } }>;
@@ -3834,6 +3976,7 @@ export class NoteSynthesisModule {
       model: prep.model,
       stream: true,
       overrideUrl: prep.hasExplicitUpstreamUrl ? prep.upstreamUrl : undefined,
+      timeoutMs: this.resolveAttemptTimeoutMs(input.action),
       init: {
         method: 'POST',
         headers: {
@@ -4078,6 +4221,7 @@ export class NoteSynthesisModule {
         model: validated.model,
         stream: false,
         overrideUrl: input.upstreamUrl !== undefined ? upstreamUrl : undefined,
+        timeoutMs: this.resolveAttemptTimeoutMs('visual_grounding'),
         init: {
           method: 'POST',
           headers: {
@@ -4511,11 +4655,15 @@ export class NoteSynthesisModule {
     const hosts = [params.host].filter((h) => configuredSet.has(h));
     const validatedUrl = validateUpstreamUrl(params.url, hosts);
     try {
-      const res = await this.fetchFn(validatedUrl.toString(), {
-        method: 'GET',
-        redirect: 'error',
-        headers: params.headers,
-      });
+      const res = await this.fetchWithHeaderTimeout(
+        validatedUrl.toString(),
+        {
+          method: 'GET',
+          redirect: 'error',
+          headers: params.headers,
+        },
+        this.resolveAttemptTimeoutMs('probe'),
+      );
       try {
         return {
           ok: res.ok,
@@ -4564,6 +4712,7 @@ export class NoteSynthesisModule {
     model: string;
     stream: boolean;
     overrideUrl?: URL;
+    timeoutMs?: number;
     init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
   }): Promise<
     | { ok: true; response: Response }
@@ -4576,7 +4725,7 @@ export class NoteSynthesisModule {
         unconfigured?: boolean;
       }
   > {
-    const { model, stream, overrideUrl, init } = params;
+    const { model, stream, overrideUrl, timeoutMs, init } = params;
     if (this.geminiKeyPool) {
       const rotated = await this.geminiKeyPool.executeWithRotation<Response>(
         async (apiKey, meta) => {
@@ -4585,6 +4734,7 @@ export class NoteSynthesisModule {
             preferredSurface: meta.preferredSurface,
             onSurfaceWin: meta.setPreferredSurface,
             overrideUrl,
+            timeoutMs,
             buildRequest: (surface) => ({
               url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
               init: {
@@ -4635,6 +4785,7 @@ export class NoteSynthesisModule {
           this.singleKeyGeminiSurface = surface;
         },
         overrideUrl,
+        timeoutMs,
         buildRequest: (surface) => ({
           url: this.resolveUpstreamUrl('gemini', model, undefined, stream, surface),
           init: {
@@ -4665,6 +4816,7 @@ export class NoteSynthesisModule {
     model: string;
     stream: boolean;
     overrideUrl?: URL;
+    timeoutMs?: number;
     init: { method: 'POST' | 'GET'; headers: Record<string, string>; body?: string };
   }): Promise<Response> {
     const attempt = await this.tryFetchGeminiUpstream(params);
@@ -4677,13 +4829,21 @@ export class NoteSynthesisModule {
     return attempt.response;
   }
 
-  private async safeUpstreamFetch(url: URL, init: RequestInit): Promise<Response> {
+  private async safeUpstreamFetch(
+    url: URL,
+    init: RequestInit,
+    timeoutMs: number = this.fastAttemptTimeoutMs,
+  ): Promise<Response> {
     let response: Response;
     try {
-      response = await this.fetchFn(url.toString(), {
-        ...init,
-        redirect: 'error',
-      });
+      response = await this.fetchWithHeaderTimeout(
+        url.toString(),
+        {
+          ...init,
+          redirect: 'error',
+        },
+        timeoutMs,
+      );
     } catch {
       throw new CloudApiError(502, 'SYNTHESIS_UNAVAILABLE');
     }

@@ -1,11 +1,19 @@
 import { describe, expect, test } from 'bun:test';
+import { D1AdminStore } from '../src/d1Storage';
+import { GeminiKeyPool, GeminiKeyPoolRuntime } from '../src/geminiKeyPool';
 import { createCloudBackboneWorker } from '../src/index';
 import {
   hasAudiblePcm16WaveSpeech,
   MAX_WAV_AUDIO_BYTES,
   NoteSynthesisModule,
 } from '../src/noteSynthesis';
-import { base64ToBytes, bytesToBase64, type WorkerEnv } from '../src/types';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  CloudApiError,
+  type ExecutionContextLike,
+  type WorkerEnv,
+} from '../src/types';
 import {
   buildValidOggOpus,
   buildValidWavFixture,
@@ -558,5 +566,464 @@ describe('P0: Worker CPU Budget — Fast Base64, Speech VAD Fast Path & Zero Aud
       expect(parsed.observability?.traces?.enabled).toBe(true);
       expect(parsed.observability?.traces?.head_sampling_rate).toBe(1);
     }
+  });
+});
+
+function createHangingAbortFetch(params: {
+  watchdogMs?: number;
+  onAbort?: () => void;
+  onCall?: (url: string, init?: RequestInit) => void;
+}): typeof fetch {
+  const watchdogMs = params.watchdogMs ?? 250;
+  return ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    params.onCall?.(url, init);
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      if (signal?.aborted) {
+        params.onAbort?.();
+        reject(new DOMException('The operation was aborted.', 'AbortError'));
+        return;
+      }
+      const watchdog = setTimeout(() => {
+        reject(new Error(`TEST_WATCHDOG_UPSTREAM_HUNG_WITHOUT_ABORT(${watchdogMs}ms)`));
+      }, watchdogMs);
+      signal?.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(watchdog);
+          params.onAbort?.();
+          reject(new DOMException('The operation was aborted.', 'AbortError'));
+        },
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+}
+
+describe('P1: Per-Attempt Upstream Timeout & Immediate Key Pool Failover', () => {
+  test('Layer 1: hung Gemini chunk_synthesis aborts at fastAttemptMs without retrying alternate AQ surface, while polish/rebuild use deepAttemptMs', async () => {
+    const attemptedUrls: string[] = [];
+    let abortCount = 0;
+
+    // AQ. key normally has 2 candidate surfaces (ai_studio + vertex_express).
+    // A timeout on surface 1 must abort immediately and NEVER waste a second timeout on surface 2.
+    const hangingModule = new NoteSynthesisModule({
+      geminiApiKey: 'AQ.Ab8RN6TestHungKeyNoSurfaceRetry123456',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 120 },
+      fetchFn: createHangingAbortFetch({
+        watchdogMs: 300,
+        onCall: (url) => attemptedUrls.push(url),
+        onAbort: () => {
+          abortCount += 1;
+        },
+      }),
+    });
+
+    const startMs = performance.now();
+    let caughtErr: unknown = null;
+    try {
+      await hangingModule.synthesize({
+        action: 'chunk_synthesis',
+        lectureId: 'lec-p1-hang',
+        provider: 'gemini',
+        transcriptHint: 'Testing upstream hang abort',
+        existingBlocks: [],
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+    const elapsedMs = performance.now() - startMs;
+
+    expect(caughtErr).toBeInstanceOf(CloudApiError);
+    expect((caughtErr as CloudApiError).status).toBe(502);
+    expect((caughtErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
+    expect(abortCount).toBe(1);
+    expect(attemptedUrls).toHaveLength(1);
+    expect(elapsedMs).toBeLessThan(200);
+
+    // Deep actions (polish / rebuild) use deepAttemptMs (120ms), so a 70ms upstream response succeeds
+    // instead of prematurely aborting at fastAttemptMs (45ms).
+    const slowDeepModule = new NoteSynthesisModule({
+      geminiApiKey: 'AIzaTestP1DeepBudgetKey12345678901234',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 140 },
+      fetchFn: ((_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(makeGeminiOkResponse('Deep polish succeeded')), 70);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(new DOMException('The operation was aborted.', 'AbortError'));
+            },
+            { once: true },
+          );
+        })) as typeof fetch,
+    });
+
+    const polishRes = await slowDeepModule.synthesize({
+      action: 'polish',
+      lectureId: 'lec-p1-polish',
+      provider: 'gemini',
+      fullTranscript: 'Long lecture transcript for deep polish',
+      existingBlocks: [],
+    });
+    expect(polishRes.verbatimTranscript).toBe('Deep polish succeeded');
+
+    const rebuildRes = await slowDeepModule.synthesize({
+      action: 'rebuild',
+      lectureId: 'lec-p1-rebuild',
+      provider: 'gemini',
+      fullTranscript: 'Long lecture transcript for deep rebuild',
+      existingBlocks: [],
+    });
+    expect(rebuildRes.verbatimTranscript).toBe('Deep polish succeeded');
+  });
+
+  test('Layer 2: multi-key failover on timeout marks hung DB key cooldown HTTP_504 and rotates immediately to healthy key for 200 OK; all-hung returns 502, refunds quota, and logs sanitized error', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const privateJwkJson = await generateTestEs256PrivateJwkJson('p1-failover-kid');
+    const keySecretA = 'AIzaTestP1HungPoolKeyAlpha1234567890';
+    const keySecretB = 'AIzaTestP1FastPoolKeyBeta12345678901';
+    const env: WorkerEnv = {
+      DB: db,
+      AUTH_JWT_PRIVATE_JWK: privateJwkJson,
+      AUTH_JWT_ISSUER: 'https://auth.keyleaf.test/v1/auth',
+      ALLOWED_ORIGINS: 'https://app.keyleaf.dev',
+      KEY_ENCRYPTION_SECRET: 'p1-vault-master-secret-32-chars-ok',
+    };
+
+    try {
+      // Seed 2 encrypted DB keys via real GeminiKeyPool
+      const seedPool = new GeminiKeyPool({
+        store: new D1AdminStore(db, { env, clock: () => FIXED_NOW }),
+        env,
+        runtime: new GeminiKeyPoolRuntime(),
+        clock: () => FIXED_NOW,
+      });
+      const added = await seedPool.addKeys([
+        { apiKey: keySecretA, label: 'Key Alpha' },
+        { apiKey: keySecretB, label: 'Key Beta' },
+      ]);
+      expect(added.created).toHaveLength(2);
+
+      // Scenario A: First attempted key hangs until aborted -> rotates immediately to second key -> 200 OK
+      let hungKeyValue: string | null = null;
+      let abortedCount = 0;
+      const seenKeys: string[] = [];
+      const pendingBg: Promise<unknown>[] = [];
+      const ctx: ExecutionContextLike = {
+        waitUntil: (promise) => {
+          pendingBg.push(promise);
+        },
+      };
+
+      const workerFailover = createCloudBackboneWorker({
+        clock: () => FIXED_NOW,
+        logSink: () => {},
+        upstreamTimeouts: { fastAttemptMs: 50, deepAttemptMs: 120 },
+        fetchFn: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          const apiKey = headers.get('x-goog-api-key') ?? '';
+          seenKeys.push(apiKey);
+          if (hungKeyValue === null) {
+            hungKeyValue = apiKey;
+          }
+          if (apiKey === hungKeyValue) {
+            return createHangingAbortFetch({
+              watchdogMs: 300,
+              onAbort: () => {
+                abortedCount += 1;
+              },
+            })(input, init);
+          }
+          return Promise.resolve(makeGeminiOkResponse('Recovered via backup key'));
+        }) as typeof fetch,
+      });
+
+      const regRes = await workerFailover.fetch(
+        new Request('https://api.keyleaf.dev/v1/auth/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: 'p1-failover@keyleaf.dev',
+            password: 'P1FailoverPassword!2026',
+          }),
+        }),
+        env,
+        ctx,
+      );
+      expect(regRes.status).toBe(201);
+      const { accessToken, user } = (await regRes.json()) as {
+        accessToken: string;
+        user: { id: string };
+      };
+
+      const okRes = await workerFailover.fetch(
+        new Request('https://api.keyleaf.dev/v1/synthesis/chunk_synthesis', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            lectureId: 'lec-p1-rotate',
+            transcriptHint: 'Failover on hung key',
+            existingBlocks: [],
+          }),
+        }),
+        env,
+        ctx,
+      );
+      await Promise.all(pendingBg);
+
+      expect(okRes.status).toBe(200);
+      const okBody = (await okRes.json()) as { verbatimTranscript: string };
+      expect(okBody.verbatimTranscript).toBe('Recovered via backup key');
+      expect(abortedCount).toBe(1);
+      expect(seenKeys).toHaveLength(2);
+      expect(seenKeys[0]).not.toBe(seenKeys[1]);
+
+      // Verify hung key was persisted to D1 with cooldown + HTTP_504, while backup key stayed healthy
+      const keyRows = (
+        await db
+          .prepare(
+            `SELECT id, label, status, last_error_code, cooldown_until, consecutive_errors, total_requests, total_errors
+             FROM provider_api_keys ORDER BY created_at ASC`,
+          )
+          .all<Record<string, unknown>>()
+      ).results;
+      const cooledRow = keyRows.find((r) => r['status'] === 'cooldown');
+      const healthyRow = keyRows.find((r) => r['status'] === 'healthy');
+      expect(cooledRow).toBeDefined();
+      expect(cooledRow!['last_error_code']).toBe('HTTP_504');
+      expect(Number(cooledRow!['cooldown_until'])).toBeGreaterThan(FIXED_NOW);
+      expect(Number(cooledRow!['consecutive_errors'])).toBe(1);
+      expect(Number(cooledRow!['total_errors'])).toBe(1);
+      expect(healthyRow).toBeDefined();
+      expect(Number(healthyRow!['total_requests'])).toBe(1);
+
+      // Scenario B: Fresh DB where BOTH keys hang -> 502 SYNTHESIS_UNAVAILABLE, quota refunded, sanitized error logged
+      const dbAllHung = await SqliteD1TestDatabase.createMigrated();
+      const envAllHung: WorkerEnv = { ...env, DB: dbAllHung };
+      try {
+        const seedPool2 = new GeminiKeyPool({
+          store: new D1AdminStore(dbAllHung, { env: envAllHung, clock: () => FIXED_NOW }),
+          env: envAllHung,
+          runtime: new GeminiKeyPoolRuntime(),
+          clock: () => FIXED_NOW,
+        });
+        await seedPool2.addKeys([
+          { apiKey: keySecretA, label: 'Hung Alpha' },
+          { apiKey: keySecretB, label: 'Hung Beta' },
+        ]);
+
+        const bg2: Promise<unknown>[] = [];
+        const ctx2: ExecutionContextLike = { waitUntil: (p) => { bg2.push(p); } };
+        let bothAborts = 0;
+
+        const workerAllHung = createCloudBackboneWorker({
+          clock: () => FIXED_NOW,
+          logSink: () => {},
+          upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 120 },
+          fetchFn: createHangingAbortFetch({
+            watchdogMs: 300,
+            onAbort: () => {
+              bothAborts += 1;
+            },
+          }),
+        });
+
+        const reg2 = (await (
+          await workerAllHung.fetch(
+            new Request('https://api.keyleaf.dev/v1/auth/register', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                email: 'p1-allhung@keyleaf.dev',
+                password: 'P1AllHungPassword!2026',
+              }),
+            }),
+            envAllHung,
+            ctx2,
+          )
+        ).json()) as { accessToken: string; user: { id: string } };
+
+        const failRes = await workerAllHung.fetch(
+          new Request('https://api.keyleaf.dev/v1/synthesis/chunk_synthesis', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${reg2.accessToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              lectureId: 'lec-p1-allhung',
+              transcriptHint: 'Both keys time out',
+              existingBlocks: [],
+            }),
+          }),
+          envAllHung,
+          ctx2,
+        );
+        await Promise.all(bg2);
+
+        expect(failRes.status).toBe(502);
+        expect(((await failRes.json()) as { error: { code: string } }).error.code).toBe(
+          'SYNTHESIS_UNAVAILABLE',
+        );
+        expect(bothAborts).toBe(2);
+
+        // Monthly request quota MUST be refunded back to 0
+        const userRow = await dbAllHung
+          .prepare(`SELECT monthly_requests_used FROM users WHERE id = ?`)
+          .bind(reg2.user.id)
+          .first<{ monthly_requests_used: number }>();
+        expect(userRow?.monthly_requests_used).toBe(0);
+
+        // Sanitized error log recorded in server_error_logs without leaking API keys
+        const errRows = (
+          await dbAllHung
+            .prepare(`SELECT status_code, error_code, route, summary FROM server_error_logs`)
+            .all<Record<string, unknown>>()
+        ).results;
+        expect(errRows.length).toBeGreaterThanOrEqual(1);
+        const synErr = errRows.find((r) => r['error_code'] === 'SYNTHESIS_UNAVAILABLE');
+        expect(synErr).toBeDefined();
+        expect(synErr!['status_code']).toBe(502);
+        expect(synErr!['route']).toBe('/v1/synthesis/chunk_synthesis');
+        expect(String(synErr!['summary'])).not.toContain(keySecretA);
+        expect(String(synErr!['summary'])).not.toContain(keySecretB);
+      } finally {
+        dbAllHung.close();
+      }
+      // Keep unused variable assertion explicit for user.id
+      expect(user.id.length).toBeGreaterThan(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test('Layer 1: synthesizeStream header-only timeout clears timer once SSE headers arrive so slow chunked body > fastAttemptMs completes without abort', async () => {
+    let signalWasAborted = false;
+    const encoder = new TextEncoder();
+
+    const streamModule = new NoteSynthesisModule({
+      geminiApiKey: 'AIzaTestP1SseHeaderOnlyKey1234567890',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 50, deepAttemptMs: 100 },
+      fetchFn: ((_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            signalWasAborted = true;
+            reject(new DOMException('The operation was aborted.', 'AbortError'));
+          });
+
+          // Return 200 OK SSE headers quickly (10ms < 50ms fastAttemptMs), then stream body over ~135ms (> 50ms)
+          setTimeout(() => {
+            const payload = JSON.stringify({
+              verbatimTranscript: 'Slow streamed transcript completed intact',
+              answerMd: null,
+              citations: [],
+              mutations: [],
+            });
+            const chunk1 = payload.slice(0, 25);
+            const chunk2 = payload.slice(25, 60);
+            const chunk3 = payload.slice(60);
+
+            const bodyStream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                const emit = (text: string, includeUsage: boolean = false) => {
+                  if (init?.signal?.aborted) {
+                    controller.error(new Error('Stream aborted mid-body!'));
+                    return;
+                  }
+                  const frame = {
+                    candidates: [{ content: { parts: [{ text }] } }],
+                    ...(includeUsage
+                      ? { usageMetadata: { promptTokenCount: 50, candidatesTokenCount: 20, totalTokenCount: 70 } }
+                      : {}),
+                  };
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`));
+                };
+                await new Promise((r) => setTimeout(r, 45));
+                emit(chunk1);
+                await new Promise((r) => setTimeout(r, 45));
+                emit(chunk2);
+                await new Promise((r) => setTimeout(r, 45));
+                emit(chunk3, true);
+                controller.close();
+              },
+            });
+
+            resolve(
+              new Response(bodyStream, {
+                status: 200,
+                headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+              }),
+            );
+          }, 10);
+        })) as typeof fetch,
+    });
+
+    let completedTranscript = '';
+    const sseRes = await streamModule.synthesizeStream(
+      {
+        action: 'chunk_synthesis',
+        lectureId: 'lec-p1-sse-slow',
+        provider: 'gemini',
+        transcriptHint: 'Slow SSE body test',
+        existingBlocks: [],
+      },
+      (result) => {
+        completedTranscript = result.verbatimTranscript;
+      },
+    );
+
+    expect(sseRes.status).toBe(200);
+    const sseText = await sseRes.text();
+    expect(signalWasAborted).toBe(false);
+    expect(completedTranscript).toBe('Slow streamed transcript completed intact');
+    expect(sseText).toContain('event: delta');
+    expect(sseText).toContain('event: transcript');
+    expect(sseText).toContain('Slow streamed transcript completed intact');
+    expect(sseText).toContain('event: done');
+  });
+
+  test('Layer 1: OpenAI safeUpstreamFetch aborts cleanly on hang past attempt timeout and throws 502 SYNTHESIS_UNAVAILABLE', async () => {
+    let aborted = false;
+    const openAiModule = new NoteSynthesisModule({
+      openaiApiKey: 'sk-test-p1-openai-timeout',
+      clock: () => FIXED_NOW,
+      upstreamTimeouts: { fastAttemptMs: 45, deepAttemptMs: 100 },
+      fetchFn: createHangingAbortFetch({
+        watchdogMs: 300,
+        onAbort: () => {
+          aborted = true;
+        },
+      }),
+    });
+
+    const startMs = performance.now();
+    let caughtErr: unknown = null;
+    try {
+      await openAiModule.synthesize({
+        action: 'chunk_synthesis',
+        lectureId: 'lec-p1-openai-hang',
+        provider: 'openai_chat_input_audio',
+        transcriptHint: 'OpenAI hang test',
+        existingBlocks: [],
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+    const elapsedMs = performance.now() - startMs;
+
+    expect(caughtErr).toBeInstanceOf(CloudApiError);
+    expect((caughtErr as CloudApiError).status).toBe(502);
+    expect((caughtErr as CloudApiError).code).toBe('SYNTHESIS_UNAVAILABLE');
+    expect(aborted).toBe(true);
+    expect(elapsedMs).toBeLessThan(200);
   });
 });
