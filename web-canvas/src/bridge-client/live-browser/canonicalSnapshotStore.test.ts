@@ -1547,7 +1547,105 @@ describe('Post-Recovery Scoped Cleanup & Canonical Serialization (Tier 3)', () =
       ]);
       await controller.audioRecoveryBridge.retryLectureClips(lecture.id);
 
-      await new Promise((r) => setTimeout(r, 60));
+      await vi.waitFor(async () => {
+        const snap = await snapshotStore.getRecord(lecture.id);
+        expect(snap).not.toBeNull();
+        expect(snap!.canonicalBlocks.some((b) => b.id === 'bm_1' || b.id === 'bm_2' || b.id === 'blk_after_j')).toBe(false);
+        expect(snap!.canonicalBlocks.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+
+        const liveActive = store.getBlocks(lecture.id).filter((b) => b.status !== 'retracted');
+        if (style === 'auto') {
+          expect(liveActive.some((b) => b.id === 'bm_1' || b.id === 'bm_2' || b.id === 'blk_after_j')).toBe(false);
+          expect(liveActive.find((b) => b.contentMd.includes('layer 2'))?.contentMd).toContain('**Router**');
+        } else {
+          expect(liveActive.map((b) => b.id)).toEqual(['brief_top']);
+        }
+      });
+      controller.dispose();
+    };
+
+    await runTwoClipBatch('auto');
+    await runTwoClipBatch('concise');
+  });
+
+  it('defers post-recovery cleanup until all queued recordLateAudioRecovery ops finish so Op #2 never clobbers merged canonicalBlocks', async () => {
+    const runBlockedOp1Race = async (style: 'auto' | 'concise') => {
+      let clipIdx = 0;
+      const completeAudioChunk = vi.fn(async () => {
+        clipIdx += 1;
+        return clipIdx === 1
+          ? audioReply(
+              'Giới thiệu mở đầu về kiến trúc định tuyến gói tin.',
+              'paragraph',
+              'Mở đầu bài giảng về kiến trúc chuyển tiếp gói tin trên mạng doanh nghiệp.',
+              5,
+            )
+          : audioReply('Gửi gói tin so khớp địa chỉ đích với lớp mạng cục bộ và Default Gateway.', 'bullet', D1_IV, 5);
+      });
+
+      const { store, controller, audioRecoveryStore, transcriptStore, snapshotStore } =
+        createControllerHarness({
+          completeAudioChunk,
+          sleep: async () => undefined,
+          summaryStyle: style,
+        });
+      const { lecture } = createCompletedLecture(store, `2-Clip Blocked Op1 Race ${style}`);
+
+      const canonicalInit = [
+        makeBlock({ id: 'h2_gw', lectureId: lecture.id, sortKey: 'A', type: 'h2', contentMd: 'Default Gateway', audioStartMs: 0, audioEndMs: 5_000 }),
+        makeBlock({ id: 'bm_1', lectureId: lecture.id, sortKey: 'B', type: 'audio_bookmark', contentMd: 'clip 1', audioStartMs: 10_000, audioEndMs: 25_000 }),
+        makeBlock({ id: 'bm_2', lectureId: lecture.id, sortKey: 'C', type: 'audio_bookmark', contentMd: 'clip 2', audioStartMs: 25_000, audioEndMs: 45_000 }),
+        makeBlock({ id: 'blk_after_j', lectureId: lecture.id, sortKey: 'D', type: 'bullet', contentMd: D1_J, audioStartMs: 50_000, audioEndMs: 70_000 }),
+      ];
+      store.setBlocks(
+        lecture.id,
+        style === 'concise'
+          ? [makeBlock({ id: 'brief_top', lectureId: lecture.id, sortKey: 'A', type: 'callout', calloutKind: 'note', contentMd: 'Brief không đổi.' })]
+          : canonicalInit,
+      );
+      await snapshotStore.ensureCanonicalSnapshot(lecture.id, canonicalInit, { activeStyle: style });
+
+      let releaseOp1Transcript!: () => void;
+      const op1TranscriptGate = new Promise<void>((resolve) => {
+        releaseOp1Transcript = resolve;
+      });
+      let getSegmentsCalls = 0;
+      const origGetSegments = transcriptStore.getSegments.bind(transcriptStore);
+      vi.spyOn(transcriptStore, 'getSegments').mockImplementation(async (lecId) => {
+        getSegmentsCalls += 1;
+        if (getSegmentsCalls === 1) {
+          await op1TranscriptGate;
+        }
+        return origGetSegments(lecId);
+      });
+
+      const recordBackfillSpy = vi.spyOn(snapshotStore, 'recordLateBackfillIntoSnapshot');
+      const applyCleanupSpy = vi.spyOn(snapshotStore, 'applyCanonicalCleanup');
+
+      await seedClips(audioRecoveryStore, lecture.id, [
+        ['bm_1', 10_000, 25_000],
+        ['bm_2', 25_000, 45_000],
+      ]);
+
+      // Both clips resolve and leave audioRecoveryStore while Op #1 (bm_1) is still paused on transcriptStore.getSegments.
+      await controller.audioRecoveryBridge.retryLectureClips(lecture.id);
+      await vi.waitFor(() => {
+        expect(completeAudioChunk).toHaveBeenCalledTimes(2);
+        expect(audioRecoveryStore.listCachedMeta()).toEqual([]);
+        expect(controller.audioRecoveryBridge.getSnapshot().batch?.active ?? false).toBe(false);
+        expect(getSegmentsCalls).toBe(1);
+      });
+
+      // Release Op #1 and wait until both recordLateBackfillIntoSnapshot calls and the post-recovery cleanup finish.
+      releaseOp1Transcript();
+      await vi.waitFor(() => {
+        expect(recordBackfillSpy).toHaveBeenCalledTimes(2);
+        expect(applyCleanupSpy).toHaveBeenCalledTimes(1);
+      });
+      await Promise.all(
+        [...recordBackfillSpy.mock.results, ...applyCleanupSpy.mock.results].map((r) => r.value),
+      );
+
       const snap = await snapshotStore.getRecord(lecture.id);
       expect(snap).not.toBeNull();
       expect(snap!.canonicalBlocks.some((b) => b.id === 'bm_1' || b.id === 'bm_2' || b.id === 'blk_after_j')).toBe(false);
@@ -1563,7 +1661,7 @@ describe('Post-Recovery Scoped Cleanup & Canonical Serialization (Tier 3)', () =
       controller.dispose();
     };
 
-    await runTwoClipBatch('auto');
-    await runTwoClipBatch('concise');
+    await runBlockedOp1Race('auto');
+    await runBlockedOp1Race('concise');
   });
 });
