@@ -227,15 +227,19 @@ test('verify.mjs does not silently skip surface checks when combining --harness 
   assert.equal(extByName.get('harness:version-lockstep')?.status, 'pass');
   assert.equal(extByName.get('harness:extension-tests')?.status, 'pass');
 
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, 'contracts', 'manifest.json'), 'utf8'),
+  );
+  const releaseTag = `v${manifest.version}`;
   const releaseApple = spawnSync(
     process.execPath,
-    [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--release', 'v1.5.0', '--apple', '--json'],
+    [path.join(REPO_ROOT, 'scripts', 'verify.mjs'), '--release', releaseTag, '--apple', '--json'],
     { cwd: REPO_ROOT, encoding: 'utf8' },
   );
   assert.equal(
     releaseApple.status,
     0,
-    `verify.mjs --release v1.5.0 --apple --json failed:\n${releaseApple.stdout}\n${releaseApple.stderr}`,
+    `verify.mjs --release ${releaseTag} --apple --json failed:\n${releaseApple.stdout}\n${releaseApple.stderr}`,
   );
   const parsedApple = JSON.parse(releaseApple.stdout);
   assert.equal(parsedApple.ok, true);
@@ -243,7 +247,7 @@ test('verify.mjs does not silently skip surface checks when combining --harness 
   assert.equal(appleByName.get('harness:version-lockstep')?.status, 'pass');
   assert.ok(
     appleByName.has('apple:swift-test'),
-    'Expected --release v1.5.0 --apple to execute apple:swift-test instead of exiting early',
+    `Expected --release ${releaseTag} --apple to execute apple:swift-test instead of exiting early`,
   );
 });
 
