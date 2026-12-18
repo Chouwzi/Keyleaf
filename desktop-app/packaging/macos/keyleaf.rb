@@ -1,5 +1,5 @@
 cask "keyleaf" do
-  version "1.5.0"
+  version "2.0.0"
   sha256 "REPLACE_WITH_UNIVERSAL2_DMG_SHA256"
 
   url "https://releases.keyleaf.app/v#{version}/Keyleaf_#{version}_universal.dmg"

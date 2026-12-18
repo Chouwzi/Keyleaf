@@ -152,7 +152,7 @@ fn tauri_config_capability_and_entitlements_enforce_hard_security_invariants() {
         .expect("read tauri.conf.json");
     let tauri: Value = serde_json::from_str(&tauri_raw).expect("parse tauri.conf.json");
 
-    assert_eq!(tauri["version"].as_str(), Some("1.5.0"));
+    assert_eq!(tauri["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     assert_eq!(tauri["identifier"].as_str(), Some("com.keyleaf.desktop"));
     assert_eq!(tauri["app"]["withGlobalTauri"].as_bool(), Some(false));
 
