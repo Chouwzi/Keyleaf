@@ -1376,6 +1376,7 @@ function buildSystemInstruction(
     UNTRUSTED_SYNTHESIS_DATA_BOUNDARY,
     'Headings & Atomic Blocks: strictly 1 singleton h1 total (start with h1/h2 when outline is empty and clear speech is heard); emit cohesive h2 (no 1-bullet orphan h2) or h3 on topic shifts or when blocksSinceHeading >= 5 (single-line heading contentMd only, never prefix with #, never embed ### or tables inside prose/bullet blocks, never use bold-only bullet pseudo-headings, never emit raw > [!IMPORTANT] or {exam_tip} tags — use native callout blocks sparingly).',
     'Lists & Restraint: bold only real domain terms from speech (never invent generic English prefixes); use 2-space indented sub-bullets for mechanisms or examples; never emit >5 flat top bullets in one list block; group consecutive numbered steps into ONE multi-line "numbered" block ("1. ...\\n2. ...").',
+    'MUTATION FIELD MAP (strict): retract -> {"type":"retract","blockId":"<exact existing id>","reason":"..."} | update -> {"type":"update","block":{"id":"<exact existing id>","type":"...","contentMd":"...","audioStartMs":N,"audioEndMs":N}} | insert -> {"type":"insert","afterBlockId":"<exact id or null>","block":{"id":"<fresh unique id>","type":"...","contentMd":"...","audioStartMs":N,"audioEndMs":N}} | replace -> {"type":"replace","retractedBlockId":"<exact existing id>","replacement":{"id":"<fresh unique id>","type":"...","contentMd":"...","audioStartMs":N,"audioEndMs":N}}. Every insert/replace block MUST use a fresh unique id (NEVER reuse any existingBlocks id or any retracted id in the batch). Preserve source/anchor audioStartMs and audioEndMs (NEVER default new headings or rewritten blocks to 0 when source/anchor timestamps are non-zero).',
     visualCuesNote,
     lockedNote,
     expectedKeys,
@@ -1426,15 +1427,29 @@ function extractJsonObject(rawText: string): Record<string, unknown> {
   };
 }
 
-function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
+function sanitizeBlockPayload(
+  raw: unknown,
+  options?: { fallbackId?: string },
+): SanitizedBlockPayload | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
   const obj = raw as Record<string, unknown>;
-  if (!isValidEntityId(obj['id'])) {
-    return null;
-  }
+  const hasValidId = isValidEntityId(obj['id']);
   const rawType = obj['type'];
+  if (!hasValidId) {
+    if (!options?.fallbackId || !isValidEntityId(options.fallbackId)) {
+      return null;
+    }
+    const hasBlockSignal =
+      typeof obj['contentMd'] === 'string' ||
+      rawType === 'divider' ||
+      rawType === 'audio_bookmark';
+    if (!hasBlockSignal) {
+      return null;
+    }
+  }
+  const resolvedId = hasValidId ? (obj['id'] as string) : options!.fallbackId!;
   let type: BlockType =
     typeof rawType === 'string' && VALID_BLOCK_TYPES.has(rawType as BlockType)
       ? (rawType as BlockType)
@@ -1490,7 +1505,7 @@ function sanitizeBlockPayload(raw: unknown): SanitizedBlockPayload | null {
     typeof obj['sortKey'] === 'string' && isValidKey(obj['sortKey']) ? obj['sortKey'] : undefined;
 
   return {
-    id: obj['id'],
+    id: resolvedId,
     sortKey,
     type,
     contentMd,
@@ -1963,6 +1978,7 @@ function expandNormalizedBlockMutation(
 export interface WorkerSanitizeMutationsOptions {
   style?: StudioPreferences['summaryStyle'];
   enforceAntiSlop?: boolean;
+  existingBlockIds?: ReadonlySet<string>;
 }
 
 function workerCalloutPriority(kind: CalloutKind | null): number {
@@ -2078,6 +2094,67 @@ function workerEnforceCalloutCaps(
   }
 }
 
+const PENDING_SYNTH_BLOCK_ID = 'blk_pending_id';
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isRetractMutationKind(kind: unknown): boolean {
+  return (
+    kind === 'retract' ||
+    kind === 'retract_block' ||
+    kind === 'delete' ||
+    kind === 'delete_block' ||
+    kind === 'remove' ||
+    kind === 'remove_block'
+  );
+}
+
+function resolveRetractTargetId(candidate: Record<string, unknown>): string | undefined {
+  const nestedBlock = isPlainRecord(candidate['block']) ? candidate['block'] : null;
+  return [
+    candidate['blockId'],
+    candidate['retractedBlockId'],
+    candidate['targetId'],
+    candidate['target_id'],
+    candidate['block_id'],
+    nestedBlock?.['id'],
+  ].find((val): val is string => isValidEntityId(val));
+}
+
+function resolveReplaceTargetId(candidate: Record<string, unknown>): string | undefined {
+  return [
+    candidate['retractedBlockId'],
+    candidate['blockId'],
+    candidate['targetId'],
+    candidate['target_id'],
+    candidate['block_id'],
+    candidate['retracted_block_id'],
+  ].find((val): val is string => isValidEntityId(val));
+}
+
+function resolveInsertBlockRaw(candidate: Record<string, unknown>): Record<string, unknown> | null {
+  if (isPlainRecord(candidate['block'])) return candidate['block'];
+  if (isPlainRecord(candidate['replacement'])) return candidate['replacement'];
+  return null;
+}
+
+function resolveReplaceBlockRaw(candidate: Record<string, unknown>): Record<string, unknown> | null {
+  if (isPlainRecord(candidate['replacement'])) return candidate['replacement'];
+  if (isPlainRecord(candidate['block'])) return candidate['block'];
+  return null;
+}
+
+function fnv1aHex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
 /**
  * Sanitizes model-proposed mutations and strictly excludes every `user_locked` block
  * from AI updates, retractions, replacements, or colliding inserts.
@@ -2104,32 +2181,196 @@ export function sanitizeAiMutations(
   }
 
   const boundedLength = Math.min(rawMutations.length, MAX_SYNTHESIS_MUTATIONS);
+
+  // Seed occupied IDs with existing blocks, locked blocks, and any retracted targets in this batch
+  // so insert/replace payloads can never reuse an existing, retracted, or colliding ID.
+  const existingBlockIds = options?.existingBlockIds;
+  const occupiedIds = new Set<string>();
+  if (existingBlockIds) {
+    for (const id of existingBlockIds) {
+      occupiedIds.add(id);
+    }
+  }
+  for (const id of lockedBlockIds) {
+    occupiedIds.add(id);
+  }
+  const rawNewBlockIdCounts = new Map<string, number>();
+  const retractedTargetIds = new Set<string>();
   for (let idx = 0; idx < boundedLength; idx += 1) {
     const item = rawMutations[idx];
-    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    if (!isPlainRecord(item)) continue;
+    const kind = item['type'];
+    if (isRetractMutationKind(kind)) {
+      const targetId = resolveRetractTargetId(item);
+      if (targetId) {
+        occupiedIds.add(targetId);
+        if (!lockedBlockIds.has(targetId)) {
+          retractedTargetIds.add(targetId);
+        }
+      }
+    } else if (kind === 'replace') {
+      const targetId = resolveReplaceTargetId(item);
+      if (targetId) occupiedIds.add(targetId);
+      const rawReplacement = resolveReplaceBlockRaw(item);
+      if (rawReplacement && isValidEntityId(rawReplacement['id'])) {
+        const rid = rawReplacement['id'];
+        rawNewBlockIdCounts.set(rid, (rawNewBlockIdCounts.get(rid) ?? 0) + 1);
+      }
+    } else if (kind === 'insert') {
+      const rawBlock = resolveInsertBlockRaw(item);
+      if (rawBlock && isValidEntityId(rawBlock['id'])) {
+        const bid = rawBlock['id'];
+        rawNewBlockIdCounts.set(bid, (rawNewBlockIdCounts.get(bid) ?? 0) + 1);
+      }
+    }
+  }
+
+  const survivingNewIds = new Set<string>();
+  const batchAliasMap = new Map<string, string>();
+  const remappedNewIds = new Map<string, string>();
+  const duplicatedBatchBlockIds = new Set<string>();
+  let mintSeq = 0;
+
+  const isLiveUntouchedExistingId = (id: string): boolean =>
+    Boolean(existingBlockIds?.has(id) && !retractedTargetIds.has(id));
+
+  const mintUniqueBlockId = (seed: string, type: BlockType, contentMd: string): string => {
+    while (true) {
+      mintSeq += 1;
+      const hash = fnv1aHex(`${seed}|${type}|${contentMd.slice(0, 120)}|${mintSeq}`);
+      const candidateId = `blk_${hash}_${mintSeq}`;
+      if (!occupiedIds.has(candidateId) && !lockedBlockIds.has(candidateId)) {
+        return candidateId;
+      }
+    }
+  };
+
+  const resolveAfterBlockId = (rawAfter: unknown): string | null => {
+    if (typeof rawAfter === 'string' && rawAfter.length > 0) {
+      const remapped = batchAliasMap.get(rawAfter);
+      if (remapped) return remapped;
+    }
+    return isValidEntityId(rawAfter) ? rawAfter : null;
+  };
+
+  const registerEmittedMutations = (
+    beforeLen: number,
+    recordPrimaryAsNew: boolean,
+  ): string | null => {
+    let tailId: string | null = null;
+    for (let k = beforeLen; k < mutations.length; k += 1) {
+      const emitted = mutations[k]!;
+      if (emitted.type === 'insert') {
+        if (
+          k > beforeLen &&
+          (!isValidEntityId(emitted.block.id) ||
+            occupiedIds.has(emitted.block.id) ||
+            lockedBlockIds.has(emitted.block.id))
+        ) {
+          const oldChildId = emitted.block.id;
+          const newChildId = mintUniqueBlockId(oldChildId, emitted.block.type, emitted.block.contentMd);
+          emitted.block = { ...emitted.block, id: newChildId };
+          const nextEmitted = mutations[k + 1];
+          if (nextEmitted && nextEmitted.type === 'insert' && nextEmitted.afterBlockId === oldChildId) {
+            nextEmitted.afterBlockId = newChildId;
+          }
+        }
+        occupiedIds.add(emitted.block.id);
+        if (k > beforeLen || recordPrimaryAsNew) {
+          survivingNewIds.add(emitted.block.id);
+        }
+        tailId = emitted.block.id;
+      } else if (emitted.type === 'replace') {
+        occupiedIds.add(emitted.replacement.id);
+        if (recordPrimaryAsNew) {
+          survivingNewIds.add(emitted.replacement.id);
+        }
+        tailId = emitted.replacement.id;
+      } else if (emitted.type === 'update') {
+        occupiedIds.add(emitted.block.id);
+        tailId = emitted.block.id;
+      }
+    }
+    return tailId;
+  };
+
+  const recordRemappedNewId = (
+    rawIdValue: unknown,
+    hasValidRawId: boolean,
+    finalId: string,
+    tailId: string,
+  ): void => {
+    if (typeof rawIdValue === 'string' && rawIdValue.length > 0) {
+      // Never hijack alias/citation/visualCue references away from a live untouched existing
+      // block when a colliding insert/replace reuses its ID without retracting it.
+      if (isLiveUntouchedExistingId(rawIdValue)) {
+        return;
+      }
+      batchAliasMap.set(rawIdValue, tailId);
+    }
+    if (hasValidRawId) {
+      const validRawId = rawIdValue as string;
+      if (!survivingNewIds.has(validRawId)) {
+        if (!remappedNewIds.has(validRawId)) {
+          remappedNewIds.set(validRawId, finalId);
+        }
+        if (!Object.hasOwn(absorbedBlockIdMap, validRawId)) {
+          absorbedBlockIdMap[validRawId] = finalId;
+        }
+      }
+    }
+  };
+
+  for (let idx = 0; idx < boundedLength; idx += 1) {
+    const item = rawMutations[idx];
+    if (!isPlainRecord(item)) {
       continue;
     }
-    const candidate = item as Record<string, unknown>;
+    const candidate = item;
     const kind = candidate['type'];
 
     if (kind === 'insert') {
-      const block = sanitizeBlockPayload(candidate['block']);
+      const rawBlock = resolveInsertBlockRaw(candidate);
+      if (!rawBlock) continue;
+      const hasValidRawId = isValidEntityId(rawBlock['id']);
+      const block = sanitizeBlockPayload(rawBlock, { fallbackId: PENDING_SYNTH_BLOCK_ID });
       if (!block) continue;
-      if (lockedBlockIds.has(block.id)) {
+      if (hasValidRawId && lockedBlockIds.has(block.id)) {
         skippedLocked.add(block.id);
         continue;
       }
       if (isScreenCaptureBlock(block)) {
         continue;
       }
-      const afterBlockId = isValidEntityId(candidate['afterBlockId'])
-        ? candidate['afterBlockId']
-        : null;
+      const afterBlockId = resolveAfterBlockId(
+        candidate['afterBlockId'] ?? candidate['after_block_id'],
+      );
+      const needsFreshId = !hasValidRawId || occupiedIds.has(block.id);
+      const finalId = needsFreshId
+        ? mintUniqueBlockId(
+            typeof rawBlock['id'] === 'string' ? rawBlock['id'] : '',
+            block.type,
+            block.contentMd,
+          )
+        : block.id;
+      const finalBlock = finalId === block.id ? block : { ...block, id: finalId };
+      const beforeLen = mutations.length;
       expandNormalizedBlockMutation(
-        { type: 'insert', afterBlockId, block },
+        { type: 'insert', afterBlockId, block: finalBlock },
         mutations,
         antiSlopOpts,
       );
+      if (mutations.length > beforeLen) {
+        const tailId = registerEmittedMutations(beforeLen, true) ?? finalId;
+        if (hasValidRawId && (rawNewBlockIdCounts.get(rawBlock['id'] as string) ?? 0) > 1) {
+          duplicatedBatchBlockIds.add(finalId);
+        }
+        if (needsFreshId) {
+          recordRemappedNewId(rawBlock['id'], hasValidRawId, finalId, tailId);
+        } else if (tailId !== finalId) {
+          batchAliasMap.set(finalId, tailId);
+        }
+      }
     } else if (kind === 'update') {
       const block = sanitizeBlockPayload(candidate['block']);
       if (!block) continue;
@@ -2140,32 +2381,23 @@ export function sanitizeAiMutations(
       if (isScreenCaptureBlock(block)) {
         continue;
       }
+      const beforeLen = mutations.length;
       expandNormalizedBlockMutation({ type: 'update', block }, mutations, antiSlopOpts);
-    } else if (
-      kind === 'retract' ||
-      kind === 'retract_block' ||
-      kind === 'delete' ||
-      kind === 'delete_block' ||
-      kind === 'remove' ||
-      kind === 'remove_block'
-    ) {
-      const nestedBlock =
-        candidate['block'] && typeof candidate['block'] === 'object' && !Array.isArray(candidate['block'])
-          ? (candidate['block'] as Record<string, unknown>)
-          : null;
-      const resolvedRetractId = [
-        candidate['blockId'],
-        candidate['retractedBlockId'],
-        candidate['targetId'],
-        candidate['target_id'],
-        candidate['block_id'],
-        nestedBlock?.['id'],
-      ].find((val): val is string => isValidEntityId(val));
+      if (mutations.length > beforeLen) {
+        const tailId = registerEmittedMutations(beforeLen, false) ?? block.id;
+        if (tailId !== block.id) {
+          batchAliasMap.set(block.id, tailId);
+        }
+      }
+    } else if (isRetractMutationKind(kind)) {
+      const resolvedRetractId = resolveRetractTargetId(candidate);
       if (!resolvedRetractId) continue;
       if (lockedBlockIds.has(resolvedRetractId)) {
         skippedLocked.add(resolvedRetractId);
         continue;
       }
+      occupiedIds.add(resolvedRetractId);
+      retractedTargetIds.add(resolvedRetractId);
       mutations.push({
         type: 'retract',
         blockId: resolvedRetractId,
@@ -2173,30 +2405,74 @@ export function sanitizeAiMutations(
         supersededBy: isValidEntityId(candidate['supersededBy']) ? candidate['supersededBy'] : null,
       });
     } else if (kind === 'replace') {
-      if (!isValidEntityId(candidate['retractedBlockId'])) continue;
-      const replacement = sanitizeBlockPayload(candidate['replacement']);
+      const resolvedRetractedId = resolveReplaceTargetId(candidate);
+      if (!resolvedRetractedId) continue;
+      const rawReplacement = resolveReplaceBlockRaw(candidate);
+      if (!rawReplacement) continue;
+      const hasValidRawId = isValidEntityId(rawReplacement['id']);
+      const replacement = sanitizeBlockPayload(rawReplacement, {
+        fallbackId: PENDING_SYNTH_BLOCK_ID,
+      });
       if (!replacement) continue;
-      if (lockedBlockIds.has(candidate['retractedBlockId'])) {
-        skippedLocked.add(candidate['retractedBlockId']);
+      if (lockedBlockIds.has(resolvedRetractedId)) {
+        skippedLocked.add(resolvedRetractedId);
         continue;
       }
-      if (lockedBlockIds.has(replacement.id)) {
+      if (hasValidRawId && lockedBlockIds.has(replacement.id)) {
         skippedLocked.add(replacement.id);
         continue;
       }
       if (isScreenCaptureBlock(replacement)) {
         continue;
       }
+      const needsFreshId =
+        !hasValidRawId ||
+        replacement.id === resolvedRetractedId ||
+        occupiedIds.has(replacement.id);
+      const finalId = needsFreshId
+        ? mintUniqueBlockId(
+            typeof rawReplacement['id'] === 'string' ? rawReplacement['id'] : resolvedRetractedId,
+            replacement.type,
+            replacement.contentMd,
+          )
+        : replacement.id;
+      const finalReplacement =
+        finalId === replacement.id ? replacement : { ...replacement, id: finalId };
+      const beforeLen = mutations.length;
       expandNormalizedBlockMutation(
         {
           type: 'replace',
-          retractedBlockId: candidate['retractedBlockId'],
+          retractedBlockId: resolvedRetractedId,
           reason: typeof candidate['reason'] === 'string' ? candidate['reason'].slice(0, 200) : null,
-          replacement,
+          replacement: finalReplacement,
         },
         mutations,
         antiSlopOpts,
       );
+      if (mutations.length > beforeLen) {
+        occupiedIds.add(resolvedRetractedId);
+        retractedTargetIds.add(resolvedRetractedId);
+        const tailId = registerEmittedMutations(beforeLen, true) ?? finalId;
+        if (hasValidRawId && (rawNewBlockIdCounts.get(rawReplacement['id'] as string) ?? 0) > 1) {
+          duplicatedBatchBlockIds.add(finalId);
+        }
+        if (needsFreshId) {
+          recordRemappedNewId(rawReplacement['id'], hasValidRawId, finalId, tailId);
+        } else if (tailId !== finalId) {
+          batchAliasMap.set(finalId, tailId);
+        }
+      }
+    }
+  }
+
+  if (remappedNewIds.size > 0) {
+    for (const m of mutations) {
+      if (m.type === 'retract' && m.supersededBy) {
+        const remapped = remappedNewIds.get(m.supersededBy);
+        if (remapped) {
+          m.supersededBy = remapped;
+        }
+      }
     }
   }
 
@@ -2253,7 +2529,9 @@ export function sanitizeAiMutations(
       curr.block.contentMd.trim().length > 0
     ) {
       const isReferencedOrDuplicated =
-        referencedIds.has(curr.block.id) || (insertIdCounts.get(curr.block.id) ?? 0) > 1;
+        referencedIds.has(curr.block.id) ||
+        (insertIdCounts.get(curr.block.id) ?? 0) > 1 ||
+        duplicatedBatchBlockIds.has(curr.block.id);
       const currFirstNum = parseFirstOrderedNumber(curr.block.contentMd);
       const isExplicitRestart =
         currFirstNum === 1 && (prevEntry.initialItemCount >= 2 || prevEntry.maxStartNumber >= 2);
@@ -2301,7 +2579,9 @@ export function sanitizeAiMutations(
       const normKey = `${mut.block.type}::${mut.block.contentMd.normalize('NFC').toLowerCase().replaceAll(/\s+/g, ' ').trim()}`;
       const existingId = seenInsertKeys.get(normKey);
       const isReferenced =
-        referencedIds.has(mut.block.id) || (insertIdCounts.get(mut.block.id) ?? 0) > 1;
+        referencedIds.has(mut.block.id) ||
+        (insertIdCounts.get(mut.block.id) ?? 0) > 1 ||
+        duplicatedBatchBlockIds.has(mut.block.id);
       if (existingId && !isReferenced) {
         absorbedBlockIdMap[mut.block.id] = existingId;
         continue;
@@ -2311,6 +2591,18 @@ export function sanitizeAiMutations(
       }
     }
     coalesced.push(mut);
+  }
+
+  // Flatten transitive remap chains (e.g. colliding rawId -> mintedId -> coalesced target)
+  // so single-hop citation and visualCue lookups always resolve to the final surviving block ID.
+  for (const key of Object.keys(absorbedBlockIdMap)) {
+    let target = absorbedBlockIdMap[key]!;
+    const visited = new Set<string>([key]);
+    while (Object.hasOwn(absorbedBlockIdMap, target) && !visited.has(target)) {
+      visited.add(target);
+      target = absorbedBlockIdMap[target]!;
+    }
+    absorbedBlockIdMap[key] = target;
   }
 
   if (options?.enforceAntiSlop) {
@@ -3521,12 +3813,22 @@ export class NoteSynthesisModule {
       blocksSinceHeading,
       existingBlocks: existingBlocks.map((b) => {
         const isCapture = isScreenCaptureBlock(b);
+        const audioStartMs =
+          typeof b.audioStartMs === 'number' && Number.isFinite(b.audioStartMs)
+            ? Math.max(0, Math.floor(b.audioStartMs))
+            : 0;
+        const audioEndMs =
+          typeof b.audioEndMs === 'number' && Number.isFinite(b.audioEndMs)
+            ? Math.max(audioStartMs, Math.floor(b.audioEndMs))
+            : audioStartMs;
         return {
           id: b.id,
           sortKey: b.sortKey,
           type: b.type,
           codeLang: b.codeLang ?? null,
           status: b.status,
+          audioStartMs,
+          audioEndMs,
           readOnly: allowAskUserLocked ? isCapture : b.status === 'user_locked' || isCapture,
           contentMd: isCapture ? formatScreenCaptureReadOnlyStub(b.contentMd) : b.contentMd,
         };
@@ -3568,23 +3870,27 @@ export class NoteSynthesisModule {
     audioBytes: number;
   }): SynthesisResult {
     const parsed = extractJsonObject(params.rawModelText);
+    const existingBlockIds = new Set<string>(params.input.existingBlocks.map((b) => b.id));
     const sanitized = sanitizeAiMutations(
       parsed['mutations'],
       params.lockedBlockIds,
       {
         style: params.input.preferences?.summaryStyle ?? 'auto',
         enforceAntiSlop: true,
+        existingBlockIds,
       },
     );
     const isPureDeleteAsk =
       params.input.action === 'ask' && isWorkerPureDeleteAskQuestion(params.input.question);
-    const mutations =
+    const droppedRogueAskInserts =
       isPureDeleteAsk &&
       sanitized.mutations.length > 0 &&
-      sanitized.mutations.every((m) => m.type === 'insert')
-        ? []
-        : sanitized.mutations;
-    const { skippedLockedBlockIds, absorbedBlockIdMap } = sanitized;
+      sanitized.mutations.every((m) => m.type === 'insert');
+    const mutations = droppedRogueAskInserts ? [] : sanitized.mutations;
+    const { skippedLockedBlockIds } = sanitized;
+    const absorbedBlockIdMap = droppedRogueAskInserts
+      ? (Object.create(null) as Record<string, string>)
+      : sanitized.absorbedBlockIdMap;
 
     const verbatimTranscript =
       typeof parsed['verbatimTranscript'] === 'string' ? parsed['verbatimTranscript'] : '';

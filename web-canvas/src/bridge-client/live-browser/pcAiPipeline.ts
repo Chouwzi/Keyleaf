@@ -44,6 +44,7 @@ import {
   computeSalientGroundingOverlap,
   evaluateNumberedCoalesce,
   extractBlockSignature,
+  extractSalientProseTokens,
   listItemsMatch,
   mergeMatchedListItemWithChildren,
   parseTopLevelListItems,
@@ -4225,25 +4226,314 @@ export interface MonotonicGateOptions {
   sourceCorpus?: string;
   beforeBlocks?: readonly NoteBlock[];
   candidateBlocks?: readonly NoteBlock[];
+  scopeBlockIds?: ReadonlySet<string>;
   minGroundingOverlap?: number;
+}
+
+const MIN_AUTO_STUDY_SALIENT_TOKEN_COUNT = 12;
+const MIN_AUTO_STUDY_BODY_TOKEN_RETENTION = 0.5;
+
+function headingRank(type: BlockType): number {
+  if (type === 'h1') return 1;
+  if (type === 'h2') return 2;
+  if (type === 'h3') return 3;
+  return 0;
+}
+
+function isActiveContentBlock(b: NoteBlock): boolean {
+  return (
+    b.status !== 'retracted' &&
+    b.type !== 'h1' &&
+    b.type !== 'h2' &&
+    b.type !== 'h3' &&
+    b.type !== 'divider' &&
+    b.type !== 'audio_bookmark' &&
+    b.contentMd.trim().length > 0
+  );
 }
 
 function countActiveContentBlocks(blocks: readonly NoteBlock[]): number {
   let count = 0;
   for (const b of blocks) {
-    if (
-      b.status !== 'retracted' &&
-      b.type !== 'h1' &&
-      b.type !== 'h2' &&
-      b.type !== 'h3' &&
-      b.type !== 'divider' &&
-      b.type !== 'audio_bookmark' &&
-      b.contentMd.trim().length > 0
-    ) {
+    if (isActiveContentBlock(b)) {
       count += 1;
     }
   }
   return count;
+}
+
+function countHeadingSectionStats(blocks: readonly NoteBlock[]): {
+  populatedHeadingIds: Set<string>;
+  emptyHeadingIds: Set<string>;
+} {
+  const active = blocks.filter((b) => b.status !== 'retracted');
+  const populatedHeadingIds = new Set<string>();
+  const emptyHeadingIds = new Set<string>();
+  for (let i = 0; i < active.length; i += 1) {
+    const heading = active[i]!;
+    const rank = headingRank(heading.type);
+    if (rank === 0) continue;
+    let hasBody = false;
+    for (let j = i + 1; j < active.length; j += 1) {
+      const next = active[j]!;
+      const nextRank = headingRank(next.type);
+      if (nextRank > 0 && nextRank <= rank) break;
+      if (isActiveContentBlock(next)) {
+        hasBody = true;
+        break;
+      }
+    }
+    if (hasBody) populatedHeadingIds.add(heading.id);
+    else emptyHeadingIds.add(heading.id);
+  }
+  return { populatedHeadingIds, emptyHeadingIds };
+}
+
+function isActiveProseContentBlock(b: NoteBlock): boolean {
+  return isActiveContentBlock(b) && !isScreenCaptureBlock(b);
+}
+
+function normalizeScopeBlockText(md: string): string {
+  return md
+    .normalize('NFC')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/^\d+[.)]\s+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function countSharedTokens(
+  expected: ReadonlySet<string>,
+  actual: ReadonlySet<string>,
+): number {
+  let count = 0;
+  for (const tok of expected) {
+    if (actual.has(tok)) count += 1;
+  }
+  return count;
+}
+
+function hasSufficientSalientTokenRetention(
+  expectedTokens: ReadonlySet<string>,
+  afterTokens: ReadonlySet<string>,
+): boolean {
+  if (expectedTokens.size < MIN_AUTO_STUDY_SALIENT_TOKEN_COUNT) return true;
+  return countSharedTokens(expectedTokens, afterTokens) / expectedTokens.size >= MIN_AUTO_STUDY_BODY_TOKEN_RETENTION;
+}
+
+function isPureRetractWindowCoveredByOutside(
+  beforeScopeContent: readonly NoteBlock[],
+  survivingOutsideBlocks: readonly NoteBlock[],
+  scopeTokens: ReadonlySet<string>,
+  outsideScopeTokens: ReadonlySet<string>,
+): boolean {
+  if (scopeTokens.size < 4) {
+    const outsideNormalized = new Set(
+      survivingOutsideBlocks
+        .map((b) => normalizeScopeBlockText(b.contentMd))
+        .filter((text) => text.length > 0),
+    );
+    return beforeScopeContent.every((b) => {
+      const norm = normalizeScopeBlockText(b.contentMd);
+      return norm.length > 0 && outsideNormalized.has(norm);
+    });
+  }
+  if (countSharedTokens(scopeTokens, outsideScopeTokens) / scopeTokens.size < 0.5) {
+    return false;
+  }
+  const outsideBlockTokenSets = survivingOutsideBlocks.map((b) => extractSalientProseTokens([b]));
+  let coveredBlocks = 0;
+  for (const scopedBlock of beforeScopeContent) {
+    const bTokens = extractSalientProseTokens([scopedBlock]);
+    if (bTokens.size === 0) {
+      coveredBlocks += 1;
+      continue;
+    }
+    let bestSingleOverlap = 0;
+    for (const uTokens of outsideBlockTokenSets) {
+      const ratio = countSharedTokens(bTokens, uTokens) / bTokens.size;
+      if (ratio > bestSingleOverlap) bestSingleOverlap = ratio;
+    }
+    if (bestSingleOverlap >= 0.5) {
+      coveredBlocks += 1;
+    }
+  }
+  return coveredBlocks / beforeScopeContent.length >= 0.75;
+}
+
+function passesAutoStudyProseRetentionCheck(
+  before: MonotonicAuditInput,
+  after: MonotonicAuditInput,
+  beforeBlocks: readonly NoteBlock[],
+  candidateBlocks: readonly NoteBlock[],
+  scopeBlockIds?: ReadonlySet<string>,
+): boolean {
+  const beforeBody = beforeBlocks.filter(isActiveProseContentBlock);
+  const afterBody = candidateBlocks.filter(isActiveProseContentBlock);
+
+  // 1. Reject total body wipe when prose body blocks existed before.
+  if (beforeBody.length > 0 && afterBody.length === 0) {
+    return false;
+  }
+
+  // 2. Reject wiping all mutable AI prose body blocks when >= 3 existed before
+  //    (prevents a user_locked block from masking a complete wipe of AI lecture prose).
+  const beforeMutableBody = beforeBody.filter((b) => b.status !== 'user_locked');
+  const afterMutableBody = afterBody.filter((b) => b.status !== 'user_locked');
+  if (beforeMutableBody.length >= 3 && afterMutableBody.length === 0) {
+    return false;
+  }
+
+  // 3. Reject turning previously populated heading sections into empty headings.
+  //    Allows adding an h1/heading title when zero body blocks were removed and no
+  //    previously populated heading became empty.
+  const beforeSections = countHeadingSectionStats(beforeBlocks);
+  const afterSections = countHeadingSectionStats(candidateBlocks);
+  for (const id of beforeSections.populatedHeadingIds) {
+    if (afterSections.emptyHeadingIds.has(id)) {
+      return false;
+    }
+  }
+  if (
+    beforeBody.length > 0 &&
+    afterBody.length < beforeBody.length &&
+    afterSections.emptyHeadingIds.size > beforeSections.emptyHeadingIds.size
+  ) {
+    return false;
+  }
+
+  // 4. Preserve >= 50% of unique salient body prose tokens (whole document AND, when
+  //    window-scoped via scopeBlockIds, the mutable window itself against whole-doc
+  //    afterTokenSources so long earlier chapters cannot mask wiping a trailing window,
+  //    while legitimate dedup against earlier blocks still retains ~100%).
+  const beforeTokens = extractSalientProseTokens(beforeBody);
+  const scopeBody =
+    scopeBlockIds && scopeBlockIds.size > 0
+      ? beforeMutableBody.filter((b) => scopeBlockIds.has(b.id))
+      : null;
+  const scopeTokens = scopeBody ? extractSalientProseTokens(scopeBody) : null;
+  const needsSmallScopeWipeCheck =
+    scopeBody !== null &&
+    scopeBody.length >= 2 &&
+    scopeTokens !== null &&
+    scopeTokens.size >= 2 &&
+    scopeTokens.size < MIN_AUTO_STUDY_SALIENT_TOKEN_COUNT;
+
+  if (
+    beforeTokens.size >= MIN_AUTO_STUDY_SALIENT_TOKEN_COUNT ||
+    (scopeTokens !== null && scopeTokens.size >= MIN_AUTO_STUDY_SALIENT_TOKEN_COUNT) ||
+    needsSmallScopeWipeCheck
+  ) {
+    const rawDefectReduced = after.rawMarkdownDefectCount < before.rawMarkdownDefectCount;
+    const afterTokenSources = rawDefectReduced
+      ? candidateBlocks.filter(
+          (b) =>
+            b.status !== 'retracted' &&
+            b.type !== 'divider' &&
+            b.type !== 'audio_bookmark' &&
+            !isScreenCaptureBlock(b),
+        )
+      : afterBody;
+    const afterTokens = extractSalientProseTokens(afterTokenSources);
+    if (!hasSufficientSalientTokenRetention(beforeTokens, afterTokens)) {
+      return false;
+    }
+    if (scopeTokens && !hasSufficientSalientTokenRetention(scopeTokens, afterTokens)) {
+      return false;
+    }
+    if (needsSmallScopeWipeCheck && scopeBlockIds && scopeBody && scopeTokens) {
+      const beforeIds = new Set(beforeBlocks.map((b) => b.id));
+      const afterScopeBodyCount = afterMutableBody.filter(
+        (b) => scopeBlockIds.has(b.id) || !beforeIds.has(b.id),
+      ).length;
+      if (afterScopeBodyCount === 0) {
+        const survivingOutsideBlocks = candidateBlocks.filter(
+          (b) => isActiveProseContentBlock(b) && beforeIds.has(b.id) && !scopeBlockIds.has(b.id),
+        );
+        if (
+          !isPureRetractWindowCoveredByOutside(
+            scopeBody,
+            survivingOutsideBlocks,
+            scopeTokens,
+            afterTokens,
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+function passesScopedCompressiveCheck(
+  beforeBlocks: readonly NoteBlock[],
+  candidateBlocks: readonly NoteBlock[],
+  scopeBlockIds: ReadonlySet<string>,
+  sourceCorpus: string,
+  minOverlap: number,
+): boolean {
+  const beforeScopeContent = beforeBlocks.filter(
+    (b) => isActiveProseContentBlock(b) && b.status !== 'user_locked' && scopeBlockIds.has(b.id),
+  );
+  if (beforeScopeContent.length === 0) return true;
+
+  const beforeIds = new Set(beforeBlocks.map((b) => b.id));
+  const afterScopeBlocks = candidateBlocks.filter(
+    (b) =>
+      isActiveProseContentBlock(b) &&
+      b.status !== 'user_locked' &&
+      (scopeBlockIds.has(b.id) || !beforeIds.has(b.id)),
+  );
+  const survivingOutsideBlocks = candidateBlocks.filter(
+    (b) =>
+      isActiveProseContentBlock(b) &&
+      beforeIds.has(b.id) &&
+      !scopeBlockIds.has(b.id),
+  );
+  const scopeTokens = extractSalientProseTokens(beforeScopeContent);
+  const outsideScopeTokens = extractSalientProseTokens(survivingOutsideBlocks);
+
+  // Reject pure-retract wipe of >= 2 scoped content blocks unless earlier untouched blocks
+  // already cover the scoped window's content (legitimate cross-window deduplication).
+  if (beforeScopeContent.length >= 2 && afterScopeBlocks.length === 0) {
+    return isPureRetractWindowCoveredByOutside(
+      beforeScopeContent,
+      survivingOutsideBlocks,
+      scopeTokens,
+      outsideScopeTokens,
+    );
+  }
+
+  // Ensure non-empty scoped replacements stay grounded and retain core concepts of the window
+  // while permitting aggressive compression (e.g. 12 verbose bullets -> 2 tight summary bullets).
+  if (afterScopeBlocks.length > 0 && scopeTokens.size >= 8) {
+    const scopeCorpus = [sourceCorpus, ...beforeScopeContent.map((b) => b.contentMd)].join('\n');
+    if (computeSalientGroundingOverlap(scopeCorpus, afterScopeBlocks) < minOverlap) {
+      return false;
+    }
+    const afterScopeTokens = extractSalientProseTokens(afterScopeBlocks);
+    let retainedInScopeOrOutside = 0;
+    let retainedInAfterScope = 0;
+    for (const tok of scopeTokens) {
+      const inAfter = afterScopeTokens.has(tok);
+      if (inAfter) retainedInAfterScope += 1;
+      if (inAfter || outsideScopeTokens.has(tok)) retainedInScopeOrOutside += 1;
+    }
+    const windowCoverageRatio = retainedInScopeOrOutside / scopeTokens.size;
+    const afterFromWindowRatio =
+      afterScopeTokens.size > 0 ? retainedInAfterScope / afterScopeTokens.size : 0;
+    if (
+      retainedInScopeOrOutside === 0 ||
+      (windowCoverageRatio < 0.25 && (retainedInAfterScope < 2 || afterFromWindowRatio < 0.25))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function passesGroundedCompressiveCheck(options?: MonotonicGateOptions): boolean {
@@ -4263,8 +4553,22 @@ function passesGroundedCompressiveCheck(options?: MonotonicGateOptions): boolean
           .filter((b) => b.status !== 'retracted')
           .map((b) => b.contentMd)
           .join('\n');
-  if (!sourceCorpus.trim()) return true;
   const minOverlap = options.minGroundingOverlap ?? MIN_COMPRESSIVE_GROUNDING_OVERLAP;
+  if (
+    options.beforeBlocks &&
+    options.scopeBlockIds &&
+    options.scopeBlockIds.size > 0 &&
+    !passesScopedCompressiveCheck(
+      options.beforeBlocks,
+      options.candidateBlocks,
+      options.scopeBlockIds,
+      sourceCorpus,
+      minOverlap,
+    )
+  ) {
+    return false;
+  }
+  if (!sourceCorpus.trim()) return true;
   const overlap = computeSalientGroundingOverlap(sourceCorpus, options.candidateBlocks);
   return overlap >= minOverlap;
 }
@@ -4303,9 +4607,23 @@ export function passesMonotonicGate(
   if (style === 'custom') {
     return passesGroundedCompressiveCheck(options);
   }
-  // 'auto' and 'study' preserve substantive facts and chronology (with Study trailing recap exempt in audit)
+  // 'auto' and 'study' preserve substantive facts, chronology, and conceptual prose
+  // (with Study trailing recap exempt in audit)
   if (after.chronologyInversions > before.chronologyInversions) return false;
   if (after.criticalFactCount + 1 < before.criticalFactCount) return false;
+  if (options?.beforeBlocks && options?.candidateBlocks) {
+    if (
+      !passesAutoStudyProseRetentionCheck(
+        before,
+        after,
+        options.beforeBlocks,
+        options.candidateBlocks,
+        options.scopeBlockIds,
+      )
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -4431,7 +4749,7 @@ function reconcileAliasMapWithLineage(
   return reconciled;
 }
 
-function isMutableConsolidationCandidate(
+export function isMutableConsolidationCandidate(
   b: NoteBlock,
   protectedBlockIds?: ReadonlySet<string>,
 ): boolean {
@@ -4445,7 +4763,11 @@ function isMutableConsolidationCandidate(
   );
 }
 
-function alignChunkEndIndex(candidates: readonly NoteBlock[], start: number, baseSize: number): number {
+export function alignChunkEndIndex(
+  candidates: readonly NoteBlock[],
+  start: number,
+  baseSize: number,
+): number {
   const nominalEnd = Math.min(candidates.length, start + baseSize);
   if (nominalEnd >= candidates.length || nominalEnd <= start) return nominalEnd;
   const boundaryTs = candidates[nominalEnd - 1]!.audioStartMs;
@@ -4466,6 +4788,56 @@ function alignChunkEndIndex(candidates: readonly NoteBlock[], start: number, bas
     }
   }
   return nominalEnd;
+}
+
+export function selectConsolidationWindows(
+  blocks: readonly NoteBlock[],
+  options: {
+    onlyDrafts: boolean;
+    minCandidates: number;
+    excludeTrailingCount: number;
+    windowSize?: number;
+    protectedBlockIds?: ReadonlySet<string>;
+  },
+): NoteBlock[][] {
+  const allMutable = blocks.filter((b) =>
+    isMutableConsolidationCandidate(b, options.protectedBlockIds),
+  );
+  let pool = allMutable;
+  if (options.excludeTrailingCount > 0) {
+    const baseCutoff = Math.max(0, allMutable.length - options.excludeTrailingCount);
+    let alignedCutoff = baseCutoff;
+    while (
+      alignedCutoff > 0 &&
+      alignedCutoff < allMutable.length &&
+      allMutable[alignedCutoff - 1]!.audioStartMs > 0 &&
+      allMutable[alignedCutoff - 1]!.audioStartMs === allMutable[alignedCutoff]!.audioStartMs
+    ) {
+      alignedCutoff -= 1;
+    }
+    const alignedPool = allMutable.slice(0, alignedCutoff);
+    const alignedCandidateCount = options.onlyDrafts
+      ? alignedPool.filter((b) => b.status === 'draft').length
+      : alignedPool.length;
+    pool =
+      alignedCandidateCount >= options.minCandidates
+        ? alignedPool
+        : allMutable.slice(0, baseCutoff);
+  }
+  const candidates = options.onlyDrafts ? pool.filter((b) => b.status === 'draft') : pool;
+  if (candidates.length < options.minCandidates) return [];
+
+  const windowSize = options.windowSize ?? CONSOLIDATION_WINDOW_SIZE;
+  const windows: NoteBlock[][] = [];
+  let start = 0;
+  while (start < candidates.length) {
+    const end = alignChunkEndIndex(candidates, start, windowSize);
+    const slice = candidates.slice(start, end);
+    start = end;
+    if (slice.length === 0) break;
+    windows.push(slice);
+  }
+  return windows;
 }
 
 const MAX_MEETING_CAPTION_HINTS = 8;
@@ -4746,45 +5118,21 @@ export class LiveNoteSynthesisEngine {
       ...input.preferences,
     };
     const isCancelled = input.isCancelled ?? (() => false);
-    const allMutable = input
-      .getCurrentBlocks()
-      .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
-
-    let pool = allMutable;
-    if (input.excludeTrailingCount && input.excludeTrailingCount > 0) {
-      const baseCutoff = Math.max(0, allMutable.length - input.excludeTrailingCount);
-      let alignedCutoff = baseCutoff;
-      while (
-        alignedCutoff > 0 &&
-        alignedCutoff < allMutable.length &&
-        allMutable[alignedCutoff - 1]!.audioStartMs > 0 &&
-        allMutable[alignedCutoff - 1]!.audioStartMs === allMutable[alignedCutoff]!.audioStartMs
-      ) {
-        alignedCutoff -= 1;
-      }
-      const alignedPool = allMutable.slice(0, alignedCutoff);
-      const alignedCandidateCount = input.onlyDrafts
-        ? alignedPool.filter((b) => b.status === 'draft').length
-        : alignedPool.length;
-      pool =
-        alignedCandidateCount >= input.minCandidates
-          ? alignedPool
-          : allMutable.slice(0, baseCutoff);
-    }
-
-    const candidates = input.onlyDrafts ? pool.filter((b) => b.status === 'draft') : pool;
-    if (candidates.length < input.minCandidates) return 0;
+    const windows = selectConsolidationWindows(input.getCurrentBlocks(), {
+      onlyDrafts: input.onlyDrafts,
+      minCandidates: input.minCandidates,
+      excludeTrailingCount: input.excludeTrailingCount ?? 0,
+      windowSize: CONSOLIDATION_WINDOW_SIZE,
+      protectedBlockIds: input.protectedBlockIds,
+    });
+    if (windows.length === 0) return 0;
 
     const lookbackCount = input.lookbackStableCount ?? (input.onlyDrafts ? 6 : 0);
     const systemPrompt = buildConsolidationSystemPrompt(input.glossaryHint, prefs);
 
     let appliedWindows = 0;
-    let start = 0;
-    while (start < candidates.length && !isCancelled()) {
-      const end = alignChunkEndIndex(candidates, start, CONSOLIDATION_WINDOW_SIZE);
-      const draftSlice = candidates.slice(start, end);
-      start = end;
-      if (draftSlice.length === 0) break;
+    for (const draftSlice of windows) {
+      if (isCancelled()) break;
       const liveMutable = input
         .getCurrentBlocks()
         .filter((b) => isMutableConsolidationCandidate(b, input.protectedBlockIds));
@@ -5548,14 +5896,24 @@ export class LiveNoteSynthesisEngine {
       sourceCorpus: effectiveSourceCorpus,
       beforeBlocks: currentBlocks,
       candidateBlocks: finalSimBlocks,
+      scopeBlockIds: mutableTargetIds,
     });
     if (
       !monotonicPass &&
       (style === 'auto' || style === 'study') &&
       afterAudit.duplicatePairCount <= beforeAudit.duplicatePairCount &&
       afterAudit.rawMarkdownDefectCount <= beforeAudit.rawMarkdownDefectCount &&
+      (afterAudit.metaLeakageCount ?? 0) <= (beforeAudit.metaLeakageCount ?? 0) &&
       afterAudit.chronologyInversions <= beforeAudit.chronologyInversions &&
-      beforeAudit.criticalFactCount - afterAudit.criticalFactCount <= 2
+      afterAudit.criticalFactCount + 1 < beforeAudit.criticalFactCount &&
+      beforeAudit.criticalFactCount - afterAudit.criticalFactCount <= 2 &&
+      passesAutoStudyProseRetentionCheck(
+        beforeAudit,
+        afterAudit,
+        currentBlocks,
+        finalSimBlocks,
+        mutableTargetIds,
+      )
     ) {
       // Allow pure retract_block ops (without replacement) that only remove bare integer labels
       // (zero math/code loss and zero facts dropped by update/replace).

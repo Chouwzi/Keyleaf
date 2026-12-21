@@ -1041,15 +1041,35 @@ export class NotebookStore {
   ): BlockDelta[] {
     if (deltas.length === 0) return [];
     const current = [...this.getBlocks(lectureId)];
+    const initialIds = new Set(current.map((b) => b.id));
     const lockedIds = options?.allowUserLocked
       ? new Set<string>()
       : new Set(current.filter((b) => b.status === 'user_locked').map((b) => b.id));
+    const retractedInBatch = new Set<string>();
+    const deferredSameIdInsert = new Map<string, Extract<BlockDelta, { type: 'insert' }>>();
+    const lastRetractIndexById = new Map<string, number>();
+    for (let i = 0; i < deltas.length; i += 1) {
+      const candidate = deltas[i]!;
+      if (candidate.type === 'retract') {
+        lastRetractIndexById.set(candidate.blockId, i);
+      }
+    }
     const applied: BlockDelta[] = [];
 
-    for (const delta of deltas) {
+    for (let deltaIdx = 0; deltaIdx < deltas.length; deltaIdx += 1) {
+      const delta = deltas[deltaIdx]!;
       switch (delta.type) {
         case 'insert': {
-          if (lockedIds.has(delta.block.id) || current.some((b) => b.id === delta.block.id)) {
+          if (lockedIds.has(delta.block.id)) {
+            break;
+          }
+          if (current.some((b) => b.id === delta.block.id)) {
+            if (
+              initialIds.has(delta.block.id) &&
+              (lastRetractIndexById.get(delta.block.id) ?? -1) > deltaIdx
+            ) {
+              deferredSameIdInsert.set(delta.block.id, delta);
+            }
             break;
           }
           const idx = delta.afterBlockId
@@ -1077,16 +1097,58 @@ export class NotebookStore {
             current.push(inserted);
           }
           if (inserted.status === 'user_locked') lockedIds.add(inserted.id);
-          applied.push({ ...delta, block: inserted });
+          if (retractedInBatch.delete(inserted.id)) {
+            if (initialIds.has(inserted.id)) {
+              for (let j = applied.length - 1; j >= 0; j -= 1) {
+                const prev = applied[j]!;
+                if (prev.type === 'retract' && prev.blockId === inserted.id) {
+                  applied.splice(j, 1);
+                }
+              }
+              applied.push({ type: 'update', block: inserted });
+            } else {
+              let updatedReplace = false;
+              for (let j = applied.length - 1; j >= 0; j -= 1) {
+                const prev = applied[j]!;
+                if (prev.type === 'retract' && prev.blockId === inserted.id) {
+                  applied.splice(j, 1);
+                } else if (prev.type === 'replace' && prev.replacement.id === inserted.id) {
+                  if (!updatedReplace) {
+                    applied[j] = { ...prev, replacement: inserted };
+                    updatedReplace = true;
+                  }
+                } else if (
+                  (prev.type === 'insert' || prev.type === 'update') &&
+                  prev.block.id === inserted.id
+                ) {
+                  applied.splice(j, 1);
+                }
+              }
+              if (!updatedReplace) {
+                applied.push({ ...delta, block: inserted });
+              }
+            }
+          } else {
+            applied.push({ ...delta, block: inserted });
+          }
           break;
         }
         case 'update': {
           if (lockedIds.has(delta.block.id) && delta.block.status !== 'user_locked') {
             break;
           }
+          deferredSameIdInsert.delete(delta.block.id);
           const idx = current.findIndex((b) => b.id === delta.block.id);
           if (idx >= 0) current[idx] = delta.block;
           else current.push(delta.block);
+          if (retractedInBatch.delete(delta.block.id)) {
+            for (let j = applied.length - 1; j >= 0; j -= 1) {
+              const prev = applied[j]!;
+              if (prev.type === 'retract' && prev.blockId === delta.block.id) {
+                applied.splice(j, 1);
+              }
+            }
+          }
           if (delta.block.status === 'user_locked') lockedIds.add(delta.block.id);
           applied.push(delta);
           break;
@@ -1095,8 +1157,52 @@ export class NotebookStore {
           if (lockedIds.has(delta.blockId)) break;
           const idx = current.findIndex((b) => b.id === delta.blockId);
           if (idx >= 0) {
-            current.splice(idx, 1);
-            applied.push(delta);
+            const pendingInsert = deferredSameIdInsert.get(delta.blockId);
+            if (pendingInsert) {
+              if (deltaIdx < (lastRetractIndexById.get(delta.blockId) ?? deltaIdx)) {
+                break;
+              }
+              deferredSameIdInsert.delete(delta.blockId);
+              const existing = current[idx]!;
+              current.splice(idx, 1);
+              const afterIdx = pendingInsert.afterBlockId
+                ? current.findIndex((b) => b.id === pendingInsert.afterBlockId)
+                : -1;
+              const sortKey =
+                pendingInsert.block.sortKey && pendingInsert.block.sortKey.length > 0
+                  ? pendingInsert.block.sortKey
+                  : afterIdx >= 0
+                    ? betweenSortKey(
+                        current[afterIdx]!.sortKey,
+                        current[afterIdx + 1]?.sortKey ?? null,
+                      )
+                    : existing.sortKey;
+              const updated: NoteBlock = { ...pendingInsert.block, sortKey };
+              if (afterIdx >= 0) {
+                current.splice(afterIdx + 1, 0, updated);
+              } else if (
+                pendingInsert.block.sortKey &&
+                pendingInsert.block.sortKey.length > 0 &&
+                current.length > 0
+              ) {
+                const sortPos = current.findIndex(
+                  (b) => b.sortKey.length > 0 && updated.sortKey < b.sortKey,
+                );
+                if (sortPos >= 0) {
+                  current.splice(sortPos, 0, updated);
+                } else {
+                  current.push(updated);
+                }
+              } else {
+                current.splice(idx, 0, updated);
+              }
+              if (updated.status === 'user_locked') lockedIds.add(updated.id);
+              applied.push({ type: 'update', block: updated });
+            } else {
+              current.splice(idx, 1);
+              retractedInBatch.add(delta.blockId);
+              applied.push(delta);
+            }
           }
           break;
         }
@@ -1108,9 +1214,27 @@ export class NotebookStore {
           if (idx < 0) {
             break;
           }
-          current.splice(idx, 1, delta.replacement);
-          if (delta.replacement.status === 'user_locked') lockedIds.add(delta.replacement.id);
-          applied.push(delta);
+          const existing = current[idx]!;
+          const replacement: NoteBlock =
+            delta.replacement.sortKey && delta.replacement.sortKey.length > 0
+              ? delta.replacement
+              : { ...delta.replacement, sortKey: existing.sortKey };
+          if (delta.retractedBlockId === replacement.id) {
+            deferredSameIdInsert.delete(replacement.id);
+            current[idx] = replacement;
+            if (replacement.status === 'user_locked') lockedIds.add(replacement.id);
+            applied.push({ type: 'update', block: replacement });
+            break;
+          }
+          if (current.some((b) => b.id === replacement.id)) {
+            break;
+          }
+          deferredSameIdInsert.delete(delta.retractedBlockId);
+          deferredSameIdInsert.delete(replacement.id);
+          retractedInBatch.delete(replacement.id);
+          current.splice(idx, 1, replacement);
+          if (replacement.status === 'user_locked') lockedIds.add(replacement.id);
+          applied.push({ ...delta, replacement });
           break;
         }
       }
@@ -1537,6 +1661,21 @@ export class NotebookStore {
     const isBlockStatus = (value: unknown): value is NoteBlock['status'] =>
       value === 'draft' || value === 'stable' || value === 'retracted' || value === 'user_locked';
 
+    const isAiProtectedBlock = (block: NoteBlock): boolean =>
+      block.status === 'user_locked' || isScreenCaptureBlock(block);
+
+    const resolveRemoteBlockStatus = (
+      rawStatus: unknown,
+      actor: CloudSyncOpRecord['actor'],
+      fallback: NoteBlock['status'],
+    ): NoteBlock['status'] => {
+      const status = isBlockStatus(rawStatus) ? rawStatus : fallback;
+      if (actor === 'ai_synthesis' && status === 'user_locked') {
+        return 'stable';
+      }
+      return status;
+    };
+
     const isLectureStatus = (value: unknown): value is Lecture['status'] =>
       value === 'RECORDING' || value === 'PAUSED' || value === 'COMPLETED';
 
@@ -1736,7 +1875,7 @@ export class NotebookStore {
           const existingIdx = blocks.findIndex((b) => b.id === op.entityId);
           if (existingIdx >= 0) {
             const prev = blocks[existingIdx]!;
-            if (prev.status === 'user_locked' && op.actor === 'ai_synthesis') {
+            if (op.actor === 'ai_synthesis' && isAiProtectedBlock(prev)) {
               break;
             }
           }
@@ -1760,11 +1899,11 @@ export class NotebookStore {
               typeof p.audioEndMs === 'number' && Number.isFinite(p.audioEndMs)
                 ? p.audioEndMs
                 : 0,
-            status: isBlockStatus(p.status)
-              ? p.status
-              : op.actor === 'user'
-                ? 'user_locked'
-                : 'draft',
+            status: resolveRemoteBlockStatus(
+              p.status,
+              op.actor,
+              op.actor === 'user' ? 'user_locked' : 'draft',
+            ),
             supersededBy: p.supersededBy ?? null,
             revision: op.resultingRevision ?? 1,
             updatedAt:
@@ -1784,11 +1923,12 @@ export class NotebookStore {
         case 'update_block':
         case 'user_edit_block': {
           if (!op.lectureId) break;
+          if (op.opKind === 'user_edit_block' && op.actor !== 'user') break;
           const blocks = getMutableBlocks(op.lectureId);
           const idx = blocks.findIndex((b) => b.id === op.entityId);
           if (idx >= 0) {
             const prev = blocks[idx]!;
-            if (prev.status === 'user_locked' && op.actor === 'ai_synthesis') {
+            if (op.actor === 'ai_synthesis' && isAiProtectedBlock(prev)) {
               break;
             }
             blocks[idx] = {
@@ -1810,9 +1950,7 @@ export class NotebookStore {
               status:
                 op.opKind === 'user_edit_block'
                   ? 'user_locked'
-                  : isBlockStatus(p.status)
-                    ? p.status
-                    : prev.status,
+                  : resolveRemoteBlockStatus(p.status, op.actor, prev.status),
               revision: op.resultingRevision ?? prev.revision + 1,
               updatedAt:
                 typeof p.updatedAt === 'number' && Number.isFinite(p.updatedAt)
@@ -1838,9 +1976,7 @@ export class NotebookStore {
               status:
                 op.opKind === 'user_edit_block'
                   ? 'user_locked'
-                  : isBlockStatus(p.status)
-                    ? p.status
-                    : 'stable',
+                  : resolveRemoteBlockStatus(p.status, op.actor, 'stable'),
               supersededBy: null,
               revision: op.resultingRevision ?? 1,
               updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : op.createdAt,
@@ -1871,7 +2007,7 @@ export class NotebookStore {
           const blocks = getMutableBlocks(op.lectureId);
           const idx = blocks.findIndex((b) => b.id === op.entityId);
           if (idx < 0) break;
-          if (blocks[idx]!.status === 'user_locked' && op.actor === 'ai_synthesis') {
+          if (op.actor === 'ai_synthesis' && isAiProtectedBlock(blocks[idx]!)) {
             break;
           }
           blocks.splice(idx, 1);
@@ -1882,7 +2018,7 @@ export class NotebookStore {
           if (!op.lectureId || !p.replacement) break;
           const blocks = getMutableBlocks(op.lectureId);
           const oldIdx = blocks.findIndex((b) => b.id === op.entityId);
-          if (oldIdx >= 0 && blocks[oldIdx]!.status === 'user_locked' && op.actor === 'ai_synthesis') {
+          if (oldIdx >= 0 && op.actor === 'ai_synthesis' && isAiProtectedBlock(blocks[oldIdx]!)) {
             break;
           }
           const prev = oldIdx >= 0 ? blocks[oldIdx]! : null;
@@ -1902,13 +2038,28 @@ export class NotebookStore {
               typeof rep.audioStartMs === 'number' ? rep.audioStartMs : prev?.audioStartMs ?? 0,
             audioEndMs:
               typeof rep.audioEndMs === 'number' ? rep.audioEndMs : prev?.audioEndMs ?? 0,
-            status: isBlockStatus(rep.status) ? rep.status : 'stable',
+            status: resolveRemoteBlockStatus(rep.status, op.actor, 'stable'),
             supersededBy: null,
             revision: op.resultingRevision ?? 1,
             updatedAt: op.createdAt,
           };
+          const existingRepIdx = blocks.findIndex((b) => b.id === rep.id);
           if (oldIdx >= 0) {
-            blocks.splice(oldIdx, 1, nextBlock);
+            if (existingRepIdx >= 0 && existingRepIdx !== oldIdx) {
+              if (op.actor === 'ai_synthesis' && isAiProtectedBlock(blocks[existingRepIdx]!)) {
+                break;
+              }
+              blocks.splice(oldIdx, 1);
+              const adjustedRepIdx = existingRepIdx > oldIdx ? existingRepIdx - 1 : existingRepIdx;
+              blocks[adjustedRepIdx] = nextBlock;
+            } else {
+              blocks.splice(oldIdx, 1, nextBlock);
+            }
+          } else if (existingRepIdx >= 0) {
+            if (op.actor === 'ai_synthesis' && isAiProtectedBlock(blocks[existingRepIdx]!)) {
+              break;
+            }
+            blocks[existingRepIdx] = nextBlock;
           } else {
             blocks.push(nextBlock);
           }

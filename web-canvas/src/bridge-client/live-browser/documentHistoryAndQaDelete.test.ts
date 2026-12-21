@@ -313,9 +313,15 @@ describe('Hosted Ask AI Undo & Reload-Persistent DocumentHistoryStore', () => {
     });
     expect(askReply.ok).toBe(true);
     const turnsAfterAsk = store1.getQaTurns(lecture.id);
-    const actionId = turnsAfterAsk.at(-1)?.appliedEdit?.actionId;
+    const lastTurn = turnsAfterAsk.at(-1);
+    const actionId = lastTurn?.appliedEdit?.actionId;
     expect(actionId).toBeTruthy();
-    expect(store1.getActiveBlocks(lecture.id).map((b) => b.id)).toContain('b_node_1');
+    const insertedNodeBlock = store1
+      .getActiveBlocks(lecture.id)
+      .find((b) => b.contentMd === 'Ví dụ về Node trong Cấu trúc dữ liệu');
+    expect(insertedNodeBlock).toBeDefined();
+    expect(insertedNodeBlock!.id).not.toBe('b_node_1');
+    expect(lastTurn?.citations?.[0]?.blockId).toBe(insertedNodeBlock!.id);
 
     // 2. Clicking Undo immediately in Hosted Mode works (previously failed due to missing lectureId prefix!)
     const undoReply = await sendIntentAndAwait(link1, 'notebook.runAssistant', {
@@ -331,7 +337,7 @@ describe('Hosted Ask AI Undo & Reload-Persistent DocumentHistoryStore', () => {
     // 3. Redo brings the AI edit back, then simulate FULL PAGE RELOAD (fresh link + fresh store + fresh historyStore)
     const redoRes = await link1.documentHistory.redo(lecture.id);
     expect(redoRes.ok).toBe(true);
-    expect(store1.getActiveBlocks(lecture.id).map((b) => b.id)).toContain('b_node_1');
+    expect(store1.getActiveBlocks(lecture.id).map((b) => b.id)).toContain(insertedNodeBlock!.id);
 
     // Flush async IDB microtasks before closing link1
     await new Promise((r) => setTimeout(r, 20));
