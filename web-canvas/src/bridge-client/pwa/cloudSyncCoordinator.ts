@@ -36,15 +36,46 @@ export interface CloudSyncCoordinatorOptions {
 
 const SYNC_STATE_PREFIX = 'keyleaf:cloud_sync_state:v1:';
 const MAX_PENDING_OPS = 2_000;
+const MAX_ACKNOWLEDGED_OP_IDS = 2_000;
+const MAX_DEFERRED_REMOTE_ENTITIES = 500;
 const PUSH_BATCH_SIZE = 100;
 const PULL_PAGE_LIMIT = 500;
 const MAX_PULL_PAGES_PER_SYNC = 100;
+
+const BYPASS_PENDING_DEFERRAL_OP_KINDS: ReadonlySet<CloudSyncOpRecord['opKind']> = new Set([
+  'rebalance_lecture_keys',
+  'delete_course',
+  'delete_lecture',
+]);
 
 interface PersistedCloudSyncState {
   lastServerSeq: number;
   pendingOps: CloudSyncOpInput[];
   blockRevisions: Record<string, number>;
   bootstrapped: boolean;
+  acknowledgedClientOpIds?: string[];
+}
+
+function pendingEntityKey(lectureId: string | undefined, entityId: string): string {
+  return `${lectureId ?? ''}::${entityId}`;
+}
+
+function collectInputOpEntityKeys(op: CloudSyncOpInput): string[] {
+  const keys = [pendingEntityKey(op.lectureId, op.entityId)];
+  const repId = op.payload.replacement?.id;
+  if (typeof repId === 'string' && repId.length > 0 && repId !== op.entityId) {
+    keys.push(pendingEntityKey(op.lectureId, repId));
+  }
+  return keys;
+}
+
+function collectRecordOpEntityKeys(op: CloudSyncOpRecord): string[] {
+  const keys = [pendingEntityKey(op.lectureId, op.entityId)];
+  const repId = op.payload.replacement?.id;
+  if (typeof repId === 'string' && repId.length > 0 && repId !== op.entityId) {
+    keys.push(pendingEntityKey(op.lectureId, repId));
+  }
+  return keys;
 }
 
 function getDefaultStorage(): Storage | null {
@@ -81,6 +112,8 @@ export class CloudSyncCoordinator {
   private pendingOps: CloudSyncOpInput[] = [];
   private blockRevisions: Record<string, number> = {};
   private bootstrapped = false;
+  private acknowledgedClientOpIds = new Set<string>();
+  private deferredRemoteOpsByEntity = new Map<string, CloudSyncOpRecord[]>();
 
   private status: CloudSyncStatus = 'local';
   private lastSyncedAt: number | null = null;
@@ -134,6 +167,8 @@ export class CloudSyncCoordinator {
       this.inFlightBatchCount = 0;
       this.blockRevisions = {};
       this.bootstrapped = false;
+      this.acknowledgedClientOpIds.clear();
+      this.deferredRemoteOpsByEntity.clear();
       this.lastSyncedAt = null;
       this.lastError = null;
       this.setStatus('local');
@@ -152,18 +187,49 @@ export class CloudSyncCoordinator {
     this.ensureScopeLoaded();
     if (this.pendingOps.length === 0 || !this.client.hasAuthConfigured()) return;
     this.clearFlushTimer();
+    const scopeAtStart = this.activeScopeKey;
     const batch = this.pendingOps.slice(0, PUSH_BATCH_SIZE);
+    const batchById = new Map(batch.map((op) => [op.clientOpId, op]));
     void this.client
       .pushOps(batch, { keepalive: true })
       .then((pushRes) => {
-        if (this.disposed) return;
-        const acked = new Set(
-          pushRes.results
-            .filter((r) => r.outcome === 'APPLIED' || r.outcome === 'DUPLICATE')
-            .map((r) => r.clientOpId),
-        );
+        if (this.disposed || this.activeScopeKey !== scopeAtStart) return;
+        const acked = new Set<string>();
+        const unblockedKeys = new Set<string>();
+        for (const res of pushRes.results) {
+          if (res.outcome !== 'APPLIED' && res.outcome !== 'DUPLICATE') continue;
+          acked.add(res.clientOpId);
+          this.recordAcknowledgedClientOpId(res.clientOpId);
+          const matchedOp = batchById.get(res.clientOpId);
+          if (matchedOp) {
+            if (res.revision !== null) {
+              const prevRev = this.blockRevisions[matchedOp.entityId];
+              if (prevRev === undefined || res.revision > prevRev) {
+                this.blockRevisions[matchedOp.entityId] = res.revision;
+              }
+            }
+            for (const key of collectInputOpEntityKeys(matchedOp)) {
+              if (this.pruneDeferredRemoteOpsForKey(key, res.outcome, res.serverSeq)) {
+                unblockedKeys.add(key);
+              }
+            }
+          }
+        }
         if (acked.size > 0) {
+          if (this.inFlightBatchCount > 0) {
+            let removedFromInFlight = 0;
+            const inFlightLimit = Math.min(this.inFlightBatchCount, this.pendingOps.length);
+            for (let i = 0; i < inFlightLimit; i += 1) {
+              if (acked.has(this.pendingOps[i]!.clientOpId)) {
+                removedFromInFlight += 1;
+              }
+            }
+            this.inFlightBatchCount = Math.max(0, this.inFlightBatchCount - removedFromInFlight);
+          }
           this.pendingOps = this.pendingOps.filter((op) => !acked.has(op.clientOpId));
+          if (unblockedKeys.size > 0) {
+            this.replayDeferredRemoteOpsForKeys(unblockedKeys);
+          }
           this.persistState();
           this.emitChange();
         }
@@ -289,7 +355,7 @@ export class CloudSyncCoordinator {
       this.setStatus('syncing');
       try {
         // 1. Pull remote ops first so local state converges before pushing.
-        const pulledCount = await this.pullAllRemoteOps();
+        const pulledCount = await this.pullAllRemoteOps(false);
 
         // 2. First-login bootstrap: if remote has zero history and we haven't bootstrapped yet,
         //    upload existing local courses, lectures, blocks, and preferences.
@@ -313,7 +379,9 @@ export class CloudSyncCoordinator {
 
         // 3. Push queued local ops in bounded batches of <= 100.
         const rebalanceLectureIds = new Set<string>();
+        const convergenceEntityKeys = new Set<string>();
         let needsConvergencePull = false;
+        let pushedAny = false;
 
         while (this.pendingOps.length > 0 && !this.disposed) {
           const batch = this.pendingOps.slice(0, PUSH_BATCH_SIZE);
@@ -324,6 +392,7 @@ export class CloudSyncCoordinator {
           } finally {
             this.inFlightBatchCount = 0;
           }
+          pushedAny = true;
 
           const resultByClientOpId = new Map(pushRes.results.map((r) => [r.clientOpId, r]));
           const remaining: CloudSyncOpInput[] = [];
@@ -336,21 +405,51 @@ export class CloudSyncCoordinator {
               continue;
             }
             if (res.outcome === 'APPLIED' || res.outcome === 'DUPLICATE') {
+              this.recordAcknowledgedClientOpId(op.clientOpId);
               if (res.revision !== null) {
-                this.blockRevisions[op.entityId] = res.revision;
+                const prevRev = this.blockRevisions[op.entityId];
+                if (
+                  res.outcome === 'APPLIED' ||
+                  prevRev === undefined ||
+                  res.revision > prevRev
+                ) {
+                  this.blockRevisions[op.entityId] = res.revision;
+                }
+              }
+              for (const key of collectInputOpEntityKeys(op)) {
+                const hasNewerDeferred = this.pruneDeferredRemoteOpsForKey(
+                  key,
+                  res.outcome,
+                  res.serverSeq,
+                );
+                if (hasNewerDeferred) {
+                  convergenceEntityKeys.add(key);
+                } else {
+                  convergenceEntityKeys.delete(key);
+                }
               }
               continue;
             }
             if (res.outcome === 'CONFLICT') {
               if (res.conflictReason === 'USER_LOCKED') {
-                // ADR-003: user_locked blocks win; drop conflicting AI mutation.
+                // ADR-003: user_locked blocks win; drop conflicting AI mutation and converge.
+                for (const key of collectInputOpEntityKeys(op)) {
+                  convergenceEntityKeys.add(key);
+                }
                 continue;
               }
               if (res.conflictReason === 'REVISION_MISMATCH') {
                 needsConvergencePull = true;
+                for (const key of collectInputOpEntityKeys(op)) {
+                  convergenceEntityKeys.add(key);
+                }
                 continue;
               }
-              // Drop terminal validation/already-exists conflict so outbox never wedges.
+              // Drop terminal validation/already-exists conflict so outbox never wedges;
+              // converge any deferred external ops for the entity so remote state is preserved.
+              for (const key of collectInputOpEntityKeys(op)) {
+                convergenceEntityKeys.add(key);
+              }
               continue;
             }
             if (
@@ -380,7 +479,11 @@ export class CloudSyncCoordinator {
               promotedAny = true;
               continue;
             }
-            // NOT_FOUND or INVALID: drop unrecoverable op to avoid infinite retry loop.
+            // NOT_FOUND or INVALID: drop unrecoverable op to avoid infinite retry loop,
+            // and converge any deferred external ops for the entity.
+            for (const key of collectInputOpEntityKeys(op)) {
+              convergenceEntityKeys.add(key);
+            }
           }
 
           const batchIds = new Set(batch.map((op) => op.clientOpId));
@@ -410,9 +513,27 @@ export class CloudSyncCoordinator {
           this.persistState();
         }
 
-        // 5. Pull once more if we pushed ops or saw a revision conflict, advancing lastServerSeq.
-        if (needsConvergencePull || rebalanceLectureIds.size > 0 || pulledCount === 0) {
-          await this.pullAllRemoteOps();
+        // 4b. Replay any Step-1 deferred external ops for entities whose local push conflicted
+        //     or whose pending ops have since been drained (e.g., via keepalive or drop).
+        if (
+          !this.disposed &&
+          (convergenceEntityKeys.size > 0 || this.deferredRemoteOpsByEntity.size > 0)
+        ) {
+          const activePendingKeys = this.collectPendingEntityKeys();
+          for (const key of this.deferredRemoteOpsByEntity.keys()) {
+            if (!activePendingKeys.has(key)) {
+              convergenceEntityKeys.add(key);
+            }
+          }
+          if (convergenceEntityKeys.size > 0) {
+            this.replayDeferredRemoteOpsForKeys(convergenceEntityKeys);
+            this.persistState();
+          }
+        }
+
+        // 5. Pull once more if we pushed ops, saw a revision conflict, or rebalanced, advancing lastServerSeq.
+        if (pushedAny || needsConvergencePull || rebalanceLectureIds.size > 0) {
+          await this.pullAllRemoteOps(needsConvergencePull);
         }
 
         this.lastSyncedAt = this.clock();
@@ -480,10 +601,11 @@ export class CloudSyncCoordinator {
   dispose(): void {
     this.disposed = true;
     this.clearFlushTimer();
+    this.deferredRemoteOpsByEntity.clear();
     this.listeners.clear();
   }
 
-  private async pullAllRemoteOps(): Promise<number> {
+  private async pullAllRemoteOps(allowPendingEntityOverride = false): Promise<number> {
     let totalPulled = 0;
     let pages = 0;
     let hasMore = true;
@@ -493,14 +615,45 @@ export class CloudSyncCoordinator {
       const pulled = await this.client.pullOps(this.lastServerSeq, PULL_PAGE_LIMIT);
       if (pulled.ops.length > 0) {
         totalPulled += pulled.ops.length;
+        const pendingEntityKeys = allowPendingEntityOverride
+          ? null
+          : this.collectPendingEntityKeys();
+        const externalOps: CloudSyncOpRecord[] = [];
         for (const op of pulled.ops) {
+          const isSelfEcho = this.acknowledgedClientOpIds.has(op.clientOpId);
           if (op.resultingRevision !== null) {
-            this.blockRevisions[op.entityId] = op.resultingRevision;
+            const prevRev = this.blockRevisions[op.entityId];
+            if (!isSelfEcho || prevRev === undefined || op.resultingRevision > prevRev) {
+              this.blockRevisions[op.entityId] = op.resultingRevision;
+            }
           }
+          if (isSelfEcho) {
+            continue;
+          }
+          const opKeys = collectRecordOpEntityKeys(op);
+          if (
+            pendingEntityKeys &&
+            pendingEntityKeys.size > 0 &&
+            !BYPASS_PENDING_DEFERRAL_OP_KINDS.has(op.opKind)
+          ) {
+            const matchedPendingKeys = opKeys.filter((k) => pendingEntityKeys.has(k));
+            if (matchedPendingKeys.length > 0) {
+              this.recordDeferredRemoteOp(matchedPendingKeys, op);
+              continue;
+            }
+          }
+          if (allowPendingEntityOverride) {
+            for (const key of opKeys) {
+              this.deferredRemoteOpsByEntity.delete(key);
+            }
+          }
+          externalOps.push(op);
         }
-        const applied = this.storeBridge.applyRemoteSyncOps(pulled.ops);
-        if (applied.changed || applied.preferencesChanged) {
-          this.storeBridge.onRemoteStateApplied(applied);
+        if (externalOps.length > 0) {
+          const applied = this.storeBridge.applyRemoteSyncOps(externalOps);
+          if (applied.changed || applied.preferencesChanged) {
+            this.storeBridge.onRemoteStateApplied(applied);
+          }
         }
       }
       if (pulled.latestSeq > this.lastServerSeq) {
@@ -511,6 +664,113 @@ export class CloudSyncCoordinator {
     }
 
     return totalPulled;
+  }
+
+  private recordAcknowledgedClientOpId(clientOpId: string): void {
+    if (!clientOpId) return;
+    if (this.acknowledgedClientOpIds.has(clientOpId)) {
+      this.acknowledgedClientOpIds.delete(clientOpId);
+    }
+    this.acknowledgedClientOpIds.add(clientOpId);
+    while (this.acknowledgedClientOpIds.size > MAX_ACKNOWLEDGED_OP_IDS) {
+      const oldest = this.acknowledgedClientOpIds.values().next().value;
+      if (oldest === undefined) break;
+      this.acknowledgedClientOpIds.delete(oldest);
+    }
+  }
+
+  private collectPendingEntityKeys(): Set<string> {
+    const keys = new Set<string>();
+    for (const op of this.pendingOps) {
+      for (const key of collectInputOpEntityKeys(op)) {
+        keys.add(key);
+      }
+    }
+    return keys;
+  }
+
+  private recordDeferredRemoteOp(keys: readonly string[], op: CloudSyncOpRecord): void {
+    for (const key of keys) {
+      let bucket = this.deferredRemoteOpsByEntity.get(key);
+      if (!bucket) {
+        bucket = [];
+        this.deferredRemoteOpsByEntity.set(key, bucket);
+      }
+      if (!bucket.some((existing) => existing.serverSeq === op.serverSeq)) {
+        bucket.push(op);
+      }
+    }
+    while (this.deferredRemoteOpsByEntity.size > MAX_DEFERRED_REMOTE_ENTITIES) {
+      const oldestKey = this.deferredRemoteOpsByEntity.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.deferredRemoteOpsByEntity.delete(oldestKey);
+    }
+  }
+
+  private pruneDeferredRemoteOpsForKey(
+    key: string,
+    outcome: 'APPLIED' | 'DUPLICATE',
+    serverSeq: number | null,
+  ): boolean {
+    const deferred = this.deferredRemoteOpsByEntity.get(key);
+    if (!deferred || deferred.length === 0) {
+      return false;
+    }
+    if (outcome === 'APPLIED' && serverSeq === null) {
+      this.deferredRemoteOpsByEntity.delete(key);
+      return false;
+    }
+    const remaining = deferred.filter(
+      (entry) =>
+        !this.acknowledgedClientOpIds.has(entry.clientOpId) &&
+        (serverSeq === null ? outcome === 'DUPLICATE' : entry.serverSeq > serverSeq),
+    );
+    if (remaining.length > 0) {
+      this.deferredRemoteOpsByEntity.set(key, remaining);
+      return true;
+    }
+    this.deferredRemoteOpsByEntity.delete(key);
+    return false;
+  }
+
+  private replayDeferredRemoteOpsForKeys(keys: ReadonlySet<string>): void {
+    const activePendingKeys = this.collectPendingEntityKeys();
+    const bySeq = new Map<number, CloudSyncOpRecord>();
+    for (const key of keys) {
+      if (activePendingKeys.has(key)) continue;
+      const deferred = this.deferredRemoteOpsByEntity.get(key);
+      if (!deferred) continue;
+      this.deferredRemoteOpsByEntity.delete(key);
+      for (const op of deferred) {
+        if (!this.acknowledgedClientOpIds.has(op.clientOpId)) {
+          bySeq.set(op.serverSeq, op);
+        }
+      }
+    }
+    if (bySeq.size === 0) return;
+    const ordered = Array.from(bySeq.values()).sort((a, b) => a.serverSeq - b.serverSeq);
+    const applied = this.storeBridge.applyRemoteSyncOps(ordered);
+    if (applied.changed || applied.preferencesChanged) {
+      this.storeBridge.onRemoteStateApplied(applied);
+    }
+  }
+
+  private getPersistedLastServerSeq(): number {
+    if (this.deferredRemoteOpsByEntity.size === 0) {
+      return this.lastServerSeq;
+    }
+    let minDeferredSeq = Number.POSITIVE_INFINITY;
+    for (const ops of this.deferredRemoteOpsByEntity.values()) {
+      for (const op of ops) {
+        if (op.serverSeq < minDeferredSeq) {
+          minDeferredSeq = op.serverSeq;
+        }
+      }
+    }
+    if (!Number.isFinite(minDeferredSeq)) {
+      return this.lastServerSeq;
+    }
+    return Math.max(0, Math.min(this.lastServerSeq, minDeferredSeq - 1));
   }
 
   private scheduleDebouncedFlush(): void {
@@ -537,6 +797,8 @@ export class CloudSyncCoordinator {
     this.pendingOps = [];
     this.blockRevisions = {};
     this.bootstrapped = false;
+    this.acknowledgedClientOpIds.clear();
+    this.deferredRemoteOpsByEntity.clear();
 
     if (!this.storage) return;
     try {
@@ -562,6 +824,13 @@ export class CloudSyncCoordinator {
         this.blockRevisions = { ...parsed.blockRevisions };
       }
       this.bootstrapped = parsed.bootstrapped === true;
+      if (Array.isArray(parsed.acknowledgedClientOpIds)) {
+        for (const rawId of parsed.acknowledgedClientOpIds.slice(-MAX_ACKNOWLEDGED_OP_IDS)) {
+          if (typeof rawId === 'string' && rawId.length > 0) {
+            this.acknowledgedClientOpIds.add(rawId);
+          }
+        }
+      }
     } catch {
       // Ignore malformed stored sync state
     }
@@ -570,10 +839,11 @@ export class CloudSyncCoordinator {
   private persistState(): void {
     if (!this.storage || !this.activeScopeKey) return;
     const payload: PersistedCloudSyncState = {
-      lastServerSeq: this.lastServerSeq,
+      lastServerSeq: this.getPersistedLastServerSeq(),
       pendingOps: this.pendingOps,
       blockRevisions: this.blockRevisions,
       bootstrapped: this.bootstrapped,
+      acknowledgedClientOpIds: Array.from(this.acknowledgedClientOpIds),
     };
     try {
       this.storage.setItem(`${SYNC_STATE_PREFIX}${this.activeScopeKey}`, JSON.stringify(payload));

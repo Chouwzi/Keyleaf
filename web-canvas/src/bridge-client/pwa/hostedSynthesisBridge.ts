@@ -164,6 +164,36 @@ const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
   'note',
 ]);
 
+let hostedBlockIdSeq = 0;
+
+function randomBlockIdSuffix(): string {
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    const bytes = new Uint8Array(4);
+    globalThis.crypto.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      hex += bytes[i]!.toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  return Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+}
+
+function mintHostedBlockId(nowMs: number, usedIds: Set<string>): string {
+  const safeTs = Number.isFinite(nowMs) && nowMs >= 0 ? Math.floor(nowMs) : Date.now();
+  let candidate = '';
+  do {
+    hostedBlockIdSeq = (hostedBlockIdSeq + 1) % 1_000_000_000;
+    candidate = `blk_${safeTs}_${hostedBlockIdSeq}_${randomBlockIdSuffix()}`;
+  } while (usedIds.has(candidate));
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function hasNonZeroTimestamp(block: Pick<NoteBlock, 'audioStartMs' | 'audioEndMs'> | undefined): boolean {
+  return Boolean(block && (block.audioStartMs > 0 || block.audioEndMs > 0));
+}
+
 function materializeNoteBlock(
   lectureId: string,
   payload: CloudSanitizedBlockPayload | null | undefined,
@@ -187,11 +217,12 @@ function materializeNoteBlock(
     safeStatus = 'stable';
   }
 
+  const hasExistingTimestamp = hasNonZeroTimestamp(existing);
+  const hasDefaultTimestamp = options.defaultAudioStartMs > 0 || options.defaultAudioEndMs > 0;
   const modelTimestampUnset =
-    !existing &&
-    options.defaultAudioStartMs > 0 &&
     payload.audioStartMs === 0 &&
-    payload.audioEndMs === 0;
+    payload.audioEndMs === 0 &&
+    (hasExistingTimestamp || (!existing && hasDefaultTimestamp));
   const audioStartMs =
     !modelTimestampUnset &&
     typeof payload.audioStartMs === 'number' &&
@@ -253,6 +284,8 @@ export function convertCloudMutationsToBlockDeltas(
     defaultAudioEndMs?: number;
     style?: NoteSummaryStyle;
     demoteDegenerateTables?: boolean;
+    mintUniqueIds?: boolean;
+    idMap?: Map<string, string>;
   },
 ): BlockDelta[] {
   if (!Array.isArray(mutations) || mutations.length === 0) {
@@ -261,13 +294,51 @@ export function convertCloudMutationsToBlockDeltas(
 
   const existingById = new Map<string, NoteBlock>();
   const blockedIds = new Set<string>(options.protectedBlockIds ?? []);
+  const usedIds = new Set<string>(options.protectedBlockIds ?? []);
   for (const block of options.existingBlocks) {
     existingById.set(block.id, block);
+    usedIds.add(block.id);
     if (
       isScreenCaptureBlock(block) ||
       (!options.allowUserLocked && block.status === 'user_locked')
     ) {
       blockedIds.add(block.id);
+    }
+  }
+
+  // Pre-scan batch target IDs so inserts/replacements never collide with IDs retracted, updated,
+  // or replaced elsewhere in the same batch (regardless of relative ordering), and locate the
+  // first retracted block's non-zero timestamp as a fallback for unanchored polish/rebuild inserts.
+  let firstRetractedTimestampBlock: NoteBlock | undefined;
+  for (const mutation of mutations) {
+    if (!mutation || typeof mutation !== 'object') continue;
+    if (mutation.type === 'retract' && typeof mutation.blockId === 'string' && mutation.blockId) {
+      usedIds.add(mutation.blockId);
+      if (!firstRetractedTimestampBlock && !blockedIds.has(mutation.blockId)) {
+        const candidate = existingById.get(mutation.blockId);
+        if (hasNonZeroTimestamp(candidate)) {
+          firstRetractedTimestampBlock = candidate;
+        }
+      }
+    } else if (
+      mutation.type === 'replace' &&
+      typeof mutation.retractedBlockId === 'string' &&
+      mutation.retractedBlockId
+    ) {
+      usedIds.add(mutation.retractedBlockId);
+      if (!firstRetractedTimestampBlock && !blockedIds.has(mutation.retractedBlockId)) {
+        const candidate = existingById.get(mutation.retractedBlockId);
+        if (hasNonZeroTimestamp(candidate)) {
+          firstRetractedTimestampBlock = candidate;
+        }
+      }
+    } else if (
+      mutation.type === 'update' &&
+      mutation.block &&
+      typeof mutation.block.id === 'string' &&
+      mutation.block.id
+    ) {
+      usedIds.add(mutation.block.id);
     }
   }
 
@@ -277,8 +348,64 @@ export function convertCloudMutationsToBlockDeltas(
     defaultAudioStartMs: options.defaultAudioStartMs ?? 0,
     defaultAudioEndMs: options.defaultAudioEndMs ?? options.defaultAudioStartMs ?? 0,
   };
+  const mintUniqueIds = options.mintUniqueIds === true;
+  const idMap = options.idMap ?? new Map<string, string>();
+  const chainTailByRawId = new Map<string, string>();
+  const materializedById = new Map<string, NoteBlock>();
 
-  const expandNormalized = (baseBlock: NoteBlock): NoteBlock[] => {
+  const allocateNewBlockId = (rawId: string): string => {
+    if (mintUniqueIds || usedIds.has(rawId)) {
+      const minted = mintHostedBlockId(options.nowMs, usedIds);
+      idMap.set(rawId, minted);
+      return minted;
+    }
+    usedIds.add(rawId);
+    return rawId;
+  };
+
+  const resolveAfterBlockId = (rawAfter: string | null | undefined): string | null => {
+    if (typeof rawAfter !== 'string' || rawAfter.trim().length === 0) return null;
+    return chainTailByRawId.get(rawAfter) ?? idMap.get(rawAfter) ?? rawAfter;
+  };
+
+  const resolveInsertDefaults = (
+    payload: CloudSanitizedBlockPayload,
+    resolvedAfterBlockId: string | null,
+  ) => {
+    if (
+      defaults.defaultAudioStartMs === 0 &&
+      defaults.defaultAudioEndMs === 0 &&
+      payload.audioStartMs === 0 &&
+      payload.audioEndMs === 0
+    ) {
+      const anchor = resolvedAfterBlockId
+        ? (materializedById.get(resolvedAfterBlockId) ?? existingById.get(resolvedAfterBlockId))
+        : undefined;
+      if (hasNonZeroTimestamp(anchor)) {
+        return {
+          ...defaults,
+          defaultAudioStartMs: anchor!.audioStartMs,
+          defaultAudioEndMs: Math.max(anchor!.audioStartMs, anchor!.audioEndMs),
+        };
+      }
+      if (firstRetractedTimestampBlock) {
+        return {
+          ...defaults,
+          defaultAudioStartMs: firstRetractedTimestampBlock.audioStartMs,
+          defaultAudioEndMs: Math.max(
+            firstRetractedTimestampBlock.audioStartMs,
+            firstRetractedTimestampBlock.audioEndMs,
+          ),
+        };
+      }
+    }
+    return defaults;
+  };
+
+  const normalizeAndExpand = (
+    baseBlock: NoteBlock,
+    allocatePrimaryId: boolean,
+  ): NoteBlock[] => {
     const normalized = normalizeOpContentToAtomicBlocks({
       type: baseBlock.type,
       contentMd: baseBlock.contentMd,
@@ -288,15 +415,28 @@ export function convertCloudMutationsToBlockDeltas(
       demoteDegenerateTables: options.demoteDegenerateTables === true,
     });
     if (normalized.length === 0) return [];
-    return normalized.map((part, idx) => ({
-      ...baseBlock,
-      id: idx === 0 ? baseBlock.id : `${baseBlock.id}_p${idx}`,
-      sortKey: idx === 0 ? baseBlock.sortKey : '',
-      type: part.type,
-      contentMd: part.contentMd,
-      codeLang: part.codeLang,
-      calloutKind: part.calloutKind,
-    }));
+    const primaryId = allocatePrimaryId ? allocateNewBlockId(baseBlock.id) : baseBlock.id;
+    return normalized.map((part, idx) => {
+      let partId = primaryId;
+      if (idx > 0) {
+        const candidate = `${primaryId}_p${idx}`;
+        if (mintUniqueIds || usedIds.has(candidate)) {
+          partId = mintHostedBlockId(options.nowMs, usedIds);
+        } else {
+          usedIds.add(candidate);
+          partId = candidate;
+        }
+      }
+      return {
+        ...baseBlock,
+        id: partId,
+        sortKey: idx === 0 ? baseBlock.sortKey : '',
+        type: part.type,
+        contentMd: part.contentMd,
+        codeLang: part.codeLang,
+        calloutKind: part.calloutKind,
+      };
+    });
   };
 
   const pushOverflowInserts = (deltas: BlockDelta[], expanded: readonly NoteBlock[]): void => {
@@ -312,29 +452,34 @@ export function convertCloudMutationsToBlockDeltas(
     }
   };
 
+  const recordMaterialized = (expanded: readonly NoteBlock[]): void => {
+    for (const part of expanded) {
+      materializedById.set(part.id, part);
+    }
+  };
+
   const deltas: BlockDelta[] = [];
   for (const mutation of mutations) {
     if (!mutation || typeof mutation !== 'object') continue;
     switch (mutation.type) {
       case 'insert': {
-        if (
-          !mutation.block ||
-          !mutation.block.id ||
-          blockedIds.has(mutation.block.id) ||
-          isScreenCaptureBlock(mutation.block)
-        ) {
+        if (!mutation.block || !mutation.block.id || isScreenCaptureBlock(mutation.block)) {
           break;
         }
-        const block = materializeNoteBlock(lectureId, mutation.block, undefined, defaults);
-        if (!block) break;
-        const expanded = expandNormalized(block);
+        const resolvedAfterBlockId = resolveAfterBlockId(mutation.afterBlockId);
+        const insertDefaults = resolveInsertDefaults(mutation.block, resolvedAfterBlockId);
+        const rawBlock = materializeNoteBlock(lectureId, mutation.block, undefined, insertDefaults);
+        if (!rawBlock) break;
+        const expanded = normalizeAndExpand(rawBlock, true);
         if (expanded.length === 0) break;
         deltas.push({
           type: 'insert',
-          afterBlockId: typeof mutation.afterBlockId === 'string' ? mutation.afterBlockId : null,
+          afterBlockId: resolvedAfterBlockId,
           block: expanded[0]!,
         });
         pushOverflowInserts(deltas, expanded);
+        recordMaterialized(expanded);
+        chainTailByRawId.set(rawBlock.id, expanded[expanded.length - 1]!.id);
         break;
       }
       case 'update': {
@@ -350,17 +495,22 @@ export function convertCloudMutationsToBlockDeltas(
         if (!existing || existing.status === 'retracted') break;
         const block = materializeNoteBlock(lectureId, mutation.block, existing, defaults);
         if (!block) break;
-        const expanded = expandNormalized(block);
+        const expanded = normalizeAndExpand(block, false);
         if (expanded.length === 0) break;
         deltas.push({
           type: 'update',
           block: expanded[0]!,
         });
         pushOverflowInserts(deltas, expanded);
+        recordMaterialized(expanded);
+        if (expanded.length > 1) {
+          chainTailByRawId.set(existing.id, expanded[expanded.length - 1]!.id);
+        }
         break;
       }
       case 'retract': {
         if (typeof mutation.blockId !== 'string' || !mutation.blockId || blockedIds.has(mutation.blockId)) break;
+        usedIds.add(mutation.blockId);
         deltas.push({
           type: 'retract',
           blockId: mutation.blockId,
@@ -374,21 +524,20 @@ export function convertCloudMutationsToBlockDeltas(
           !mutation.replacement ||
           !mutation.replacement.id ||
           blockedIds.has(mutation.retractedBlockId) ||
-          blockedIds.has(mutation.replacement.id) ||
           isScreenCaptureBlock(mutation.replacement)
         ) {
           break;
         }
         const existing = existingById.get(mutation.retractedBlockId);
         if (!existing || existing.status === 'retracted') break;
-        const replacement = materializeNoteBlock(
+        const rawReplacement = materializeNoteBlock(
           lectureId,
           mutation.replacement,
           existing,
           defaults,
         );
-        if (!replacement) break;
-        const expanded = expandNormalized(replacement);
+        if (!rawReplacement) break;
+        const expanded = normalizeAndExpand(rawReplacement, true);
         if (expanded.length === 0) break;
         deltas.push({
           type: 'replace',
@@ -396,6 +545,10 @@ export function convertCloudMutationsToBlockDeltas(
           replacement: expanded[0]!,
         });
         pushOverflowInserts(deltas, expanded);
+        recordMaterialized(expanded);
+        const tailId = expanded[expanded.length - 1]!.id;
+        chainTailByRawId.set(rawReplacement.id, tailId);
+        chainTailByRawId.set(mutation.retractedBlockId, tailId);
         break;
       }
     }
@@ -495,6 +648,7 @@ export class HostedSynthesisBridge {
       input.signal,
     );
 
+    const idMap = new Map<string, string>();
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
       protectedBlockIds: input.protectedBlockIds,
@@ -504,7 +658,16 @@ export class HostedSynthesisBridge {
       defaultAudioEndMs: input.endMs,
       style: input.preferences?.summaryStyle,
       demoteDegenerateTables: true,
+      mintUniqueIds: true,
+      idMap,
     });
+    const visualCues: VisualCue[] = (Array.isArray(result.visualCues) ? result.visualCues : []).map(
+      (cue) => {
+        const alias = typeof cue.anchorBlockAlias === 'string' ? cue.anchorBlockAlias.trim() : '';
+        const remapped = alias ? idMap.get(alias) : undefined;
+        return remapped ? { ...cue, anchorBlockAlias: remapped } : cue;
+      },
+    );
 
     return {
       verbatimTranscript: typeof result.verbatimTranscript === 'string' ? result.verbatimTranscript : '',
@@ -514,7 +677,7 @@ export class HostedSynthesisBridge {
         ? result.skippedLockedBlockIds
         : [],
       fallbackModelUsed,
-      visualCues: Array.isArray(result.visualCues) ? result.visualCues : [],
+      visualCues,
     };
   }
 
@@ -560,6 +723,7 @@ export class HostedSynthesisBridge {
       nowMs: this.clock(),
       style: input.preferences?.summaryStyle,
       demoteDegenerateTables: true,
+      mintUniqueIds: true,
     });
 
     const suggestedQuestions = sanitizeSuggestedQuestions(result.suggestedQuestions);
@@ -641,6 +805,7 @@ export class HostedSynthesisBridge {
       };
     }
 
+    const idMap = new Map<string, string>();
     const deltas = convertCloudMutationsToBlockDeltas(input.lectureId, result.mutations, {
       existingBlocks: input.existingBlocks,
       protectedBlockIds: input.protectedBlockIds,
@@ -649,14 +814,19 @@ export class HostedSynthesisBridge {
       nowMs: this.clock(),
       style: input.preferences?.summaryStyle,
       demoteDegenerateTables: true,
+      mintUniqueIds: true,
+      idMap,
     });
     const citations: QaCitation[] = (Array.isArray(result.citations) ? result.citations : [])
       .filter((c): c is NonNullable<typeof c> => Boolean(c && typeof c === 'object' && typeof c.label === 'string'))
-      .map((c) => ({
-        label: c.label,
-        blockId: c.blockId ?? null,
-        audioStartMs: c.audioStartMs ?? null,
-      }));
+      .map((c) => {
+        const rawBlockId = typeof c.blockId === 'string' ? c.blockId : null;
+        return {
+          label: c.label,
+          blockId: rawBlockId ? (idMap.get(rawBlockId) ?? rawBlockId) : null,
+          audioStartMs: c.audioStartMs ?? null,
+        };
+      });
 
     return {
       answerMd: typeof result.answerMd === 'string' ? result.answerMd.trim() : '',

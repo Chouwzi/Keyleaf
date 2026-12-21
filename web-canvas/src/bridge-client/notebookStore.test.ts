@@ -382,6 +382,116 @@ describe('NotebookStore', () => {
     expect(pcStore2.getInternalSettings().cfAccessClientSecret).toBe('cf-byok-session-only');
     expect(normalizeStudioPreferences({ micSensitivity: 999 }, DEFAULT_STUDIO_PREFERENCES).micSensitivity).toBe(100);
   });
+
+  it('normalizes same-ID retract+insert, insert-before-retract, and same-ID replace into safe updates without wiping blocks or violating user_locked', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Distributed Systems', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'Consensus');
+    const [k1, k2, k3] = FractionalIndex.generateEvenKeys(3);
+
+    store.applyBlockDeltas(lecture.id, [
+      { type: 'insert', block: makeBlock({ id: 'b1', lectureId: lecture.id, sortKey: k1, contentMd: 'Block 1' }) },
+      { type: 'insert', afterBlockId: 'b1', block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: k2, contentMd: 'Block 2' }) },
+      { type: 'insert', afterBlockId: 'b2', block: makeBlock({ id: 'b3', lectureId: lecture.id, sortKey: k3, contentMd: 'Block 3', status: 'user_locked' }) },
+    ]);
+
+    // 1. Same-batch retract(b2) + insert(b2) collapses to update(b2)
+    const appliedRetractInsert = store.applyBlockDeltas(lecture.id, [
+      { type: 'retract', blockId: 'b2', reason: 'polish' },
+      {
+        type: 'insert',
+        afterBlockId: 'b1',
+        block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: k2, contentMd: 'Block 2 polished', revision: 2 }),
+      },
+    ]);
+    expect(appliedRetractInsert).toHaveLength(1);
+    expect(appliedRetractInsert[0]?.type).toBe('update');
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2')?.contentMd).toBe('Block 2 polished');
+
+    // 2. Same-batch insert(b2) BEFORE retract(b2) preserves the new b2 as an update instead of wiping it
+    const appliedInsertBeforeRetract = store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'insert',
+        afterBlockId: 'b1',
+        block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: '', contentMd: 'Block 2 insert-first', revision: 3 }),
+      },
+      { type: 'retract', blockId: 'b2', reason: 'polish' },
+    ]);
+    expect(appliedInsertBeforeRetract).toHaveLength(1);
+    expect(appliedInsertBeforeRetract[0]?.type).toBe('update');
+    const updatedB2 = store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2');
+    expect(updatedB2?.contentMd).toBe('Block 2 insert-first');
+    expect(updatedB2?.sortKey).toBeTruthy();
+
+    // 3. Same-ID replace(b2 -> b2) converts cleanly to update(b2) and preserves sortKey when omitted
+    const appliedSameIdReplace = store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'replace',
+        retractedBlockId: 'b2',
+        replacement: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: '', contentMd: 'Block 2 self-replaced', revision: 4 }),
+      },
+    ]);
+    expect(appliedSameIdReplace).toHaveLength(1);
+    expect(appliedSameIdReplace[0]?.type).toBe('update');
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2')?.contentMd).toBe('Block 2 self-replaced');
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2')?.sortKey).toBe(updatedB2?.sortKey);
+
+    // 4. Standalone duplicate insert without retract stays ignored, and user_locked resists insert+retract
+    const dupOnly = store.applyBlockDeltas(lecture.id, [
+      { type: 'insert', block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: k2, contentMd: 'Dup ignored' }) },
+      { type: 'insert', block: makeBlock({ id: 'b3', lectureId: lecture.id, sortKey: k3, contentMd: 'AI overwrite locked' }) },
+      { type: 'retract', blockId: 'b3' },
+    ]);
+    expect(dupOnly).toHaveLength(0);
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2')?.contentMd).toBe('Block 2 self-replaced');
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b3')?.contentMd).toBe('Block 3');
+
+    // 5. Brand-new block inserted then retracted in the same batch still ends up retracted
+    store.applyBlockDeltas(lecture.id, [
+      { type: 'insert', block: makeBlock({ id: 'b_ephemeral', lectureId: lecture.id, sortKey: '', contentMd: 'Temp' }) },
+      { type: 'retract', blockId: 'b_ephemeral' },
+    ]);
+    expect(store.getActiveBlocks(lecture.id).some((b) => b.id === 'b_ephemeral')).toBe(false);
+
+    // 6. Replace whose replacement.id already exists at another slot never duplicates IDs
+    const dupReplace = store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'replace',
+        retractedBlockId: 'b2',
+        replacement: makeBlock({ id: 'b1', lectureId: lecture.id, sortKey: k2, contentMd: 'Collision' }),
+      },
+    ]);
+    expect(dupReplace).toHaveLength(0);
+    expect(store.getActiveBlocks(lecture.id).filter((b) => b.id === 'b1')).toHaveLength(1);
+
+    // 7. Idempotent replay of remote replace_block never duplicates the replacement block ID
+    const remoteReplaceOp = {
+      serverSeq: 42,
+      userId: 'u_test',
+      clientOpId: 'op_rep_b2_b4',
+      lectureId: lecture.id,
+      entityType: 'note_block' as const,
+      entityId: 'b2',
+      opKind: 'replace_block' as const,
+      actor: 'ai_synthesis' as const,
+      baseRevision: 4,
+      resultingRevision: 5,
+      rebalanceEpoch: null,
+      payload: {
+        replacement: {
+          id: 'b4_replaced',
+          sortKey: k2,
+          type: 'paragraph' as const,
+          contentMd: 'Replaced remotely',
+          status: 'stable' as const,
+        },
+      },
+      createdAt: 5000,
+    };
+    store.applyRemoteSyncOps([remoteReplaceOp]);
+    store.applyRemoteSyncOps([remoteReplaceOp]);
+    expect(store.getActiveBlocks(lecture.id).filter((b) => b.id === 'b4_replaced')).toHaveLength(1);
+  });
 });
 
 describe('InMemoryHostLink + DefaultHostRuntime', () => {

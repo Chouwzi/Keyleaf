@@ -14,6 +14,7 @@ import {
 import { OpLogSyncEngine } from '../src/opLogSync';
 import {
   CloudApiError,
+  ENTITY_ID_REGEX,
   USER_ERROR_MESSAGES,
   validateUpstreamUrl,
   type WorkerEnv,
@@ -2491,5 +2492,466 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     const bfLegacyPrompt = capturedSystems[2]!;
     expect(bfLegacyPrompt).toContain('Delta & No Dupes');
     expect(bfLegacyPrompt).toContain('BACKFILL_GAP_RULE');
+  });
+
+  test('polish, rebuild, and chunk_synthesis forward audioStartMs/audioEndMs in existingBlocks and include MUTATION FIELD MAP with unique-ID and timestamp rules', async () => {
+    const capturedByAction: Record<
+      string,
+      { system: string; existingBlocks: Array<Record<string, unknown>> }
+    > = {};
+
+    const module = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-placeholder',
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          system_instruction?: { parts?: Array<{ text?: string }> };
+          contents?: Array<{ parts?: Array<{ text?: string }> }>;
+        };
+        const system = body.system_instruction?.parts?.[0]?.text ?? '';
+        const ctx = JSON.parse(body.contents?.[0]?.parts?.[0]?.text ?? '{}') as {
+          action?: string;
+          existingBlocks?: Array<Record<string, unknown>>;
+        };
+        if (ctx.action) {
+          capturedByAction[ctx.action] = {
+            system,
+            existingBlocks: ctx.existingBlocks ?? [],
+          };
+        }
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"mutations":[]}' }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+
+    const existingBlocks: SynthesisContextBlock[] = [
+      {
+        id: 'blk-t1',
+        sortKey: '0001V',
+        type: 'h2',
+        contentMd: 'Dynamic Programming',
+        status: 'stable',
+        audioStartMs: 42_000,
+        audioEndMs: 68_500,
+      },
+      {
+        id: 'blk-t2',
+        sortKey: '0002V',
+        type: 'paragraph',
+        contentMd: 'Optimal substructure and overlapping subproblems.',
+        status: 'draft',
+        audioStartMs: 91_000,
+      },
+      {
+        id: 'blk-t3',
+        sortKey: '0003V',
+        type: 'bullet',
+        contentMd: '- Memoization caches results.',
+        status: 'draft',
+      },
+    ];
+
+    for (const action of ['polish', 'rebuild', 'chunk_synthesis'] as const) {
+      await module.synthesize({
+        action,
+        lectureId: 'lec-timestamps',
+        existingBlocks,
+      });
+    }
+
+    for (const action of ['polish', 'rebuild', 'chunk_synthesis'] as const) {
+      const cap = capturedByAction[action];
+      expect(cap).toBeDefined();
+      expect(cap!.system).toContain('MUTATION FIELD MAP');
+      expect(cap!.system).toContain('fresh unique id');
+      expect(cap!.system).toContain('NEVER reuse any existingBlocks id or any retracted id');
+      expect(cap!.system).toContain('audioStartMs');
+      expect(cap!.system).toContain('audioEndMs');
+      expect(cap!.existingBlocks).toHaveLength(3);
+      expect(cap!.existingBlocks[0]?.['id']).toBe('blk-t1');
+      expect(cap!.existingBlocks[0]?.['audioStartMs']).toBe(42_000);
+      expect(cap!.existingBlocks[0]?.['audioEndMs']).toBe(68_500);
+      expect(cap!.existingBlocks[1]?.['id']).toBe('blk-t2');
+      expect(cap!.existingBlocks[1]?.['audioStartMs']).toBe(91_000);
+      expect(cap!.existingBlocks[1]?.['audioEndMs']).toBe(91_000);
+      expect(cap!.existingBlocks[2]?.['id']).toBe('blk-t3');
+      expect(cap!.existingBlocks[2]?.['audioStartMs']).toBe(0);
+      expect(cap!.existingBlocks[2]?.['audioEndMs']).toBe(0);
+    }
+  });
+
+  test('sanitizeAiMutations preserves replace/insert with drifted alias fields and missing/invalid IDs while enforcing user_locked and screen_capture guards', () => {
+    const locked = new Set(['blk-locked', 'blk-cap']);
+    const raw = [
+      // replace using blockId + block aliases (instead of retractedBlockId + replacement)
+      {
+        type: 'replace',
+        blockId: 'b-old-1',
+        reason: 'tighten prose',
+        block: {
+          id: 'b-new-1',
+          type: 'paragraph',
+          contentMd: 'Concise replacement body.',
+          audioStartMs: 12_000,
+          audioEndMs: 18_000,
+          status: 'stable',
+        },
+      },
+      // replace using target_id + block with missing block.id -> deterministically minted valid ID
+      {
+        type: 'replace',
+        target_id: 'b-old-2',
+        block: {
+          type: 'bullet',
+          contentMd: '- Cleaned bullet without explicit id.',
+          audioStartMs: 18_000,
+          audioEndMs: 24_000,
+        },
+      },
+      // replace using drifted alias targeting a user_locked block -> MUST still be rejected!
+      {
+        type: 'replace',
+        blockId: 'blk-locked',
+        block: {
+          id: 'b-sneaky-1',
+          type: 'paragraph',
+          contentMd: 'Must not touch locked block.',
+        },
+      },
+      // replace whose replacement id collides with user_locked -> MUST still be rejected!
+      {
+        type: 'replace',
+        block_id: 'b-old-3',
+        block: {
+          id: 'blk-locked',
+          type: 'paragraph',
+          contentMd: 'Must not impersonate locked block.',
+        },
+      },
+      // replace trying to forge a screen_capture block -> MUST be dropped!
+      {
+        type: 'replace',
+        targetId: 'b-old-4',
+        block: {
+          id: 'b-fake-cap',
+          type: 'code',
+          codeLang: 'screen_capture',
+          contentMd: '{"schemaVersion":1}',
+        },
+      },
+      // insert using replacement alias + invalid id, followed by chained insert referencing that invalid id
+      {
+        type: 'insert',
+        afterBlockId: 'b-new-1',
+        replacement: {
+          id: 'invalid id with spaces!',
+          type: 'paragraph',
+          contentMd: 'Recovered insert from replacement alias.',
+          audioStartMs: 24_000,
+          audioEndMs: 30_000,
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'invalid id with spaces!',
+        block: {
+          type: 'bullet',
+          contentMd: '- Chained bullet with omitted id.',
+          audioStartMs: 30_000,
+          audioEndMs: 35_000,
+        },
+      },
+    ];
+
+    const res = sanitizeAiMutations(raw, locked);
+    expect(res.skippedLockedBlockIds).toEqual(['blk-locked']);
+    expect(res.mutations).toHaveLength(4);
+
+    // 1. Drifted replace (blockId + block) keeps non-colliding valid ID
+    expect(res.mutations[0]?.type).toBe('replace');
+    if (res.mutations[0]?.type === 'replace') {
+      expect(res.mutations[0].retractedBlockId).toBe('b-old-1');
+      expect(res.mutations[0].reason).toBe('tighten prose');
+      expect(res.mutations[0].replacement.id).toBe('b-new-1');
+      expect(res.mutations[0].replacement.audioStartMs).toBe(12_000);
+      expect(res.mutations[0].replacement.audioEndMs).toBe(18_000);
+    }
+
+    // 2. Drifted replace (target_id + block without id) mints valid unique ID
+    expect(res.mutations[1]?.type).toBe('replace');
+    if (res.mutations[1]?.type === 'replace') {
+      expect(res.mutations[1].retractedBlockId).toBe('b-old-2');
+      expect(ENTITY_ID_REGEX.test(res.mutations[1].replacement.id)).toBe(true);
+      expect(res.mutations[1].replacement.id).not.toBe('b-old-2');
+    }
+
+    // 3 & 4. Insert from replacement alias with invalid id + chained insert with missing id
+    expect(res.mutations[2]?.type).toBe('insert');
+    expect(res.mutations[3]?.type).toBe('insert');
+    if (res.mutations[2]?.type === 'insert' && res.mutations[3]?.type === 'insert') {
+      const mintedFirst = res.mutations[2].block.id;
+      const mintedSecond = res.mutations[3].block.id;
+      expect(ENTITY_ID_REGEX.test(mintedFirst)).toBe(true);
+      expect(ENTITY_ID_REGEX.test(mintedSecond)).toBe(true);
+      expect(mintedFirst).not.toBe(mintedSecond);
+      expect(res.mutations[2].afterBlockId).toBe('b-new-1');
+      expect(res.mutations[3].afterBlockId).toBe(mintedFirst);
+    }
+  });
+
+  test('sanitizeAiMutations and NoteSynthesisModule disambiguate same-batch retract+insert, replace(X->X), and existingBlockIds collisions while preserving chained afterBlockId, citations, and visualCues', async () => {
+    // 1. Same-batch retract(X) + insert(X) + chained insert(afterBlockId: X)
+    const retractThenInsertRaw = [
+      { type: 'retract', blockId: 'b-1', reason: 'polish rewrite', supersededBy: 'b-1' },
+      {
+        type: 'insert',
+        afterBlockId: 'h-1',
+        block: {
+          id: 'b-1',
+          type: 'paragraph',
+          contentMd: 'Rewritten core mechanism.',
+          audioStartMs: 15_000,
+          audioEndMs: 22_000,
+        },
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'b-1',
+        block: {
+          id: 'b-2',
+          type: 'bullet',
+          contentMd: '- Follow-up point anchored to rewritten block.',
+          audioStartMs: 22_000,
+          audioEndMs: 28_000,
+        },
+      },
+    ];
+    const rtiFirst = sanitizeAiMutations(retractThenInsertRaw, new Set());
+    const rtiSecond = sanitizeAiMutations(retractThenInsertRaw, new Set());
+    expect(rtiFirst.mutations).toHaveLength(3);
+    expect(rtiFirst.mutations[0]?.type).toBe('retract');
+    expect(rtiFirst.mutations[1]?.type).toBe('insert');
+    expect(rtiFirst.mutations[2]?.type).toBe('insert');
+    if (
+      rtiFirst.mutations[0]?.type === 'retract' &&
+      rtiFirst.mutations[1]?.type === 'insert' &&
+      rtiFirst.mutations[2]?.type === 'insert'
+    ) {
+      const minted = rtiFirst.mutations[1].block.id;
+      expect(minted).not.toBe('b-1');
+      expect(ENTITY_ID_REGEX.test(minted)).toBe(true);
+      expect(rtiFirst.mutations[0].blockId).toBe('b-1');
+      expect(rtiFirst.mutations[0].supersededBy).toBe(minted);
+      expect(rtiFirst.mutations[1].afterBlockId).toBe('h-1');
+      expect(rtiFirst.mutations[2].afterBlockId).toBe(minted);
+      expect(rtiFirst.mutations[2].block.id).toBe('b-2');
+      expect(rtiFirst.absorbedBlockIdMap['b-1']).toBe(minted);
+      // Deterministic minting across repeated invocations
+      expect(rtiSecond.mutations[1]?.type === 'insert' && rtiSecond.mutations[1].block.id).toBe(
+        minted,
+      );
+    }
+
+    // 2. Same-batch replace(X -> X) + chained insert(afterBlockId: X)
+    const selfReplaceRes = sanitizeAiMutations(
+      [
+        {
+          type: 'replace',
+          retractedBlockId: 'b-self',
+          replacement: {
+            id: 'b-self',
+            type: 'paragraph',
+            contentMd: 'Polished in-place replacement.',
+            audioStartMs: 30_000,
+            audioEndMs: 40_000,
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'b-self',
+          block: {
+            id: 'b-after-self',
+            type: 'bullet',
+            contentMd: '- Chained after self-replace.',
+            audioStartMs: 40_000,
+            audioEndMs: 45_000,
+          },
+        },
+      ],
+      new Set(),
+    );
+    expect(selfReplaceRes.mutations).toHaveLength(2);
+    if (
+      selfReplaceRes.mutations[0]?.type === 'replace' &&
+      selfReplaceRes.mutations[1]?.type === 'insert'
+    ) {
+      const minted = selfReplaceRes.mutations[0].replacement.id;
+      expect(selfReplaceRes.mutations[0].retractedBlockId).toBe('b-self');
+      expect(minted).not.toBe('b-self');
+      expect(ENTITY_ID_REGEX.test(minted)).toBe(true);
+      expect(selfReplaceRes.mutations[1].afterBlockId).toBe(minted);
+      expect(selfReplaceRes.mutations[1].block.id).toBe('b-after-self');
+      expect(selfReplaceRes.absorbedBlockIdMap['b-self']).toBe(minted);
+    }
+
+    // 3. Insert BEFORE retract of the same ID still disambiguates cleanly
+    const insertBeforeRetract = sanitizeAiMutations(
+      [
+        {
+          type: 'insert',
+          afterBlockId: null,
+          block: { id: 'b-flip', type: 'paragraph', contentMd: 'Fresh draft.' },
+        },
+        { type: 'retract', blockId: 'b-flip', reason: 'superseded' },
+      ],
+      new Set(),
+    );
+    expect(insertBeforeRetract.mutations).toHaveLength(2);
+    if (
+      insertBeforeRetract.mutations[0]?.type === 'insert' &&
+      insertBeforeRetract.mutations[1]?.type === 'retract'
+    ) {
+      expect(insertBeforeRetract.mutations[0].block.id).not.toBe('b-flip');
+      expect(ENTITY_ID_REGEX.test(insertBeforeRetract.mutations[0].block.id)).toBe(true);
+      expect(insertBeforeRetract.mutations[1].blockId).toBe('b-flip');
+    }
+
+    // 4. End-to-end NoteSynthesisModule: insert colliding with existingBlockIds remaps ID,
+    //    preserves anchor on colliding insert (no self-loop), chains subsequent afterBlockId,
+    //    remaps citations & visualCues, and keeps user_locked protection + pure-delete ask intact.
+    const existingBlocks: SynthesisContextBlock[] = [
+      {
+        id: 'blk-existing',
+        sortKey: '0001V',
+        type: 'paragraph',
+        contentMd: 'Original paragraph.',
+        status: 'draft',
+        audioStartMs: 10_000,
+        audioEndMs: 20_000,
+      },
+      {
+        id: 'blk-locked',
+        sortKey: '0002V',
+        type: 'paragraph',
+        contentMd: 'User locked note.',
+        status: 'user_locked',
+        audioStartMs: 20_000,
+        audioEndMs: 25_000,
+      },
+    ];
+
+    let nextPayload: Record<string, unknown> = {
+      verbatimTranscript: 'Look at the diagram on slide 3.',
+      answerMd: null,
+      citations: [{ label: 'Slide 3 note', blockId: 'blk-existing', audioStartMs: 26_000 }],
+      visualCues: [
+        {
+          intent: 'visual_deixis',
+          targetRef: 'Slide 3 diagram',
+          temporalHint: 'now',
+          anchorBlockAlias: 'blk-existing',
+          utteranceOffsetMs: 26_000,
+          confidence: 0.92,
+        },
+      ],
+      mutations: [
+        {
+          type: 'insert',
+          afterBlockId: 'blk-existing',
+          block: {
+            id: 'blk-existing',
+            type: 'paragraph',
+            contentMd: 'New note mistakenly reusing existing id.',
+            audioStartMs: 26_000,
+            audioEndMs: 32_000,
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'blk-existing',
+          block: {
+            id: 'blk-chain',
+            type: 'bullet',
+            contentMd: '- Chained bullet following colliding insert.',
+            audioStartMs: 32_000,
+            audioEndMs: 38_000,
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'blk-existing',
+          block: {
+            id: 'blk-locked',
+            type: 'paragraph',
+            contentMd: 'Should remain blocked by user_locked guard.',
+          },
+        },
+      ],
+    };
+
+    const synthMod = new NoteSynthesisModule({
+      geminiApiKey: 'test-gemini-collision',
+      fetchFn: (async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(nextPayload) }] } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch,
+    });
+
+    const chunkRes = await synthMod.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-collision',
+      enableVisualCues: true,
+      existingBlocks,
+    });
+
+    expect(chunkRes.skippedLockedBlockIds).toEqual(['blk-locked']);
+    expect(chunkRes.mutations).toHaveLength(2);
+    expect(chunkRes.mutations[0]?.type).toBe('insert');
+    expect(chunkRes.mutations[1]?.type).toBe('insert');
+    if (chunkRes.mutations[0]?.type === 'insert' && chunkRes.mutations[1]?.type === 'insert') {
+      const minted = chunkRes.mutations[0].block.id;
+      expect(minted).not.toBe('blk-existing');
+      expect(ENTITY_ID_REGEX.test(minted)).toBe(true);
+      // First insert still anchors after the existing block (no self-reference)
+      expect(chunkRes.mutations[0].afterBlockId).toBe('blk-existing');
+      // Subsequent insert chains off the newly minted block ID
+      expect(chunkRes.mutations[1].afterBlockId).toBe(minted);
+      expect(chunkRes.mutations[1].block.id).toBe('blk-chain');
+      // Citations and visualCues remap to the minted block ID
+      expect(chunkRes.citations).toEqual([
+        { label: 'Slide 3 note', blockId: minted, audioStartMs: 26_000 },
+      ]);
+      expect(chunkRes.visualCues?.[0]?.anchorBlockAlias).toBe(minted);
+    }
+
+    // 5. Pure-delete ask guard stays intact even if a rogue insert collides with existingBlockIds
+    nextPayload = {
+      verbatimTranscript: '',
+      answerMd: 'Nothing deleted.',
+      citations: [{ label: 'Original', blockId: 'blk-existing', audioStartMs: 10_000 }],
+      mutations: [
+        {
+          type: 'insert',
+          afterBlockId: 'blk-existing',
+          block: { id: 'blk-existing', type: 'paragraph', contentMd: 'Rogue hallucinated insert' },
+        },
+      ],
+    };
+    const pureDeleteRes = await synthMod.synthesize({
+      action: 'ask',
+      lectureId: 'lec-collision',
+      question: 'Delete the original paragraph',
+      existingBlocks,
+    });
+    expect(pureDeleteRes.mutations).toHaveLength(0);
+    expect(pureDeleteRes.citations).toEqual([
+      { label: 'Original', blockId: 'blk-existing', audioStartMs: 10_000 },
+    ]);
   });
 });

@@ -2645,6 +2645,27 @@ export function computeSalientGroundingOverlap(
 }
 
 /**
+ * Extracts folded salient prose tokens from active blocks using `tokenizeNfcSalient`
+ * (markdown-stripped, stop-word-filtered, CJK bigram-aware, Vietnamese diacritic-folded).
+ * Used by `passesMonotonicGate` in `auto`/`study` modes to detect destructive prose wipes
+ * on conceptual lectures that contain few or zero numbers/math/code.
+ */
+export function extractSalientProseTokens(blocks: readonly NoteBlock[]): Set<string> {
+  const out = new Set<string>();
+  for (const b of blocks) {
+    if (b.status === 'retracted') continue;
+    const rawTokens = tokenizeNfcSalient(b.contentMd);
+    for (const tok of rawTokens) {
+      const folded = CJK_RE.test(tok) ? tok : foldVietnameseDiacritics(tok);
+      if (folded.length > 0 && !STOP_WORDS.has(folded)) {
+        out.add(folded);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Layer 4 Document Redundancy & Structural Integrity Auditor (Style-Aware).
  */
 export function auditDocumentRedundancy(
