@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { Editor } from '@tiptap/core';
+import type { Editor } from '@tiptap/core';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,22 +9,20 @@ import type {
 } from '../bridge-client/projectionCore';
 import type {
   ApplyPatchOpsPayload,
+  BlockDelta,
   NoteBlock,
 } from '../bridge-client/types';
 import { LivingEditor } from './LivingEditor';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-let container: HTMLElement | null = null;
-let root: Root | null = null;
-
-function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
+function createRaceBlock(id: string, contentMd: string, extra: Partial<NoteBlock> = {}): NoteBlock {
   return {
-    id: 'b1',
+    id,
     lectureId: 'lec_1',
     sortKey: 'a0',
     type: 'paragraph',
-    contentMd: 'First block',
+    contentMd,
     codeLang: null,
     calloutKind: null,
     audioStartMs: 1000,
@@ -33,36 +31,141 @@ function makeBlock(overrides: Partial<NoteBlock>): NoteBlock {
     supersededBy: null,
     revision: 1,
     updatedAt: 1000,
-    ...overrides,
+    ...extra,
+  };
+}
+
+interface RaceMountOptions {
+  mode?: 'live' | 'edit';
+  hydrateGeneration?: number;
+  omitHydrateGeneration?: boolean;
+  withAttach?: boolean;
+}
+
+const activeCleanups: Array<() => void> = [];
+
+async function mountRaceEditor(initialBlocks: NoteBlock[], opts: RaceMountOptions = {}) {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const reactRoot: Root = createRoot(host);
+  let sink: EditorProjectionSink | null = null;
+  let currentBlocks = initialBlocks;
+  let currentMode: 'live' | 'edit' = opts.mode ?? 'live';
+  let currentGen: number | undefined = opts.omitHydrateGeneration
+    ? undefined
+    : (opts.hydrateGeneration ?? 1);
+
+  const attachEditor = opts.withAttach
+    ? (incoming: EditorProjectionSink): EditorAttachmentHandle => {
+        sink = incoming;
+        return {
+          notifyCompositionEnd: vi.fn(),
+          detach: () => {
+            if (sink === incoming) sink = null;
+          },
+        };
+      }
+    : undefined;
+
+  const render = async (next?: {
+    blocks?: NoteBlock[];
+    patch?: ApplyPatchOpsPayload | null;
+    hydrateGeneration?: number | undefined;
+    mode?: 'live' | 'edit';
+  }) => {
+    if (next?.blocks !== undefined) currentBlocks = next.blocks;
+    if (next && 'hydrateGeneration' in next) currentGen = next.hydrateGeneration;
+    if (next?.mode !== undefined) currentMode = next.mode;
+    const pendingPatch = next?.patch ?? null;
+    const snapshotBlocks = currentBlocks;
+    await act(async () => {
+      reactRoot.render(
+        <LivingEditor
+          lectureId="lec_1"
+          revision={pendingPatch?.revision ?? snapshotBlocks.length}
+          hydrateGeneration={currentGen}
+          blocks={snapshotBlocks}
+          pendingPatch={pendingPatch}
+          attachEditor={attachEditor}
+          mode={currentMode}
+          theme="light"
+          activePlaybackMs={null}
+          highlightedBlockId={null}
+          onSeekAudio={vi.fn()}
+          onPatchConsumed={
+            pendingPatch
+              ? () => {
+                  void render({ blocks: snapshotBlocks, patch: null });
+                }
+              : undefined
+          }
+        />,
+      );
+      await Promise.resolve();
+    });
+  };
+
+  let disposed = false;
+  const unmount = () => {
+    if (disposed) return;
+    disposed = true;
+    act(() => {
+      reactRoot.unmount();
+    });
+    host.remove();
+  };
+  activeCleanups.push(unmount);
+
+  await render({ blocks: initialBlocks, patch: null });
+
+  return {
+    host,
+    render,
+    unmount,
+    getSink: () => sink,
+    getEditor: () => (host.querySelector('.tiptap') as (HTMLElement & { editor: Editor }) | null)?.editor ?? null,
+    applyPatch: (blocks: NoteBlock[], revision: number, mutations: BlockDelta[]) =>
+      render({ blocks, patch: { lectureId: 'lec_1', revision, mutations } }),
+    deliverAttached: async (revision: number, mutations: BlockDelta[]) => {
+      await act(async () => {
+        sink!.applyBlockDeltas({ lectureId: 'lec_1', revision, mutations });
+        await Promise.resolve();
+      });
+    },
+    advance: async (ms: number) => {
+      await act(async () => {
+        vi.advanceTimersByTime(ms);
+        await Promise.resolve();
+      });
+    },
+    blockIds: () =>
+      Array.from(host.querySelectorAll('[data-block-id]')).map((el) =>
+        el.getAttribute('data-block-id'),
+      ),
+    textOf: (id: string) => host.querySelector(`[data-block-id="${id}"]`)?.textContent ?? null,
+    hasStrike: (id: string) => host.querySelector(`[data-block-id="${id}"] .vn-strike-layer`) !== null,
   };
 }
 
 describe('LivingEditor same-ID retract/insert race and attachEditor hydration', () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    Element.prototype.animate = vi.fn(() => {
-      const finished = Promise.resolve() as unknown as Promise<Animation>;
-      return {
-        cancel: vi.fn(),
-        finish: vi.fn(),
-        finished,
-      } as unknown as Animation;
-    });
+    Element.prototype.animate = vi.fn(
+      () =>
+        ({
+          cancel: vi.fn(),
+          finish: vi.fn(),
+          finished: Promise.resolve(),
+        }) as unknown as Animation,
+    );
     vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue([
       { top: 10, left: 10, width: 120, height: 18, right: 130, bottom: 28 } as DOMRect,
     ] as unknown as DOMRectList);
   });
 
   afterEach(() => {
-    if (root) {
-      act(() => {
-        root!.unmount();
-      });
-      root = null;
-    }
-    if (container) {
-      container.remove();
-      container = null;
+    while (activeCleanups.length > 0) {
+      activeCleanups.pop()?.();
     }
     document.body.innerHTML = '';
     vi.useRealTimers();
@@ -70,530 +173,234 @@ describe('LivingEditor same-ID retract/insert race and attachEditor hydration', 
   });
 
   it('keeps same-ID block rendered without strike animation when retract(X) and insert(X) arrive in the same patch, and allows follow-up updates', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
+    const b1 = createRaceBlock('b1', 'Intro', { sortKey: 'a0' });
+    const xOld = createRaceBlock('b_x', 'Old X draft', { sortKey: 'a1' });
+    const b3 = createRaceBlock('b3', 'Outro', { sortKey: 'a2' });
+    const xNew = createRaceBlock('b_x', 'Polished X v2', { sortKey: 'a1', revision: 2 });
+    const xV3 = createRaceBlock('b_x', 'Polished X v3', { sortKey: 'a1', revision: 3 });
 
-    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Intro' });
-    const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Old X draft' });
-    const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Outro' });
-    const xNew = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Polished X v2', revision: 2 });
-    const xV3 = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Polished X v3', revision: 3 });
+    const h = await mountRaceEditor([b1, xOld, b3]);
+    await h.applyPatch([b1, xNew, b3], 2, [
+      { type: 'retract', blockId: 'b_x', reason: 'Rewrite' },
+      { type: 'insert', afterBlockId: 'b1', block: xNew },
+    ]);
 
-    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={pendingPatch?.revision ?? 1}
-            hydrateGeneration={1}
-            blocks={blocks}
-            pendingPatch={pendingPatch}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-            onPatchConsumed={() => {
-              void renderWith(blocks, null);
-            }}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
+    expect(h.hasStrike('b_x')).toBe(false);
+    expect(h.textOf('b_x')).toContain('Polished X v2');
 
-    await renderWith([b1, xOld, b3], null);
+    await h.advance(1500);
+    expect(h.blockIds()).toEqual(['b1', 'b_x', 'b3']);
+    expect(h.textOf('b_x')).toContain('Polished X v2');
 
-    await renderWith([b1, xNew, b3], {
-      lectureId: 'lec_1',
-      revision: 2,
-      mutations: [
-        { type: 'retract', blockId: 'b_x', reason: 'Rewrite' },
-        { type: 'insert', afterBlockId: 'b1', block: xNew },
-      ],
-    });
-
-    // No strike overlay should start when same-batch insert cancels the queued retract
-    expect(container.querySelector('[data-block-id="b_x"] .vn-strike-layer')).toBeNull();
-    expect(container.querySelector('[data-block-id="b_x"]')?.textContent).toContain('Polished X v2');
-
-    // After full retract animation window elapses, b_x MUST still be rendered in ProseMirror
-    await act(async () => {
-      vi.advanceTimersByTime(1500);
-      await Promise.resolve();
-    });
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1', 'b_x', 'b3']);
-    expect(container.querySelector('[data-block-id="b_x"]')?.textContent).toContain('Polished X v2');
-
-    // Subsequent update on b_x must NOT be dropped by stale replacedDeferredRef state
-    await renderWith([b1, xV3, b3], {
-      lectureId: 'lec_1',
-      revision: 3,
-      mutations: [{ type: 'update', block: xV3 }],
-    });
-    expect(container.querySelector('[data-block-id="b_x"]')?.textContent).toContain('Polished X v3');
+    await h.applyPatch([b1, xV3, b3], 3, [{ type: 'update', block: xV3 }]);
+    expect(h.textOf('b_x')).toContain('Polished X v3');
   });
 
-  it('aborts stale delayed retract deletion when insert(X) arrives mid-animation (Phase 1/2 and Phase 3 collapse)', async () => {
-    for (const insertDelayMs of [200, 800]) {
-      container = document.createElement('div');
-      document.body.appendChild(container);
-      root = createRoot(container);
-
-      const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Anchor' });
-      const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Retracting draft' });
-      const b3 = makeBlock({ id: 'b3', sortKey: 'a2', contentMd: 'Tail' });
-      const xRevived = makeBlock({
-        id: 'b_x',
+  it.each([200, 800])(
+    'aborts stale delayed retract deletion when insert(X) arrives at %ims mid-animation',
+    async (insertDelayMs) => {
+      const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+      const xOld = createRaceBlock('b_x', 'Retracting draft', { sortKey: 'a1' });
+      const b3 = createRaceBlock('b3', 'Tail', { sortKey: 'a2' });
+      const xRevived = createRaceBlock('b_x', `Revived at ${insertDelayMs}ms`, {
         sortKey: 'a1',
-        contentMd: `Revived at ${insertDelayMs}ms`,
         revision: 3,
       });
 
-      const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-        await act(async () => {
-          root!.render(
-            <LivingEditor
-              lectureId="lec_1"
-              revision={pendingPatch?.revision ?? 1}
-              hydrateGeneration={1}
-              blocks={blocks}
-              pendingPatch={pendingPatch}
-              mode="live"
-              theme="light"
-              activePlaybackMs={null}
-              highlightedBlockId={null}
-              onSeekAudio={vi.fn()}
-              onPatchConsumed={() => {
-                void renderWith(blocks, null);
-              }}
-            />,
-          );
-          await Promise.resolve();
-        });
-      };
+      const h = await mountRaceEditor([b1, xOld, b3]);
+      await h.applyPatch([b1, b3], 2, [{ type: 'retract', blockId: 'b_x', reason: 'Temporary' }]);
+      await h.advance(insertDelayMs);
+      expect(h.textOf('b_x')).not.toBeNull();
 
-      await renderWith([b1, xOld, b3], null);
+      await h.applyPatch([b1, xRevived, b3], 3, [
+        { type: 'insert', afterBlockId: 'b1', block: xRevived },
+      ]);
+      await h.advance(1500);
 
-      // Patch 1 starts retract animation on b_x
-      await renderWith([b1, b3], {
-        lectureId: 'lec_1',
-        revision: 2,
-        mutations: [{ type: 'retract', blockId: 'b_x', reason: 'Temporary retract' }],
-      });
+      expect(h.blockIds()).toEqual(['b1', 'b_x', 'b3']);
+      expect(h.textOf('b_x')).toContain(`Revived at ${insertDelayMs}ms`);
+      expect(h.hasStrike('b_x')).toBe(false);
+    },
+  );
 
-      // Advance into retract animation (200ms = strike/hold, 800ms = active collapse)
-      await act(async () => {
-        vi.advanceTimersByTime(insertDelayMs);
-        await Promise.resolve();
-      });
-      expect(container.querySelector('[data-block-id="b_x"]')).not.toBeNull();
+  it('still deletes a block when retract(X) -> insert(X) -> retract(X) arrive during the same animation window', async () => {
+    const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+    const xOld = createRaceBlock('b_x', 'Initial X', { sortKey: 'a1' });
+    const xMid = createRaceBlock('b_x', 'Mid X', { sortKey: 'a1', revision: 3 });
 
-      // Patch 2 re-inserts b_x before the 1000ms retract timer fires
-      await renderWith([b1, xRevived, b3], {
-        lectureId: 'lec_1',
-        revision: 3,
-        mutations: [{ type: 'insert', afterBlockId: 'b1', block: xRevived }],
-      });
+    const h = await mountRaceEditor([b1, xOld]);
+    await h.applyPatch([b1], 2, [{ type: 'retract', blockId: 'b_x' }]);
+    await h.advance(200);
+    await h.applyPatch([b1, xMid], 3, [{ type: 'insert', afterBlockId: 'b1', block: xMid }]);
+    await h.advance(200);
+    await h.applyPatch([b1], 4, [{ type: 'retract', blockId: 'b_x' }]);
+    await h.advance(1500);
 
-      // Advance well past 1000ms so the earlier retract's onCommitDelete fires
-      await act(async () => {
-        vi.advanceTimersByTime(1500);
-        await Promise.resolve();
-      });
-
-      expect(
-        Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-          el.getAttribute('data-block-id'),
-        ),
-      ).toEqual(['b1', 'b_x', 'b3']);
-      expect(container.querySelector('[data-block-id="b_x"]')?.textContent).toContain(
-        `Revived at ${insertDelayMs}ms`,
-      );
-      expect(container.querySelector('[data-block-id="b_x"] .vn-strike-layer')).toBeNull();
-
-      act(() => {
-        root!.unmount();
-      });
-      root = null;
-      container.remove();
-      container = null;
-    }
+    expect(h.blockIds()).toEqual(['b1']);
   });
 
-  it('still deletes a block when retract(X) -> insert(X) -> retract(X) all arrive during the same retract animation window', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Anchor' });
-    const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Initial X' });
-    const xMid = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Mid X', revision: 3 });
-
-    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={pendingPatch?.revision ?? 1}
-            hydrateGeneration={1}
-            blocks={blocks}
-            pendingPatch={pendingPatch}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-            onPatchConsumed={() => {
-              void renderWith(blocks, null);
-            }}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
-
-    await renderWith([b1, xOld], null);
-    await renderWith([b1], {
-      lectureId: 'lec_1',
-      revision: 2,
-      mutations: [{ type: 'retract', blockId: 'b_x' }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    await renderWith([b1, xMid], {
-      lectureId: 'lec_1',
-      revision: 3,
-      mutations: [{ type: 'insert', afterBlockId: 'b1', block: xMid }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    await renderWith([b1], {
-      lectureId: 'lec_1',
-      revision: 4,
-      mutations: [{ type: 'retract', blockId: 'b_x' }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(1500);
-      await Promise.resolve();
-    });
-
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1']);
-  });
-
-  it('keeps live blocks intact without full ProseMirror reset when attachEditor.applyBlockDeltas is followed by a metadata-only hydrateGeneration bump, and still hydrates genuinely new blocks', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
-
-    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Block 1' });
-    const b2 = makeBlock({ id: 'b2', sortKey: 'a1', contentMd: 'Live chunk 2', revision: 2 });
-    const b3Remote = makeBlock({
-      id: 'b3_remote',
+  it('keeps live blocks intact without full ProseMirror reset on metadata-only hydrateGeneration bump after attachEditor delta, and still hydrates new remote blocks', async () => {
+    const b1 = createRaceBlock('b1', 'Block 1', { sortKey: 'a0' });
+    const b2 = createRaceBlock('b2', 'Live chunk 2', { sortKey: 'a1', revision: 2 });
+    const b3Remote = createRaceBlock('b3_remote', 'Synced from another device', {
       sortKey: 'a2',
-      contentMd: 'Synced from another device',
       revision: 3,
     });
 
-    let activeSink: EditorProjectionSink | null = null;
-    const attachEditor = (sink: EditorProjectionSink): EditorAttachmentHandle => {
-      activeSink = sink;
-      return {
-        notifyCompositionEnd: vi.fn(),
-        detach: () => {
-          if (activeSink === sink) activeSink = null;
-        },
-      };
-    };
+    const h = await mountRaceEditor([b1], { withAttach: true });
+    expect(h.getSink()).not.toBeNull();
+    const dispatchSpy = vi.spyOn(h.getEditor()!.view, 'dispatch');
 
-    const renderWith = async (hydrateGeneration: number, blocks: NoteBlock[]) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={blocks.length}
-            hydrateGeneration={hydrateGeneration}
-            blocks={blocks}
-            attachEditor={attachEditor}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
-
-    await renderWith(1, [b1]);
-    expect(activeSink).not.toBeNull();
-
-    const body = container.querySelector<HTMLElement & { editor: Editor }>('.tiptap')!;
-    const editor = body.editor;
-    const dispatchSpy = vi.spyOn(editor.view, 'dispatch');
-
-    // Deliver live delta via attachEditor.applyBlockDeltas, then React renders updated blocks at same generation
-    await act(async () => {
-      activeSink!.applyBlockDeltas({
-        lectureId: 'lec_1',
-        revision: 2,
-        mutations: [{ type: 'insert', afterBlockId: 'b1', block: b2 }],
-      });
-      await Promise.resolve();
-    });
-    await renderWith(1, [b1, b2]);
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1', 'b2']);
+    await h.deliverAttached(2, [{ type: 'insert', afterBlockId: 'b1', block: b2 }]);
+    await h.render({ blocks: [b1, b2], hydrateGeneration: 1 });
+    expect(h.blockIds()).toEqual(['b1', 'b2']);
 
     dispatchSpy.mockClear();
-    const b2NodeBeforeReset = container.querySelector('[data-block-id="b2"]');
+    const b2NodeBefore = h.host.querySelector('[data-block-id="b2"]');
 
-    // Metadata-only hydrateGeneration bump with identical blocks MUST NOT tear down or reset ProseMirror
-    await renderWith(2, [b1, b2]);
+    await h.render({ blocks: [b1, b2], hydrateGeneration: 2 });
     expect(dispatchSpy).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-block-id="b2"]')).toBe(b2NodeBeforeReset);
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1', 'b2']);
+    expect(h.host.querySelector('[data-block-id="b2"]')).toBe(b2NodeBefore);
 
-    // Real hydrateGeneration bump with genuinely new remote block MUST still hydrate cleanly
-    await renderWith(3, [b1, b2, b3Remote]);
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1', 'b2', 'b3_remote']);
-    expect(container.querySelector('[data-block-id="b3_remote"]')?.textContent).toContain(
-      'Synced from another device',
-    );
+    await h.render({ blocks: [b1, b2, b3Remote], hydrateGeneration: 3 });
+    expect(h.blockIds()).toEqual(['b1', 'b2', 'b3_remote']);
+    expect(h.textOf('b3_remote')).toContain('Synced from another device');
   });
 
   it('applies replace(X -> Y) synchronously instead of dropping it when DiffEngine is still retracting X after retract->insert', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
+    const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+    const xOld = createRaceBlock('b_x', 'Initial X', { sortKey: 'a1' });
+    const xMid = createRaceBlock('b_x', 'Revived X', { sortKey: 'a1', revision: 3 });
+    const yNew = createRaceBlock('b_y', 'Replacement Y', { sortKey: 'a1', revision: 4 });
 
-    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Anchor' });
-    const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Initial X' });
-    const xMid = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Revived X', revision: 3 });
-    const yNew = makeBlock({ id: 'b_y', sortKey: 'a1', contentMd: 'Replacement Y', revision: 4 });
+    const h = await mountRaceEditor([b1, xOld]);
+    await h.applyPatch([b1], 2, [{ type: 'retract', blockId: 'b_x' }]);
+    await h.advance(200);
+    await h.applyPatch([b1, xMid], 3, [{ type: 'insert', afterBlockId: 'b1', block: xMid }]);
+    await h.advance(200);
+    await h.applyPatch([b1, yNew], 4, [
+      { type: 'replace', retractedBlockId: 'b_x', replacement: yNew },
+    ]);
+    await h.advance(1500);
 
-    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={pendingPatch?.revision ?? 1}
-            hydrateGeneration={1}
-            blocks={blocks}
-            pendingPatch={pendingPatch}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-            onPatchConsumed={() => {
-              void renderWith(blocks, null);
-            }}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
-
-    await renderWith([b1, xOld], null);
-    await renderWith([b1], {
-      lectureId: 'lec_1',
-      revision: 2,
-      mutations: [{ type: 'retract', blockId: 'b_x' }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    await renderWith([b1, xMid], {
-      lectureId: 'lec_1',
-      revision: 3,
-      mutations: [{ type: 'insert', afterBlockId: 'b1', block: xMid }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    await renderWith([b1, yNew], {
-      lectureId: 'lec_1',
-      revision: 4,
-      mutations: [{ type: 'replace', retractedBlockId: 'b_x', replacement: yNew }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(1500);
-      await Promise.resolve();
-    });
-
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1', 'b_y']);
-    expect(container.querySelector('[data-block-id="b_y"]')?.textContent).toContain('Replacement Y');
+    expect(h.blockIds()).toEqual(['b1', 'b_y']);
+    expect(h.textOf('b_y')).toContain('Replacement Y');
   });
 
   it('still deletes X when same-ID replace(X -> X) is cancelled by retract(X) mid-animation', async () => {
-    container = document.createElement('div');
-    document.body.appendChild(container);
-    root = createRoot(container);
+    const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+    const xOld = createRaceBlock('b_x', 'Old X', { sortKey: 'a1' });
+    const xRep = createRaceBlock('b_x', 'Same-ID Replace X', { sortKey: 'a1', revision: 2 });
 
-    const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Anchor' });
-    const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Old X' });
-    const xRep = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Same-ID Replace X', revision: 2 });
+    const h = await mountRaceEditor([b1, xOld]);
+    await h.applyPatch([b1, xRep], 2, [
+      { type: 'replace', retractedBlockId: 'b_x', replacement: xRep },
+    ]);
+    await h.advance(200);
+    await h.applyPatch([b1], 3, [{ type: 'retract', blockId: 'b_x' }]);
+    await h.advance(1500);
 
-    const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-      await act(async () => {
-        root!.render(
-          <LivingEditor
-            lectureId="lec_1"
-            revision={pendingPatch?.revision ?? 1}
-            hydrateGeneration={1}
-            blocks={blocks}
-            pendingPatch={pendingPatch}
-            mode="live"
-            theme="light"
-            activePlaybackMs={null}
-            highlightedBlockId={null}
-            onSeekAudio={vi.fn()}
-            onPatchConsumed={() => {
-              void renderWith(blocks, null);
-            }}
-          />,
-        );
-        await Promise.resolve();
-      });
-    };
-
-    await renderWith([b1, xOld], null);
-    await renderWith([b1, xRep], {
-      lectureId: 'lec_1',
-      revision: 2,
-      mutations: [{ type: 'replace', retractedBlockId: 'b_x', replacement: xRep }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(200);
-      await Promise.resolve();
-    });
-    await renderWith([b1], {
-      lectureId: 'lec_1',
-      revision: 3,
-      mutations: [{ type: 'retract', blockId: 'b_x' }],
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(1500);
-      await Promise.resolve();
-    });
-
-    expect(
-      Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-        el.getAttribute('data-block-id'),
-      ),
-    ).toEqual(['b1']);
+    expect(h.blockIds()).toEqual(['b1']);
   });
 
-  it('deletes X without leaving a zombie block on replace(X -> X) -> insert(X) -> retract(X) during both Phase 1/2 and Phase 3 collapse', async () => {
-    for (const [insertDelayMs, retractStepMs] of [
-      [200, 200],
-      [800, 50],
-    ] as const) {
-      container = document.createElement('div');
-      document.body.appendChild(container);
-      root = createRoot(container);
+  it.each([
+    [200, 200],
+    [800, 50],
+  ] as const)(
+    'deletes X without leaving a zombie block on replace(X -> X) -> insert(X) -> retract(X) (%ims / %ims)',
+    async (insertDelayMs, retractStepMs) => {
+      const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+      const xOld = createRaceBlock('b_x', 'Old X', { sortKey: 'a1' });
+      const xRep = createRaceBlock('b_x', 'Replace X', { sortKey: 'a1', revision: 2 });
+      const xRevived = createRaceBlock('b_x', 'Revived X', { sortKey: 'a1', revision: 3 });
 
-      const b1 = makeBlock({ id: 'b1', sortKey: 'a0', contentMd: 'Anchor' });
-      const xOld = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Old X' });
-      const xRep = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Replace X', revision: 2 });
-      const xRevived = makeBlock({ id: 'b_x', sortKey: 'a1', contentMd: 'Revived X', revision: 3 });
+      const h = await mountRaceEditor([b1, xOld]);
+      await h.applyPatch([b1, xRep], 2, [
+        { type: 'replace', retractedBlockId: 'b_x', replacement: xRep },
+      ]);
+      await h.advance(insertDelayMs);
+      await h.applyPatch([b1, xRevived], 3, [
+        { type: 'insert', afterBlockId: 'b1', block: xRevived },
+      ]);
+      await h.advance(retractStepMs);
+      await h.applyPatch([b1], 4, [{ type: 'retract', blockId: 'b_x' }]);
+      await h.advance(1500);
 
-      const renderWith = async (blocks: NoteBlock[], pendingPatch: ApplyPatchOpsPayload | null) => {
-        await act(async () => {
-          root!.render(
-            <LivingEditor
-              lectureId="lec_1"
-              revision={pendingPatch?.revision ?? 1}
-              hydrateGeneration={1}
-              blocks={blocks}
-              pendingPatch={pendingPatch}
-              mode="live"
-              theme="light"
-              activePlaybackMs={null}
-              highlightedBlockId={null}
-              onSeekAudio={vi.fn()}
-              onPatchConsumed={() => {
-                void renderWith(blocks, null);
-              }}
-            />,
-          );
-          await Promise.resolve();
-        });
-      };
+      expect(h.blockIds()).toEqual(['b1']);
+    },
+  );
 
-      await renderWith([b1, xOld], null);
-      await renderWith([b1, xRep], {
-        lectureId: 'lec_1',
-        revision: 2,
-        mutations: [{ type: 'replace', retractedBlockId: 'b_x', replacement: xRep }],
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(insertDelayMs);
-        await Promise.resolve();
-      });
-      await renderWith([b1, xRevived], {
-        lectureId: 'lec_1',
-        revision: 3,
-        mutations: [{ type: 'insert', afterBlockId: 'b1', block: xRevived }],
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(retractStepMs);
-        await Promise.resolve();
-      });
-      await renderWith([b1], {
-        lectureId: 'lec_1',
-        revision: 4,
-        mutations: [{ type: 'retract', blockId: 'b_x' }],
-      });
-      await act(async () => {
-        vi.advanceTimersByTime(1500);
-        await Promise.resolve();
-      });
+  it('ignores stale retract(X) and stale update(X) while animated replace(X -> Y) is in flight so Y always completes insertion', async () => {
+    for (const staleDelta of [
+      { type: 'retract', blockId: 'b_x', reason: 'stale' } as BlockDelta,
+      {
+        type: 'update',
+        block: createRaceBlock('b_x', 'Stale X update', { sortKey: 'a1', revision: 3 }),
+      } as BlockDelta,
+    ]) {
+      const b1 = createRaceBlock('b1', 'Anchor', { sortKey: 'a0' });
+      const xOld = createRaceBlock('b_x', 'Original X', { sortKey: 'a1' });
+      const yNew = createRaceBlock('b_y', 'Polished Y', { sortKey: 'a1', revision: 2 });
 
-      expect(
-        Array.from(container.querySelectorAll('[data-block-id]')).map((el) =>
-          el.getAttribute('data-block-id'),
-        ),
-      ).toEqual(['b1']);
+      const h = await mountRaceEditor([b1, xOld]);
+      await h.applyPatch([b1, yNew], 2, [
+        { type: 'replace', retractedBlockId: 'b_x', replacement: yNew },
+      ]);
+      await h.advance(200);
+      await h.applyPatch([b1, yNew], 3, [staleDelta]);
+      await h.advance(1500);
 
-      act(() => {
-        root!.unmount();
-      });
-      root = null;
-      container.remove();
-      container = null;
+      expect(h.blockIds()).toEqual(['b1', 'b_y']);
+      expect(h.textOf('b_y')).toContain('Polished Y');
+      h.unmount();
     }
+  });
+
+  it('does not poison blocksSignatureRef when attachEditor deltas are deferred during IME composition and still hydrates on subsequent bump', async () => {
+    const b1 = createRaceBlock('b1', 'Initial prose', { sortKey: 'a0', revision: 1 });
+    const b1Updated = createRaceBlock('b1', 'Polished after composition', {
+      sortKey: 'a0',
+      revision: 2,
+    });
+
+    const h = await mountRaceEditor([b1], { withAttach: true, mode: 'edit' });
+    const editor = h.getEditor()!;
+
+    // Start IME composition on b1 so incoming delta is deferred instead of mutating ProseMirror
+    await act(async () => {
+      editor.commands.setTextSelection(2);
+      editor.view.dom.dispatchEvent(new Event('compositionstart'));
+      await Promise.resolve();
+    });
+
+    await h.deliverAttached(2, [{ type: 'update', block: b1Updated }]);
+    // React renders updated blocks at the same generation while composition is active
+    await h.render({ blocks: [b1Updated], hydrateGeneration: 1 });
+    expect(h.textOf('b1')).toContain('Initial prose');
+
+    // End composition, switch back to live, and bump hydrateGeneration with the same blocks:
+    // ProseMirror MUST NOT skip hydration!
+    await act(async () => {
+      editor.view.dom.dispatchEvent(new Event('compositionend'));
+      await Promise.resolve();
+    });
+    await h.advance(50);
+    await h.render({ blocks: [b1Updated], hydrateGeneration: 2, mode: 'live' });
+
+    expect(h.textOf('b1')).toContain('Polished after composition');
+  });
+
+  it('still hydrates external blocks prop changes when hydrateGeneration is undefined after an attachEditor delta', async () => {
+    const b1 = createRaceBlock('b1', 'Block 1', { sortKey: 'a0', revision: 1 });
+    const b2 = createRaceBlock('b2', 'Attached live block', { sortKey: 'a1', revision: 2 });
+    const b3Ext = createRaceBlock('b3_ext', 'External synced block', { sortKey: 'a2', revision: 3 });
+
+    const h = await mountRaceEditor([b1], { withAttach: true, omitHydrateGeneration: true });
+    await h.deliverAttached(2, [{ type: 'insert', afterBlockId: 'b1', block: b2 }]);
+    // External blocks prop arrives containing BOTH b2 and an extra b3_ext not delivered via attachEditor
+    await h.render({ blocks: [b1, b2, b3Ext] });
+
+    expect(h.blockIds()).toEqual(['b1', 'b2', 'b3_ext']);
+    expect(h.textOf('b3_ext')).toContain('External synced block');
   });
 });

@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { createCloudBackboneWorker } from '../src/index';
-import { estimateDetailedUsageCostUsd, estimateUsageCostUsd } from '../src/modelCatalog';
+import {
+  DEFAULT_DEEP_MODEL_ID,
+  estimateDetailedUsageCostUsd,
+  estimateUsageCostUsd,
+} from '../src/modelCatalog';
 import { NoteSynthesisModule } from '../src/noteSynthesis';
 import type {
   AdminCachePurgeResult,
@@ -34,6 +38,31 @@ function jsonReq(
     headers: mergedHeaders,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+}
+
+function buildTestWorkerEnv(db: SqliteD1TestDatabase, privateJwk: string): WorkerEnv {
+  return {
+    DB: db,
+    R2_AUDIO: new InMemoryR2Bucket(),
+    ENVIRONMENT: 'test',
+    AUTH_JWT_PRIVATE_JWK: privateJwk,
+    ADMIN_BOOTSTRAP_EMAIL: 'usage-admin@keyleaf.dev',
+    ADMIN_BOOTSTRAP_PASSWORD: 'UsageAdmin!2026',
+    GEMINI_API_KEY: 'test-gemini-placeholder',
+  };
+}
+
+function buildGeminiTextResponse(
+  payload: Record<string, unknown>,
+  usageMetadata: Record<string, number>,
+): Response {
+  return new Response(
+    JSON.stringify({
+      candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }],
+      usageMetadata,
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
 }
 
 async function setupAdminAndUsers(params: {
@@ -1057,6 +1086,154 @@ describe('Token Parsing, Cache-Aware Costing, Tenant-Isolated Server Cache & Adm
       expect(((await evilOrigin.json()) as { error: { code: string } }).error.code).toBe(
         'ORIGIN_NOT_ALLOWED',
       );
+    } finally {
+      db.close();
+    }
+  });
+
+  test('SEC-08: synthesis cache key differentiates existingBlocks audioStartMs/audioEndMs and invalidates legacy v1 entries', async () => {
+    const db = await SqliteD1TestDatabase.createMigrated();
+    const privateJwk = await generateTestEs256PrivateJwkJson('cache-sec08-1');
+    let upstreamCalls = 0;
+    const pendingBg: Promise<unknown>[] = [];
+    const ctx: ExecutionContextLike = { waitUntil: (p) => pendingBg.push(p) };
+    const flushBg = async () => {
+      await Promise.all(pendingBg.splice(0));
+    };
+    const sha256Hex = async (value: string): Promise<string> => {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    };
+
+    const worker = createCloudBackboneWorker({
+      clock: () => BASE_NOW,
+      logSink: () => undefined,
+      fetchFn: (async () => {
+        upstreamCalls += 1;
+        return buildGeminiTextResponse(
+          { verbatimTranscript: '', answerMd: `Fresh Polish #${upstreamCalls}`, citations: [], mutations: [] },
+          { promptTokenCount: 500, candidatesTokenCount: 100, totalTokenCount: 600 },
+        );
+      }) as typeof fetch,
+    });
+    const env = buildTestWorkerEnv(db, privateJwk);
+
+    try {
+      const { users } = await setupAdminAndUsers({
+        worker,
+        env,
+        ctx,
+        users: [{ email: 'ts-user@keyleaf.dev', password: 'TsUser!2026', displayName: 'TS User' }],
+      });
+      const user = users[0]!;
+      const modelId = DEFAULT_DEEP_MODEL_ID;
+      const baseBlock = {
+        id: 'blk-ts-1',
+        sortKey: '0001V',
+        type: 'paragraph',
+        status: 'draft',
+        contentMd: 'Dynamic programming memoizes overlapping subproblems.',
+      };
+
+      // Seed a legacy v:1 cache row (pre-PR #136, without audioStartMs/audioEndMs)
+      const legacyV1Key = await sha256Hex(
+        JSON.stringify({
+          v: 1,
+          userId: user.user.id.toLowerCase(),
+          action: 'polish',
+          provider: 'gemini',
+          model: modelId,
+          lectureId: 'lec-ts-cache',
+          question: null,
+          transcriptHint: null,
+          fullTranscript: null,
+          courseGlossary: null,
+          preferences: null,
+          existingBlocks: [
+            [baseBlock.id, baseBlock.sortKey, baseBlock.type, baseBlock.status, baseBlock.contentMd, null, null, null],
+          ],
+        }),
+      );
+      const staleV1Json = JSON.stringify({
+        action: 'polish',
+        lectureId: 'lec-ts-cache',
+        provider: 'gemini',
+        model: modelId,
+        audioDeliveryMode: 'none',
+        verbatimTranscript: '',
+        answerMd: 'STALE_V1_ENTRY',
+        citations: [],
+        mutations: [],
+        skippedLockedBlockIds: [],
+      });
+      await db
+        .prepare(
+          `INSERT INTO synthesis_cache (
+            user_id, cache_key, lecture_id, action, provider, model_id, response_json,
+            size_bytes, input_tokens, output_tokens, thought_tokens, estimated_cost_usd,
+            hit_count, last_hit_at, expires_at, created_at
+          ) VALUES (?, ?, 'lec-ts-cache', 'polish', 'gemini', ?, ?, ?, 500, 100, 0, 0, 0, NULL, ?, ?)`,
+        )
+        .bind(user.user.id.toLowerCase(), legacyV1Key, modelId, staleV1Json, staleV1Json.length, BASE_NOW + 3_600_000, BASE_NOW)
+        .run();
+
+      const postPolish = async (timestamps: { audioStartMs?: number; audioEndMs?: number }) => {
+        const res = await worker.fetch(
+          jsonReq(
+            'https://api.keyleaf.dev/v1/synthesis/polish',
+            'POST',
+            {
+              lectureId: 'lec-ts-cache',
+              model: modelId,
+              existingBlocks: [{ ...baseBlock, ...timestamps }],
+            },
+            { Authorization: `Bearer ${user.accessToken}` },
+          ),
+          env,
+          ctx,
+        );
+        await flushBg();
+        expect(res.status).toBe(200);
+        return {
+          cacheHeader: res.headers.get('x-keyleaf-cache'),
+          body: (await res.json()) as { answerMd: string },
+        };
+      };
+
+      // 1. Omitted timestamps MISS against legacy v:1 row (v:1 -> v:2 invalidation)
+      const first = await postPolish({});
+      expect(first.cacheHeader).toBe('MISS');
+      expect(first.body.answerMd).toBe('Fresh Polish #1');
+      expect(upstreamCalls).toBe(1);
+
+      // 2. Explicit 0/0 matches omitted defaults (HIT)
+      const explicitZero = await postPolish({ audioStartMs: 0, audioEndMs: 0 });
+      expect(explicitZero.cacheHeader).toBe('HIT');
+      expect(explicitZero.body.answerMd).toBe('Fresh Polish #1');
+      expect(upstreamCalls).toBe(1);
+
+      // 3. Changing audioStartMs produces a distinct cache key (MISS)
+      const changedStart = await postPolish({ audioStartMs: 42_000, audioEndMs: 0 });
+      expect(changedStart.cacheHeader).toBe('MISS');
+      expect(changedStart.body.answerMd).toBe('Fresh Polish #2');
+      expect(upstreamCalls).toBe(2);
+
+      // 4. Changing audioEndMs produces another distinct cache key (MISS), then repeats as HIT
+      const changedEnd = await postPolish({ audioStartMs: 42_000, audioEndMs: 68_500 });
+      expect(changedEnd.cacheHeader).toBe('MISS');
+      expect(changedEnd.body.answerMd).toBe('Fresh Polish #3');
+      expect(upstreamCalls).toBe(3);
+
+      const repeatChangedEnd = await postPolish({ audioStartMs: 42_000, audioEndMs: 68_500 });
+      expect(repeatChangedEnd.cacheHeader).toBe('HIT');
+      expect(repeatChangedEnd.body.answerMd).toBe('Fresh Polish #3');
+      expect(upstreamCalls).toBe(3);
+
+      const distinctRow = await db
+        .prepare(`SELECT COUNT(DISTINCT cache_key) AS cnt FROM synthesis_cache WHERE user_id = ?`)
+        .bind(user.user.id.toLowerCase())
+        .first<{ cnt: number }>();
+      expect(Number(distinctRow?.cnt ?? 0)).toBe(4);
     } finally {
       db.close();
     }

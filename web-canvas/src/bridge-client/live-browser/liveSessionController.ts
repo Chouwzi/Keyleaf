@@ -65,10 +65,12 @@ import { importVideoAudio } from './importVideoAudio';
 import {
   applySanitizedOpsToBlocks,
   filterPublicTranscriptSegments,
+  isMutableConsolidationCandidate,
   LiveNoteSynthesisEngine,
   mergeRebuildRollbackBlocks,
   passesMonotonicGate,
   runDeterministicCleanupOps,
+  selectConsolidationWindows,
   type PcAiClientLike,
   type SanitizedPcOp,
 } from './pcAiPipeline';
@@ -127,48 +129,21 @@ const HOSTED_IDLE_LOOKBACK_CONTEXT_COUNT = 6;
 const HOSTED_IDLE_TRAILING_CONTEXT_COUNT = 4;
 const HOSTED_IDLE_OUTLINE_HEADING_LIMIT = 8;
 
-function isHostedIdleMutableCandidate(
-  b: NoteBlock,
-  protectedBlockIds?: ReadonlySet<string>,
-): boolean {
-  return (
-    b.status !== 'retracted' &&
-    b.status !== 'user_locked' &&
-    !isScreenCaptureBlock(b) &&
-    b.type !== 'audio_bookmark' &&
-    b.type !== 'divider' &&
-    !protectedBlockIds?.has(b.id)
-  );
-}
-
 function isHeadingBlockTypeLocal(type: NoteBlock['type']): boolean {
   return type === 'h1' || type === 'h2' || type === 'h3';
 }
 
-function alignHostedChunkEndIndex(
-  candidates: readonly NoteBlock[],
-  start: number,
-  baseSize: number,
-): number {
-  const nominalEnd = Math.min(candidates.length, start + baseSize);
-  if (nominalEnd >= candidates.length || nominalEnd <= start) return nominalEnd;
-  const boundaryTs = candidates[nominalEnd - 1]!.audioStartMs;
-  if (boundaryTs <= 0 || candidates[nominalEnd]!.audioStartMs !== boundaryTs) {
-    return nominalEnd;
-  }
-  for (let delta = 1; delta <= 3 && nominalEnd + delta <= candidates.length; delta += 1) {
-    const nextIdx = nominalEnd + delta;
-    if (nextIdx >= candidates.length || candidates[nextIdx]!.audioStartMs !== boundaryTs) {
-      return nextIdx;
-    }
-  }
-  for (let delta = 1; delta <= 3 && nominalEnd - delta > start; delta += 1) {
-    const prevIdx = nominalEnd - delta;
-    if (candidates[prevIdx - 1]!.audioStartMs !== boundaryTs) {
-      return prevIdx;
-    }
-  }
-  return nominalEnd;
+function buildHostedSourceCorpus(
+  transcriptLines: readonly string[],
+  blocks: readonly NoteBlock[],
+  protectedBlockIds: ReadonlySet<string>,
+): string {
+  return [
+    ...transcriptLines,
+    ...blocks
+      .filter((b) => b.status !== 'retracted' && !protectedBlockIds.has(b.id))
+      .map((b) => (isScreenCaptureBlock(b) ? getScreenCaptureSearchText(b) : b.contentMd)),
+  ].join('\n');
 }
 
 export interface HostedIdleWindowSnapshot {
@@ -188,44 +163,10 @@ export function selectHostedIdleConsolidationWindows(
     protectedBlockIds?: ReadonlySet<string>;
   },
 ): NoteBlock[][] {
-  const allMutable = blocks.filter((b) =>
-    isHostedIdleMutableCandidate(b, options.protectedBlockIds),
-  );
-  let pool = allMutable;
-  if (options.excludeTrailingCount > 0) {
-    const baseCutoff = Math.max(0, allMutable.length - options.excludeTrailingCount);
-    let alignedCutoff = baseCutoff;
-    while (
-      alignedCutoff > 0 &&
-      alignedCutoff < allMutable.length &&
-      allMutable[alignedCutoff - 1]!.audioStartMs > 0 &&
-      allMutable[alignedCutoff - 1]!.audioStartMs === allMutable[alignedCutoff]!.audioStartMs
-    ) {
-      alignedCutoff -= 1;
-    }
-    const alignedPool = allMutable.slice(0, alignedCutoff);
-    const alignedCandidateCount = options.onlyDrafts
-      ? alignedPool.filter((b) => b.status === 'draft').length
-      : alignedPool.length;
-    pool =
-      alignedCandidateCount >= options.minCandidates
-        ? alignedPool
-        : allMutable.slice(0, baseCutoff);
-  }
-
-  const candidates = options.onlyDrafts ? pool.filter((b) => b.status === 'draft') : pool;
-  if (candidates.length < options.minCandidates) return [];
-
-  const windows: NoteBlock[][] = [];
-  let start = 0;
-  while (start < candidates.length) {
-    const end = alignHostedChunkEndIndex(candidates, start, HOSTED_IDLE_CONSOLIDATION_WINDOW_SIZE);
-    const slice = candidates.slice(start, end);
-    start = end;
-    if (slice.length === 0) break;
-    windows.push(slice);
-  }
-  return windows;
+  return selectConsolidationWindows(blocks, {
+    ...options,
+    windowSize: HOSTED_IDLE_CONSOLIDATION_WINDOW_SIZE,
+  });
 }
 
 export function buildHostedIdleWindowSnapshot(
@@ -246,7 +187,7 @@ export function buildHostedIdleWindowSnapshot(
   const liveDraftSlice: NoteBlock[] = [];
   for (const item of draftSlice) {
     const live = activeById.get(item.id);
-    if (!live || !isHostedIdleMutableCandidate(live, options.protectedBlockIds)) continue;
+    if (!live || !isMutableConsolidationCandidate(live, options.protectedBlockIds)) continue;
     if (options.onlyDrafts && live.status !== 'draft') continue;
     liveDraftSlice.push(live);
   }
@@ -328,7 +269,7 @@ function isHostedCasMutableTargetValid(
   const live = expRev === undefined ? undefined : liveById.get(targetId);
   return Boolean(
     live &&
-      isHostedIdleMutableCandidate(live, protectedBlockIds) &&
+      isMutableConsolidationCandidate(live, protectedBlockIds) &&
       live.revision === expRev,
   );
 }
@@ -349,6 +290,87 @@ function isHostedCasAnchorValid(
   return Boolean(live && live.status !== 'retracted' && live.revision === expRev);
 }
 
+function pruneUnsafePairedHostedDeltas(
+  safe: readonly BlockDelta[],
+  options: {
+    failedRetractCount: number;
+    failedMutationCount: number;
+    insertedHeadingIds: ReadonlySet<string>;
+    headingsWithDroppedChildren: Set<string>;
+  },
+): BlockDelta[] {
+  const { failedRetractCount, insertedHeadingIds, headingsWithDroppedChildren } = options;
+  let failedMutationCount = options.failedMutationCount;
+  const hasSafeRetract = safe.some((delta) => delta.type === 'retract');
+  const shouldDropRewriteInserts =
+    failedRetractCount > 0 || (failedMutationCount > 0 && hasSafeRetract);
+  const droppedInsertIds = new Set<string>();
+
+  let filtered: BlockDelta[] = [...safe];
+  if (shouldDropRewriteInserts) {
+    filtered = filtered.filter((delta) => {
+      if (delta.type !== 'insert') return true;
+      const anchor = delta.afterBlockId;
+      if (anchor && droppedInsertIds.has(anchor)) {
+        droppedInsertIds.add(delta.block.id);
+        return false;
+      }
+      if (isHeadingBlockTypeLocal(delta.block.type)) return true;
+      droppedInsertIds.add(delta.block.id);
+      if (anchor && insertedHeadingIds.has(anchor)) {
+        headingsWithDroppedChildren.add(anchor);
+      }
+      return false;
+    });
+    if (droppedInsertIds.size > 0) {
+      failedMutationCount += 1;
+    }
+  }
+
+  if (headingsWithDroppedChildren.size > 0) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const survivingAnchors = new Set<string>();
+      for (const delta of filtered) {
+        if (delta.type === 'insert' && delta.afterBlockId) {
+          survivingAnchors.add(delta.afterBlockId);
+        }
+      }
+      const next: BlockDelta[] = [];
+      for (const delta of filtered) {
+        if (delta.type !== 'insert') {
+          next.push(delta);
+          continue;
+        }
+        const anchor = delta.afterBlockId;
+        const chainedFromDropped = Boolean(anchor && droppedInsertIds.has(anchor));
+        const isOrphanHeading =
+          headingsWithDroppedChildren.has(delta.block.id) &&
+          !survivingAnchors.has(delta.block.id);
+        if (chainedFromDropped || isOrphanHeading) {
+          droppedInsertIds.add(delta.block.id);
+          if (anchor && insertedHeadingIds.has(anchor)) {
+            headingsWithDroppedChildren.add(anchor);
+          }
+          changed = true;
+          continue;
+        }
+        next.push(delta);
+      }
+      filtered = next;
+    }
+    if (droppedInsertIds.size > 0) {
+      failedMutationCount += 1;
+    }
+  }
+
+  if (failedMutationCount > 0) {
+    filtered = filtered.filter((delta) => delta.type !== 'retract');
+  }
+  return filtered;
+}
+
 export function filterHostedCasSafeDeltas(
   deltas: readonly BlockDelta[],
   snapshot: HostedIdleWindowSnapshot,
@@ -366,6 +388,8 @@ export function filterHostedCasSafeDeltas(
 
   const createdIds = new Set<string>();
   const retractedIds = new Set<string>();
+  const insertedHeadingIds = new Set<string>();
+  const headingsWithDroppedChildren = new Set<string>();
   const safe: BlockDelta[] = [];
   let failedRetractCount = 0;
   let failedMutationCount = 0;
@@ -454,36 +478,114 @@ export function filterHostedCasSafeDeltas(
               );
         if (!idValid || !anchorValid) {
           failedMutationCount += 1;
+          if (delta.afterBlockId && insertedHeadingIds.has(delta.afterBlockId)) {
+            headingsWithDroppedChildren.add(delta.afterBlockId);
+          }
           break;
         }
         createdIds.add(newId);
+        if (isHeadingBlockTypeLocal(delta.block.type)) {
+          insertedHeadingIds.add(newId);
+        }
         safe.push(delta);
         break;
       }
     }
   }
 
-  let filtered = safe;
-  if (failedRetractCount > 0) {
-    const droppedInsertIds = new Set<string>();
-    filtered = filtered.filter((delta) => {
-      if (delta.type !== 'insert') return true;
-      if (delta.afterBlockId && droppedInsertIds.has(delta.afterBlockId)) {
-        droppedInsertIds.add(delta.block.id);
-        return false;
-      }
-      if (isHeadingBlockTypeLocal(delta.block.type)) return true;
-      droppedInsertIds.add(delta.block.id);
-      return false;
-    });
-    if (droppedInsertIds.size > 0) {
-      failedMutationCount += 1;
+  return pruneUnsafePairedHostedDeltas(safe, {
+    failedRetractCount,
+    failedMutationCount,
+    insertedHeadingIds,
+    headingsWithDroppedChildren,
+  });
+}
+
+export function filterProtectedHostedDeltas(
+  deltas: readonly BlockDelta[],
+  currentBlocks: readonly NoteBlock[],
+  protectedBlockIds: ReadonlySet<string>,
+): BlockDelta[] {
+  if (deltas.length === 0) return [];
+  const blocked = new Set<string>(protectedBlockIds);
+  for (const b of currentBlocks) {
+    if (b.status === 'user_locked' || isScreenCaptureBlock(b)) {
+      blocked.add(b.id);
     }
   }
-  if (failedMutationCount > 0) {
-    filtered = filtered.filter((delta) => delta.type !== 'retract');
+
+  const insertedHeadingIds = new Set<string>();
+  const headingsWithDroppedChildren = new Set<string>();
+  const droppedInsertIds = new Set<string>();
+  const safe: BlockDelta[] = [];
+  let failedRetractCount = 0;
+  let failedMutationCount = 0;
+
+  for (const delta of deltas) {
+    switch (delta.type) {
+      case 'update': {
+        if (blocked.has(delta.block.id) || isScreenCaptureBlock(delta.block)) {
+          failedMutationCount += 1;
+          break;
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'retract': {
+        if (blocked.has(delta.blockId)) {
+          failedRetractCount += 1;
+          break;
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'replace': {
+        if (
+          blocked.has(delta.retractedBlockId) ||
+          blocked.has(delta.replacement.id) ||
+          isScreenCaptureBlock(delta.replacement)
+        ) {
+          failedRetractCount += 1;
+          failedMutationCount += 1;
+          break;
+        }
+        safe.push(delta);
+        break;
+      }
+      case 'insert': {
+        const chainedFromDropped = Boolean(
+          delta.afterBlockId && droppedInsertIds.has(delta.afterBlockId),
+        );
+        if (
+          blocked.has(delta.block.id) ||
+          isScreenCaptureBlock(delta.block) ||
+          chainedFromDropped
+        ) {
+          failedMutationCount += 1;
+          droppedInsertIds.add(delta.block.id);
+          if (delta.afterBlockId && insertedHeadingIds.has(delta.afterBlockId)) {
+            headingsWithDroppedChildren.add(delta.afterBlockId);
+          }
+          break;
+        }
+        if (isHeadingBlockTypeLocal(delta.block.type)) {
+          insertedHeadingIds.add(delta.block.id);
+        }
+        safe.push(delta);
+        break;
+      }
+    }
   }
-  return filtered;
+
+  if (failedRetractCount === 0 && failedMutationCount === 0) {
+    return safe;
+  }
+  return pruneUnsafePairedHostedDeltas(safe, {
+    failedRetractCount,
+    failedMutationCount,
+    insertedHeadingIds,
+    headingsWithDroppedChildren,
+  });
 }
 
 function applySimulatedInsertDelta(
@@ -558,7 +660,7 @@ export function simulateHostedBlockDeltas(
   const current = [...existingBlocks];
   const blocked = new Set<string>(protectedBlockIds);
   for (const b of current) {
-    if (b.status === 'user_locked') blocked.add(b.id);
+    if (b.status === 'user_locked' || isScreenCaptureBlock(b)) blocked.add(b.id);
   }
   for (const delta of deltas) {
     applySingleSimulatedDelta(current, delta, blocked);
@@ -1520,19 +1622,30 @@ export class LiveSessionController {
       : null;
     if (deltas.length > 0) {
       const currentBlocks = this.store.getBlocks(lectureId);
-      const beforeAudit = auditDocumentRedundancy(currentBlocks, protectedBlockIds, { style });
-      const simBlocks = simulateHostedBlockDeltas(currentBlocks, deltas, protectedBlockIds);
-      const afterAudit = auditDocumentRedundancy(simBlocks, protectedBlockIds, { style });
-      if (
-        passesMonotonicGate(beforeAudit, afterAudit, {
-          style,
-          sourceCorpus,
-          beforeBlocks: currentBlocks,
-          candidateBlocks: simBlocks,
-          scopeBlockIds: cleanupScopeBlockIds,
-        })
-      ) {
-        appliedCount += this.commitHostedBlockDeltas(lectureId, deltas);
+      const effectiveDeltas = filterProtectedHostedDeltas(
+        deltas,
+        currentBlocks,
+        protectedBlockIds,
+      );
+      if (effectiveDeltas.length > 0) {
+        const beforeAudit = auditDocumentRedundancy(currentBlocks, protectedBlockIds, { style });
+        const simBlocks = simulateHostedBlockDeltas(
+          currentBlocks,
+          effectiveDeltas,
+          protectedBlockIds,
+        );
+        const afterAudit = auditDocumentRedundancy(simBlocks, protectedBlockIds, { style });
+        if (
+          passesMonotonicGate(beforeAudit, afterAudit, {
+            style,
+            sourceCorpus,
+            beforeBlocks: currentBlocks,
+            candidateBlocks: simBlocks,
+            scopeBlockIds: cleanupScopeBlockIds,
+          })
+        ) {
+          appliedCount += this.commitHostedBlockDeltas(lectureId, effectiveDeltas);
+        }
       }
     }
 
@@ -3997,12 +4110,6 @@ export class LiveSessionController {
         this.snapshotStore.getRecordSync(lectureId)?.canonicalBlocks ??
         preReviewBlocks;
       const transcriptLines = this.getRecentTranscripts(lectureId);
-      const sourceCorpus = [
-        ...transcriptLines,
-        ...sourceCorpusBlocks
-          .filter((b) => b.status !== 'retracted' && !protectedBlockIds.has(b.id))
-          .map((b) => (isScreenCaptureBlock(b) ? getScreenCaptureSearchText(b) : b.contentMd)),
-      ].join('\n');
 
       let updated = 0;
       if (this.isHostedModeActive() && this.hosted) {
@@ -4019,10 +4126,16 @@ export class LiveSessionController {
         });
         this.hosted.onFallbackModel('deep', polishRes.fallbackModelUsed);
         if (!isCancelled()) {
+          const latestProtected = this.getProtectedBlockIds(lectureId);
+          const sourceCorpus = buildHostedSourceCorpus(
+            transcriptLines,
+            sourceCorpusBlocks,
+            latestProtected,
+          );
           updated = this.commitHostedPolishDeltasWithGate(
             lectureId,
             polishRes.deltas,
-            this.getProtectedBlockIds(lectureId),
+            latestProtected,
             prefs.summaryStyle,
             sourceCorpus,
           );
@@ -4857,12 +4970,11 @@ export class LiveSessionController {
               rebuiltBlocks,
               latestProtected,
             ).map((s) => s.verbatimHeard);
-            const sourceCorpus = [
-              ...latestSafeTranscripts,
-              ...rebuiltBlocks
-                .filter((b) => b.status !== 'retracted' && !latestProtected.has(b.id))
-                .map((b) => (isScreenCaptureBlock(b) ? getScreenCaptureSearchText(b) : b.contentMd)),
-            ].join('\n');
+            const sourceCorpus = buildHostedSourceCorpus(
+              latestSafeTranscripts,
+              rebuiltBlocks,
+              latestProtected,
+            );
             this.commitHostedPolishDeltasWithGate(
               lectureId,
               rebuildRes.deltas,
@@ -5004,14 +5116,11 @@ export class LiveSessionController {
                 postFlightProtected,
               );
               if (safeDeltas.length > 0) {
-                const sourceCorpus = [
-                  ...recentTranscripts,
-                  ...postFlightBlocks
-                    .filter((b) => b.status !== 'retracted' && !postFlightProtected.has(b.id))
-                    .map((b) =>
-                      isScreenCaptureBlock(b) ? getScreenCaptureSearchText(b) : b.contentMd,
-                    ),
-                ].join('\n');
+                const sourceCorpus = buildHostedSourceCorpus(
+                  recentTranscripts,
+                  postFlightBlocks,
+                  postFlightProtected,
+                );
                 this.commitHostedPolishDeltasWithGate(
                   lectureId,
                   safeDeltas,

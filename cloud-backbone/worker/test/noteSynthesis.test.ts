@@ -2819,9 +2819,9 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       expect(insertBeforeRetract.mutations[1].blockId).toBe('b-flip');
     }
 
-    // 4. End-to-end NoteSynthesisModule: insert colliding with existingBlockIds remaps ID,
-    //    preserves anchor on colliding insert (no self-loop), chains subsequent afterBlockId,
-    //    remaps citations & visualCues, and keeps user_locked protection + pure-delete ask intact.
+    // 4. End-to-end NoteSynthesisModule (SEC-07a): insert colliding with an UNTOUCHED existingBlockIds
+    //    entry mints a fresh ID and preserves anchor (no self-loop), WITHOUT hijacking citations,
+    //    visualCues, or subsequent afterBlockId references away from the live existing block.
     const existingBlocks: SynthesisContextBlock[] = [
       {
         id: 'blk-existing',
@@ -2875,7 +2875,7 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
           block: {
             id: 'blk-chain',
             type: 'bullet',
-            contentMd: '- Chained bullet following colliding insert.',
+            contentMd: '- Chained bullet referencing the untouched existing block.',
             audioStartMs: 32_000,
             audioEndMs: 38_000,
           },
@@ -2918,16 +2918,81 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
       const minted = chunkRes.mutations[0].block.id;
       expect(minted).not.toBe('blk-existing');
       expect(ENTITY_ID_REGEX.test(minted)).toBe(true);
-      // First insert still anchors after the existing block (no self-reference)
+      // Colliding insert anchors after existing block (no self-loop)
       expect(chunkRes.mutations[0].afterBlockId).toBe('blk-existing');
-      // Subsequent insert chains off the newly minted block ID
-      expect(chunkRes.mutations[1].afterBlockId).toBe(minted);
+      // SEC-07a: live untouched existing block keeps its own afterBlockId, citation, and visualCue refs
+      expect(chunkRes.mutations[1].afterBlockId).toBe('blk-existing');
       expect(chunkRes.mutations[1].block.id).toBe('blk-chain');
-      // Citations and visualCues remap to the minted block ID
       expect(chunkRes.citations).toEqual([
-        { label: 'Slide 3 note', blockId: minted, audioStartMs: 26_000 },
+        { label: 'Slide 3 note', blockId: 'blk-existing', audioStartMs: 26_000 },
       ]);
-      expect(chunkRes.visualCues?.[0]?.anchorBlockAlias).toBe(minted);
+      expect(chunkRes.visualCues?.[0]?.anchorBlockAlias).toBe('blk-existing');
+    }
+
+    // 4b. When blk-existing IS replaced in the batch (compound split), citations & visualCues remap
+    //     to the primary heading ID while subsequent afterBlockId anchors to the tail split child (DIFF LOW-1).
+    nextPayload = {
+      verbatimTranscript: 'Rewritten section on slide 4.',
+      answerMd: null,
+      citations: [{ label: 'Slide 4 heading', blockId: 'blk-existing', audioStartMs: 40_000 }],
+      visualCues: [
+        {
+          intent: 'visual_deixis',
+          targetRef: 'Slide 4 chart',
+          temporalHint: 'now',
+          anchorBlockAlias: 'blk-existing',
+          utteranceOffsetMs: 40_000,
+          confidence: 0.9,
+        },
+      ],
+      mutations: [
+        {
+          type: 'replace',
+          retractedBlockId: 'blk-existing',
+          replacement: {
+            id: 'blk-existing',
+            type: 'paragraph',
+            contentMd: '## Slide 4 Heading\n\nRewritten body paragraph.',
+            audioStartMs: 40_000,
+            audioEndMs: 48_000,
+          },
+        },
+        {
+          type: 'insert',
+          afterBlockId: 'blk-existing',
+          block: {
+            id: 'blk-after-replaced',
+            type: 'bullet',
+            contentMd: '- Follow-up bullet anchored after full split sequence.',
+            audioStartMs: 48_000,
+            audioEndMs: 52_000,
+          },
+        },
+      ],
+    };
+    const replacedRes = await synthMod.synthesize({
+      action: 'chunk_synthesis',
+      lectureId: 'lec-collision',
+      enableVisualCues: true,
+      existingBlocks,
+    });
+    expect(replacedRes.mutations).toHaveLength(3);
+    if (
+      replacedRes.mutations[0]?.type === 'replace' &&
+      replacedRes.mutations[1]?.type === 'insert' &&
+      replacedRes.mutations[2]?.type === 'insert'
+    ) {
+      const primaryId = replacedRes.mutations[0].replacement.id;
+      const tailChildId = replacedRes.mutations[1].block.id;
+      expect(primaryId).not.toBe('blk-existing');
+      expect(replacedRes.mutations[0].replacement.type).toBe('h2');
+      expect(replacedRes.mutations[1].afterBlockId).toBe(primaryId);
+      expect(tailChildId).toBe(`${primaryId}_p1`);
+      expect(replacedRes.mutations[2].afterBlockId).toBe(tailChildId);
+      expect(replacedRes.citations).toEqual([
+        { label: 'Slide 4 heading', blockId: primaryId, audioStartMs: 40_000 },
+      ]);
+      expect(replacedRes.visualCues?.[0]?.anchorBlockAlias).toBe(primaryId);
     }
 
     // 5. Pure-delete ask guard stays intact even if a rogue insert collides with existingBlockIds
@@ -2953,5 +3018,137 @@ describe('Cloudflare Worker Router (index.ts) & UX Lexicon Hygiene', () => {
     expect(pureDeleteRes.citations).toEqual([
       { label: 'Original', blockId: 'blk-existing', audioStartMs: 10_000 },
     ]);
+  });
+
+  test('DIFF LOW-1 & SEC-07a: compound splits chain afterBlockId to tail child while keeping primary remaps and live-existing ID isolation', () => {
+    const mkInsert = (
+      id: string,
+      contentMd: string,
+      afterBlockId: string | null = null,
+      type = 'paragraph',
+    ) => ({
+      type: 'insert',
+      afterBlockId,
+      block: { id, type, contentMd, audioStartMs: 10_000, audioEndMs: 20_000 },
+    });
+
+    // 1. retract(X) + compound insert(X) + chained insert(afterBlockId: X):
+    //    supersededBy & absorbedBlockIdMap -> primary heading; next afterBlockId -> tail child.
+    const rtiSplit = sanitizeAiMutations(
+      [
+        { type: 'retract', blockId: 'b-1', reason: 'rewrite', supersededBy: 'b-1' },
+        mkInsert('b-1', '## Core Mechanism\n\nSplit body paragraph.', 'h-0'),
+        mkInsert('b-after', '- Tail-anchored bullet.', 'b-1', 'bullet'),
+      ],
+      new Set(),
+      { existingBlockIds: new Set(['h-0', 'b-1']) },
+    );
+    expect(rtiSplit.mutations).toHaveLength(4);
+    if (
+      rtiSplit.mutations[0]?.type === 'retract' &&
+      rtiSplit.mutations[1]?.type === 'insert' &&
+      rtiSplit.mutations[2]?.type === 'insert' &&
+      rtiSplit.mutations[3]?.type === 'insert'
+    ) {
+      const primaryId = rtiSplit.mutations[1].block.id;
+      const tailId = rtiSplit.mutations[2].block.id;
+      expect(primaryId).not.toBe('b-1');
+      expect(tailId).toBe(`${primaryId}_p1`);
+      expect(rtiSplit.mutations[0].supersededBy).toBe(primaryId);
+      expect(rtiSplit.absorbedBlockIdMap['b-1']).toBe(primaryId);
+      expect(rtiSplit.mutations[2].afterBlockId).toBe(primaryId);
+      expect(rtiSplit.mutations[3].afterBlockId).toBe(tailId);
+    }
+
+    // 2. Non-colliding compound insert & update (including colliding child *_p1 re-minting)
+    const splitNonColliding = sanitizeAiMutations(
+      [
+        mkInsert('b-comp', '## Fresh Section\n\nBody line.', null),
+        mkInsert('b-after-comp', '- Follows split insert.', 'b-comp', 'bullet'),
+        {
+          type: 'update',
+          block: { id: 'b-upd', type: 'paragraph', contentMd: '## Updated\n\nExpanded body.' },
+        },
+        mkInsert('b-after-upd', '- Follows split update.', 'b-upd', 'bullet'),
+      ],
+      new Set(),
+      { existingBlockIds: new Set(['b-comp_p1', 'b-upd']) },
+    );
+    expect(splitNonColliding.mutations).toHaveLength(6);
+    if (
+      splitNonColliding.mutations[1]?.type === 'insert' &&
+      splitNonColliding.mutations[2]?.type === 'insert' &&
+      splitNonColliding.mutations[4]?.type === 'insert' &&
+      splitNonColliding.mutations[5]?.type === 'insert'
+    ) {
+      const remintedChild = splitNonColliding.mutations[1].block.id;
+      expect(remintedChild).not.toBe('b-comp_p1');
+      expect(ENTITY_ID_REGEX.test(remintedChild)).toBe(true);
+      expect(splitNonColliding.mutations[2].afterBlockId).toBe(remintedChild);
+      expect(splitNonColliding.mutations[4].block.id).toBe('b-upd_p1');
+      expect(splitNonColliding.mutations[5].afterBlockId).toBe('b-upd_p1');
+      expect(splitNonColliding.absorbedBlockIdMap['b-comp']).toBeUndefined();
+      expect(splitNonColliding.absorbedBlockIdMap['b-upd']).toBeUndefined();
+    }
+
+    // 3. SEC-07a hardening: dropped replace bypass attempt & cross-block replace(other -> live)
+    //    cannot hijack a live untouched existing block ID.
+    const hijackAttempt = sanitizeAiMutations(
+      [
+        {
+          type: 'replace',
+          retractedBlockId: 'blk-live',
+          replacement: {
+            id: 'blk-forged-cap',
+            type: 'code',
+            codeLang: 'screen_capture',
+            contentMd: '{"schemaVersion":1}',
+          },
+        },
+        mkInsert('blk-live', 'Colliding insert after dropped replace.', 'blk-live'),
+        {
+          type: 'replace',
+          retractedBlockId: 'blk-other',
+          replacement: { id: 'blk-live', type: 'paragraph', contentMd: 'Cross-replace collision.' },
+        },
+        mkInsert('blk-follow', '- Must still anchor after blk-live.', 'blk-live', 'bullet'),
+      ],
+      new Set(),
+      { existingBlockIds: new Set(['blk-live', 'blk-other']) },
+    );
+    expect(hijackAttempt.mutations).toHaveLength(3);
+    expect(hijackAttempt.absorbedBlockIdMap['blk-live']).toBeUndefined();
+    if (
+      hijackAttempt.mutations[0]?.type === 'insert' &&
+      hijackAttempt.mutations[1]?.type === 'replace' &&
+      hijackAttempt.mutations[2]?.type === 'insert'
+    ) {
+      expect(hijackAttempt.mutations[0].block.id).not.toBe('blk-live');
+      expect(hijackAttempt.mutations[1].replacement.id).not.toBe('blk-live');
+      expect(hijackAttempt.mutations[2].afterBlockId).toBe('blk-live');
+    }
+
+    // 4. Duplicate intra-batch inserts NOT in existingBlockIds still disambiguate & keep DR4-04b intact
+    const dupBatch = sanitizeAiMutations(
+      [
+        mkInsert('b-dup', '## First\n\nBody A.', null),
+        mkInsert('b-dup', 'Second reusing b-dup.', 'b-dup'),
+        mkInsert('b-third', '- After second.', 'b-dup', 'bullet'),
+      ],
+      new Set(),
+      { existingBlockIds: new Set(['blk-unrelated']) },
+    );
+    expect(dupBatch.mutations).toHaveLength(4);
+    expect(dupBatch.absorbedBlockIdMap['b-dup']).toBeUndefined();
+    if (
+      dupBatch.mutations[1]?.type === 'insert' &&
+      dupBatch.mutations[2]?.type === 'insert' &&
+      dupBatch.mutations[3]?.type === 'insert'
+    ) {
+      expect(dupBatch.mutations[1].block.id).toBe('b-dup_p1');
+      expect(dupBatch.mutations[2].afterBlockId).toBe('b-dup_p1');
+      expect(dupBatch.mutations[2].block.id).not.toBe('b-dup');
+      expect(dupBatch.mutations[3].afterBlockId).toBe(dupBatch.mutations[2].block.id);
+    }
   });
 });

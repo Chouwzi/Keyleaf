@@ -1,12 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BrowserLiveHostLink } from '../browserLiveHostLink';
+import type { NoteBlock } from '../hostLink';
 import {
   PC_SECRETS_SESSION_KEY,
   PcStorageNotebookPersistence,
 } from '../live-browser/pcStorage';
 import { NotebookStore } from '../notebookStore';
 import { makeMemoryStorage } from '../testCatalogFixtures';
-import { CloudSyncClient, type CloudSyncOpRecord } from './cloudSyncClient';
+import {
+  CloudSyncClient,
+  type CloudSyncOpInput,
+  type CloudSyncOpRecord,
+  type CloudSyncOpResult,
+} from './cloudSyncClient';
 import { CloudSyncCoordinator } from './cloudSyncCoordinator';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -14,6 +20,204 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+function seedLectureBlock(
+  store: NotebookStore,
+  lectureId: string,
+  id: string,
+  contentMd: string,
+  extra: Partial<NoteBlock> = {},
+): void {
+  store.applyBlockDeltas(lectureId, [
+    {
+      type: 'insert',
+      block: {
+        id,
+        lectureId,
+        sortKey: 'V',
+        type: 'paragraph',
+        contentMd,
+        codeLang: null,
+        calloutKind: null,
+        audioStartMs: 0,
+        audioEndMs: 1000,
+        status: 'stable',
+        supersededBy: null,
+        revision: 1,
+        updatedAt: 1000,
+        ...extra,
+      },
+    },
+  ]);
+}
+
+function makeRemoteRecord(
+  serverSeq: number,
+  entityId: string,
+  opKind: CloudSyncOpRecord['opKind'],
+  payload: CloudSyncOpRecord['payload'],
+  extra: Partial<CloudSyncOpRecord> = {},
+): CloudSyncOpRecord {
+  return {
+    serverSeq,
+    userId: 'u_test',
+    clientOpId: `remote_${serverSeq}`,
+    lectureId: '',
+    entityType: 'note_block',
+    entityId,
+    opKind,
+    actor: 'ai_synthesis',
+    baseRevision: 1,
+    resultingRevision: 2,
+    rebalanceEpoch: null,
+    payload,
+    createdAt: 1000 + serverSeq * 100,
+    ...extra,
+  };
+}
+
+function makeLocalInput(
+  clientOpId: string,
+  entityId: string,
+  opKind: CloudSyncOpInput['opKind'],
+  payload: CloudSyncOpInput['payload'],
+  extra: Partial<CloudSyncOpInput> = {},
+): CloudSyncOpInput {
+  return {
+    clientOpId,
+    lectureId: '',
+    entityId,
+    opKind,
+    actor: 'ai_synthesis',
+    baseRevision: 1,
+    payload,
+    ...extra,
+  };
+}
+
+function makeAckResult(
+  clientOpId: string,
+  outcome: CloudSyncOpResult['outcome'] = 'APPLIED',
+  extra: Partial<CloudSyncOpResult> = {},
+): CloudSyncOpResult {
+  return {
+    clientOpId,
+    outcome,
+    serverSeq: null,
+    revision: null,
+    conflictReason: null,
+    needsRebalance: false,
+    ...extra,
+  };
+}
+
+interface SyncTestHarnessOptions {
+  userId?: string;
+  baseUrl?: string;
+  storage?: Storage;
+  initialServerLog?: CloudSyncOpRecord[];
+  onPush?: (
+    ops: CloudSyncOpInput[],
+    ctx: { serverLog: CloudSyncOpRecord[]; keepalive: boolean; nextSeq: () => number },
+  ) => Promise<CloudSyncOpResult[]> | CloudSyncOpResult[];
+  onPull?: (afterSeq: number, serverLog: CloudSyncOpRecord[]) => Promise<Response> | Response;
+}
+
+function createSyncHarness(opts: SyncTestHarnessOptions = {}) {
+  const store = new NotebookStore({ seedDemo: false });
+  const course = store.saveCourse({ title: 'Course', colorHex: '#2563EB' });
+  const lecture = store.createLecture(course.id, 'Lecture');
+  const storage = opts.storage ?? makeMemoryStorage();
+  const serverLog: CloudSyncOpRecord[] = [...(opts.initialServerLog ?? [])];
+  let seqCursor = 1;
+  const pullAfterSeqs: number[] = [];
+  const nextSeq = () => {
+    const maxExisting = serverLog.reduce((max, op) => Math.max(max, op.serverSeq), 0);
+    if (seqCursor <= maxExisting) {
+      seqCursor = maxExisting + 1;
+    }
+    return seqCursor++;
+  };
+
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url.includes('/v1/sync/ops') && method === 'GET') {
+      const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
+      pullAfterSeqs.push(afterSeq);
+      if (opts.onPull) {
+        return opts.onPull(afterSeq, serverLog);
+      }
+      const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
+      const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
+      return jsonResponse({ ops, latestSeq, hasMore: false });
+    }
+    if (url.endsWith('/v1/sync/ops') && method === 'POST') {
+      const body = JSON.parse(String(init?.body)) as { ops: CloudSyncOpInput[] };
+      const results = opts.onPush
+        ? await opts.onPush(body.ops, { serverLog, keepalive: Boolean(init?.keepalive), nextSeq })
+        : body.ops.map((op) => {
+            const seq = nextSeq();
+            serverLog.push(
+              makeRemoteRecord(seq, op.entityId, op.opKind, op.payload, {
+                userId: opts.userId ?? 'u_test',
+                clientOpId: op.clientOpId,
+                lectureId: op.lectureId ?? '',
+                actor: op.actor,
+                baseRevision: op.baseRevision ?? null,
+                resultingRevision: 1,
+              }),
+            );
+            return makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: seq, revision: 1 });
+          });
+      return jsonResponse({ results, shouldRebalanceLectureIds: [] });
+    }
+    return jsonResponse({}, 404);
+  });
+
+  const applyRemoteSpy = vi.fn((ops: readonly CloudSyncOpRecord[]) => store.applyRemoteSyncOps(ops));
+  const onRemoteApplied = vi.fn();
+  let activeUser: string | null = opts.userId ?? 'u_test';
+  const makeCoordinator = (overrideOpts?: {
+    baseUrl?: string;
+    getUserScopeKey?: () => string | null;
+    onAuthUnauthorized?: () => void;
+  }) =>
+    new CloudSyncCoordinator({
+      client: new CloudSyncClient({
+        baseUrl: overrideOpts?.baseUrl ?? opts.baseUrl ?? 'https://api.keyleaf.dev',
+        getAuthToken: () => (activeUser ? `tok_${activeUser}` : null),
+        fetchFn: fetchMock as unknown as typeof fetch,
+      }),
+      storage,
+      debounceMs: 5000,
+      getUserScopeKey: overrideOpts?.getUserScopeKey ?? (() => activeUser),
+      onAuthUnauthorized: overrideOpts?.onAuthUnauthorized,
+      storeBridge: {
+        applyRemoteSyncOps: applyRemoteSpy,
+        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
+        exportBootstrapSyncOps: () => [],
+        onRemoteStateApplied: onRemoteApplied,
+      },
+    });
+
+  return {
+    store,
+    course,
+    lecture,
+    storage,
+    serverLog,
+    pullAfterSeqs,
+    fetchMock,
+    applyRemoteSpy,
+    onRemoteApplied,
+    setUser: (u: string | null) => {
+      activeUser = u;
+    },
+    makeCoordinator,
+    coordinator: makeCoordinator(),
+  };
 }
 
 describe('CloudSyncCoordinator', () => {
@@ -902,1152 +1106,720 @@ describe('CloudSyncCoordinator', () => {
   });
 
   it('filters self-echoed ops in Step 5 without triggering applyRemoteSyncOps or onRemoteStateApplied even when Step 1 pulled remote ops', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Biology', colorHex: '#0F766E' });
-    const lecture = store.createLecture(course.id, 'Cells');
-
-    const serverLog: CloudSyncOpRecord[] = [
-      {
-        serverSeq: 1,
-        userId: 'u_echo',
-        clientOpId: 'remote_dev_b_course',
-        lectureId: '',
-        entityType: 'course',
-        entityId: 'course_remote_b',
-        opKind: 'upsert_course',
-        actor: 'user',
-        baseRevision: null,
-        resultingRevision: null,
-        rebalanceEpoch: null,
-        payload: { title: 'Remote Course B', colorHex: '#2563EB', glossaryHint: '' },
-        createdAt: 1000,
-      },
-    ];
-    let nextSeq = 2;
-    const pullAfterSeqs: number[] = [];
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        pullAfterSeqs.push(afterSeq);
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as {
-          ops: Array<{
-            clientOpId: string;
-            lectureId: string;
-            entityId: string;
-            opKind: CloudSyncOpRecord['opKind'];
-            actor: CloudSyncOpRecord['actor'];
-            payload: CloudSyncOpRecord['payload'];
-          }>;
-        };
-        const results = body.ops.map((op) => {
-          const seq = nextSeq++;
-          serverLog.push({
-            serverSeq: seq,
+    const h = createSyncHarness({
+      userId: 'u_echo',
+      initialServerLog: [
+        makeRemoteRecord(
+          1,
+          'course_remote_b',
+          'upsert_course',
+          { title: 'Remote Course B', colorHex: '#2563EB', glossaryHint: '' },
+          {
             userId: 'u_echo',
-            clientOpId: op.clientOpId,
-            lectureId: op.lectureId,
-            entityType: 'note_block',
-            entityId: op.entityId,
-            opKind: op.opKind,
-            actor: op.actor,
-            baseRevision: 0,
-            resultingRevision: 1,
-            rebalanceEpoch: null,
-            payload: op.payload,
-            createdAt: 2000,
-          });
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'APPLIED',
-            serverSeq: seq,
-            revision: 1,
-            conflictReason: null,
-            needsRebalance: false,
-          };
-        });
-        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
-      }
-      return jsonResponse({}, 404);
+            clientOpId: 'remote_dev_b_course',
+            entityType: 'course',
+            actor: 'user',
+            baseRevision: null,
+            resultingRevision: null,
+          },
+        ),
+      ],
     });
 
-    const applyRemoteSpy = vi.fn((ops: readonly CloudSyncOpRecord[]) => store.applyRemoteSyncOps(ops));
-    const onRemoteApplied = vi.fn();
-    const coordinator = new CloudSyncCoordinator({
-      client: new CloudSyncClient({
-        baseUrl: 'https://api.keyleaf.dev',
-        getAuthToken: () => 'tok_echo',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-      storage: makeMemoryStorage(),
-      debounceMs: 5000,
-      getUserScopeKey: () => 'u_echo',
-      storeBridge: {
-        applyRemoteSyncOps: applyRemoteSpy,
-        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-        exportBootstrapSyncOps: () => [],
-        onRemoteStateApplied: onRemoteApplied,
-      },
-    });
+    h.coordinator.enqueueOp(
+      makeLocalInput(
+        'local_ins_1',
+        'blk_local_1',
+        'insert_block',
+        { sortKey: 'V', type: 'paragraph', contentMd: 'Live chunk 1', status: 'draft' },
+        { lectureId: h.lecture.id, baseRevision: 0 },
+      ),
+    );
 
-    coordinator.enqueueOp({
-      clientOpId: 'local_ins_1',
-      lectureId: lecture.id,
-      entityId: 'blk_local_1',
-      opKind: 'insert_block',
-      actor: 'ai_synthesis',
-      baseRevision: 0,
-      payload: { sortKey: 'V', type: 'paragraph', contentMd: 'Live chunk 1', status: 'draft' },
-    });
+    await h.coordinator.syncNow();
+    expect(h.pullAfterSeqs).toEqual([0, 1]);
+    expect(h.applyRemoteSpy).toHaveBeenCalledTimes(1);
+    expect(h.applyRemoteSpy.mock.calls[0]![0].map((o) => o.clientOpId)).toEqual(['remote_dev_b_course']);
+    expect(h.onRemoteApplied).toHaveBeenCalledTimes(1);
 
-    await coordinator.syncNow();
-
-    // Step 1 pulled remote op (seq 1), Step 3 pushed local_ins_1 (seq 2), Step 5 pulled seq 2 to advance cursor
-    expect(pullAfterSeqs).toEqual([0, 1]);
-    // Only the genuine remote op (seq 1) should have been passed to applyRemoteSyncOps — NOT local_ins_1!
-    expect(applyRemoteSpy).toHaveBeenCalledTimes(1);
-    expect(applyRemoteSpy.mock.calls[0]![0].map((o) => o.clientOpId)).toEqual(['remote_dev_b_course']);
-    expect(onRemoteApplied).toHaveBeenCalledTimes(1);
-
-    // Next sync starts from afterSeq=2 (proving lastServerSeq advanced cleanly!)
-    await coordinator.syncNow();
-    expect(pullAfterSeqs).toEqual([0, 1, 2]);
-    expect(applyRemoteSpy).toHaveBeenCalledTimes(1);
-    expect(onRemoteApplied).toHaveBeenCalledTimes(1);
-
-    coordinator.dispose();
+    await h.coordinator.syncNow();
+    expect(h.pullAfterSeqs).toEqual([0, 1, 2]);
+    expect(h.applyRemoteSpy).toHaveBeenCalledTimes(1);
+    expect(h.onRemoteApplied).toHaveBeenCalledTimes(1);
+    h.coordinator.dispose();
   });
 
   it('persists acknowledgedClientOpIds and blockRevisions from flushKeepalive so stale self-echoes never overwrite newer unpushed local ops across reload', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Chem', colorHex: '#0F766E' });
-    const lecture = store.createLecture(course.id, 'Thermodynamics');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_ka',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Draft v1',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'draft',
-          supersededBy: null,
-          revision: 1,
-          updatedAt: 1000,
-        },
-      },
-    ]);
-
-    const serverLog: CloudSyncOpRecord[] = [];
-    let nextSeq = 1;
     const revByEntity = new Map<string, number>();
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as {
-          ops: Array<{
-            clientOpId: string;
-            lectureId: string;
-            entityId: string;
-            opKind: CloudSyncOpRecord['opKind'];
-            actor: CloudSyncOpRecord['actor'];
-            payload: CloudSyncOpRecord['payload'];
-          }>;
-        };
-        const results = body.ops.map((op) => {
-          const seq = nextSeq++;
+    const h = createSyncHarness({
+      userId: 'u_ka',
+      onPush: (ops, { serverLog, nextSeq }) =>
+        ops.map((op) => {
+          const seq = nextSeq();
           const rev = (revByEntity.get(op.entityId) ?? 0) + 1;
           revByEntity.set(op.entityId, rev);
-          serverLog.push({
-            serverSeq: seq,
-            userId: 'u_ka',
-            clientOpId: op.clientOpId,
-            lectureId: op.lectureId,
-            entityType: 'note_block',
-            entityId: op.entityId,
-            opKind: op.opKind,
-            actor: op.actor,
-            baseRevision: rev - 1,
-            resultingRevision: rev,
-            rebalanceEpoch: null,
-            payload: op.payload,
-            createdAt: 1000 + seq * 100,
-          });
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'APPLIED',
-            serverSeq: seq,
-            revision: rev,
-            conflictReason: null,
-            needsRebalance: false,
-          };
-        });
-        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
-      }
-      return jsonResponse({}, 404);
-    });
-
-    const storage = makeMemoryStorage();
-    const applyRemoteSpy = vi.fn((ops: readonly CloudSyncOpRecord[]) => store.applyRemoteSyncOps(ops));
-    const onRemoteApplied = vi.fn();
-
-    const makeCoordinator = () =>
-      new CloudSyncCoordinator({
-        client: new CloudSyncClient({
-          baseUrl: 'https://api.keyleaf.dev',
-          getAuthToken: () => 'tok_ka',
-          fetchFn: fetchMock as unknown as typeof fetch,
+          serverLog.push(
+            makeRemoteRecord(seq, op.entityId, op.opKind, op.payload, {
+              userId: 'u_ka',
+              clientOpId: op.clientOpId,
+              lectureId: op.lectureId ?? '',
+              actor: op.actor,
+              baseRevision: rev - 1,
+              resultingRevision: rev,
+            }),
+          );
+          return makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: seq, revision: rev });
         }),
-        storage,
-        debounceMs: 5000,
-        getUserScopeKey: () => 'u_ka',
-        storeBridge: {
-          applyRemoteSyncOps: applyRemoteSpy,
-          applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-          exportBootstrapSyncOps: () => [],
-          onRemoteStateApplied: onRemoteApplied,
-        },
-      });
-
-    const coord1 = makeCoordinator();
-    coord1.enqueueOp({
-      clientOpId: 'ka_ins_v1',
-      lectureId: lecture.id,
-      entityId: 'blk_ka',
-      opKind: 'insert_block',
-      actor: 'ai_synthesis',
-      baseRevision: 0,
-      payload: { sortKey: 'V', type: 'paragraph', contentMd: 'Draft v1', status: 'draft' },
     });
+    seedLectureBlock(h.store, h.lecture.id, 'blk_ka', 'Draft v1', { status: 'draft' });
 
-    coord1.flushKeepalive();
+    h.coordinator.enqueueOp(
+      makeLocalInput(
+        'ka_ins_v1',
+        'blk_ka',
+        'insert_block',
+        { sortKey: 'V', type: 'paragraph', contentMd: 'Draft v1', status: 'draft' },
+        { lectureId: h.lecture.id, baseRevision: 0 },
+      ),
+    );
+    h.coordinator.flushKeepalive();
     await vi.waitFor(() => {
-      expect(coord1.getStatusSnapshot().pendingCount).toBe(0);
+      expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(0);
     });
-    expect(coord1.getKnownBlockRevision('blk_ka')).toBe(1);
-    coord1.dispose();
+    expect(h.coordinator.getKnownBlockRevision('blk_ka')).toBe(1);
+    h.coordinator.dispose();
 
-    // Simulate reload + newer local polish update sitting in pendingOps before next sync
-    store.applyBlockDeltas(lecture.id, [
+    h.store.applyBlockDeltas(h.lecture.id, [
       {
         type: 'update',
-        block: {
-          ...store.getBlocks(lecture.id)[0]!,
-          contentMd: 'Polished v2',
-          status: 'stable',
-          revision: 2,
-        },
+        block: { ...h.store.getBlocks(h.lecture.id)[0]!, contentMd: 'Polished v2', status: 'stable', revision: 2 },
       },
     ]);
-
-    const coord2 = makeCoordinator();
-    coord2.enqueueOp({
-      clientOpId: 'local_upd_v2',
-      lectureId: lecture.id,
-      entityId: 'blk_ka',
-      opKind: 'update_block',
-      actor: 'ai_synthesis',
-      baseRevision: 1,
-      payload: { sortKey: 'V', type: 'paragraph', contentMd: 'Polished v2', status: 'stable' },
-    });
-
+    const coord2 = h.makeCoordinator();
+    coord2.enqueueOp(
+      makeLocalInput(
+        'local_upd_v2',
+        'blk_ka',
+        'update_block',
+        { sortKey: 'V', type: 'paragraph', contentMd: 'Polished v2', status: 'stable' },
+        { lectureId: h.lecture.id, baseRevision: 1 },
+      ),
+    );
     await coord2.syncNow();
 
-    // Neither ka_ins_v1 nor local_upd_v2 should be echoed into storeBridge, and local 'Polished v2' stays untouched!
-    expect(applyRemoteSpy).not.toHaveBeenCalled();
-    expect(onRemoteApplied).not.toHaveBeenCalled();
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Polished v2');
+    expect(h.applyRemoteSpy).not.toHaveBeenCalled();
+    expect(h.onRemoteApplied).not.toHaveBeenCalled();
+    expect(h.store.getBlocks(h.lecture.id)[0]?.contentMd).toBe('Polished v2');
     expect(coord2.getKnownBlockRevision('blk_ka')).toBe(2);
-
     coord2.dispose();
   });
 
   it('never wipes a local block when retract_block(X) is APPLIED and insert_block(X) hits CONFLICT: BLOCK_ALREADY_EXISTS in the same batch', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Physics', colorHex: '#2563EB' });
-    const lecture = store.createLecture(course.id, 'Optics');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_x',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Polished block X',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'stable',
-          supersededBy: null,
-          revision: 2,
-          updatedAt: 2000,
-        },
-      },
-    ]);
-
-    const serverLog: CloudSyncOpRecord[] = [];
-    let nextSeq = 5;
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as {
-          ops: Array<{
-            clientOpId: string;
-            lectureId: string;
-            entityId: string;
-            opKind: CloudSyncOpRecord['opKind'];
-            actor: CloudSyncOpRecord['actor'];
-            payload: CloudSyncOpRecord['payload'];
-          }>;
-        };
-        const results = body.ops.map((op) => {
+    let seq = 5;
+    const h = createSyncHarness({
+      userId: 'u_wipe',
+      onPush: (ops, { serverLog }) =>
+        ops.map((op) => {
           if (op.opKind === 'retract_block') {
-            const seq = nextSeq++;
-            serverLog.push({
-              serverSeq: seq,
-              userId: 'u_wipe',
-              clientOpId: op.clientOpId,
-              lectureId: op.lectureId,
-              entityType: 'note_block',
-              entityId: op.entityId,
-              opKind: 'retract_block',
-              actor: op.actor,
-              baseRevision: 1,
-              resultingRevision: 2,
-              rebalanceEpoch: null,
-              payload: {},
-              createdAt: 2000,
-            });
-            return {
-              clientOpId: op.clientOpId,
-              outcome: 'APPLIED',
-              serverSeq: seq,
-              revision: 2,
-              conflictReason: null,
-              needsRebalance: false,
-            };
+            const s = seq++;
+            serverLog.push(
+              makeRemoteRecord(s, op.entityId, 'retract_block', {}, {
+                userId: 'u_wipe',
+                clientOpId: op.clientOpId,
+                lectureId: op.lectureId ?? '',
+                resultingRevision: 2,
+              }),
+            );
+            return makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: s, revision: 2 });
           }
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'CONFLICT',
-            serverSeq: null,
+          return makeAckResult(op.clientOpId, 'CONFLICT', {
             revision: 2,
             conflictReason: 'BLOCK_ALREADY_EXISTS',
-            needsRebalance: false,
-          };
-        });
-        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
-      }
-      return jsonResponse({}, 404);
+          });
+        }),
     });
+    seedLectureBlock(h.store, h.lecture.id, 'blk_x', 'Polished block X', { revision: 2 });
 
-    const applyRemoteSpy = vi.fn((ops: readonly CloudSyncOpRecord[]) => store.applyRemoteSyncOps(ops));
-    const onRemoteApplied = vi.fn();
-
-    const coordinator = new CloudSyncCoordinator({
-      client: new CloudSyncClient({
-        baseUrl: 'https://api.keyleaf.dev',
-        getAuthToken: () => 'tok_wipe',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-      storage: makeMemoryStorage(),
-      debounceMs: 5000,
-      getUserScopeKey: () => 'u_wipe',
-      storeBridge: {
-        applyRemoteSyncOps: applyRemoteSpy,
-        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-        exportBootstrapSyncOps: () => [],
-        onRemoteStateApplied: onRemoteApplied,
-      },
-    });
-
-    coordinator.enqueueOps([
-      {
-        clientOpId: 'op_ret_x',
-        lectureId: lecture.id,
-        entityId: 'blk_x',
-        opKind: 'retract_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        payload: {},
-      },
-      {
-        clientOpId: 'op_ins_x',
-        lectureId: lecture.id,
-        entityId: 'blk_x',
-        opKind: 'insert_block',
-        actor: 'ai_synthesis',
-        baseRevision: 0,
-        payload: { sortKey: 'V', type: 'paragraph', contentMd: 'Polished block X', status: 'stable' },
-      },
+    h.coordinator.enqueueOps([
+      makeLocalInput('op_ret_x', 'blk_x', 'retract_block', {}, { lectureId: h.lecture.id, baseRevision: 1 }),
+      makeLocalInput(
+        'op_ins_x',
+        'blk_x',
+        'insert_block',
+        { sortKey: 'V', type: 'paragraph', contentMd: 'Polished block X', status: 'stable' },
+        { lectureId: h.lecture.id, baseRevision: 0 },
+      ),
     ]);
 
-    await coordinator.syncNow();
-
-    expect(applyRemoteSpy).not.toHaveBeenCalled();
-    expect(onRemoteApplied).not.toHaveBeenCalled();
-    expect(store.getActiveBlocks(lecture.id).map((b) => b.id)).toEqual(['blk_x']);
-    expect(store.getActiveBlocks(lecture.id)[0]?.contentMd).toBe('Polished block X');
-    expect(coordinator.getKnownBlockRevision('blk_x')).toBe(2);
-
-    coordinator.dispose();
+    await h.coordinator.syncNow();
+    expect(h.applyRemoteSpy).not.toHaveBeenCalled();
+    expect(h.onRemoteApplied).not.toHaveBeenCalled();
+    expect(h.store.getActiveBlocks(h.lecture.id).map((b) => b.id)).toEqual(['blk_x']);
+    expect(h.store.getActiveBlocks(h.lecture.id)[0]?.contentMd).toBe('Polished block X');
+    expect(h.coordinator.getKnownBlockRevision('blk_x')).toBe(2);
+    h.coordinator.dispose();
   });
 
   it('protects pending local entities from stale overwrites while still converging on REVISION_MISMATCH, USER_LOCKED, and remote ops on other entities', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Math', colorHex: '#2563EB' });
-    const lecture = store.createLecture(course.id, 'Linear Algebra');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_local_wins',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Local newer edit',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'stable',
-          supersededBy: null,
-          revision: 2,
-          updatedAt: 2000,
-        },
-      },
-      {
-        type: 'insert',
-        afterBlockId: 'blk_local_wins',
-        block: {
-          id: 'blk_conflict',
-          lectureId: lecture.id,
-          sortKey: 'W',
-          type: 'paragraph',
-          contentMd: 'Stale local edit',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 1000,
-          audioEndMs: 2000,
-          status: 'stable',
-          supersededBy: null,
-          revision: 1,
-          updatedAt: 1000,
-        },
-      },
-      {
-        type: 'insert',
-        afterBlockId: 'blk_conflict',
-        block: {
-          id: 'blk_locked',
-          lectureId: lecture.id,
-          sortKey: 'X',
-          type: 'paragraph',
-          contentMd: 'Local AI rewrite attempt',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 2000,
-          audioEndMs: 3000,
-          status: 'draft',
-          supersededBy: null,
-          revision: 1,
-          updatedAt: 1000,
-        },
-      },
-    ]);
-
-    const serverLog: CloudSyncOpRecord[] = [
-      {
-        serverSeq: 10,
-        userId: 'u_conv',
-        clientOpId: 'other_stale_on_local_wins',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_local_wins',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Stale server text' },
-        createdAt: 1500,
-      },
-      {
-        serverSeq: 11,
-        userId: 'u_conv',
-        clientOpId: 'dev_b_rev2_conflict',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_conflict',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Authoritative Device B rev 2' },
-        createdAt: 1600,
-      },
-      {
-        serverSeq: 12,
-        userId: 'u_conv',
-        clientOpId: 'dev_b_lock',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_locked',
-        opKind: 'user_edit_block',
-        actor: 'user',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Locked on phone', status: 'user_locked' },
-        createdAt: 1700,
-      },
-      {
-        serverSeq: 13,
-        userId: 'u_conv',
-        clientOpId: 'dev_b_other_block',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_other_remote',
-        opKind: 'insert_block',
-        actor: 'user',
-        baseRevision: 0,
-        resultingRevision: 1,
-        rebalanceEpoch: null,
-        payload: { sortKey: 'Y', type: 'paragraph', contentMd: 'Remote sibling block', status: 'user_locked' },
-        createdAt: 1800,
-      },
-    ];
-    let nextSeq = 14;
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as {
-          ops: Array<{
-            clientOpId: string;
-            lectureId: string;
-            entityId: string;
-            opKind: CloudSyncOpRecord['opKind'];
-            actor: CloudSyncOpRecord['actor'];
-            payload: CloudSyncOpRecord['payload'];
-          }>;
-        };
-        const results = body.ops.map((op) => {
+    const h = createSyncHarness({
+      userId: 'u_conv',
+      onPush: (ops, { serverLog, nextSeq }) =>
+        ops.map((op) => {
           if (op.entityId === 'blk_local_wins') {
-            const seq = nextSeq++;
-            serverLog.push({
-              serverSeq: seq,
-              userId: 'u_conv',
-              clientOpId: op.clientOpId,
-              lectureId: op.lectureId,
-              entityType: 'note_block',
-              entityId: op.entityId,
-              opKind: op.opKind,
-              actor: op.actor,
-              baseRevision: null,
-              resultingRevision: 3,
-              rebalanceEpoch: null,
-              payload: op.payload,
-              createdAt: 2100,
-            });
-            return {
-              clientOpId: op.clientOpId,
-              outcome: 'APPLIED',
-              serverSeq: seq,
-              revision: 3,
-              conflictReason: null,
-              needsRebalance: false,
-            };
+            const seq = nextSeq();
+            serverLog.push(
+              makeRemoteRecord(seq, op.entityId, op.opKind, op.payload, {
+                clientOpId: op.clientOpId,
+                lectureId: op.lectureId ?? '',
+                resultingRevision: 3,
+              }),
+            );
+            return makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: seq, revision: 3 });
           }
           if (op.entityId === 'blk_conflict') {
-            // Also simulate a newer remote op arriving between Step 1 and Step 5
-            serverLog.push({
-              serverSeq: nextSeq++,
-              userId: 'u_conv',
-              clientOpId: 'dev_b_rev3_conflict',
-              lectureId: op.lectureId,
-              entityType: 'note_block',
-              entityId: 'blk_conflict',
-              opKind: 'update_block',
-              actor: 'ai_synthesis',
-              baseRevision: 2,
-              resultingRevision: 3,
-              rebalanceEpoch: null,
-              payload: { contentMd: 'Authoritative Device B rev 3' },
-              createdAt: 2200,
-            });
-            return {
-              clientOpId: op.clientOpId,
-              outcome: 'CONFLICT',
-              serverSeq: null,
+            serverLog.push(
+              makeRemoteRecord(nextSeq(), 'blk_conflict', 'update_block', {
+                contentMd: 'Authoritative Device B rev 3',
+              }, {
+                clientOpId: 'dev_b_rev3_conflict',
+                lectureId: op.lectureId ?? '',
+                baseRevision: 2,
+                resultingRevision: 3,
+              }),
+            );
+            return makeAckResult(op.clientOpId, 'CONFLICT', {
               revision: 2,
               conflictReason: 'REVISION_MISMATCH',
-              needsRebalance: false,
-            };
+            });
           }
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'CONFLICT',
-            serverSeq: null,
+          return makeAckResult(op.clientOpId, 'CONFLICT', {
             revision: 2,
             conflictReason: 'USER_LOCKED',
-            needsRebalance: false,
-          };
-        });
-        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
-      }
-      return jsonResponse({}, 404);
+          });
+        }),
     });
-
-    const onRemoteApplied = vi.fn();
-    const coordinator = new CloudSyncCoordinator({
-      client: new CloudSyncClient({
-        baseUrl: 'https://api.keyleaf.dev',
-        getAuthToken: () => 'tok_conv',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-      storage: makeMemoryStorage(),
-      debounceMs: 5000,
-      getUserScopeKey: () => 'u_conv',
-      storeBridge: {
-        applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
-        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-        exportBootstrapSyncOps: () => [],
-        onRemoteStateApplied: onRemoteApplied,
-      },
+    const lecId = h.lecture.id;
+    seedLectureBlock(h.store, lecId, 'blk_local_wins', 'Local newer edit', { sortKey: 'V', revision: 2 });
+    seedLectureBlock(h.store, lecId, 'blk_conflict', 'Stale local edit', { sortKey: 'W', revision: 1 });
+    seedLectureBlock(h.store, lecId, 'blk_locked', 'Local AI rewrite attempt', {
+      sortKey: 'X',
+      status: 'draft',
     });
+    h.serverLog.push(
+      makeRemoteRecord(10, 'blk_local_wins', 'update_block', { contentMd: 'Stale server text' }, { lectureId: lecId }),
+      makeRemoteRecord(11, 'blk_conflict', 'update_block', { contentMd: 'Authoritative Device B rev 2' }, { lectureId: lecId }),
+      makeRemoteRecord(
+        12,
+        'blk_locked',
+        'user_edit_block',
+        { contentMd: 'Locked on phone', status: 'user_locked' },
+        { lectureId: lecId, actor: 'user' },
+      ),
+      makeRemoteRecord(
+        13,
+        'blk_other_remote',
+        'insert_block',
+        { sortKey: 'Y', type: 'paragraph', contentMd: 'Remote sibling block', status: 'user_locked' },
+        { lectureId: lecId, actor: 'user', baseRevision: 0, resultingRevision: 1 },
+      ),
+    );
 
-    coordinator.enqueueOps([
-      {
-        clientOpId: 'local_win_op',
-        lectureId: lecture.id,
-        entityId: 'blk_local_wins',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: null,
-        payload: { contentMd: 'Local newer edit' },
-      },
-      {
-        clientOpId: 'local_stale_conflict_op',
-        lectureId: lecture.id,
-        entityId: 'blk_conflict',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        payload: { contentMd: 'Stale local edit' },
-      },
-      {
-        clientOpId: 'local_ai_locked_op',
-        lectureId: lecture.id,
-        entityId: 'blk_locked',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        payload: { contentMd: 'Local AI rewrite attempt' },
-      },
+    h.coordinator.enqueueOps([
+      makeLocalInput('local_win_op', 'blk_local_wins', 'update_block', { contentMd: 'Local newer edit' }, { lectureId: lecId, baseRevision: null }),
+      makeLocalInput('local_stale_conflict_op', 'blk_conflict', 'update_block', { contentMd: 'Stale local edit' }, { lectureId: lecId }),
+      makeLocalInput('local_ai_locked_op', 'blk_locked', 'update_block', { contentMd: 'Local AI rewrite attempt' }, { lectureId: lecId }),
     ]);
 
-    await coordinator.syncNow();
-
-    const byId = new Map(store.getBlocks(lecture.id).map((b) => [b.id, b]));
-    // 1. Local winning op was NEVER overwritten by stale seq 10
+    await h.coordinator.syncNow();
+    const byId = new Map(h.store.getBlocks(lecId).map((b) => [b.id, b]));
     expect(byId.get('blk_local_wins')?.contentMd).toBe('Local newer edit');
-    expect(coordinator.getKnownBlockRevision('blk_local_wins')).toBe(3);
-    // 2. REVISION_MISMATCH converged to latest authoritative server state (rev 3)
+    expect(h.coordinator.getKnownBlockRevision('blk_local_wins')).toBe(3);
     expect(byId.get('blk_conflict')?.contentMd).toBe('Authoritative Device B rev 3');
-    expect(coordinator.getKnownBlockRevision('blk_conflict')).toBe(3);
-    // 3. USER_LOCKED converged to phone's locked edit
+    expect(h.coordinator.getKnownBlockRevision('blk_conflict')).toBe(3);
     expect(byId.get('blk_locked')?.contentMd).toBe('Locked on phone');
     expect(byId.get('blk_locked')?.status).toBe('user_locked');
-    // 4. Unrelated remote block applied cleanly
     expect(byId.get('blk_other_remote')?.contentMd).toBe('Remote sibling block');
-    expect(onRemoteApplied).toHaveBeenCalled();
-
-    coordinator.dispose();
+    expect(h.onRemoteApplied).toHaveBeenCalled();
+    h.coordinator.dispose();
   });
 
-  it('replays newer remote ops after DUPLICATE ack and preserves deferred checkpoint if Step 3 fails before reload', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'OS', colorHex: '#0F766E' });
-    const lecture = store.createLecture(course.id, 'Scheduling');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_dup',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Local keepalive edit v2',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'stable',
-          supersededBy: null,
-          revision: 2,
-          updatedAt: 2000,
-        },
-      },
-    ]);
-
-    const serverLog: CloudSyncOpRecord[] = [
-      {
-        serverSeq: 5,
-        userId: 'u_dup',
-        clientOpId: 'ka_unacked_v2',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_dup',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Local keepalive edit v2' },
-        createdAt: 2000,
-      },
-      {
-        serverSeq: 6,
-        userId: 'u_dup',
-        clientOpId: 'dev_b_newer_v3',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_dup',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 2,
-        resultingRevision: 3,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Device B newer edit v3' },
-        createdAt: 2500,
-      },
-    ];
-
-    let failPushOnce = true;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        if (failPushOnce) {
-          failPushOnce = false;
-          throw new TypeError('offline between pull and push');
-        }
-        return jsonResponse({
-          results: [
-            {
-              clientOpId: 'ka_unacked_v2',
-              outcome: 'DUPLICATE',
-              serverSeq: 5,
-              revision: 2,
-              conflictReason: null,
-              needsRebalance: false,
-            },
-          ],
-          shouldRebalanceLectureIds: [],
-        });
-      }
-      return jsonResponse({}, 404);
-    });
-
-    const storage = makeMemoryStorage();
-    const onRemoteApplied = vi.fn();
-    const makeCoord = () =>
-      new CloudSyncCoordinator({
-        client: new CloudSyncClient({
-          baseUrl: 'https://api.keyleaf.dev',
-          getAuthToken: () => 'tok_dup',
-          fetchFn: fetchMock as unknown as typeof fetch,
-        }),
-        storage,
-        debounceMs: 5000,
-        getUserScopeKey: () => 'u_dup',
-        storeBridge: {
-          applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
-          applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-          exportBootstrapSyncOps: () => [],
-          onRemoteStateApplied: onRemoteApplied,
+  it('replays newer remote ops after DUPLICATE ack across reload and in-session flushKeepalive', async () => {
+    for (const mode of ['reload', 'same_session_keepalive'] as const) {
+      let failFirstPush = true;
+      const h = createSyncHarness({
+        userId: `u_dup_${mode}`,
+        onPush: () => {
+          if (failFirstPush) {
+            failFirstPush = false;
+            throw new TypeError('offline between pull and push');
+          }
+          return [makeAckResult('ka_unacked_v2', 'DUPLICATE', { serverSeq: 5, revision: 2 })];
         },
       });
+      const lecId = h.lecture.id;
+      seedLectureBlock(h.store, lecId, 'blk_dup', 'Local keepalive edit v2', { revision: 2 });
+      h.serverLog.push(
+        makeRemoteRecord(5, 'blk_dup', 'update_block', { contentMd: 'Local keepalive edit v2' }, {
+          clientOpId: 'ka_unacked_v2',
+          lectureId: lecId,
+        }),
+        makeRemoteRecord(6, 'blk_dup', 'update_block', { contentMd: `Device B newer v3 (${mode})` }, {
+          clientOpId: 'dev_b_newer_v3',
+          lectureId: lecId,
+          baseRevision: 2,
+          resultingRevision: 3,
+        }),
+      );
 
-    // First sync pulls seq 5 & 6 (deferred because ka_unacked_v2 is still pending), then push fails offline
-    const coord1 = makeCoord();
-    coord1.enqueueOp({
-      clientOpId: 'ka_unacked_v2',
-      lectureId: lecture.id,
-      entityId: 'blk_dup',
-      opKind: 'update_block',
-      actor: 'ai_synthesis',
-      baseRevision: 1,
-      payload: { contentMd: 'Local keepalive edit v2' },
-    });
-    await coord1.syncNow();
-    expect(coord1.getStatusSnapshot().status).toBe('offline');
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Local keepalive edit v2');
-    coord1.dispose();
+      h.coordinator.enqueueOp(
+        makeLocalInput('ka_unacked_v2', 'blk_dup', 'update_block', { contentMd: 'Local keepalive edit v2' }, { lectureId: lecId }),
+      );
+      await h.coordinator.syncNow();
+      expect(h.coordinator.getStatusSnapshot().status).toBe('offline');
+      expect(h.store.getBlocks(lecId)[0]?.contentMd).toBe('Local keepalive edit v2');
 
-    // Simulate reload: persisted checkpoint MUST NOT have skipped seq 5/6, so coord2 re-pulls & converges on DUPLICATE
-    const coord2 = makeCoord();
-    await coord2.syncNow();
-    expect(coord2.getStatusSnapshot().status).toBe('synced');
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Device B newer edit v3');
-    expect(coord2.getKnownBlockRevision('blk_dup')).toBe(3);
-    expect(onRemoteApplied).toHaveBeenCalledTimes(1);
-
-    coord2.dispose();
+      if (mode === 'reload') {
+        h.coordinator.dispose();
+        const reloaded = h.makeCoordinator();
+        await reloaded.syncNow();
+        expect(reloaded.getStatusSnapshot().status).toBe('synced');
+        expect(h.store.getBlocks(lecId)[0]?.contentMd).toBe('Device B newer v3 (reload)');
+        expect(reloaded.getKnownBlockRevision('blk_dup')).toBe(3);
+        expect(h.onRemoteApplied).toHaveBeenCalledTimes(1);
+        reloaded.dispose();
+      } else {
+        h.coordinator.flushKeepalive();
+        await vi.waitFor(() => {
+          expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(0);
+        });
+        expect(h.store.getBlocks(lecId)[0]?.contentMd).toBe('Device B newer v3 (same_session_keepalive)');
+        expect(h.coordinator.getKnownBlockRevision('blk_dup')).toBe(3);
+        expect(h.onRemoteApplied).toHaveBeenCalledTimes(1);
+        await h.coordinator.syncNow();
+        expect(h.store.getBlocks(lecId)[0]?.contentMd).toBe('Device B newer v3 (same_session_keepalive)');
+        h.coordinator.dispose();
+      }
+    }
   });
 
   it('converges deferred Device B ops when local ops hit terminal CONFLICT: BLOCK_ALREADY_EXISTS or NOT_FOUND', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Networks', colorHex: '#2563EB' });
-    const lecture = store.createLecture(course.id, 'TCP');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_collide',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Local colliding insert',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'draft',
-          supersededBy: null,
-          revision: 1,
-          updatedAt: 1000,
-        },
-      },
-      {
-        type: 'insert',
-        afterBlockId: 'blk_collide',
-        block: {
-          id: 'blk_deleted',
-          lectureId: lecture.id,
-          sortKey: 'W',
-          type: 'paragraph',
-          contentMd: 'Local update on deleted block',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 1000,
-          audioEndMs: 2000,
-          status: 'draft',
-          supersededBy: null,
-          revision: 2,
-          updatedAt: 2000,
-        },
-      },
+    const h = createSyncHarness({
+      userId: 'u_term',
+      onPush: (ops) =>
+        ops.map((op) =>
+          op.entityId === 'blk_collide'
+            ? makeAckResult(op.clientOpId, 'CONFLICT', { revision: 1, conflictReason: 'BLOCK_ALREADY_EXISTS' })
+            : makeAckResult(op.clientOpId, 'NOT_FOUND', { conflictReason: 'BLOCK_NOT_FOUND' }),
+        ),
+    });
+    const lecId = h.lecture.id;
+    seedLectureBlock(h.store, lecId, 'blk_collide', 'Local colliding insert', { sortKey: 'V', status: 'draft' });
+    seedLectureBlock(h.store, lecId, 'blk_deleted', 'Local update on deleted block', { sortKey: 'W', status: 'draft', revision: 2 });
+    h.serverLog.push(
+      makeRemoteRecord(
+        20,
+        'blk_collide',
+        'insert_block',
+        { sortKey: 'V', type: 'paragraph', contentMd: 'Authoritative Device B block', status: 'user_locked' },
+        { lectureId: lecId, actor: 'user', baseRevision: 0, resultingRevision: 1 },
+      ),
+      makeRemoteRecord(21, 'blk_deleted', 'retract_block', {}, { lectureId: lecId, actor: 'user' }),
+    );
+
+    h.coordinator.enqueueOps([
+      makeLocalInput('local_ins_collide', 'blk_collide', 'insert_block', { sortKey: 'V', type: 'paragraph', contentMd: 'Local colliding insert' }, { lectureId: lecId, baseRevision: 0 }),
+      makeLocalInput('local_upd_deleted', 'blk_deleted', 'update_block', { contentMd: 'Local update on deleted block' }, { lectureId: lecId }),
     ]);
 
-    const serverLog: CloudSyncOpRecord[] = [
-      {
-        serverSeq: 20,
-        userId: 'u_term',
-        clientOpId: 'dev_b_insert_collide',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_collide',
-        opKind: 'insert_block',
-        actor: 'user',
-        baseRevision: 0,
-        resultingRevision: 1,
-        rebalanceEpoch: null,
-        payload: {
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Authoritative Device B block',
-          status: 'user_locked',
-        },
-        createdAt: 1500,
-      },
-      {
-        serverSeq: 21,
-        userId: 'u_term',
-        clientOpId: 'dev_b_retract_deleted',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_deleted',
-        opKind: 'retract_block',
-        actor: 'user',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: {},
-        createdAt: 1600,
-      },
-    ];
-
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as {
-          ops: Array<{ clientOpId: string; entityId: string }>;
-        };
-        const results = body.ops.map((op) => {
-          if (op.entityId === 'blk_collide') {
-            return {
-              clientOpId: op.clientOpId,
-              outcome: 'CONFLICT',
-              serverSeq: null,
-              revision: 1,
-              conflictReason: 'BLOCK_ALREADY_EXISTS',
-              needsRebalance: false,
-            };
-          }
-          return {
-            clientOpId: op.clientOpId,
-            outcome: 'NOT_FOUND',
-            serverSeq: null,
-            revision: null,
-            conflictReason: 'BLOCK_NOT_FOUND',
-            needsRebalance: false,
-          };
-        });
-        return jsonResponse({ results, shouldRebalanceLectureIds: [] });
-      }
-      return jsonResponse({}, 404);
-    });
-
-    const onRemoteApplied = vi.fn();
-    const coordinator = new CloudSyncCoordinator({
-      client: new CloudSyncClient({
-        baseUrl: 'https://api.keyleaf.dev',
-        getAuthToken: () => 'tok_term',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-      storage: makeMemoryStorage(),
-      debounceMs: 5000,
-      getUserScopeKey: () => 'u_term',
-      storeBridge: {
-        applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
-        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-        exportBootstrapSyncOps: () => [],
-        onRemoteStateApplied: onRemoteApplied,
-      },
-    });
-
-    coordinator.enqueueOps([
-      {
-        clientOpId: 'local_ins_collide',
-        lectureId: lecture.id,
-        entityId: 'blk_collide',
-        opKind: 'insert_block',
-        actor: 'ai_synthesis',
-        baseRevision: 0,
-        payload: { sortKey: 'V', type: 'paragraph', contentMd: 'Local colliding insert' },
-      },
-      {
-        clientOpId: 'local_upd_deleted',
-        lectureId: lecture.id,
-        entityId: 'blk_deleted',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        payload: { contentMd: 'Local update on deleted block' },
-      },
-    ]);
-
-    await coordinator.syncNow();
-
-    const active = store.getActiveBlocks(lecture.id);
+    await h.coordinator.syncNow();
+    const active = h.store.getActiveBlocks(lecId);
     expect(active.map((b) => b.id)).toEqual(['blk_collide']);
     expect(active[0]?.contentMd).toBe('Authoritative Device B block');
     expect(active[0]?.status).toBe('user_locked');
-    expect(onRemoteApplied).toHaveBeenCalledTimes(1);
-
-    coordinator.dispose();
+    expect(h.onRemoteApplied).toHaveBeenCalledTimes(1);
+    h.coordinator.dispose();
   });
 
-  it('replays newly unblocked deferred remote ops in the same session when flushKeepalive drains pendingOps with DUPLICATE', async () => {
-    const store = new NotebookStore({ seedDemo: false });
-    const course = store.saveCourse({ title: 'Compilers', colorHex: '#0F766E' });
-    const lecture = store.createLecture(course.id, 'SSA');
-    store.applyBlockDeltas(lecture.id, [
-      {
-        type: 'insert',
-        block: {
-          id: 'blk_ka_same_sess',
-          lectureId: lecture.id,
-          sortKey: 'V',
-          type: 'paragraph',
-          contentMd: 'Local keepalive v2',
-          codeLang: null,
-          calloutKind: null,
-          audioStartMs: 0,
-          audioEndMs: 1000,
-          status: 'stable',
-          supersededBy: null,
-          revision: 2,
-          updatedAt: 2000,
-        },
-      },
-    ]);
+  // ─── SEC-01, DIFF HIGH-1, DIFF MEDIUM-3, SEC-04, SEC-05 Regression Tests ───
 
-    const serverLog: CloudSyncOpRecord[] = [
-      {
-        serverSeq: 5,
-        userId: 'u_ka_same',
-        clientOpId: 'ka_same_sess_v2',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_ka_same_sess',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 1,
-        resultingRevision: 2,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Local keepalive v2' },
-        createdAt: 2000,
-      },
-      {
-        serverSeq: 6,
-        userId: 'u_ka_same',
-        clientOpId: 'dev_b_same_sess_v3',
-        lectureId: lecture.id,
-        entityType: 'note_block',
-        entityId: 'blk_ka_same_sess',
-        opKind: 'update_block',
-        actor: 'ai_synthesis',
-        baseRevision: 2,
-        resultingRevision: 3,
-        rebalanceEpoch: null,
-        payload: { contentMd: 'Device B newer v3 (same session)' },
-        createdAt: 2600,
-      },
-    ];
+  it('isolates in-flight syncNow across sign-out and account switch and purges signed-out sync state from localStorage', async () => {
+    let releaseAlicePull!: () => void;
+    let alicePullStarted!: () => void;
+    const alicePullReady = new Promise<void>((resolve) => {
+      alicePullStarted = resolve;
+    });
+    let pullCall = 0;
 
-    let failFirstPush = true;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      if (url.includes('/v1/sync/ops') && method === 'GET') {
-        const afterSeq = Number(new URL(url).searchParams.get('afterSeq') ?? '0');
-        const ops = serverLog.filter((op) => op.serverSeq > afterSeq);
-        const latestSeq = ops[ops.length - 1]?.serverSeq ?? afterSeq;
-        return jsonResponse({ ops, latestSeq, hasMore: false });
-      }
-      if (url.endsWith('/v1/sync/ops') && method === 'POST') {
-        if (failFirstPush) {
-          failFirstPush = false;
-          throw new TypeError('transient offline during syncNow push');
+    const h = createSyncHarness({
+      userId: 'user_alice',
+      onPull: async () => {
+        pullCall += 1;
+        if (pullCall === 1) {
+          alicePullStarted();
+          await new Promise<void>((resolve) => {
+            releaseAlicePull = resolve;
+          });
+          return jsonResponse({
+            ops: [
+              makeRemoteRecord(99, 'blk_alice_leak', 'insert_block', {
+                sortKey: 'V',
+                type: 'paragraph',
+                contentMd: 'Alice secret note',
+              }, { userId: 'user_alice', lectureId: h.lecture.id, resultingRevision: 9 }),
+            ],
+            latestSeq: 99,
+            hasMore: false,
+          });
         }
         return jsonResponse({
-          results: [
-            {
-              clientOpId: 'ka_same_sess_v2',
-              outcome: 'DUPLICATE',
-              serverSeq: 5,
-              revision: 2,
-              conflictReason: null,
-              needsRebalance: false,
-            },
+          ops: [
+            makeRemoteRecord(1, 'blk_bob_ok', 'insert_block', {
+              sortKey: 'V',
+              type: 'paragraph',
+              contentMd: 'Bob note',
+            }, { userId: 'user_bob', lectureId: h.lecture.id, resultingRevision: 1 }),
           ],
-          shouldRebalanceLectureIds: [],
+          latestSeq: 1,
+          hasMore: false,
         });
-      }
-      return jsonResponse({}, 404);
-    });
-
-    const onRemoteApplied = vi.fn();
-    const coordinator = new CloudSyncCoordinator({
-      client: new CloudSyncClient({
-        baseUrl: 'https://api.keyleaf.dev',
-        getAuthToken: () => 'tok_ka_same',
-        fetchFn: fetchMock as unknown as typeof fetch,
-      }),
-      storage: makeMemoryStorage(),
-      debounceMs: 5000,
-      getUserScopeKey: () => 'u_ka_same',
-      storeBridge: {
-        applyRemoteSyncOps: (ops) => store.applyRemoteSyncOps(ops),
-        applyRebalanceKeyMap: (lecId, keyMap) => store.applyRebalanceKeyMap(lecId, keyMap),
-        exportBootstrapSyncOps: () => [],
-        onRemoteStateApplied: onRemoteApplied,
       },
     });
 
-    coordinator.enqueueOp({
-      clientOpId: 'ka_same_sess_v2',
-      lectureId: lecture.id,
-      entityId: 'blk_ka_same_sess',
-      opKind: 'update_block',
-      actor: 'ai_synthesis',
-      baseRevision: 1,
-      payload: { contentMd: 'Local keepalive v2' },
+    h.coordinator.enqueueOp(
+      makeLocalInput('alice_pending', 'blk_a', 'update_block', { contentMd: 'Alice unsynced' }, { lectureId: h.lecture.id }),
+    );
+    expect(h.storage.length).toBe(1);
+    const aliceSyncPromise = h.coordinator.syncNow();
+    await alicePullReady;
+
+    // Alice signs out while her pullOps is still in flight -> her persisted sync state MUST be purged
+    await h.coordinator.onAuthChanged(false);
+    expect(h.storage.length).toBe(0);
+    expect(h.coordinator.getStatusSnapshot().status).toBe('local');
+
+    // Bob signs in immediately -> MUST NOT await Alice's stale in-flight promise
+    h.setUser('user_bob');
+    await h.coordinator.onAuthChanged(true);
+    expect(h.store.getActiveBlocks(h.lecture.id).map((b) => b.id)).toEqual(['blk_bob_ok']);
+
+    // Now Alice's stale pullOps finally resolves -> MUST NOT mutate Bob's store, revisions, or storage!
+    releaseAlicePull();
+    await aliceSyncPromise;
+
+    expect(h.store.getActiveBlocks(h.lecture.id).map((b) => b.id)).toEqual(['blk_bob_ok']);
+    expect(h.coordinator.getKnownBlockRevision('blk_alice_leak')).toBeNull();
+    expect(h.coordinator.getKnownBlockRevision('blk_bob_ok')).toBe(1);
+    expect(h.storage.length).toBe(1);
+    const bobSaved = JSON.parse(h.storage.getItem(h.storage.key(0)!)!) as { lastServerSeq: number };
+    expect(bobSaved.lastServerSeq).toBe(1);
+    h.coordinator.dispose();
+  });
+
+  it('hashes baseUrl and long/special user IDs in sanitizeScopeKey so distinct users never collide in localStorage', () => {
+    const longBaseUrl = `https://sync.keyleaf.dev/${'segment/'.repeat(28)}api`;
+    expect(longBaseUrl.length).toBeGreaterThan(200);
+    const storage = makeMemoryStorage();
+    const h = createSyncHarness({ storage, baseUrl: longBaseUrl });
+
+    const distinctUsers = [
+      'user_alpha',
+      'user_beta',
+      `${'x'.repeat(70)}_one`,
+      `${'x'.repeat(70)}_two`,
+      'user+plus',
+      'user/slash',
+    ];
+    for (const uid of distinctUsers) {
+      h.setUser(uid);
+      const coord = h.makeCoordinator({ baseUrl: longBaseUrl, getUserScopeKey: () => uid });
+      coord.enqueueOp(
+        makeLocalInput(`op_${uid}`, 'blk_1', 'update_block', { contentMd: uid }, { lectureId: h.lecture.id }),
+      );
+      coord.dispose();
+    }
+
+    const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i)!);
+    expect(keys).toHaveLength(distinctUsers.length);
+    expect(new Set(keys).size).toBe(distinctUsers.length);
+    for (const key of keys) {
+      expect(key.startsWith('keyleaf:cloud_sync_state:v1:')).toBe(true);
+    }
+  });
+
+  it('preserves content-bearing deferred remote ops when a field-partial local unlock_block is APPLIED at a higher serverSeq', async () => {
+    const h = createSyncHarness({
+      userId: 'u_unlock',
+      onPush: (ops, { nextSeq }) =>
+        ops.map((op) => makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: nextSeq(), revision: 3 })),
+    });
+    const lecId = h.lecture.id;
+    // Local user already unlocked b1 (status='stable') locally while Device B's edit sits at seq 10
+    seedLectureBlock(h.store, lecId, 'b1', 'Old local text', { status: 'stable', revision: 1 });
+    h.serverLog.push(
+      makeRemoteRecord(
+        10,
+        'b1',
+        'user_edit_block',
+        { contentMd: 'Device B updated prose', status: 'user_locked' },
+        { lectureId: lecId, actor: 'user', resultingRevision: 2 },
+      ),
+    );
+
+    h.coordinator.enqueueOp(
+      makeLocalInput('local_unlock_b1', 'b1', 'unlock_block', {}, { lectureId: lecId, actor: 'user' }),
+    );
+    await h.coordinator.syncNow();
+
+    const block = h.store.getActiveBlocks(lecId).find((b) => b.id === 'b1');
+    expect(block?.contentMd).toBe('Device B updated prose');
+    expect(block?.status).toBe('stable');
+    h.coordinator.dispose();
+  });
+
+  it('retains replacement block creation when a local APPLIED op supersedes the retracted target of a deferred multi-entity replace_block', async () => {
+    let nextPushSeq = 15;
+    const h = createSyncHarness({
+      userId: 'u_rep_multi',
+      onPush: (ops) =>
+        ops.map((op) => makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: nextPushSeq++, revision: 3 })),
+    });
+    const lecId = h.lecture.id;
+    seedLectureBlock(h.store, lecId, 'b1', 'Winning local edit on b1', { sortKey: 'V', revision: 3 });
+    h.serverLog.push(
+      makeRemoteRecord(
+        10,
+        'b1',
+        'replace_block',
+        {
+          replacement: {
+            id: 'b2',
+            sortKey: 'W',
+            type: 'paragraph',
+            contentMd: 'Sibling replacement b2 from Device B',
+            status: 'stable',
+          },
+        },
+        { lectureId: lecId, actor: 'ai_synthesis', resultingRevision: 2 },
+      ),
+    );
+
+    h.coordinator.enqueueOp(
+      makeLocalInput(
+        'local_win_b1',
+        'b1',
+        'user_edit_block',
+        { contentMd: 'Winning local edit on b1', status: 'user_locked' },
+        { lectureId: lecId, actor: 'user', baseRevision: null },
+      ),
+    );
+    await h.coordinator.syncNow();
+
+    const byId = new Map(h.store.getActiveBlocks(lecId).map((b) => [b.id, b]));
+    expect(byId.get('b1')?.contentMd).toBe('Winning local edit on b1');
+    expect(byId.get('b2')?.contentMd).toBe('Sibling replacement b2 from Device B');
+    h.coordinator.dispose();
+  });
+
+  it('scopes Step 5 convergence override strictly to convergenceEntityKeys so concurrent local edits on unrelated blocks stay protected', async () => {
+    let pushCount = 0;
+    const h = createSyncHarness({
+      userId: 'u_scoped_override',
+      onPush: (ops, { serverLog, nextSeq }) => {
+        pushCount += 1;
+        if (pushCount === 1) {
+          // Concurrent edit on unrelated block arrives while first push is in flight
+          h.coordinator.enqueueOp(
+            makeLocalInput(
+              'local_unrelated_edit',
+              'blk_unrelated',
+              'user_edit_block',
+              { contentMd: 'Unrelated local typing', status: 'user_locked' },
+              { lectureId: h.lecture.id, actor: 'user', baseRevision: null },
+            ),
+          );
+          // Server has newer ops for BOTH blk_conflict AND blk_unrelated before Step 5 pull
+          serverLog.push(
+            makeRemoteRecord(nextSeq(), 'blk_conflict', 'update_block', { contentMd: 'Server authoritative rev 3' }, {
+              lectureId: h.lecture.id,
+              resultingRevision: 3,
+            }),
+            makeRemoteRecord(nextSeq(), 'blk_unrelated', 'update_block', { contentMd: 'Stale remote overwrite' }, {
+              lectureId: h.lecture.id,
+              resultingRevision: 2,
+            }),
+          );
+          return [makeAckResult(ops[0]!.clientOpId, 'CONFLICT', { revision: 2, conflictReason: 'REVISION_MISMATCH' })];
+        }
+        // Fail second batch push (for blk_unrelated) so blk_unrelated stays pending into Step 5?
+        // Actually Step 3 loops while pendingOps.length > 0; keep blk_unrelated unacked in Step 3 by returning empty results.
+        return [];
+      },
+    });
+    const lecId = h.lecture.id;
+    seedLectureBlock(h.store, lecId, 'blk_conflict', 'Stale conflict text', { sortKey: 'V' });
+    seedLectureBlock(h.store, lecId, 'blk_unrelated', 'Unrelated local typing', { sortKey: 'W' });
+
+    h.coordinator.enqueueOp(
+      makeLocalInput('local_conflict_op', 'blk_conflict', 'update_block', { contentMd: 'Stale conflict text' }, { lectureId: lecId }),
+    );
+    await h.coordinator.syncNow();
+
+    const byId = new Map(h.store.getActiveBlocks(lecId).map((b) => [b.id, b]));
+    expect(byId.get('blk_conflict')?.contentMd).toBe('Server authoritative rev 3');
+    expect(byId.get('blk_unrelated')?.contentMd).toBe('Unrelated local typing');
+    h.coordinator.dispose();
+  });
+
+  it('drops malformed pendingOps from storage and isolates prototype-property block IDs in blockRevisions', async () => {
+    const storage = makeMemoryStorage();
+    const pushedIds: string[] = [];
+    const h = createSyncHarness({
+      userId: 'u_proto',
+      storage,
+      onPush: (ops, { nextSeq }) => {
+        pushedIds.push(...ops.map((o) => o.clientOpId));
+        return ops.map((op) => makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: nextSeq(), revision: 4 }));
+      },
     });
 
-    // Step 1 pulls & defers seq 5 & 6 (lastServerSeq=6 in memory); Step 3 fails offline
-    await coordinator.syncNow();
-    expect(coordinator.getStatusSnapshot().status).toBe('offline');
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Local keepalive v2');
+    // Discover the scope key cleanly via one valid enqueue, then inject malformed pendingOps & proto revisions
+    h.coordinator.enqueueOp(
+      makeLocalInput('seed_op', 'constructor', 'update_block', { contentMd: 'init' }, { lectureId: h.lecture.id }),
+    );
+    const scopeStorageKey = storage.key(0)!;
+    h.coordinator.dispose();
 
-    // Same session: flushKeepalive succeeds with DUPLICATE (seq 5), draining pendingOps to []
-    coordinator.flushKeepalive();
+    storage.setItem(
+      scopeStorageKey,
+      JSON.stringify({
+        lastServerSeq: 0,
+        bootstrapped: true,
+        blockRevisions: { constructor: 2, toString: 3, valueOf: 4, hasOwnProperty: 5, badRev: -1 },
+        pendingOps: [
+          null,
+          'not-an-object',
+          { clientOpId: '', entityId: 'b1', opKind: 'update_block', payload: {} },
+          { clientOpId: 'missing_payload', entityId: 'b1', opKind: 'update_block', payload: null },
+          { clientOpId: 'bad_kind', entityId: 'b1', opKind: 'unknown_op', payload: {} },
+          makeLocalInput('valid_proto_op', 'toString', 'update_block', { contentMd: 'ok' }, { lectureId: h.lecture.id }),
+        ],
+      }),
+    );
+
+    const coord = h.makeCoordinator();
+    // Before load triggers, verify prototype properties never bleed through
+    expect(coord.getKnownBlockRevision('constructor')).toBeNull();
+    await coord.syncNow();
+
+    expect(pushedIds).toEqual(['valid_proto_op']);
+    expect(coord.getKnownBlockRevision('constructor')).toBe(2);
+    expect(coord.getKnownBlockRevision('toString')).toBe(4);
+    expect(coord.getKnownBlockRevision('valueOf')).toBe(4);
+    expect(coord.getKnownBlockRevision('hasOwnProperty')).toBe(5);
+    expect(coord.getKnownBlockRevision('badRev')).toBeNull();
+    coord.dispose();
+  });
+
+  it('caps deferred remote ops per entity at 64, clamps persisted checkpoint below evictedDeferredMinSeq - 1, and catches up on convergence', async () => {
+    let failFirstPush = true;
+    const h = createSyncHarness({
+      userId: 'u_evict',
+      onPush: (ops) => {
+        if (failFirstPush) {
+          failFirstPush = false;
+          throw new TypeError('offline');
+        }
+        return ops.map((op) =>
+          makeAckResult(op.clientOpId, 'CONFLICT', { revision: 70, conflictReason: 'REVISION_MISMATCH' }),
+        );
+      },
+    });
+    const lecId = h.lecture.id;
+    h.serverLog.push(
+      makeRemoteRecord(
+        1,
+        'blk_flood',
+        'insert_block',
+        { sortKey: 'M0', type: 'paragraph', contentMd: 'Remote v1', status: 'stable' },
+        { lectureId: lecId, baseRevision: 0, resultingRevision: 1 },
+      ),
+    );
+    for (let s = 2; s <= 70; s += 1) {
+      h.serverLog.push(
+        makeRemoteRecord(
+          s,
+          'blk_flood',
+          'update_block',
+          { contentMd: `Remote v${s}` },
+          { lectureId: lecId, baseRevision: s - 1, resultingRevision: s },
+        ),
+      );
+    }
+
+    h.coordinator.enqueueOp(
+      makeLocalInput('local_flood_conflict', 'blk_flood', 'update_block', { contentMd: 'Local stale' }, { lectureId: lecId }),
+    );
+    await h.coordinator.syncNow();
+    expect(h.coordinator.getStatusSnapshot().status).toBe('offline');
+
+    // Seq 1..6 were evicted by the 64-per-entity cap -> persisted checkpoint MUST clamp to 0 (1 - 1)
+    const savedAfterEvict = JSON.parse(h.storage.getItem(h.storage.key(0)!)!) as { lastServerSeq: number };
+    expect(savedAfterEvict.lastServerSeq).toBe(0);
+
+    // Same-session convergence rewinds and re-pulls from 0 so seq 1's sortKey ('M0') and seq 70's text are both applied
+    await h.coordinator.syncNow();
+    expect(h.coordinator.getStatusSnapshot().status).toBe('synced');
+    const block = h.store.getActiveBlocks(lecId).find((b) => b.id === 'blk_flood');
+    expect(block?.sortKey).toBe('M0');
+    expect(block?.contentMd).toBe('Remote v70');
+    const savedAfterConverge = JSON.parse(h.storage.getItem(h.storage.key(0)!)!) as { lastServerSeq: number };
+    expect(savedAfterConverge.lastServerSeq).toBe(70);
+    h.coordinator.dispose();
+  });
+
+  it('enforces keepalive UTF-8 body budget (<= 48 KiB multi-op batch, skipping > 60 KiB single op cleanly)', async () => {
+    const keepaliveBatches: CloudSyncOpInput[][] = [];
+    const h = createSyncHarness({
+      userId: 'u_keepalive_budget',
+      onPush: (ops, { keepalive, nextSeq }) => {
+        if (keepalive) {
+          keepaliveBatches.push(ops);
+        }
+        return ops.map((op) => makeAckResult(op.clientOpId, 'APPLIED', { serverSeq: nextSeq(), revision: 1 }));
+      },
+    });
+    const lecId = h.lecture.id;
+
+    // Three ~20 KiB ops -> first two fit under 48 KiB budget, third remains queued
+    const chunk20k = 'a'.repeat(20 * 1024);
+    h.coordinator.enqueueOps([
+      makeLocalInput('ka_1', 'b_1', 'update_block', { contentMd: chunk20k }, { lectureId: lecId }),
+      makeLocalInput('ka_2', 'b_2', 'update_block', { contentMd: chunk20k }, { lectureId: lecId }),
+      makeLocalInput('ka_3', 'b_3', 'update_block', { contentMd: chunk20k }, { lectureId: lecId }),
+    ]);
+    h.coordinator.flushKeepalive();
     await vi.waitFor(() => {
-      expect(coordinator.getStatusSnapshot().pendingCount).toBe(0);
+      expect(keepaliveBatches).toHaveLength(1);
+      expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(1);
     });
+    expect(keepaliveBatches[0]!.map((op) => op.clientOpId)).toEqual(['ka_1', 'ka_2']);
 
-    // Deferred seq 6 MUST be replayed immediately (not orphaned!) and remain converged after next syncNow
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Device B newer v3 (same session)');
-    expect(coordinator.getKnownBlockRevision('blk_ka_same_sess')).toBe(3);
-    expect(onRemoteApplied).toHaveBeenCalledTimes(1);
+    // Flush remaining op via normal syncNow, then test single > 60 KiB op
+    await h.coordinator.syncNow();
+    expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(0);
 
-    await coordinator.syncNow();
-    expect(store.getBlocks(lecture.id)[0]?.contentMd).toBe('Device B newer v3 (same session)');
+    const chunk62k = 'é'.repeat(32 * 1024); // 64 KiB in UTF-8 (2 bytes per char)
+    h.coordinator.enqueueOp(
+      makeLocalInput('ka_oversize', 'b_huge', 'update_block', { contentMd: chunk62k }, { lectureId: lecId }),
+    );
+    h.coordinator.flushKeepalive();
+    await Promise.resolve();
+    // Keepalive skipped cleanly (no second keepalive batch sent), op stays safely queued for syncNow
+    expect(keepaliveBatches).toHaveLength(1);
+    expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(1);
 
-    coordinator.dispose();
+    await h.coordinator.syncNow();
+    expect(h.coordinator.getStatusSnapshot().pendingCount).toBe(0);
+    h.coordinator.dispose();
   });
 });

@@ -2184,9 +2184,10 @@ export function sanitizeAiMutations(
 
   // Seed occupied IDs with existing blocks, locked blocks, and any retracted targets in this batch
   // so insert/replace payloads can never reuse an existing, retracted, or colliding ID.
+  const existingBlockIds = options?.existingBlockIds;
   const occupiedIds = new Set<string>();
-  if (options?.existingBlockIds) {
-    for (const id of options.existingBlockIds) {
+  if (existingBlockIds) {
+    for (const id of existingBlockIds) {
       occupiedIds.add(id);
     }
   }
@@ -2194,13 +2195,19 @@ export function sanitizeAiMutations(
     occupiedIds.add(id);
   }
   const rawNewBlockIdCounts = new Map<string, number>();
+  const retractedTargetIds = new Set<string>();
   for (let idx = 0; idx < boundedLength; idx += 1) {
     const item = rawMutations[idx];
     if (!isPlainRecord(item)) continue;
     const kind = item['type'];
     if (isRetractMutationKind(kind)) {
       const targetId = resolveRetractTargetId(item);
-      if (targetId) occupiedIds.add(targetId);
+      if (targetId) {
+        occupiedIds.add(targetId);
+        if (!lockedBlockIds.has(targetId)) {
+          retractedTargetIds.add(targetId);
+        }
+      }
     } else if (kind === 'replace') {
       const targetId = resolveReplaceTargetId(item);
       if (targetId) occupiedIds.add(targetId);
@@ -2224,6 +2231,9 @@ export function sanitizeAiMutations(
   const duplicatedBatchBlockIds = new Set<string>();
   let mintSeq = 0;
 
+  const isLiveUntouchedExistingId = (id: string): boolean =>
+    Boolean(existingBlockIds?.has(id) && !retractedTargetIds.has(id));
+
   const mintUniqueBlockId = (seed: string, type: BlockType, contentMd: string): string => {
     while (true) {
       mintSeq += 1;
@@ -2243,7 +2253,11 @@ export function sanitizeAiMutations(
     return isValidEntityId(rawAfter) ? rawAfter : null;
   };
 
-  const registerEmittedMutations = (beforeLen: number, recordPrimaryAsNew: boolean): void => {
+  const registerEmittedMutations = (
+    beforeLen: number,
+    recordPrimaryAsNew: boolean,
+  ): string | null => {
+    let tailId: string | null = null;
     for (let k = beforeLen; k < mutations.length; k += 1) {
       const emitted = mutations[k]!;
       if (emitted.type === 'insert') {
@@ -2265,20 +2279,34 @@ export function sanitizeAiMutations(
         if (k > beforeLen || recordPrimaryAsNew) {
           survivingNewIds.add(emitted.block.id);
         }
+        tailId = emitted.block.id;
       } else if (emitted.type === 'replace') {
         occupiedIds.add(emitted.replacement.id);
         if (recordPrimaryAsNew) {
           survivingNewIds.add(emitted.replacement.id);
         }
+        tailId = emitted.replacement.id;
       } else if (emitted.type === 'update') {
         occupiedIds.add(emitted.block.id);
+        tailId = emitted.block.id;
       }
     }
+    return tailId;
   };
 
-  const recordRemappedNewId = (rawIdValue: unknown, hasValidRawId: boolean, finalId: string): void => {
+  const recordRemappedNewId = (
+    rawIdValue: unknown,
+    hasValidRawId: boolean,
+    finalId: string,
+    tailId: string,
+  ): void => {
     if (typeof rawIdValue === 'string' && rawIdValue.length > 0) {
-      batchAliasMap.set(rawIdValue, finalId);
+      // Never hijack alias/citation/visualCue references away from a live untouched existing
+      // block when a colliding insert/replace reuses its ID without retracting it.
+      if (isLiveUntouchedExistingId(rawIdValue)) {
+        return;
+      }
+      batchAliasMap.set(rawIdValue, tailId);
     }
     if (hasValidRawId) {
       const validRawId = rawIdValue as string;
@@ -2333,12 +2361,14 @@ export function sanitizeAiMutations(
         antiSlopOpts,
       );
       if (mutations.length > beforeLen) {
-        registerEmittedMutations(beforeLen, true);
+        const tailId = registerEmittedMutations(beforeLen, true) ?? finalId;
         if (hasValidRawId && (rawNewBlockIdCounts.get(rawBlock['id'] as string) ?? 0) > 1) {
           duplicatedBatchBlockIds.add(finalId);
         }
         if (needsFreshId) {
-          recordRemappedNewId(rawBlock['id'], hasValidRawId, finalId);
+          recordRemappedNewId(rawBlock['id'], hasValidRawId, finalId, tailId);
+        } else if (tailId !== finalId) {
+          batchAliasMap.set(finalId, tailId);
         }
       }
     } else if (kind === 'update') {
@@ -2354,7 +2384,10 @@ export function sanitizeAiMutations(
       const beforeLen = mutations.length;
       expandNormalizedBlockMutation({ type: 'update', block }, mutations, antiSlopOpts);
       if (mutations.length > beforeLen) {
-        registerEmittedMutations(beforeLen, false);
+        const tailId = registerEmittedMutations(beforeLen, false) ?? block.id;
+        if (tailId !== block.id) {
+          batchAliasMap.set(block.id, tailId);
+        }
       }
     } else if (isRetractMutationKind(kind)) {
       const resolvedRetractId = resolveRetractTargetId(candidate);
@@ -2364,6 +2397,7 @@ export function sanitizeAiMutations(
         continue;
       }
       occupiedIds.add(resolvedRetractId);
+      retractedTargetIds.add(resolvedRetractId);
       mutations.push({
         type: 'retract',
         blockId: resolvedRetractId,
@@ -2417,12 +2451,15 @@ export function sanitizeAiMutations(
       );
       if (mutations.length > beforeLen) {
         occupiedIds.add(resolvedRetractedId);
-        registerEmittedMutations(beforeLen, true);
+        retractedTargetIds.add(resolvedRetractedId);
+        const tailId = registerEmittedMutations(beforeLen, true) ?? finalId;
         if (hasValidRawId && (rawNewBlockIdCounts.get(rawReplacement['id'] as string) ?? 0) > 1) {
           duplicatedBatchBlockIds.add(finalId);
         }
         if (needsFreshId) {
-          recordRemappedNewId(rawReplacement['id'], hasValidRawId, finalId);
+          recordRemappedNewId(rawReplacement['id'], hasValidRawId, finalId, tailId);
+        } else if (tailId !== finalId) {
+          batchAliasMap.set(finalId, tailId);
         }
       }
     }

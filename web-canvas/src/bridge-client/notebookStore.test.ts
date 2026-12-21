@@ -492,6 +492,152 @@ describe('NotebookStore', () => {
     store.applyRemoteSyncOps([remoteReplaceOp]);
     expect(store.getActiveBlocks(lecture.id).filter((b) => b.id === 'b4_replaced')).toHaveLength(1);
   });
+
+  it('handles replace+retract+insert in-place, ephemeral duplicate inserts, and duplicate retracts cleanly', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Compilers', colorHex: '#2563EB' });
+    const lecture = store.createLecture(course.id, 'IR');
+    const [k1, k2] = FractionalIndex.generateEvenKeys(2);
+    store.applyBlockDeltas(lecture.id, [
+      { type: 'insert', block: makeBlock({ id: 'b1', lectureId: lecture.id, sortKey: k1, contentMd: 'B1' }) },
+      { type: 'insert', afterBlockId: 'b1', block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: k2, contentMd: 'B2' }) },
+    ]);
+
+    // 1. replace(b1 -> b_rep v1) + retract(b_rep) + insert(b_rep v2) updates replace in-place without duplicate insert
+    const appliedReplaceChain = store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'replace',
+        retractedBlockId: 'b1',
+        replacement: makeBlock({ id: 'b_rep', lectureId: lecture.id, sortKey: k1, contentMd: 'Rep v1' }),
+      },
+      { type: 'retract', blockId: 'b_rep' },
+      {
+        type: 'insert',
+        block: makeBlock({ id: 'b_rep', lectureId: lecture.id, sortKey: k1, contentMd: 'Rep v2', revision: 2 }),
+      },
+    ]);
+    expect(appliedReplaceChain).toHaveLength(1);
+    expect(appliedReplaceChain[0]?.type).toBe('replace');
+    if (appliedReplaceChain[0]?.type === 'replace') {
+      expect(appliedReplaceChain[0].replacement.contentMd).toBe('Rep v2');
+    }
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b_rep')?.contentMd).toBe('Rep v2');
+
+    // 2. Ephemeral [insert(b_new v1), insert(b_new v2), retract(b_new)] retracts cleanly without resurrecting
+    store.applyBlockDeltas(lecture.id, [
+      { type: 'insert', block: makeBlock({ id: 'b_new', lectureId: lecture.id, sortKey: '', contentMd: 'v1' }) },
+      { type: 'insert', block: makeBlock({ id: 'b_new', lectureId: lecture.id, sortKey: '', contentMd: 'v2' }) },
+      { type: 'retract', blockId: 'b_new' },
+    ]);
+    expect(store.getActiveBlocks(lecture.id).some((b) => b.id === 'b_new')).toBe(false);
+
+    // 3. Duplicate retracts after same-ID insert [insert(b2 v2), retract(b2), retract(b2)] preserve b2 v2
+    const appliedDupRetract = store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'insert',
+        block: makeBlock({ id: 'b2', lectureId: lecture.id, sortKey: k2, contentMd: 'B2 updated', revision: 2 }),
+      },
+      { type: 'retract', blockId: 'b2' },
+      { type: 'retract', blockId: 'b2' },
+    ]);
+    expect(appliedDupRetract).toHaveLength(1);
+    expect(appliedDupRetract[0]?.type).toBe('update');
+    expect(store.getActiveBlocks(lecture.id).find((b) => b.id === 'b2')?.contentMd).toBe('B2 updated');
+  });
+
+  it('protects screen_capture blocks from remote ai_synthesis ops and prevents ai_synthesis from stamping user_locked', () => {
+    const store = new NotebookStore({ persistence: new InMemoryNotebookPersistence() });
+    const course = store.saveCourse({ title: 'Physics', colorHex: '#0F766E' });
+    const lecture = store.createLecture(course.id, 'Slides');
+    const [k1, k2] = FractionalIndex.generateEvenKeys(2);
+    type RemoteOp = Parameters<NotebookStore['applyRemoteSyncOps']>[0][number];
+    const mkOp = (
+      serverSeq: number,
+      entityId: string,
+      opKind: RemoteOp['opKind'],
+      actor: RemoteOp['actor'],
+      payload: RemoteOp['payload'],
+    ): RemoteOp => ({
+      serverSeq,
+      userId: 'u_sec',
+      clientOpId: `op_${serverSeq}`,
+      lectureId: lecture.id,
+      entityType: 'note_block',
+      entityId,
+      opKind,
+      actor,
+      baseRevision: 1,
+      resultingRevision: serverSeq,
+      rebalanceEpoch: null,
+      payload,
+      createdAt: 1000 + serverSeq,
+    });
+
+    store.applyBlockDeltas(lecture.id, [
+      {
+        type: 'insert',
+        block: makeBlock({
+          id: 'cap_1',
+          lectureId: lecture.id,
+          sortKey: k1,
+          type: 'code',
+          codeLang: 'screen_capture',
+          contentMd: '{"entityId":"cap_1"}',
+          status: 'stable',
+        }),
+      },
+      {
+        type: 'insert',
+        afterBlockId: 'cap_1',
+        block: makeBlock({ id: 'p_1', lectureId: lecture.id, sortKey: k2, contentMd: 'Draft', status: 'draft' }),
+      },
+    ]);
+
+    // AI remote ops must NOT overwrite, retract, delete, or replace screen_capture blocks
+    store.applyRemoteSyncOps([
+      mkOp(1, 'cap_1', 'insert_block', 'ai_synthesis', { type: 'paragraph', contentMd: 'Wiped by insert' }),
+      mkOp(2, 'cap_1', 'update_block', 'ai_synthesis', { contentMd: 'Wiped by update' }),
+      mkOp(3, 'cap_1', 'retract_block', 'ai_synthesis', {}),
+      mkOp(4, 'cap_1', 'delete_block', 'ai_synthesis', {}),
+      mkOp(5, 'cap_1', 'replace_block', 'ai_synthesis', {
+        replacement: { id: 'cap_rep', sortKey: k1, contentMd: 'Replaced capture' },
+      }),
+      mkOp(6, 'p_1', 'replace_block', 'ai_synthesis', {
+        replacement: { id: 'cap_1', sortKey: k1, contentMd: 'Overwrite capture via replacement' },
+      }),
+    ]);
+    const capAfterAi = store.getActiveBlocks(lecture.id).find((b) => b.id === 'cap_1');
+    expect(capAfterAi?.codeLang).toBe('screen_capture');
+    expect(capAfterAi?.contentMd).toBe('{"entityId":"cap_1"}');
+
+    // AI remote ops MUST NOT stamp status='user_locked' (coerced to 'stable'), and ai_synthesis user_edit_block is ignored
+    store.applyRemoteSyncOps([
+      mkOp(7, 'ai_ins', 'insert_block', 'ai_synthesis', {
+        sortKey: 'X',
+        contentMd: 'AI insert trying lock',
+        status: 'user_locked',
+      }),
+      mkOp(8, 'p_1', 'update_block', 'ai_synthesis', {
+        contentMd: 'AI update trying lock',
+        status: 'user_locked',
+      }),
+      mkOp(9, 'p_1', 'user_edit_block', 'ai_synthesis', {
+        contentMd: 'Spoofed user_edit_block',
+        status: 'user_locked',
+      }),
+      mkOp(10, 'ai_ins', 'replace_block', 'ai_synthesis', {
+        replacement: { id: 'ai_rep', sortKey: 'X', contentMd: 'AI replace trying lock', status: 'user_locked' },
+      }),
+    ]);
+    const byId = new Map(store.getActiveBlocks(lecture.id).map((b) => [b.id, b]));
+    expect(byId.get('p_1')?.contentMd).toBe('AI update trying lock');
+    expect(byId.get('p_1')?.status).toBe('stable');
+    expect(byId.get('ai_rep')?.status).toBe('stable');
+
+    // User actor can still legitimately delete a screen_capture block
+    store.applyRemoteSyncOps([mkOp(11, 'cap_1', 'delete_block', 'user', {})]);
+    expect(store.getActiveBlocks(lecture.id).some((b) => b.id === 'cap_1')).toBe(false);
+  });
 });
 
 describe('InMemoryHostLink + DefaultHostRuntime', () => {

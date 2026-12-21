@@ -166,7 +166,16 @@ const VALID_CALLOUT_KINDS: ReadonlySet<CalloutKind> = new Set([
 
 let hostedBlockIdSeq = 0;
 
-function randomBlockIdSuffix(): string {
+function fnv1aHex32(seed: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function randomBlockIdSuffix(safeTs: number, seq: number): string {
   if (typeof globalThis.crypto?.getRandomValues === 'function') {
     const bytes = new Uint8Array(4);
     globalThis.crypto.getRandomValues(bytes);
@@ -176,7 +185,7 @@ function randomBlockIdSuffix(): string {
     }
     return hex;
   }
-  return Math.random().toString(36).slice(2, 10).padEnd(8, '0');
+  return fnv1aHex32(`${safeTs}:${seq}`);
 }
 
 function mintHostedBlockId(nowMs: number, usedIds: Set<string>): string {
@@ -184,7 +193,7 @@ function mintHostedBlockId(nowMs: number, usedIds: Set<string>): string {
   let candidate = '';
   do {
     hostedBlockIdSeq = (hostedBlockIdSeq + 1) % 1_000_000_000;
-    candidate = `blk_${safeTs}_${hostedBlockIdSeq}_${randomBlockIdSuffix()}`;
+    candidate = `blk_${safeTs}_${hostedBlockIdSeq}_${randomBlockIdSuffix(safeTs, hostedBlockIdSeq)}`;
   } while (usedIds.has(candidate));
   usedIds.add(candidate);
   return candidate;
@@ -309,16 +318,22 @@ export function convertCloudMutationsToBlockDeltas(
   // Pre-scan batch target IDs so inserts/replacements never collide with IDs retracted, updated,
   // or replaced elsewhere in the same batch (regardless of relative ordering), and locate the
   // first retracted block's non-zero timestamp as a fallback for unanchored polish/rebuild inserts.
+  const retractedOrReplacedIds = new Set<string>();
   let firstRetractedTimestampBlock: NoteBlock | undefined;
+  const maybeRecordRetractedTimestamp = (blockId: string): void => {
+    if (firstRetractedTimestampBlock) return;
+    const candidate = existingById.get(blockId);
+    if (hasNonZeroTimestamp(candidate)) {
+      firstRetractedTimestampBlock = candidate;
+    }
+  };
   for (const mutation of mutations) {
     if (!mutation || typeof mutation !== 'object') continue;
     if (mutation.type === 'retract' && typeof mutation.blockId === 'string' && mutation.blockId) {
       usedIds.add(mutation.blockId);
-      if (!firstRetractedTimestampBlock && !blockedIds.has(mutation.blockId)) {
-        const candidate = existingById.get(mutation.blockId);
-        if (hasNonZeroTimestamp(candidate)) {
-          firstRetractedTimestampBlock = candidate;
-        }
+      if (!blockedIds.has(mutation.blockId)) {
+        retractedOrReplacedIds.add(mutation.blockId);
+        maybeRecordRetractedTimestamp(mutation.blockId);
       }
     } else if (
       mutation.type === 'replace' &&
@@ -326,11 +341,15 @@ export function convertCloudMutationsToBlockDeltas(
       mutation.retractedBlockId
     ) {
       usedIds.add(mutation.retractedBlockId);
-      if (!firstRetractedTimestampBlock && !blockedIds.has(mutation.retractedBlockId)) {
-        const candidate = existingById.get(mutation.retractedBlockId);
-        if (hasNonZeroTimestamp(candidate)) {
-          firstRetractedTimestampBlock = candidate;
-        }
+      const canReplace =
+        !blockedIds.has(mutation.retractedBlockId) &&
+        Boolean(mutation.replacement?.id) &&
+        !blockedIds.has(mutation.replacement.id) &&
+        !isScreenCaptureBlock(mutation.replacement);
+      const candidate = canReplace ? existingById.get(mutation.retractedBlockId) : undefined;
+      if (candidate && candidate.status !== 'retracted') {
+        retractedOrReplacedIds.add(mutation.retractedBlockId);
+        maybeRecordRetractedTimestamp(mutation.retractedBlockId);
       }
     } else if (
       mutation.type === 'update' &&
@@ -353,10 +372,20 @@ export function convertCloudMutationsToBlockDeltas(
   const chainTailByRawId = new Map<string, string>();
   const materializedById = new Map<string, NoteBlock>();
 
+  const isUntouchedExistingId = (rawId: string): boolean => {
+    const existing = existingById.get(rawId);
+    return Boolean(
+      existing && existing.status !== 'retracted' && !retractedOrReplacedIds.has(rawId),
+    );
+  };
+
   const allocateNewBlockId = (rawId: string): string => {
+    const preserveExistingRef = isUntouchedExistingId(rawId);
     if (mintUniqueIds || usedIds.has(rawId)) {
       const minted = mintHostedBlockId(options.nowMs, usedIds);
-      idMap.set(rawId, minted);
+      if (!preserveExistingRef) {
+        idMap.set(rawId, minted);
+      }
       return minted;
     }
     usedIds.add(rawId);
@@ -463,7 +492,12 @@ export function convertCloudMutationsToBlockDeltas(
     if (!mutation || typeof mutation !== 'object') continue;
     switch (mutation.type) {
       case 'insert': {
-        if (!mutation.block || !mutation.block.id || isScreenCaptureBlock(mutation.block)) {
+        if (
+          !mutation.block ||
+          !mutation.block.id ||
+          blockedIds.has(mutation.block.id) ||
+          isScreenCaptureBlock(mutation.block)
+        ) {
           break;
         }
         const resolvedAfterBlockId = resolveAfterBlockId(mutation.afterBlockId);
@@ -479,7 +513,9 @@ export function convertCloudMutationsToBlockDeltas(
         });
         pushOverflowInserts(deltas, expanded);
         recordMaterialized(expanded);
-        chainTailByRawId.set(rawBlock.id, expanded[expanded.length - 1]!.id);
+        if (!isUntouchedExistingId(rawBlock.id)) {
+          chainTailByRawId.set(rawBlock.id, expanded[expanded.length - 1]!.id);
+        }
         break;
       }
       case 'update': {
@@ -524,6 +560,7 @@ export function convertCloudMutationsToBlockDeltas(
           !mutation.replacement ||
           !mutation.replacement.id ||
           blockedIds.has(mutation.retractedBlockId) ||
+          blockedIds.has(mutation.replacement.id) ||
           isScreenCaptureBlock(mutation.replacement)
         ) {
           break;
@@ -547,7 +584,9 @@ export function convertCloudMutationsToBlockDeltas(
         pushOverflowInserts(deltas, expanded);
         recordMaterialized(expanded);
         const tailId = expanded[expanded.length - 1]!.id;
-        chainTailByRawId.set(rawReplacement.id, tailId);
+        if (!isUntouchedExistingId(rawReplacement.id)) {
+          chainTailByRawId.set(rawReplacement.id, tailId);
+        }
         chainTailByRawId.set(mutation.retractedBlockId, tailId);
         break;
       }
@@ -741,16 +780,17 @@ export class HostedSynthesisBridge {
 
   async askQuestion(input: HostedAskInput): Promise<HostedAskOutput> {
     const model = input.settings.consolidatorModel.trim() || undefined;
+    const abortedOutput = (): HostedAskOutput => ({
+      answerMd: '',
+      citations: [],
+      deltas: [],
+      model: model || DEFAULT_AI_MODEL,
+      skippedLockedBlockIds: [],
+      fallbackModelUsed: null,
+      aborted: true,
+    });
     if (input.signal?.aborted) {
-      return {
-        answerMd: '',
-        citations: [],
-        deltas: [],
-        model: model || DEFAULT_AI_MODEL,
-        skippedLockedBlockIds: [],
-        fallbackModelUsed: null,
-        aborted: true,
-      };
+      return abortedOutput();
     }
     const fullTranscript =
       input.recentTranscripts && input.recentTranscripts.length > 0
@@ -780,15 +820,7 @@ export class HostedSynthesisBridge {
       fallbackModelUsed = resolved.fallbackModelUsed;
     } catch (err) {
       if (input.signal?.aborted) {
-        return {
-          answerMd: '',
-          citations: [],
-          deltas: [],
-          model: model || DEFAULT_AI_MODEL,
-          skippedLockedBlockIds: [],
-          fallbackModelUsed: null,
-          aborted: true,
-        };
+        return abortedOutput();
       }
       throw err;
     }

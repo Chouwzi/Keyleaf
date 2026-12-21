@@ -325,6 +325,8 @@ async function computeSynthesisCacheKey(
       b.codeLang ?? null,
       b.calloutKind ?? null,
       b.revision ?? null,
+      typeof b.audioStartMs === 'number' && Number.isFinite(b.audioStartMs) ? b.audioStartMs : 0,
+      typeof b.audioEndMs === 'number' && Number.isFinite(b.audioEndMs) ? b.audioEndMs : 0,
     ]);
   }
   const prefs = input.preferences
@@ -336,7 +338,7 @@ async function computeSynthesisCacheKey(
       }
     : null;
   const canonical = JSON.stringify({
-    v: 1,
+    v: 2,
     userId: userId.toLowerCase(),
     action: input.action,
     provider: input.provider ?? 'gemini',
